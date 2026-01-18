@@ -93,11 +93,7 @@ impl CommandProcessor for ConnectProcessor {
     }
 }
 
-pub async fn copy_with_buf<R, W>(
-    mut reader: R,
-    mut writer: W,
-    buf_size: usize,
-) -> std::io::Result<u64>
+pub async fn copy_with_buf<R, W>(mut reader: R, mut writer: W, buf_size: usize) -> Result<u64>
 where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,

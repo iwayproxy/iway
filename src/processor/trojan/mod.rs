@@ -121,7 +121,7 @@ impl TrojanConnectionProcessor {
         // We'll attempt to create a single dual-stack IPv6 socket (IPV6_V6ONLY = false).
         // If that fails, fall back to separate v4 and v6 sockets.
         let mut recv_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-        let udp_dual: Option<Arc<UdpSocket>> = (|| -> std::io::Result<Arc<UdpSocket>> {
+        let udp_dual: Option<Arc<UdpSocket>> = (|| -> Result<Arc<UdpSocket>> {
             let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
             sock.set_only_v6(false)?;
             let bind_addr = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
@@ -363,7 +363,7 @@ async fn copy_with_cancel<R, W>(
     mut writer: W,
     cancel: CancellationToken,
     buf_size: usize,
-) -> std::io::Result<u64>
+) -> Result<u64>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
