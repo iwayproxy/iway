@@ -7,6 +7,7 @@ use tracing::{error, info};
 use trojan::TrojanServer;
 use tuic::TuicServer;
 
+mod anytls;
 mod resolver;
 mod tls;
 mod trojan;
@@ -37,17 +38,17 @@ impl ServerManager {
     ) -> Self {
         let mut servers: HashMap<String, Arc<Mutex<dyn Server>>> = HashMap::new();
 
+        let sr = shutdown_rx.as_ref().cloned();
+
         if config.tuic().enabled() {
-            let tuic_server = match TuicServer::new_with_config(
-                std::sync::Arc::clone(&config),
-                shutdown_rx.clone(),
-            ) {
-                Ok(server) => server,
-                Err(e) => {
-                    error!("Failed to create TuicServer: {}", e);
-                    return Self { servers };
-                }
-            };
+            let tuic_server =
+                match TuicServer::new_with_config(std::sync::Arc::clone(&config), sr.clone()) {
+                    Ok(server) => server,
+                    Err(e) => {
+                        error!("Failed to create TuicServer: {}", e);
+                        return Self { servers };
+                    }
+                };
 
             const TUIC_SERVER_NAME: &str = "Tuic";
             servers.insert(
@@ -58,7 +59,7 @@ impl ServerManager {
 
         if config.trojan().enabled() {
             let trojan_server =
-                match TrojanServer::new_with_config(std::sync::Arc::clone(&config), shutdown_rx) {
+                match TrojanServer::new_with_config(std::sync::Arc::clone(&config), sr.clone()) {
                     Ok(server) => server,
                     Err(e) => {
                         error!("Failed to create TrojanServer: {}", e);
@@ -70,6 +71,25 @@ impl ServerManager {
             servers.insert(
                 String::from(TROJAN_SERVER_NAME),
                 Arc::new(Mutex::new(trojan_server)),
+            );
+        }
+
+        if config.anytls().enabled() {
+            let anytls_server = match anytls::AnyTlsServer::new_with_config(
+                std::sync::Arc::clone(&config),
+                sr.clone(),
+            ) {
+                Ok(server) => server,
+                Err(e) => {
+                    error!("Failed to create AnyTlsServer: {}", e);
+                    return Self { servers };
+                }
+            };
+
+            const ANYTLS_SERVER_NAME: &str = "AnyTls";
+            servers.insert(
+                String::from(ANYTLS_SERVER_NAME),
+                Arc::new(Mutex::new(anytls_server)),
             );
         }
 

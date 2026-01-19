@@ -132,6 +132,58 @@ impl TuicConfig {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AnyTlsConfig {
+    #[serde(default = "default_anytls_enabled")]
+    enabled: bool,
+
+    #[serde(default = "default_server_addr")]
+    server_addr: String,
+
+    #[serde(default = "default_cert_path")]
+    cert_path: String,
+
+    #[serde(default = "default_key_path")]
+    key_path: String,
+
+    #[serde(default)]
+    users: Vec<UserConfig>,
+}
+
+impl Default for AnyTlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_addr: DEFAULT_SERVER_ADDR.to_string(),
+            cert_path: DEFAULT_CERT_PATH.to_string(),
+            key_path: DEFAULT_KEY_PATH.to_string(),
+            users: vec![],
+        }
+    }
+}
+
+impl AnyTlsConfig {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn server_addr(&self) -> &str {
+        &self.server_addr
+    }
+
+    pub fn cert_path(&self) -> &str {
+        &self.cert_path
+    }
+
+    pub fn key_path(&self) -> &str {
+        &self.key_path
+    }
+
+    pub fn users(&self) -> &[UserConfig] {
+        &self.users
+    }
+}
+
 // DNS cache configuration removed.
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -165,6 +217,8 @@ pub struct Config {
 
     #[serde(default)]
     tuic: TuicConfig,
+    #[serde(default)]
+    anytls: AnyTlsConfig,
     #[serde(default)]
     udp_session: UdpSessionConfig,
 }
@@ -224,4 +278,12 @@ impl Config {
     pub fn tuic(&self) -> &TuicConfig {
         &self.tuic
     }
+
+    pub fn anytls(&self) -> &AnyTlsConfig {
+        &self.anytls
+    }
+}
+
+fn default_anytls_enabled() -> bool {
+    false
 }
