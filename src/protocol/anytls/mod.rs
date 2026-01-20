@@ -3,6 +3,7 @@ pub mod auth;
 pub mod command;
 pub mod frame;
 pub mod header;
+pub mod padding;
 pub mod version;
 
 // AnyTls protocol implementation (initial scaffolding).
