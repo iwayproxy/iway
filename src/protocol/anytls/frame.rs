@@ -1,111 +1,108 @@
-use anyhow::{Context, Result};
-use bytes::BufMut;
-use std::convert::TryFrom;
-use std::fmt;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use bytes::Bytes;
 
-#[derive(Debug, Eq, PartialEq, Copy, Clone)]
+/// Frame header size: 1 (cmd) + 4 (stream_id) + 2 (data_len) = 7 bytes
+pub const HEADER_OVERHEAD_SIZE: usize = 7;
+
+/// Command types for AnyTLS protocol frames
 #[repr(u8)]
-pub enum CommandType {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// Padding data (waste bytes for traffic obfuscation)
     Waste = 0,
-    SYN = 1,
-    PSH = 2,
-    FIN = 3,
+    /// Open a new stream
+    Syn = 1,
+    /// Push data through the stream
+    Push = 2,
+    /// Close the stream (EOF mark)
+    Fin = 3,
+    /// Client settings sent to server
     Settings = 4,
+    /// Alert message
     Alert = 5,
+    /// Update padding scheme
     UpdatePaddingScheme = 6,
-    SYNACK = 7,
+    /// Server acknowledges stream open (since protocol version 2)
+    SynAck = 7,
+    /// Keep-alive request
     HeartRequest = 8,
+    /// Keep-alive response
     HeartResponse = 9,
+    /// Server settings sent to client (since protocol version 2)
     ServerSettings = 10,
 }
 
-impl TryFrom<u8> for CommandType {
-    type Error = anyhow::Error;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
+impl From<u8> for Command {
+    fn from(value: u8) -> Self {
         match value {
-            0 => Ok(CommandType::Waste),
-            1 => Ok(CommandType::SYN),
-            2 => Ok(CommandType::PSH),
-            3 => Ok(CommandType::FIN),
-            4 => Ok(CommandType::Settings),
-            5 => Ok(CommandType::Alert),
-            6 => Ok(CommandType::UpdatePaddingScheme),
-            7 => Ok(CommandType::SYNACK),
-            8 => Ok(CommandType::HeartRequest),
-            9 => Ok(CommandType::HeartResponse),
-            10 => Ok(CommandType::ServerSettings),
-            _ => Err(anyhow::anyhow!("invalid command type: {}", value)),
+            0 => Command::Waste,
+            1 => Command::Syn,
+            2 => Command::Push,
+            3 => Command::Fin,
+            4 => Command::Settings,
+            5 => Command::Alert,
+            6 => Command::UpdatePaddingScheme,
+            7 => Command::SynAck,
+            8 => Command::HeartRequest,
+            9 => Command::HeartResponse,
+            10 => Command::ServerSettings,
+            _ => Command::Waste, // Unknown command, treat as waste
         }
     }
 }
 
-impl From<CommandType> for u8 {
-    fn from(v: CommandType) -> Self {
-        v as u8
+impl From<Command> for u8 {
+    fn from(cmd: Command) -> Self {
+        cmd as u8
     }
 }
 
-impl fmt::Display for CommandType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CommandType::Waste => write!(f, "Waste"),
-            CommandType::SYN => write!(f, "SYN"),
-            CommandType::PSH => write!(f, "PSH"),
-            CommandType::FIN => write!(f, "FIN"),
-            CommandType::Settings => write!(f, "Settings"),
-            CommandType::Alert => write!(f, "Alert"),
-            CommandType::UpdatePaddingScheme => write!(f, "UpdatePaddingScheme"),
-            CommandType::SYNACK => write!(f, "SYNACK"),
-            CommandType::HeartRequest => write!(f, "HeartRequest"),
-            CommandType::HeartResponse => write!(f, "HeartResponse"),
-            CommandType::ServerSettings => write!(f, "ServerSettings"),
-        }
-    }
-}
-
-#[derive(Debug)]
+/// Frame defines a packet from or to be multiplexed into a single connection
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
-    pub command: CommandType,
+    /// Command type
+    pub cmd: Command,
+    /// Stream identifier (0 for control frames)
     pub stream_id: u32,
-    pub data: Vec<u8>,
+    /// Frame payload data
+    pub data: Bytes,
 }
 
 impl Frame {
-    pub async fn read_from<R>(r: &mut R) -> Result<Self>
-    where
-        R: AsyncRead + Unpin,
-    {
-        let cmd = r.read_u8().await.context("Failed to read command byte")?;
-
-        let command = CommandType::try_from(cmd)?;
-
-        let stream_id = r.read_u32().await.context("Failed to read stream id")?;
-
-        let len = r.read_u16().await.context("Failed to read data length")?;
-
-        let mut data = vec![0u8; len as usize];
-        if len > 0 {
-            r.read_exact(&mut data)
-                .await
-                .context("Failed to read frame data")?;
-        }
-
-        Ok(Frame {
-            command,
+    /// Create a new frame
+    pub fn new(cmd: Command, stream_id: u32) -> Self {
+        Self {
+            cmd,
             stream_id,
-            data,
-        })
+            data: Bytes::new(),
+        }
     }
 
-    pub fn write_to<W: BufMut>(&self, w: &mut W) {
-        w.put_u8(self.command.into());
-        w.put_u32(self.stream_id);
-        let len = self.data.len() as u16;
-        w.put_u16(len);
-        if len > 0 {
-            w.put_slice(&self.data);
+    /// Create a new frame with data
+    pub fn with_data(cmd: Command, stream_id: u32, data: Bytes) -> Self {
+        Self {
+            cmd,
+            stream_id,
+            data,
         }
+    }
+
+    /// Create a control frame (no data)
+    pub fn control(cmd: Command, stream_id: u32) -> Self {
+        Self::new(cmd, stream_id)
+    }
+
+    /// Create a data frame
+    pub fn data(stream_id: u32, data: Bytes) -> Self {
+        Self::with_data(Command::Push, stream_id, data)
+    }
+
+    /// Get the total frame size (header + data)
+    pub fn total_size(&self) -> usize {
+        HEADER_OVERHEAD_SIZE + self.data.len()
+    }
+
+    /// Check if this is a control frame (no data)
+    pub fn is_control(&self) -> bool {
+        self.data.is_empty()
     }
 }
