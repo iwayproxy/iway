@@ -2,8 +2,10 @@
 
 use crate::protocol::anytls::error::{
     AnyTlsError,
-    Result, //configure_tcp_stream, resolve_host_with_cache,
+    Result,
 };
+use crate::net::util::resolve_host_with_cache;
+use crate::net::tcp::configure_tcp_stream;
 use crate::protocol::anytls::session::{Session, Stream};
 use crate::protocol::anytls::{Command, Frame};
 use crate::server::anytls::udp_proxy::handle_udp_over_tcp;

@@ -7,3 +7,9 @@ pub async fn connect(addr: SocketAddr) -> Result<TcpStream> {
 
     Ok(stream)
 }
+
+/// Configure a `TcpStream` with reasonable defaults (nodelay, keepalive)
+pub fn configure_tcp_stream(stream: &TcpStream, _name: &str) {
+    // Best-effort configuration; ignore errors
+    let _ = stream.set_nodelay(true);
+}

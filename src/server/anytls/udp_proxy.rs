@@ -18,8 +18,9 @@
 //!
 //! Reference: <https://github.com/SagerNet/sing-box/blob/dev-next/docs/configuration/shared/udp-over-tcp.md>
 
-use crate::session::{Stream, StreamReader};
-use crate::util::{AnyTlsError, Result, resolve_host_with_cache};
+use crate::net::util::resolve_host_with_cache;
+use crate::protocol::anytls::error::{AnyTlsError, Result};
+use crate::protocol::anytls::session::{Stream, StreamReader};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::net::SocketAddr;
 use std::sync::Arc;

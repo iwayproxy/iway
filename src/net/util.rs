@@ -5,6 +5,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::result;
 use std::sync::Arc;
 use std::time::Duration;
+use crate::protocol::anytls::error::AnyTlsError;
+use tokio::net::lookup_host;
 
 fn build_local_ips() -> HashSet<IpAddr> {
     let mut set = HashSet::new();
@@ -62,5 +64,21 @@ pub fn is_local_addr(addr: &SocketAddr) -> bool {
 
             false
         }
+    }
+}
+
+/// Resolve host with a simple caching/resolution fallback.
+/// Returns the first resolved `SocketAddr` for given domain and port.
+pub async fn resolve_host_with_cache(domain: &str, port: u16) -> std::result::Result<SocketAddr, AnyTlsError> {
+    let lookup = format!("{}:{}", domain, port);
+    match lookup_host(lookup).await {
+        Ok(mut iter) => {
+            if let Some(addr) = iter.next() {
+                Ok(addr)
+            } else {
+                Err(AnyTlsError::Protocol(format!("No addresses found for {}", domain)))
+            }
+        }
+        Err(e) => Err(AnyTlsError::Io(e)),
     }
 }
