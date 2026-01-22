@@ -26,7 +26,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::net::UdpSocket;
-use tracing::{field, info_span};
+use tracing::{debug_span, field, info_span};
 
 const MAX_UDP_PACKET_SIZE: usize = 65535;
 
@@ -44,7 +44,7 @@ const MAX_UDP_PACKET_SIZE: usize = 65535;
 /// Reference: <https://github.com/SagerNet/sing-box/blob/dev-next/docs/configuration/shared/udp-over-tcp.md>
 pub async fn handle_udp_over_tcp(stream: Arc<Stream>) -> Result<()> {
     let stream_id = stream.id();
-    let udp_span = info_span!(
+    let udp_span = debug_span!(
         "anytls.udp.proxy",
         stream_id,
         local_udp = field::Empty,
@@ -77,8 +77,18 @@ pub async fn handle_udp_over_tcp(stream: Arc<Stream>) -> Result<()> {
     drop(reader_guard);
 
     // Step 2: Create UDP socket (bind to any available port)
-    let udp_socket = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| {
-        tracing::error!("[UDP] Failed to create UDP socket: {}", e);
+    // Use an IPv4 or IPv6 wildcard bind depending on the target address family.
+    let bind_addr = if target_addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let udp_socket = UdpSocket::bind(bind_addr).await.map_err(|e| {
+        tracing::error!(
+            "[UDP] Failed to create UDP socket (bind={}): {}",
+            bind_addr,
+            e
+        );
         AnyTlsError::Io(e)
     })?;
 

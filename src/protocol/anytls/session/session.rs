@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, RwLock, mpsc};
 use tokio::time::{self, Duration, Instant, MissedTickBehavior};
-use tracing::{field, info_span};
+use tracing::{debug_span, field, info_span};
 
 static SESSION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 use tokio_util::codec::Decoder;
@@ -260,7 +260,7 @@ impl Session {
     pub async fn recv_loop(&self) -> Result<()> {
         let session_id = self.id();
         let role = if self.is_client { "client" } else { "server" };
-        let recv_span = info_span!(
+        let recv_span = debug_span!(
             "anytls.session.recv",
             session_id,
             role = %role,
@@ -580,7 +580,7 @@ impl Session {
                                 AnyTlsError::Protocol(format!("Server error: {}", error_msg));
                             stream.notify_synack(Err(error)).await;
                         } else {
-                            tracing::info!(
+                            tracing::debug!(
                                 session_id = session_id,
                                 "[Session] Stream {} SYNACK received (success) - stream is ready",
                                 frame.stream_id
@@ -683,7 +683,7 @@ impl Session {
                     match PaddingFactory::update_default(raw_scheme) {
                         Ok(_) => {
                             let md5_hash = md5::compute(raw_scheme);
-                            tracing::info!("[Session] Padding scheme updated: {:x}", md5_hash);
+                            tracing::debug!("[Session] Padding scheme updated: {:x}", md5_hash);
                             // Update the session's padding factory
                             let mut padding_guard = self.padding.write().await;
                             *padding_guard = PaddingFactory::default();
@@ -908,7 +908,7 @@ impl Session {
 
         // Log what we're about to send
         if buffer.len() >= 7 {
-            tracing::info!(
+            tracing::debug!(
                 "[Session] About to send frame header: cmd={}, stream_id={:?}, data_len={:?}, total_buffer_len={}",
                 buffer[0],
                 u32::from_be_bytes([buffer[1], buffer[2], buffer[3], buffer[4]]),
@@ -941,7 +941,7 @@ impl Session {
             if let Err(e) = writer.flush().await {
                 return Err(self.handle_io_error("flush_without_padding", e).await);
             }
-            tracing::info!(
+            tracing::trace!(
                 "[Session] write_with_padding: Successfully wrote {} bytes to connection",
                 buffer.len()
             );
@@ -1013,7 +1013,7 @@ impl Session {
                 // This packet is all payload - send exactly size bytes
                 // Note: This may split a frame in the middle, but that's okay for TLS records
                 // The receiver will reassemble frames from the stream
-                tracing::debug!(
+                tracing::trace!(
                     "[Session] write_with_padding: Splitting payload: sending {} bytes (remain={})",
                     size,
                     remain_payload_len
@@ -1221,7 +1221,7 @@ impl Session {
     pub async fn process_stream_data(&self) -> Result<()> {
         let session_id = self.id();
         let role = if self.is_client { "client" } else { "server" };
-        let process_span = info_span!(
+        let process_span = debug_span!(
             "anytls.session.process_stream_data",
             session_id,
             role = %role,
@@ -1328,7 +1328,7 @@ impl Session {
             "[Session] process_stream_data: Exiting after {} iterations",
             iteration
         );
-        tracing::info!(
+        tracing::debug!(
             session_id = session_id,
             bytes_out = total_bytes_out as u64,
             iterations = iteration,

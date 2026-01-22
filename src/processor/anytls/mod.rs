@@ -121,7 +121,7 @@ impl AnyTlsConnectionProcessor {
         tokio::spawn(async move {
             debug!("[AnyTlsProcessor] spawning session recv_loop task");
             if let Err(e) = session_recv.recv_loop().await {
-                error!("[AnyTlsProcessor] session recv_loop error: {}", e);
+                debug!("[AnyTlsProcessor] session recv_loop error: {}", e);
                 // ensure session is closed on error
                 let _ = session_recv.close().await;
             }

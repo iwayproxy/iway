@@ -99,7 +99,7 @@ impl Stream {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            tracing::warn!(
+            tracing::debug!(
                 stream_id = self.id,
                 cause = %err,
                 "[Stream] Closing stream with error"
