@@ -1,11 +1,8 @@
 //! Server connection handlers
 
-use crate::protocol::anytls::error::{
-    AnyTlsError,
-    Result,
-};
-use crate::net::util::resolve_host_with_cache;
 use crate::net::tcp::configure_tcp_stream;
+use crate::net::util::resolve_host_with_cache;
+use crate::protocol::anytls::error::{AnyTlsError, Result};
 use crate::protocol::anytls::session::{Session, Stream};
 use crate::protocol::anytls::{Command, Frame};
 use crate::server::anytls::udp_proxy::handle_udp_over_tcp;

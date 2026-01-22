@@ -7,7 +7,7 @@ use tracing::{error, info};
 use trojan::TrojanServer;
 use tuic::TuicServer;
 
-mod anytls;
+pub mod anytls;
 mod resolver;
 mod tls;
 mod trojan;
