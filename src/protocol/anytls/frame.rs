@@ -97,12 +97,12 @@ impl Frame {
     }
 
     /// Get the total frame size (header + data)
-    pub fn total_size(&self) -> usize {
+    pub fn _total_size(&self) -> usize {
         HEADER_OVERHEAD_SIZE + self.data.len()
     }
 
     /// Check if this is a control frame (no data)
-    pub fn is_control(&self) -> bool {
+    pub fn _is_control(&self) -> bool {
         self.data.is_empty()
     }
 }

@@ -7,12 +7,14 @@ use tracing::{debug, error};
 
 /// Minimal runtime context for AnyTls connections
 pub struct RuntimeContext {
-    pub client_addr: SocketAddr,
+    pub _client_addr: SocketAddr,
 }
 
 impl RuntimeContext {
     pub fn new(client_addr: SocketAddr) -> Self {
-        Self { client_addr }
+        Self {
+            _client_addr: client_addr,
+        }
     }
 }
 

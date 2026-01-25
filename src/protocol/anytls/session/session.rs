@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, RwLock, mpsc};
 use tokio::time::{self, Duration, Instant, MissedTickBehavior};
-use tracing::{debug_span, field, info_span};
+use tracing::{debug_span, field};
 
 static SESSION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 use tokio_util::codec::Decoder;
@@ -103,52 +103,6 @@ impl Session {
             );
         }
         AnyTlsError::Io(error)
-    }
-
-    /// Create a new client session
-    pub fn new_client<R, W>(
-        reader: R,
-        writer: W,
-        padding: Arc<PaddingFactory>,
-        heartbeat: Option<SessionHeartbeatConfig>,
-    ) -> Self
-    where
-        R: AsyncRead + Send + Unpin + 'static,
-        W: AsyncWrite + Send + Unpin + 'static,
-    {
-        let (stream_data_tx, stream_data_rx) = mpsc::unbounded_channel();
-        let id = SESSION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let heartbeat_state = heartbeat.map(|cfg| {
-            Arc::new(HeartbeatState {
-                interval: cfg.interval,
-                timeout: cfg.timeout,
-                last_received: tokio::sync::Mutex::new(Instant::now()),
-            })
-        });
-
-        Self {
-            id,
-            reader: Arc::new(tokio::sync::Mutex::new(Box::new(reader))),
-            writer: Arc::new(tokio::sync::Mutex::new(Box::new(writer))),
-            streams: Arc::new(RwLock::new(HashMap::new())),
-            stream_id: Arc::new(std::sync::atomic::AtomicU32::new(1)),
-            stream_data_tx,
-            stream_data_rx: Arc::new(tokio::sync::Mutex::new(Some(stream_data_rx))),
-            stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
-            is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            padding: Arc::new(RwLock::new(padding)),
-            is_client: true,
-            send_padding: true,
-            pkt_counter: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            peer_version: Arc::new(std::sync::atomic::AtomicU8::new(0)),
-            seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            buffering: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            buffer: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-            on_new_stream: None,
-            server_settings: None,
-            heartbeat: heartbeat_state,
-            close_notify: Arc::new(Notify::new()),
-        }
     }
 
     /// Create a new server session
@@ -1340,12 +1294,12 @@ impl Session {
     }
 
     /// Get session sequence number
-    pub fn seq(&self) -> u64 {
+    pub fn _seq(&self) -> u64 {
         self.seq.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Set session sequence number
-    pub fn set_seq(&self, seq: u64) {
+    pub fn _set_seq(&self, seq: u64) {
         self.seq.store(seq, std::sync::atomic::Ordering::Relaxed);
     }
 

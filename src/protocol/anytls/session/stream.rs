@@ -109,7 +109,7 @@ impl Stream {
     }
 
     /// Check if stream is closed
-    pub fn is_closed(&self) -> bool {
+    pub fn _is_closed(&self) -> bool {
         self.is_closed.load(Ordering::Relaxed)
     }
 

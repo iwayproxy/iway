@@ -107,17 +107,17 @@ impl StreamReader {
     }
 
     /// 获取流 ID
-    pub fn id(&self) -> u32 {
+    pub fn _id(&self) -> u32 {
         self.id
     }
 
     /// 检查是否到达 EOF
-    pub fn is_eof(&self) -> bool {
+    pub fn _is_eof(&self) -> bool {
         self.eof
     }
 
     /// 获取缓冲区大小（用于诊断）
-    pub fn buffer_len(&self) -> usize {
+    pub fn _buffer_len(&self) -> usize {
         self.reader_buffer.len()
     }
 

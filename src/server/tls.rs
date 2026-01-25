@@ -1,5 +1,4 @@
 use std::io::BufReader;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -54,11 +53,8 @@ pub fn build_certified_key(
     Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
 }
 
-pub fn build_tls_acceptor(
-    base_cert: Arc<CertifiedKey>,
-    peer_addr: SocketAddr,
-) -> Result<TlsAcceptor> {
-    let resolver = Arc::new(PeerAwareCertResolver::new(base_cert, peer_addr));
+pub fn build_tls_acceptor(base_cert: Arc<CertifiedKey>) -> Result<TlsAcceptor> {
+    let resolver = Arc::new(PeerAwareCertResolver::new(base_cert));
 
     let mut provider = crypto::ring::default_provider();
     provider.cipher_suites.retain(|suite| {

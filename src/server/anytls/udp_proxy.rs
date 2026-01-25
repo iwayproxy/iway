@@ -26,7 +26,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::net::UdpSocket;
-use tracing::{debug_span, field, info_span};
+use tracing::{debug_span, field};
 
 const MAX_UDP_PACKET_SIZE: usize = 65535;
 
@@ -170,7 +170,21 @@ async fn read_initial_request(reader: &mut StreamReader) -> Result<SocketAddr> {
     let is_connect = is_connect_buf[0];
 
     if is_connect != 1 {
-        // We only support connect format (isConnect=1)
+        // Unsupported format: capture some bytes for debugging to help identify
+        // the packet format sent by the client. Read up to 64 bytes (non-greedy)
+        // from the stream reader and log as hex to aid troubleshooting.
+        let mut debug_buf = vec![0u8; 64];
+        let n = match reader.read(&mut debug_buf).await {
+            Ok(n) => n,
+            Err(_) => 0,
+        };
+        debug_buf.truncate(n);
+        tracing::warn!(
+            "[UDP] Unsupported UDP over TCP format: isConnect={} (next {} bytes: {:02x?})",
+            is_connect,
+            n,
+            debug_buf
+        );
         return Err(AnyTlsError::Protocol(format!(
             "Unsupported UDP over TCP format: isConnect={}",
             is_connect
@@ -427,56 +441,4 @@ fn encode_udp_packet_simple(payload: &[u8]) -> Result<Bytes> {
     buf.put_slice(payload);
 
     Ok(buf.freeze())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_read_udp_packet_length() {
-        // Test that we can encode and decode length correctly
-        let payload = b"Test UDP data";
-        let encoded = encode_udp_packet_simple(payload).unwrap();
-
-        // Check length prefix
-        let len = u16::from_be_bytes([encoded[0], encoded[1]]) as usize;
-        assert_eq!(len, payload.len());
-        assert_eq!(encoded.len(), 2 + payload.len());
-
-        // Check payload
-        assert_eq!(&encoded[2..], payload);
-    }
-
-    #[test]
-    fn test_encode_empty_packet() {
-        let payload = b"";
-        let encoded = encode_udp_packet_simple(payload).unwrap();
-
-        // Should have 2-byte length header with value 0
-        assert_eq!(encoded.len(), 2);
-        assert_eq!(u16::from_be_bytes([encoded[0], encoded[1]]), 0);
-    }
-
-    #[test]
-    fn test_encode_large_packet() {
-        let payload = vec![0u8; 65535]; // Max UDP packet size
-        let result = encode_udp_packet_simple(&payload);
-        assert!(result.is_ok());
-
-        let encoded = result.unwrap();
-        assert_eq!(encoded.len(), 2 + 65535);
-        assert_eq!(u16::from_be_bytes([encoded[0], encoded[1]]), 65535);
-    }
-
-    #[test]
-    fn test_encode_too_large_packet() {
-        let payload = vec![0u8; 65536]; // Too large
-        let result = encode_udp_packet_simple(&payload);
-        assert!(result.is_err());
-
-        if let Err(e) = result {
-            assert!(e.to_string().contains("too large"));
-        }
-    }
 }

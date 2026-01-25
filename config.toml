@@ -40,4 +40,4 @@ key_path = "server.key"
 
 [[anytls.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
-password = "anytls"
+password = "anytls_pwd"
