@@ -11,12 +11,13 @@ impl TrojanAuthenticationManager {
             .map(|pwd| {
                 let mut hasher = Sha224::new();
                 hasher.update(pwd.as_bytes());
-                let hash = format!("{:x}", hasher.finalize());
-                tracing::debug!(
-                    "[Trojan Auth] Computed hash for password '{}': {}",
-                    pwd,
-                    hash
-                );
+
+                let hash = hasher
+                    .finalize()
+                    .iter()
+                    .map(|b| format!("{:02x}", b))
+                    .collect::<String>();
+
                 hash
             })
             .collect();
