@@ -1,4 +1,6 @@
+use hex;
 use sha2::{Digest, Sha224};
+use subtle::ConstantTimeEq;
 
 pub struct TrojanAuthenticationManager {
     valid_hashes: Vec<String>,
@@ -11,13 +13,8 @@ impl TrojanAuthenticationManager {
             .map(|pwd| {
                 let mut hasher = Sha224::new();
                 hasher.update(pwd.as_bytes());
-
-                let hash = hasher
-                    .finalize()
-                    .iter()
-                    .map(|b| format!("{:02x}", b))
-                    .collect::<String>();
-
+                let hash = hex::encode(hasher.finalize());
+                tracing::debug!("[Trojan Auth] Computed hash for password: {}", hash);
                 hash
             })
             .collect();
@@ -29,29 +26,15 @@ impl TrojanAuthenticationManager {
         let result = self
             .valid_hashes
             .iter()
-            .any(|valid_hash| constant_time_eq(valid_hash.as_bytes(), received_hash.as_bytes()));
+            .any(|valid_hash| valid_hash.as_bytes().ct_eq(received_hash.as_bytes()).into());
 
         if !result {
             tracing::warn!(
-                "[Trojan Auth] No matching hash found. Valid hashes: {:?}, Received: {}",
-                self.valid_hashes,
+                "[Trojan Auth] No matching hash found. Received: {}",
                 received_hash
             );
         }
 
         result
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-
-    let mut result = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        result |= x ^ y;
-    }
-
-    result == 0
 }
