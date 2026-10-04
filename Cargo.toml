@@ -9,15 +9,15 @@ dashmap = { version = "6.1.0", features = ["serde"] }
 thiserror = "2.0.18"
 anyhow = "1.0.100"
 
-tokio = { version = "1.52.3", features = ["full", "tracing"] }
+tokio = { version = "1.53.2", features = ["full", "tracing"] }
 tokio-util = { version = "0.7.18", features = ["codec"] }
 quinn = "0.11.9"
 socket2 = "0.6.1"
 rustls = { version = "0.23.40", features = ["ring"] }
-uuid = "1.18.1"
-libc = "0.2.177"
+uuid = "1.27.0"
+libc = "0.2.190"
 serde = { version = "1.0.228", features = ["derive"] }
-toml = "1.1.2+spec-1.1.0"
+toml = "1.1.2"
 once_cell = "1.21.3"
 num_cpus = "1.17.0"
 sha2 = "0.11.0"
@@ -42,6 +42,8 @@ chrono = "0.4"
 md5 = "0.8.0"
 rand = "0.10.1"
 
+hotpath = "0.28"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
@@ -51,10 +53,7 @@ strip = true
 debug = false
 
 [features]
-dhat-heap = []
-
-[target.'cfg(target_env = "msvc")'.dependencies]
-mimalloc = "0.1"
-
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = "0.7.0"
+hotpath = ["hotpath/hotpath"]
+hotpath-cpu = ["hotpath/hotpath-cpu"]
+hotpath-alloc = ["hotpath/hotpath-alloc"]
+hotpath-prometheus = ["hotpath/hotpath-prometheus"]

@@ -14,7 +14,7 @@ uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a88"
 password = "password2"
 
 [tuic]
-enabled = false
+enabled = true
 server_addr = "[::]:443"
 cert_path = "server.crt"
 key_path = "server.key"
@@ -33,7 +33,7 @@ socket_timeout = 10
 
 
 [anytls]
-enabled = true
+enabled = false
 server_addr = "[::]:443"
 cert_path = "server.crt"
 key_path = "server.key"
