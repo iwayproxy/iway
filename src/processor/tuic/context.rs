@@ -45,14 +45,31 @@ impl RuntimeContext {
     }
 
     pub fn get_session(&self, associate_id: u16) -> anyhow::Result<UdpSession> {
+        if let Some(session) = self.udp_sessions.get(&associate_id)
+            && session.touch_if_active(Instant::now(), self.reassembly_timeout)
+        {
+            return Ok(session.clone());
+        }
+
         let _gate = self.session_gate.lock();
         let now = Instant::now();
-        self.udp_sessions
-            .retain(|_, session| !session.is_expired(now, self.reassembly_timeout));
+        let existing_session = self.udp_sessions.get(&associate_id).map(|session| {
+            (
+                session.clone(),
+                session.touch_if_active(now, self.reassembly_timeout),
+            )
+        });
+        match existing_session {
+            Some((session, true)) => return Ok(session),
+            Some((_, false)) => {
+                self.udp_sessions.remove(&associate_id);
+            }
+            None => {}
+        }
 
-        if let Some(session) = self.udp_sessions.get(&associate_id) {
-            session.touch(now);
-            return Ok(session.clone());
+        if self.udp_sessions.len() >= self.max_sessions {
+            self.udp_sessions
+                .retain(|_, session| !session.is_expired(now, self.reassembly_timeout));
         }
 
         if self.udp_sessions.len() >= self.max_sessions {
@@ -73,14 +90,13 @@ impl RuntimeContext {
         Ok(session)
     }
 
-    pub async fn remove_session(&self, associate_id: u16) {
+    pub fn remove_session(&self, associate_id: u16) {
         let r = {
             let _gate = self.session_gate.lock();
             self.udp_sessions.remove(&associate_id)
         };
         match r {
-            Some((_associate_id, session)) => {
-                session.close_socket().await;
+            Some((_associate_id, _session)) => {
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     debug!(
                         "Success to remove all sessions with associate_id : {}",

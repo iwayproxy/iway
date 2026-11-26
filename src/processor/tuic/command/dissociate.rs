@@ -37,7 +37,7 @@ impl CommandProcessor for DissociateProcess {
             &connection.remote_address()
         );
 
-        context.remove_session(dissociate.assoc_id()).await;
+        context.remove_session(dissociate.assoc_id());
         Ok(true)
     }
 }

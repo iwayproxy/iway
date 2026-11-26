@@ -2,15 +2,14 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use bytes::{Bytes, BytesMut};
-use parking_lot::{Mutex as ParkingMutex, RwLock};
+use parking_lot::RwLock;
 use tokio::net::UdpSocket;
-use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION;
 use crate::protocol::tuic::{
@@ -21,8 +20,11 @@ use crate::protocol::tuic::{
 const DEFAULT_REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_INCOMPLETE_PACKETS_PER_SESSION: usize = 64;
-const UDP_SOCKET_POOL_SIZE: usize = 4;
 const UDP_RECEIVE_BUFFER_SIZE: usize = u16::MAX as usize;
+
+fn duration_nanos(duration: Duration) -> u64 {
+    duration.as_nanos().min(u64::MAX as u128) as u64
+}
 
 #[derive(Clone)]
 pub struct UdpSession {
@@ -35,20 +37,8 @@ pub struct UdpSessionInner {
     max_reassembly_bytes: usize,
     reassembly_timeout: Duration,
     socket_timeout: Duration,
-    last_used: ParkingMutex<Instant>,
-    udp_sockets: [UdpSocketSlot; UDP_SOCKET_POOL_SIZE],
-    next_udp_socket: AtomicUsize,
-}
-
-struct UdpSocketSlot {
-    ipv4: AsyncMutex<UdpSocketState>,
-    ipv6: AsyncMutex<UdpSocketState>,
-}
-
-#[derive(Default)]
-struct UdpSocketState {
-    socket: Option<UdpSocket>,
-    receive_buffer: Vec<u8>,
+    created_at: Instant,
+    last_used: AtomicU64,
 }
 
 #[derive(Default)]
@@ -93,19 +83,33 @@ impl UdpSession {
                 max_reassembly_bytes,
                 reassembly_timeout,
                 socket_timeout,
-                last_used: ParkingMutex::new(now),
-                udp_sockets: std::array::from_fn(|_| UdpSocketSlot::default()),
-                next_udp_socket: AtomicUsize::new(0),
+                created_at: now,
+                last_used: AtomicU64::new(0),
             }),
         }
     }
 
-    pub fn touch(&self, now: Instant) {
-        *self.inner.last_used.lock() = now;
+    pub fn touch_if_active(&self, now: Instant, timeout: Duration) -> bool {
+        let now = self.elapsed_nanos(now);
+        let last_used = self.inner.last_used.load(Ordering::Relaxed);
+        if now.saturating_sub(last_used) >= duration_nanos(timeout) {
+            return false;
+        }
+
+        self.inner.last_used.fetch_max(now, Ordering::Relaxed);
+        true
     }
 
     pub fn is_expired(&self, now: Instant, timeout: Duration) -> bool {
-        now.duration_since(*self.inner.last_used.lock()) >= timeout
+        self.elapsed_nanos(now)
+            .saturating_sub(self.inner.last_used.load(Ordering::Relaxed))
+            >= duration_nanos(timeout)
+    }
+
+    fn elapsed_nanos(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.inner.created_at)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64
     }
 
     pub fn get_address(&self) -> Option<Arc<Address>> {
@@ -121,29 +125,28 @@ impl UdpSession {
         remote_addr: std::net::SocketAddr,
         data: &[u8],
     ) -> anyhow::Result<Vec<u8>> {
-        let slot_index =
-            self.inner.next_udp_socket.fetch_add(1, Ordering::Relaxed) % UDP_SOCKET_POOL_SIZE;
-        let slot = &self.inner.udp_sockets[slot_index];
-        let (socket, bind_addr) = match remote_addr {
-            std::net::SocketAddr::V4(_) => (&slot.ipv4, "0.0.0.0:0"),
-            std::net::SocketAddr::V6(_) => (&slot.ipv6, "[::]:0"),
+        let deadline = tokio::time::Instant::now() + self.inner.socket_timeout;
+        let bind_addr = match remote_addr {
+            std::net::SocketAddr::V4(_) => "0.0.0.0:0",
+            std::net::SocketAddr::V6(_) => "[::]:0",
         };
 
-        send_and_recv_on_socket(
-            socket,
-            bind_addr,
-            remote_addr,
-            data,
-            self.inner.socket_timeout,
-        )
-        .await
-    }
+        tokio::time::timeout_at(deadline, async {
+            let socket = UdpSocket::bind(bind_addr).await?;
+            socket.send_to(data, remote_addr).await?;
 
-    pub async fn close_socket(&self) {
-        for slot in &self.inner.udp_sockets {
-            slot.ipv4.lock().await.socket = None;
-            slot.ipv6.lock().await.socket = None;
-        }
+            let mut receive_buffer = vec![0; UDP_RECEIVE_BUFFER_SIZE];
+            let (length, _) = socket.recv_from(&mut receive_buffer).await?;
+            receive_buffer.truncate(length);
+            Ok::<_, anyhow::Error>(receive_buffer)
+        })
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "UDP socket operation timed out after {:?}: {error}",
+                self.inner.socket_timeout
+            )
+        })?
     }
 
     pub fn accept(&self, packet: Packet) -> anyhow::Result<Option<u16>> {
@@ -262,70 +265,17 @@ impl UdpSession {
 
 impl FragmentStore {
     fn expire(&mut self, now: Instant, timeout: Duration) {
-        let expired_ids: Vec<_> = self
-            .packets
-            .iter()
-            .filter_map(|(id, packet)| {
-                (now.duration_since(packet.created_at) >= timeout).then_some(*id)
-            })
-            .collect();
-
-        for id in expired_ids {
-            if let Some(packet) = self.packets.remove(&id) {
-                self.bytes -= packet.received_bytes;
+        let mut expired_bytes = 0;
+        self.packets.retain(|_, packet| {
+            if now.duration_since(packet.created_at) >= timeout {
+                expired_bytes += packet.received_bytes;
+                false
+            } else {
+                true
             }
-        }
+        });
+        self.bytes -= expired_bytes;
     }
-}
-
-impl Default for UdpSocketSlot {
-    fn default() -> Self {
-        Self {
-            ipv4: AsyncMutex::new(UdpSocketState::default()),
-            ipv6: AsyncMutex::new(UdpSocketState::default()),
-        }
-    }
-}
-
-async fn send_and_recv_on_socket(
-    socket_state: &AsyncMutex<UdpSocketState>,
-    bind_addr: &str,
-    remote_addr: std::net::SocketAddr,
-    data: &[u8],
-    socket_timeout: Duration,
-) -> anyhow::Result<Vec<u8>> {
-    let mut state = socket_state.lock().await;
-    if state.socket.is_none() {
-        state.socket = Some(UdpSocket::bind(bind_addr).await?);
-        state.receive_buffer.resize(UDP_RECEIVE_BUFFER_SIZE, 0);
-    }
-
-    let UdpSocketState {
-        socket,
-        receive_buffer,
-    } = &mut *state;
-    let socket = socket
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("UDP socket was not initialized"))?;
-    let result = tokio::time::timeout(socket_timeout, async {
-        socket.connect(remote_addr).await?;
-        socket.send(data).await?;
-        let len = socket.recv(receive_buffer).await?;
-        Ok::<_, std::io::Error>(receive_buffer[..len].to_vec())
-    })
-    .await;
-    let result = match result {
-        Ok(result) => result.map_err(anyhow::Error::from),
-        Err(error) => Err(anyhow::anyhow!(
-            "UDP socket operation timed out after {socket_timeout:?}: {error}"
-        )),
-    };
-
-    if result.is_err() {
-        state.socket = None;
-    }
-
-    result
 }
 
 #[cfg(test)]
@@ -406,6 +356,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn touch_if_active_rejects_expired_sessions_without_mutexes() {
+        let session = UdpSession::new();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        assert!(!session.touch_if_active(Instant::now(), Duration::from_millis(1)));
+        assert!(session.touch_if_active(Instant::now(), Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn timestamp_updates_never_move_backwards() {
+        let session = UdpSession::new();
+        let start = Instant::now();
+
+        assert!(session.touch_if_active(start + Duration::from_millis(2), Duration::from_secs(1)));
+        assert!(session.touch_if_active(start + Duration::from_millis(1), Duration::from_secs(1)));
+
+        assert!(!session.is_expired(
+            start + Duration::from_millis(3),
+            Duration::from_micros(1_500)
+        ));
+    }
+
+    #[tokio::test]
     async fn expires_incomplete_assemblies() {
         let session = UdpSession::with_reassembly_limits(
             16,
@@ -422,37 +395,122 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reuses_udp_sockets_and_receives_large_responses() {
-        let responder = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    async fn receives_large_udp_responses() {
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let responder_addr = responder.local_addr().unwrap();
-        let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(5);
         let responder_task = tokio::spawn(async move {
             let mut buf = vec![0u8; UDP_RECEIVE_BUFFER_SIZE];
             for _ in 0..5 {
                 let (len, peer) = responder.recv_from(&mut buf).await.unwrap();
-                peer_tx.send(peer).await.unwrap();
                 responder.send_to(&buf[..len], peer).await.unwrap();
             }
         });
 
         let session = UdpSession::new();
         let payload = vec![0x5a; 8_192];
-        let mut peers = Vec::new();
         for _ in 0..5 {
             let response = session
                 .send_and_recv(responder_addr, &payload)
                 .await
                 .unwrap();
             assert_eq!(response, payload);
-            peers.push(peer_rx.recv().await.unwrap());
         }
 
-        assert_eq!(peers[0], peers[4]);
         responder_task.await.unwrap();
     }
 
     #[tokio::test]
-    async fn discards_udp_socket_after_configured_timeout() {
+    async fn concurrent_udp_requests_use_independent_sockets() {
+        let responder = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let responder_addr = responder.local_addr().unwrap();
+        let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(2);
+        let responder_task = tokio::spawn(async move {
+            let mut replies = Vec::new();
+            for _ in 0..2 {
+                let mut buf = vec![0u8; UDP_RECEIVE_BUFFER_SIZE];
+                let (len, peer) = responder.recv_from(&mut buf).await.unwrap();
+                peer_tx.send(peer).await.unwrap();
+                replies.push((peer, buf[..len].to_vec()));
+            }
+
+            for (peer, payload) in replies.into_iter().rev() {
+                responder.send_to(&payload, peer).await.unwrap();
+            }
+        });
+
+        let session = UdpSession::new();
+        let first = tokio::spawn({
+            let session = session.clone();
+            async move {
+                session
+                    .send_and_recv(responder_addr, b"first")
+                    .await
+                    .unwrap()
+            }
+        });
+        let second = tokio::spawn(async move {
+            session
+                .send_and_recv(responder_addr, b"second")
+                .await
+                .unwrap()
+        });
+
+        assert_eq!(first.await.unwrap(), b"first");
+        assert_eq!(second.await.unwrap(), b"second");
+
+        let first_peer = peer_rx.recv().await.unwrap();
+        let second_peer = peer_rx.recv().await.unwrap();
+        assert_ne!(first_peer, second_peer);
+        responder_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handles_bursts_over_128_concurrent_udp_requests() {
+        const REQUEST_COUNT: usize = 130;
+        let responder = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let responder_addr = responder.local_addr().unwrap();
+        let responder_task = tokio::spawn(async move {
+            let mut replies = Vec::with_capacity(REQUEST_COUNT);
+            let mut buf = vec![0u8; UDP_RECEIVE_BUFFER_SIZE];
+            for _ in 0..REQUEST_COUNT {
+                let (len, peer) = responder.recv_from(&mut buf).await.unwrap();
+                replies.push((peer, buf[..len].to_vec()));
+            }
+
+            for (peer, payload) in replies.into_iter().rev() {
+                responder.send_to(&payload, peer).await.unwrap();
+            }
+        });
+
+        let session = UdpSession::with_reassembly_limits(
+            1024,
+            Duration::from_secs(30),
+            Duration::from_secs(3),
+        );
+        let mut requests = Vec::with_capacity(REQUEST_COUNT);
+        for value in 0..REQUEST_COUNT {
+            let session = session.clone();
+            requests.push(tokio::spawn(async move {
+                let request = (value as u16).to_be_bytes();
+                assert_eq!(
+                    session
+                        .send_and_recv(responder_addr, &request)
+                        .await
+                        .unwrap(),
+                    request
+                );
+            }));
+        }
+
+        for request in requests {
+            request.await.unwrap();
+        }
+
+        responder_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn times_out_when_udp_peer_does_not_respond() {
         let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let session = UdpSession::with_reassembly_limits(
             DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION,
@@ -466,13 +524,5 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("timed out"));
-        assert!(
-            session.inner.udp_sockets[0]
-                .ipv4
-                .lock()
-                .await
-                .socket
-                .is_none()
-        );
     }
 }
