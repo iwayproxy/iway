@@ -1,9 +1,9 @@
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use anyhow::Error;
+use anyhow::{Context, Error, Result, bail};
 use async_trait::async_trait;
 use tokio::sync::{Mutex, watch::Receiver};
-use tracing::{error, info};
+use tracing::info;
 use trojan::TrojanServer;
 use tuic::TuicServer;
 
@@ -35,20 +35,15 @@ impl ServerManager {
     pub fn new_with_config(
         config: std::sync::Arc<crate::config::Config>,
         shutdown_rx: Option<Receiver<()>>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let mut servers: HashMap<String, Arc<Mutex<dyn Server>>> = HashMap::new();
 
         let sr = shutdown_rx.as_ref().cloned();
 
         if config.tuic().enabled() {
             let tuic_server =
-                match TuicServer::new_with_config(std::sync::Arc::clone(&config), sr.clone()) {
-                    Ok(server) => server,
-                    Err(e) => {
-                        error!("Failed to create TuicServer: {}", e);
-                        return Self { servers };
-                    }
-                };
+                TuicServer::new_with_config(std::sync::Arc::clone(&config), sr.clone())
+                    .context("Failed to create TUIC server")?;
 
             const TUIC_SERVER_NAME: &str = "Tuic";
             servers.insert(
@@ -59,13 +54,8 @@ impl ServerManager {
 
         if config.trojan().enabled() {
             let trojan_server =
-                match TrojanServer::new_with_config(std::sync::Arc::clone(&config), sr.clone()) {
-                    Ok(server) => server,
-                    Err(e) => {
-                        error!("Failed to create TrojanServer: {}", e);
-                        return Self { servers };
-                    }
-                };
+                TrojanServer::new_with_config(std::sync::Arc::clone(&config), sr.clone())
+                    .context("Failed to create Trojan server")?;
 
             const TROJAN_SERVER_NAME: &str = "Trojan";
             servers.insert(
@@ -75,16 +65,9 @@ impl ServerManager {
         }
 
         if config.anytls().enabled() {
-            let anytls_server = match anytls::AnyTlsServer::new_with_config(
-                std::sync::Arc::clone(&config),
-                sr.clone(),
-            ) {
-                Ok(server) => server,
-                Err(e) => {
-                    error!("Failed to create AnyTlsServer: {}", e);
-                    return Self { servers };
-                }
-            };
+            let anytls_server =
+                anytls::AnyTlsServer::new_with_config(std::sync::Arc::clone(&config), sr.clone())
+                    .context("Failed to create AnyTLS server")?;
 
             const ANYTLS_SERVER_NAME: &str = "AnyTls";
             servers.insert(
@@ -93,21 +76,21 @@ impl ServerManager {
             );
         }
 
-        Self { servers }
+        if servers.is_empty() {
+            bail!("No servers are enabled");
+        }
+
+        Ok(Self { servers })
     }
 
     pub async fn init(&self) -> Result<Instant, Error> {
-        for server in self.servers.values() {
+        for (name, server) in &self.servers {
             let mut server = server.lock().await;
-
-            match server.init().await {
-                Ok(_) => {
-                    info!("Server {} initialized successfully", &server.name());
-                }
-                Err(e) => {
-                    error!("Failed to initialize server {}: {}", &server.name(), e);
-                }
-            }
+            server
+                .init()
+                .await
+                .with_context(|| format!("Failed to initialize server {name}"))?;
+            info!("Server {} initialized successfully", server.name());
         }
         Ok(Instant::now())
     }
@@ -115,52 +98,63 @@ impl ServerManager {
     pub async fn start(&self) -> Result<Instant, Error> {
         // Spawn start tasks for each server and wait for them to complete
         let mut handles = Vec::new();
-        for (_name, server) in self.servers.iter() {
+        for server in self.servers.values() {
             let server = Arc::clone(server);
             let handle = tokio::spawn(async move {
                 let mut server = server.lock().await;
-                server.start().await
+                let name = server.name();
+                server
+                    .start()
+                    .await
+                    .with_context(|| format!("Failed to start server {name}"))
             });
             handles.push(handle);
         }
 
+        let mut first_error = None;
         for handle in handles {
             match handle.await {
-                Ok(Ok(_instant)) => {
-                    // server started successfully
-                }
+                Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
-                    error!("Failed to start server: {}", e);
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
                 }
                 Err(e) => {
-                    error!("Server start task panicked: {}", e);
+                    if first_error.is_none() {
+                        first_error = Some(Error::from(e).context("Server start task panicked"));
+                    }
                 }
             }
+        }
+
+        if let Some(error) = first_error {
+            return Err(error);
         }
 
         Ok(Instant::now())
     }
 
     pub async fn stop(&self) -> Result<Instant, Error> {
+        let mut first_error = None;
         for (name, server) in self.servers.iter() {
-            let server = Arc::clone(server);
-            let name = name.clone();
-            let _handle = tokio::spawn({
-                async move {
-                    let mut server = server.lock().await;
-                    match server.stop().await {
-                        Ok(instant) => {
-                            info!("Server {} stopped successfully", &name);
-                            Ok(instant)
-                        }
-                        Err(e) => {
-                            error!("Failed to stop server {}: {}", &name, e);
-                            Err(e)
-                        }
+            let mut server = server.lock().await;
+            match server
+                .stop()
+                .await
+                .with_context(|| format!("Failed to stop server {name}"))
+            {
+                Ok(_) => info!("Server {} stopped successfully", name),
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
                     }
                 }
-            })
-            .await;
+            }
+        }
+
+        if let Some(error) = first_error {
+            return Err(error);
         }
 
         Ok(Instant::now())
@@ -172,4 +166,105 @@ pub enum ServerStatus {
     Initializing(Instant),
     Running(Instant),
     Stopped(Instant),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+
+    struct TestServer {
+        fail_init: bool,
+        fail_start: bool,
+        fail_stop: bool,
+        status: ServerStatus,
+    }
+
+    #[async_trait]
+    impl Server for TestServer {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+
+        async fn init(&mut self) -> Result<Instant, Error> {
+            if self.fail_init {
+                return Err(anyhow!("init failed"));
+            }
+            Ok(Instant::now())
+        }
+
+        async fn start(&mut self) -> Result<Instant, Error> {
+            if self.fail_start {
+                return Err(anyhow!("start failed"));
+            }
+            Ok(Instant::now())
+        }
+
+        async fn stop(&mut self) -> Result<Instant, Error> {
+            if self.fail_stop {
+                return Err(anyhow!("stop failed"));
+            }
+            Ok(Instant::now())
+        }
+
+        async fn status(&mut self) -> Result<&ServerStatus, Error> {
+            Ok(&self.status)
+        }
+    }
+
+    fn manager_with(server: TestServer) -> ServerManager {
+        let mut servers: HashMap<String, Arc<Mutex<dyn Server>>> = HashMap::new();
+        servers.insert(server.name().to_string(), Arc::new(Mutex::new(server)));
+        ServerManager { servers }
+    }
+
+    fn test_server(fail_init: bool, fail_start: bool, fail_stop: bool) -> TestServer {
+        TestServer {
+            fail_init,
+            fail_start,
+            fail_stop,
+            status: ServerStatus::Initializing(Instant::now()),
+        }
+    }
+
+    #[tokio::test]
+    async fn init_returns_server_errors() {
+        let manager = manager_with(test_server(true, false, false));
+
+        let error = manager.init().await.unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to initialize server test")
+        );
+    }
+
+    #[tokio::test]
+    async fn start_returns_server_errors() {
+        let manager = manager_with(test_server(false, true, false));
+
+        let error = manager.start().await.unwrap_err();
+
+        assert!(error.to_string().contains("Failed to start server test"));
+    }
+
+    #[tokio::test]
+    async fn stop_returns_server_errors() {
+        let manager = manager_with(test_server(false, false, true));
+
+        let error = manager.stop().await.unwrap_err();
+
+        assert!(error.to_string().contains("Failed to stop server test"));
+    }
+
+    #[test]
+    fn construction_rejects_empty_configuration() {
+        let error =
+            ServerManager::new_with_config(Arc::new(crate::config::Config::default()), None)
+                .err()
+                .expect("an empty configuration should not create a server manager");
+
+        assert!(error.to_string().contains("No servers are enabled"));
+    }
 }

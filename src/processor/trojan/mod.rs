@@ -4,7 +4,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::net::UdpSocket;
-use tokio::select;
 use tokio::sync::mpsc;
 use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
@@ -12,6 +11,8 @@ use tokio_util::sync::CancellationToken;
 use crate::authenticate::trojan::TrojanAuthenticationManager;
 use crate::protocol::trojan::address::Address;
 use crate::protocol::trojan::command::{CommandType, TrojanRequest};
+
+const MAX_UDP_DATAGRAM_SIZE: usize = u16::MAX as usize;
 
 #[allow(dead_code)]
 pub struct RuntimeContext {
@@ -146,23 +147,7 @@ impl TrojanConnectionProcessor {
             let tx = udp_resp_tx.clone();
             let cancel_clone = cancel.clone();
             let arc_clone = dual.clone();
-            let h = tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                loop {
-                    tokio::select! {
-                        res = arc_clone.recv_from(&mut buf) => {
-                            match res {
-                                Ok((n, src)) => {
-                                    let data = bytes::Bytes::copy_from_slice(&buf[..n]);
-                                    if tx.send((src, data)).await.is_err() { break; }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        _ = cancel_clone.cancelled() => break,
-                    }
-                }
-            });
+            let h = tokio::spawn(receive_udp_packets(arc_clone, tx, cancel_clone));
             recv_handles.push(h);
             udp_v4_sock = Some(dual.clone());
             udp_v6_sock = Some(dual.clone());
@@ -174,23 +159,7 @@ impl TrojanConnectionProcessor {
                     let cancel_clone = cancel.clone();
                     let arc = Arc::new(s);
                     let arc_clone = arc.clone();
-                    let h = tokio::spawn(async move {
-                        let mut buf = [0u8; 4096];
-                        loop {
-                            tokio::select! {
-                                res = arc_clone.recv_from(&mut buf) => {
-                                    match res {
-                                        Ok((n, src)) => {
-                                            let data = bytes::Bytes::copy_from_slice(&buf[..n]);
-                                            if tx.send((src, data)).await.is_err() { break; }
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                                _ = cancel_clone.cancelled() => break,
-                            }
-                        }
-                    });
+                    let h = tokio::spawn(receive_udp_packets(arc_clone, tx, cancel_clone));
                     recv_handles.push(h);
                     Some(arc)
                 }
@@ -206,23 +175,7 @@ impl TrojanConnectionProcessor {
                     let cancel_clone = cancel.clone();
                     let arc = Arc::new(s);
                     let arc_clone = arc.clone();
-                    let h = tokio::spawn(async move {
-                        let mut buf = [0u8; 4096];
-                        loop {
-                            tokio::select! {
-                                res = arc_clone.recv_from(&mut buf) => {
-                                    match res {
-                                        Ok((n, src)) => {
-                                            let data = bytes::Bytes::copy_from_slice(&buf[..n]);
-                                            if tx.send((src, data)).await.is_err() { break; }
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                                _ = cancel_clone.cancelled() => break,
-                            }
-                        }
-                    });
+                    let h = tokio::spawn(receive_udp_packets(arc_clone, tx, cancel_clone));
                     recv_handles.push(h);
                     Some(arc)
                 }
@@ -285,17 +238,15 @@ impl TrojanConnectionProcessor {
 
                     // otherwise select based on address family and use v4/v6 sockets
                     if target.is_ipv4() {
-                        if let Some(sock) = udp_v4_sock.as_ref() {
-                            if let Err(e) = sock.send_to(&frame.payload, target).await {
-                                tracing::error!("Failed to send UDP to {}: {}", target, e);
-                            }
+                        if let Some(sock) = udp_v4_sock.as_ref()
+                            && let Err(e) = sock.send_to(&frame.payload, target).await
+                        {
+                            tracing::error!("Failed to send UDP to {}: {}", target, e);
                         }
-                    } else {
-                        if let Some(sock) = udp_v6_sock.as_ref() {
-                            if let Err(e) = sock.send_to(&frame.payload, target).await {
-                                tracing::error!("Failed to send UDP to {}: {}", target, e);
-                            }
-                        }
+                    } else if let Some(sock) = udp_v6_sock.as_ref()
+                        && let Err(e) = sock.send_to(&frame.payload, target).await
+                    {
+                        tracing::error!("Failed to send UDP to {}: {}", target, e);
                     }
                 }
             })
@@ -337,6 +288,34 @@ struct UdpFrame {
     payload: bytes::Bytes,
 }
 
+async fn receive_udp_packets(
+    socket: Arc<UdpSocket>,
+    tx: mpsc::Sender<(SocketAddr, bytes::Bytes)>,
+    cancel: CancellationToken,
+) {
+    let mut buf = vec![0u8; MAX_UDP_DATAGRAM_SIZE];
+
+    loop {
+        tokio::select! {
+            result = socket.recv_from(&mut buf) => {
+                match result {
+                    Ok((len, src)) => {
+                        let data = bytes::Bytes::copy_from_slice(&buf[..len]);
+                        if tx.send((src, data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!("Failed to receive UDP response: {}", error);
+                        break;
+                    }
+                }
+            }
+            _ = cancel.cancelled() => break,
+        }
+    }
+}
+
 async fn read_trojan_udp_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<UdpFrame> {
     let address = Address::read_from(reader).await?;
 
@@ -358,67 +337,13 @@ async fn read_trojan_udp_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<U
     })
 }
 
-async fn copy_with_cancel<R, W>(
-    mut reader: R,
-    mut writer: W,
-    cancel: CancellationToken,
-    buf_size: usize,
-) -> Result<u64>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; buf_size];
-    let mut total = 0;
-
-    loop {
-        select! {
-            _ = cancel.cancelled() => {
-                return Ok(total);
-            }
-
-            n = reader.read(&mut buf) => {
-                let n = n?;
-                if n == 0 {
-                    return Ok(total);
-                }
-
-                writer.write_all(&buf[..n]).await?;
-                total += n as u64;
-            }
-        }
-    }
-}
-
 pub async fn relay_tcp(
-    left: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    right: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    mut left: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    mut right: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     buf_size: usize,
 ) -> anyhow::Result<()> {
-    let (mut l_r, mut l_w) = split(left);
-    let (mut r_r, mut r_w) = split(right);
-
-    let cancel = CancellationToken::new();
-    let cancel1 = cancel.clone();
-    let cancel2 = cancel.clone();
-
-    let a_to_b = tokio::spawn(async move {
-        let _ =
-            copy_with_cancel(&mut l_r, &mut r_w, cancel1, usize::min(buf_size, 16 * 1024)).await;
-    });
-
-    let b_to_a = tokio::spawn(async move {
-        let _ =
-            copy_with_cancel(&mut r_r, &mut l_w, cancel2, usize::min(buf_size, 16 * 1024)).await;
-    });
-
-    select! {
-        _ = a_to_b => {}
-        _ = b_to_a => {}
-    }
-
-    cancel.cancel();
-
+    let buf_size = buf_size.clamp(1, 16 * 1024);
+    tokio::io::copy_bidirectional_with_sizes(&mut left, &mut right, buf_size, buf_size).await?;
     Ok(())
 }
 
@@ -452,4 +377,66 @@ async fn write_trojan_udp_frame<W: AsyncWriteExt + Unpin>(
     writer.write_all(payload).await?;
     writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn receives_large_udp_payload_without_truncation() {
+        let receiver = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let payload = vec![0x5a; 8_192];
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(receive_udp_packets(
+            Arc::clone(&receiver),
+            tx,
+            cancel.clone(),
+        ));
+
+        sender
+            .send_to(&payload, receiver.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_, received) = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(received.as_ref(), payload.as_slice());
+
+        cancel.cancel();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_preserves_response_after_client_half_close() {
+        let (mut client, proxy_left) = tokio::io::duplex(128);
+        let (proxy_right, mut upstream) = tokio::io::duplex(128);
+        let relay = tokio::spawn(relay_tcp(proxy_left, proxy_right, 8 * 1024));
+
+        client.write_all(b"request").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut request = Vec::new();
+        timeout(Duration::from_secs(2), upstream.read_to_end(&mut request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request, b"request");
+
+        upstream.write_all(b"response").await.unwrap();
+        upstream.shutdown().await.unwrap();
+
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response, b"response");
+        relay.await.unwrap().unwrap();
+    }
 }

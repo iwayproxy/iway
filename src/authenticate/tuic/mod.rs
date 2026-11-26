@@ -27,6 +27,6 @@ impl TuicAuthenticationManager {
         self.users
             .get(uuid)
             .map(|value| Arc::clone(&*value))
-            .ok_or_else(|| anyhow!("Illegal UUID {} trys to access the server.", &uuid))
+            .ok_or_else(|| anyhow!("Illegal UUID {} trys to access the server.", uuid))
     }
 }

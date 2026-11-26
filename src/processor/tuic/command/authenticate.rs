@@ -34,8 +34,8 @@ impl CommandProcessor for AuthenticateProcessor {
             Err(_) => {
                 bail!(
                     "Failed to authencate client: {}, uuid: {} is not existed:",
-                    &connection.remote_address(),
-                    &authenticate.uuid()
+                    connection.remote_address(),
+                    authenticate.uuid()
                 );
             }
         };
@@ -46,8 +46,8 @@ impl CommandProcessor for AuthenticateProcessor {
         {
             bail!(
                 "Failed to export keying material for uuid={} from={} err={:?}",
-                &authenticate.uuid(),
-                &connection.remote_address(),
+                authenticate.uuid(),
+                connection.remote_address(),
                 e
             );
         }
@@ -61,8 +61,8 @@ impl CommandProcessor for AuthenticateProcessor {
                 context.auth_done(false).await;
                 bail!(
                     "Failed to verify client token! client: {}, uuid: {}",
-                    &connection.remote_address(),
-                    &authenticate.uuid()
+                    connection.remote_address(),
+                    authenticate.uuid()
                 )
             }
         }

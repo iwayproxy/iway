@@ -11,7 +11,7 @@ anyhow = "1.0.100"
 
 tokio = { version = "1.53.2", features = ["full", "tracing"] }
 tokio-util = { version = "0.7.18", features = ["codec"] }
-quinn = "0.11.9"
+quinn = "0.11.12"
 socket2 = "0.6.1"
 rustls = { version = "0.23.40", features = ["ring"] }
 uuid = "1.27.0"
@@ -32,17 +32,14 @@ tracing-appender = "0.2"
 
 zeroize = { version = "1.6", features = ["derive"] }
 subtle = "2.5"
-parking_lot = "0.12.5"
+parking_lot = "0.13.0"
 if-addrs = "0.15.0"
-dhat = "0.3.3"
 tokio-rustls = "0.26.4"
 hex = "0.4.3"
 
 chrono = "0.4"
 md5 = "0.8.0"
 rand = "0.10.1"
-
-hotpath = "0.28"
 
 [profile.release]
 opt-level = 3
@@ -51,9 +48,3 @@ codegen-units = 1
 panic = "abort"
 strip = true
 debug = false
-
-[features]
-hotpath = ["hotpath/hotpath"]
-hotpath-cpu = ["hotpath/hotpath-cpu"]
-hotpath-alloc = ["hotpath/hotpath-alloc"]
-hotpath-prometheus = ["hotpath/hotpath-prometheus"]

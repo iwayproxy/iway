@@ -64,11 +64,10 @@ jobs:
         run: |
           mkdir -p release
           cp target/release/$EXE_NAME release/
-          # 复制配置和证书文件
-          cp README.md config.toml server.crt server.key release/ || true
+          cp README.md config.toml release/
           cd release
           TAR=${EXE_NAME}-x86_64-unknown-linux-gnu-${TAG}.tar.gz
-          tar -czvf $TAR $EXE_NAME config.toml server.crt server.key
+          tar -czvf $TAR $EXE_NAME README.md config.toml
           shasum -a 256 $TAR > $TAR.sha256sum
 
       - name: Package binary (Windows)
@@ -81,8 +80,7 @@ jobs:
           mkdir release
           Copy-Item "target/release/$env:EXE_NAME.exe" release/
           Copy-Item "config.toml" -Destination "release/" -ErrorAction SilentlyContinue
-          Copy-Item "server.crt" -Destination "release/" -ErrorAction SilentlyContinue
-          Copy-Item "server.key" -Destination "release/" -ErrorAction SilentlyContinue
+          Copy-Item "README.md" -Destination "release/" -ErrorAction SilentlyContinue
           $zipName = "$env:EXE_NAME-x86_64-pc-windows-msvc-$env:TAG.zip"
           Compress-Archive -Path "release/*" -DestinationPath "release/$zipName"
           Get-FileHash "release/$zipName" -Algorithm SHA256 | ForEach-Object {
@@ -97,10 +95,10 @@ jobs:
         run: |
           mkdir -p release
           cp target/release/$EXE_NAME release/
-          cp config.toml server.crt server.key release/ || true
+          cp README.md config.toml release/
           cd release
           TAR=${EXE_NAME}-x86_64-apple-darwin-${TAG}.tar.gz
-          tar -czvf $TAR $EXE_NAME config.toml server.crt server.key
+          tar -czvf $TAR $EXE_NAME README.md config.toml
           shasum -a 256 $TAR > $TAR.sha256sum
 
       - name: Upload artifacts
@@ -157,11 +155,10 @@ jobs:
           EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
         run: |
           mkdir -p release
-          # 复制配置和证书文件到 release 目录（此时工作目录是项目根目录）
-          cp config.toml server.crt server.key release/ || true
+          cp README.md config.toml release/
           cd release
           TAR=${EXE_NAME}-universal-apple-darwin-${TAG}.tar.gz
-          tar -czvf $TAR $EXE_NAME config.toml server.crt server.key
+          tar -czvf $TAR $EXE_NAME README.md config.toml
           shasum -a 256 $TAR > $TAR.sha256sum
 
       - name: Upload macOS artifacts

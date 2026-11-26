@@ -37,7 +37,7 @@ impl CommandProcessor for PacketProcessor {
 
         match packet.only_one_frag() {
             true => {
-                let session = context.get_session(packet.assoc_id);
+                let session = context.get_session(packet.assoc_id)?;
 
                 let Some(remote_addr) = packet.address.to_socket_address().await else {
                     bail!("Failed to resolve address");
@@ -87,11 +87,11 @@ impl CommandProcessor for PacketProcessor {
                 Ok(true)
             }
             false => {
-                let session = context.get_session(packet.assoc_id);
+                let session = context.get_session(packet.assoc_id)?;
                 let assoc_id = packet.assoc_id;
                 let pkt_id = packet.pkt_id;
 
-                if let Some(completed_pkt_id) = session.accept(packet) {
+                if let Some(completed_pkt_id) = session.accept(packet)? {
                     if let Some(assembled_payload) =
                         session.take_fragmented_packet(completed_pkt_id)
                     {

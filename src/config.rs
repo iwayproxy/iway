@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UserConfig {
@@ -199,6 +200,9 @@ pub struct UdpSessionConfig {
     max_reassembly_bytes_per_session: Option<usize>,
 }
 
+pub const DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION: usize = 1024 * 1024;
+pub const DEFAULT_MAX_UDP_SESSIONS: usize = 1024;
+
 impl Default for UdpSessionConfig {
     fn default() -> Self {
         Self {
@@ -207,6 +211,25 @@ impl Default for UdpSessionConfig {
             max_sessions: None,
             max_reassembly_bytes_per_session: None,
         }
+    }
+}
+
+impl UdpSessionConfig {
+    pub fn session_timeout(&self) -> Duration {
+        Duration::from_secs(self.session_timeout)
+    }
+
+    pub fn socket_timeout(&self) -> Duration {
+        Duration::from_secs(self.socket_timeout)
+    }
+
+    pub fn max_reassembly_bytes_per_session(&self) -> usize {
+        self.max_reassembly_bytes_per_session
+            .unwrap_or(DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION)
+    }
+
+    pub fn max_sessions(&self) -> usize {
+        self.max_sessions.unwrap_or(DEFAULT_MAX_UDP_SESSIONS)
     }
 }
 
@@ -281,6 +304,10 @@ impl Config {
 
     pub fn anytls(&self) -> &AnyTlsConfig {
         &self.anytls
+    }
+
+    pub fn udp_session(&self) -> &UdpSessionConfig {
+        &self.udp_session
     }
 }
 

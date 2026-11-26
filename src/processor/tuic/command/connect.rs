@@ -41,7 +41,7 @@ impl CommandProcessor for ConnectProcessor {
                 _ => {
                     bail!(
                         "Faile to parse command from client: {}",
-                        &connection.remote_address()
+                        connection.remote_address()
                     );
                 }
             };
@@ -51,13 +51,13 @@ impl CommandProcessor for ConnectProcessor {
                     .address()
                     .to_socket_address()
                     .await
-                    .context(format!("Failed to resolve address {}", &connect.address()))?;
+                    .context(format!("Failed to resolve address {}", connect.address()))?;
 
                 let tcp_stream = match net_tcp::connect(socket_addr).await {
                     Ok(s) => s,
                     Err(e) => {
-                        debug!("Failed to connect to {}, error:{}", &socket_addr, e);
-                        bail!("Failed to connect to {}, error:{}", &socket_addr, e);
+                        debug!("Failed to connect to {}, error:{}", socket_addr, e);
+                        bail!("Failed to connect to {}, error:{}", socket_addr, e);
                     }
                 };
 

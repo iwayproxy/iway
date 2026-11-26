@@ -51,6 +51,10 @@ pub struct TuicServer {
     processor: Arc<TuicConnectionProcessor>,
     cert_path: PathBuf,
     key_path: PathBuf,
+    max_reassembly_bytes_per_session: usize,
+    max_udp_sessions: usize,
+    session_timeout: Duration,
+    socket_timeout: Duration,
     shutdown_rx: Option<Receiver<()>>,
 }
 
@@ -86,6 +90,12 @@ impl TuicServer {
             processor,
             cert_path: PathBuf::from(config.tuic().cert_path()),
             key_path: PathBuf::from(config.tuic().key_path()),
+            max_reassembly_bytes_per_session: config
+                .udp_session()
+                .max_reassembly_bytes_per_session(),
+            max_udp_sessions: config.udp_session().max_sessions(),
+            session_timeout: config.udp_session().session_timeout(),
+            socket_timeout: config.udp_session().socket_timeout(),
             shutdown_rx,
         })
     }
@@ -180,6 +190,10 @@ impl Server for TuicServer {
                 };
 
                 let tuic_processor = Arc::clone(&self.processor);
+                let max_reassembly_bytes_per_session = self.max_reassembly_bytes_per_session;
+                let max_udp_sessions = self.max_udp_sessions;
+                let session_timeout = self.session_timeout;
+                let socket_timeout = self.socket_timeout;
                 let mut shutdown_rx = self.shutdown_rx.as_mut().cloned();
 
                 tokio::spawn(async move {
@@ -199,7 +213,13 @@ impl Server for TuicServer {
                                     match incoming.accept() {
                                         Ok(connecting) => match connecting.await {
                                             Ok(connection) => {
-                                                let context = Arc::new(RuntimeContext::new(OneShotNotifier::default()));
+                                                let context = Arc::new(RuntimeContext::new(
+                                                    OneShotNotifier::default(),
+                                                    max_reassembly_bytes_per_session,
+                                                    session_timeout,
+                                                    socket_timeout,
+                                                    max_udp_sessions,
+                                                ));
 
                                                 debug!("New connection connected (ID: {})", &connection.stable_id());
 

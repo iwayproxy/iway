@@ -176,7 +176,13 @@ async fn read_initial_request(reader: &mut StreamReader) -> Result<SocketAddr> {
         let mut debug_buf = vec![0u8; 64];
         let n = match reader.read(&mut debug_buf).await {
             Ok(n) => n,
-            Err(_) => 0,
+            Err(error) => {
+                tracing::debug!(
+                    "[UDP] Failed to read unsupported-format request details: {}",
+                    error
+                );
+                0
+            }
         };
         debug_buf.truncate(n);
         tracing::warn!(

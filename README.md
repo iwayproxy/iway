@@ -14,11 +14,13 @@ GitHub Actions are used to build release binaries.
 
 Note:
 
-1. iWay is currently under active development. v2.1.9 is the latest
-   stable release and is recommended for general use (TUIC v5 only).
+1. iWay is under active development. Check the release notes for the
+   currently supported protocols and deployment guidance.
 
 2. For production deployments, it is strongly recommended to use your
    own server.crt and server.key.
+   Release archives include the configuration template, but do not include
+   TLS certificates or private keys.
 
 ## Features
 
@@ -40,17 +42,17 @@ Note:
 
 ```text
 src/
-├── config.rs                    # Configuration loader
-├── lib.rs / main.rs             # Project entry point
-├── authenticate/                # Authentication modules
-├── dns/                         # DNS cache and resolver
-├── processor/                   # Core protocol processors
-│   └── tuic/                    # TUIC protocol handling
-│       ├── command/             # TUIC command handling
-│       └── udp_session_manager.rs
-├── protocol/                    # Protocol definitions
-├── server/                      # Server startup and management
-└── sockets/                     # Socket wrappers
+├── authenticate/                # Protocol authentication
+├── config.rs                    # Configuration types and loading
+├── lib.rs / main.rs             # Library and binary entry points
+├── net/                         # TCP and DNS utilities
+├── processor/                   # Connection and data processing
+│   ├── anytls/
+│   ├── trojan/
+│   └── tuic/                    # TUIC sessions and commands
+├── protocol/                    # Protocol types and framing
+├── server/                      # Protocol servers and lifecycle
+└── sockets/                     # Socket utilities
 ```
 
 ## Quick Start

@@ -1,10 +1,10 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 
 use tokio::sync::watch;
 
 use server::ServerManager;
 use std::sync::Arc;
-use std::{cmp::max, env, time::Instant};
+use std::{cmp::max, env, io::ErrorKind, path::Path, time::Instant};
 use tracing::{error, info};
 
 use chrono::Local;
@@ -35,10 +35,10 @@ fn init_logger() {
     // so service/systemd runs with different working directories still write logs.
     let log_dir = std::env::current_exe()
         .ok()
-        .and_then(|mut p| {
+        .map(|mut p| {
             p.pop();
             p.push("logs");
-            Some(p)
+            p
         })
         .unwrap_or_else(|| std::path::PathBuf::from("logs"));
 
@@ -107,47 +107,39 @@ fn main() {
 }
 
 // #[tokio::main(flavor = "multi_thread", worker_threads = 16)]
-async fn async_main() -> Result<(), String> {
+async fn async_main() -> Result<()> {
     let start_time = Instant::now();
 
     let config_path = env::args()
         .nth(1)
         .unwrap_or_else(|| String::from("config.toml"));
-    let config = config::Config::from_file(config_path).unwrap_or_else(|e| {
-        info!("Using default config: {}", e);
-        let default_config = config::Config::default();
-        if let Err(e) = default_config.save_to_file("config.toml") {
-            error!("Failed to save default config: {}", e);
-        }
-        default_config
-    });
+    let config = load_config(Path::new(&config_path))?;
 
     let config = Arc::new(config);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(());
-    let server_manager = ServerManager::new_with_config(Arc::clone(&config), Some(shutdown_rx));
+    let server_manager = ServerManager::new_with_config(Arc::clone(&config), Some(shutdown_rx))?;
 
-    match server_manager.init().await {
-        Ok(_) => info!(
-            "ServerManager: Servers initialized in {:?}",
-            start_time.elapsed()
-        ),
-        Err(e) => {
-            error!("Failed to initialize servers: {}", e);
-            return Err("Failed to initialize servers!".into());
-        }
-    }
+    server_manager.init().await?;
+    info!(
+        "ServerManager: Servers initialized in {:?}",
+        start_time.elapsed()
+    );
 
-    match server_manager.start().await {
-        Ok(_) => info!(
-            "ServerManager: Servers started in {:?}",
-            start_time.elapsed()
-        ),
-        Err(e) => {
-            error!("Failed to start servers: {}", e);
-            return Err("Failed to start servers!".into());
+    if let Err(e) = server_manager.start().await {
+        let _ = shutdown_tx.send(());
+        if let Err(stop_error) = server_manager.stop().await {
+            error!(
+                "Failed to stop servers after startup failure: {}",
+                stop_error
+            );
         }
+        return Err(e);
     }
+    info!(
+        "ServerManager: Servers started in {:?}",
+        start_time.elapsed()
+    );
 
     let shutdown = setup_shutdown_signal();
     shutdown.await;
@@ -157,7 +149,7 @@ async fn async_main() -> Result<(), String> {
     let _ = shutdown_tx.send(());
 
     info!("Received shutdown signal, stopping servers...");
-    let _ = server_manager.stop().await;
+    server_manager.stop().await?;
 
     info!(
         "ServerManager: Servers stopped in {:?}",
@@ -165,6 +157,34 @@ async fn async_main() -> Result<(), String> {
     );
 
     Ok(())
+}
+
+fn load_config(path: &Path) -> Result<config::Config> {
+    match config::Config::from_file(path) {
+        Ok(config) => Ok(config),
+        Err(error)
+            if error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io_error| io_error.kind() == ErrorKind::NotFound)
+            }) =>
+        {
+            config::Config::default()
+                .save_to_file(path)
+                .with_context(|| {
+                    format!(
+                        "Failed to create default configuration at {}",
+                        path.display()
+                    )
+                })?;
+            bail!(
+                "Configuration file {} was missing; a template was created. Configure it and restart",
+                path.display()
+            )
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("Failed to load configuration from {}", path.display())),
+    }
 }
 
 async fn setup_shutdown_signal() {
@@ -230,5 +250,47 @@ async fn setup_shutdown_signal() {
             }
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    fn temporary_config_path() -> PathBuf {
+        static NEXT_TEMP_CONFIG: AtomicUsize = AtomicUsize::new(0);
+        env::temp_dir().join(format!(
+            "iway-{}-{}.toml",
+            std::process::id(),
+            NEXT_TEMP_CONFIG.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn missing_config_creates_template_at_requested_path_and_stops() {
+        let path = temporary_config_path();
+
+        let error = load_config(&path).unwrap_err();
+
+        assert!(error.to_string().contains("template was created"));
+        assert!(path.exists());
+        assert!(config::Config::from_file(&path).is_ok());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn malformed_config_is_not_overwritten() {
+        let path = temporary_config_path();
+        let malformed = "invalid = [";
+        fs::write(&path, malformed).unwrap();
+
+        assert!(load_config(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), malformed);
+        fs::remove_file(path).unwrap();
     }
 }

@@ -10,6 +10,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use super::CommandType;
 
 const MAX_PAYLOAD_PER_PACKET: usize = 1200;
+pub const MAX_UDP_PACKET_SIZE: usize = 65_507;
+const MAX_FRAGMENT_COUNT: u8 = MAX_UDP_PACKET_SIZE.div_ceil(MAX_PAYLOAD_PER_PACKET) as u8;
 
 #[derive(Debug)]
 pub struct Packet {
@@ -89,6 +91,7 @@ impl Packet {
             .read_u16()
             .await
             .context("Failed to read size from stream")?;
+        validate_fragment_metadata(frag_total, frag_id, size as usize)?;
         let address = Arc::new(Address::read_from(r).await?);
 
         let mut payload_buf = BytesMut::with_capacity(size as usize);
@@ -98,7 +101,7 @@ impl Packet {
             .context("Failed to read payload from stream")?;
         let payload = payload_buf.freeze();
 
-        Ok(Self {
+        let packet = Self {
             header,
             assoc_id,
             pkt_id,
@@ -107,7 +110,13 @@ impl Packet {
             size,
             address,
             payload,
-        })
+        };
+        packet.validate_fragmentation()?;
+        Ok(packet)
+    }
+
+    pub fn validate_fragmentation(&self) -> Result<()> {
+        validate_fragment_metadata(self.frag_total, self.frag_id, self.payload.len())
     }
 
     pub fn only_one_frag(&self) -> bool {
@@ -121,11 +130,24 @@ impl Packet {
                 SocketAddr::V4(_) => 1 + 4 + 2,
                 SocketAddr::V6(_) => 1 + 16 + 2,
             },
-            Address::Domain(domain, _) => 1 + 1 + domain.as_bytes().len() + 2,
+            Address::Domain(domain, _) => 1 + 1 + domain.len() + 2,
             Address::None => 1,
         };
         base_size + addr_size + self.payload.len()
     }
+}
+
+fn validate_fragment_metadata(frag_total: u8, frag_id: u8, payload_size: usize) -> Result<()> {
+    if frag_total == 0 || frag_id >= frag_total {
+        anyhow::bail!("Invalid TUIC fragment index {frag_id} for {frag_total} fragments");
+    }
+    if frag_total > MAX_FRAGMENT_COUNT {
+        anyhow::bail!("TUIC packet exceeds the maximum fragment count");
+    }
+    if payload_size > MAX_UDP_PACKET_SIZE {
+        anyhow::bail!("TUIC UDP payload exceeds the maximum size");
+    }
+    Ok(())
 }
 
 impl Display for Packet {
