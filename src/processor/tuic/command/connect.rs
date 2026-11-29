@@ -33,6 +33,7 @@ impl CommandProcessor for ConnectProcessor {
             }
         };
 
+        let mut relay_tasks = Vec::new();
         while let Ok((send, mut recv)) = connection.accept_bi().await {
             let connection = Arc::clone(&connection);
 
@@ -66,27 +67,40 @@ impl CommandProcessor for ConnectProcessor {
                 let mut quic_recv = recv;
                 let mut quic_send = send;
 
-                let mut quic_to_tcp = Box::pin(async {
-                    let r = copy_with_buf(&mut quic_recv, &mut tcp_write, 16 * 1024).await;
-                    let _ = tcp_write.shutdown().await;
-                    r
-                });
-
-                let mut tcp_to_quic = Box::pin(async {
-                    let r = copy_with_buf(&mut tcp_read, &mut quic_send, 16 * 1024).await;
-                    let _ = quic_send.finish();
-                    r
-                });
+                let mut quic_to_tcp =
+                    Box::pin(copy_with_buf(&mut quic_recv, &mut tcp_write, 16 * 1024));
+                let mut tcp_to_quic =
+                    Box::pin(copy_with_buf(&mut tcp_read, &mut quic_send, 16 * 1024));
 
                 tokio::select! {
-                    _qt = &mut quic_to_tcp => {},
-                    _tq = &mut tcp_to_quic => {},
-                };
+                    result = &mut quic_to_tcp => {
+                        drop(quic_to_tcp);
+                        let _ = tcp_write.shutdown().await;
+                        let _ = &mut tcp_to_quic.await;
+                        let _ = quic_send.finish();
+                        if let Err(error) = result {
+                            debug!("QUIC to TCP relay failed: {}", error);
+                        }
+                    }
+                    result = &mut tcp_to_quic => {
+                        drop(tcp_to_quic);
+                        let _ = quic_send.finish();
+                        let _ = &mut quic_to_tcp.await;
+                        let _ = tcp_write.shutdown().await;
+                        if let Err(error) = result {
+                            debug!("TCP to QUIC relay failed: {}", error);
+                        }
+                    }
+                }
 
                 anyhow::Ok(())
             };
 
-            std::mem::drop(tokio::spawn(exchange));
+            relay_tasks.push(tokio::spawn(exchange));
+        }
+
+        for task in relay_tasks {
+            let _ = task.await;
         }
 
         Ok(false)

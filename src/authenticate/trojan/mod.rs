@@ -1,9 +1,8 @@
-use hex;
 use sha2::{Digest, Sha224};
 use subtle::ConstantTimeEq;
 
 pub struct TrojanAuthenticationManager {
-    valid_hashes: Vec<String>,
+    valid_hashes: Vec<[u8; 28]>,
 }
 
 impl TrojanAuthenticationManager {
@@ -13,9 +12,7 @@ impl TrojanAuthenticationManager {
             .map(|pwd| {
                 let mut hasher = Sha224::new();
                 hasher.update(pwd.as_bytes());
-                let hash = hex::encode(hasher.finalize());
-                tracing::debug!("[Trojan Auth] Computed hash for password: {}", hash);
-                hash
+                hasher.finalize().into()
             })
             .collect();
 
@@ -23,18 +20,40 @@ impl TrojanAuthenticationManager {
     }
 
     pub fn verify_password_hash(&self, received_hash: &str) -> bool {
+        let Ok(received) = hex::decode(received_hash) else {
+            tracing::warn!("[Trojan Auth] Received an invalid password hash");
+            return false;
+        };
+        let Ok(received) = <[u8; 28]>::try_from(received.as_slice()) else {
+            tracing::warn!("[Trojan Auth] Received password hash with invalid length");
+            return false;
+        };
+
         let result = self
             .valid_hashes
             .iter()
-            .any(|valid_hash| valid_hash.as_bytes().ct_eq(received_hash.as_bytes()).into());
+            .any(|valid_hash| valid_hash.as_slice().ct_eq(received.as_slice()).into());
 
         if !result {
-            tracing::warn!(
-                "[Trojan Auth] No matching hash found. Received: {}",
-                received_hash
-            );
+            tracing::warn!("[Trojan Auth] No matching password hash found");
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifies_sha224_hex_password_hash() {
+        let manager = TrojanAuthenticationManager::new(vec!["password".to_string()]);
+        let mut hasher = Sha224::new();
+        hasher.update(b"password");
+        let hash = hex::encode(hasher.finalize());
+
+        assert!(manager.verify_password_hash(&hash));
+        assert!(!manager.verify_password_hash("invalid"));
     }
 }

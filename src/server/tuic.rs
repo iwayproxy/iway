@@ -80,7 +80,11 @@ impl TuicServer {
             })
             .collect::<Vec<_>>();
 
-        let processor = Arc::new(TuicConnectionProcessor::new(user_entries));
+        let processor = Arc::new(TuicConnectionProcessor::new(
+            user_entries,
+            config.runtime().max_connection_tasks(),
+            config.runtime().max_datagrams_per_connection(),
+        ));
 
         Ok(Self {
             name: "TUIC v5",

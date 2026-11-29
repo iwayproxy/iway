@@ -150,6 +150,44 @@ pub struct UdpSessionConfig {
 
 pub const DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION: usize = 1024 * 1024;
 pub const DEFAULT_MAX_UDP_SESSIONS: usize = 1024;
+pub const DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS: usize = 4096;
+pub const DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION: usize = 512;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct RuntimeConfig {
+    #[serde(default)]
+    worker_threads: Option<usize>,
+
+    #[serde(default = "default_max_concurrent_connection_tasks")]
+    max_connection_tasks: usize,
+
+    #[serde(default = "default_max_concurrent_datagrams_per_connection")]
+    max_datagrams_per_connection: usize,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            worker_threads: None,
+            max_connection_tasks: DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS,
+            max_datagrams_per_connection: DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION,
+        }
+    }
+}
+
+impl RuntimeConfig {
+    pub fn worker_threads(&self) -> Option<usize> {
+        self.worker_threads
+    }
+
+    pub fn max_connection_tasks(&self) -> usize {
+        self.max_connection_tasks
+    }
+
+    pub fn max_datagrams_per_connection(&self) -> usize {
+        self.max_datagrams_per_connection
+    }
+}
 
 impl Default for UdpSessionConfig {
     fn default() -> Self {
@@ -190,6 +228,8 @@ pub struct Config {
     tuic: TuicConfig,
     #[serde(default)]
     udp_session: UdpSessionConfig,
+    #[serde(default)]
+    runtime: RuntimeConfig,
 }
 
 const DEFAULT_SERVER_ADDR: &str = "[::]:443";
@@ -228,10 +268,20 @@ fn default_trojan_fallback_addr() -> String {
     String::from("127.0.0.1:80")
 }
 
+fn default_max_concurrent_connection_tasks() -> usize {
+    DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS
+}
+
+fn default_max_concurrent_datagrams_per_connection() -> usize {
+    DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION
+}
+
 impl Config {
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let content = fs::read_to_string(path).context("Failed to read config file")?;
-        toml::from_str(&content).context("Failed to parse config file")
+        let config: Self = toml::from_str(&content).context("Failed to parse config file")?;
+        config.validate()?;
+        Ok(config)
     }
 
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
@@ -250,5 +300,105 @@ impl Config {
 
     pub fn udp_session(&self) -> &UdpSessionConfig {
         &self.udp_session
+    }
+
+    pub fn runtime(&self) -> &RuntimeConfig {
+        &self.runtime
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.trojan.enabled {
+            self.trojan
+                .server_addr
+                .parse::<std::net::SocketAddr>()
+                .context("Invalid [trojan].server_addr")?;
+            self.trojan
+                .fallback_addr
+                .parse::<std::net::SocketAddr>()
+                .context("Invalid [trojan].fallback_addr")?;
+            for user in &self.trojan.users {
+                if user.password.is_empty() {
+                    anyhow::bail!("Trojan user passwords must not be empty");
+                }
+            }
+        }
+
+        if self.tuic.enabled {
+            self.tuic
+                .server_addr
+                .parse::<std::net::SocketAddr>()
+                .context("Invalid [tuic].server_addr")?;
+            for user in &self.tuic.users {
+                uuid::Uuid::parse_str(&user.uuid)
+                    .with_context(|| format!("Invalid TUIC user UUID: {}", user.uuid))?;
+                if user.password.is_empty() {
+                    anyhow::bail!("TUIC user passwords must not be empty");
+                }
+            }
+        }
+
+        if self.udp_session.session_timeout == 0 {
+            anyhow::bail!("[udp_session].session_timeout must be greater than zero");
+        }
+        if self.udp_session.socket_timeout == 0 {
+            anyhow::bail!("[udp_session].socket_timeout must be greater than zero");
+        }
+        if self.udp_session.max_sessions() == 0 {
+            anyhow::bail!("[udp_session].max_sessions must be greater than zero");
+        }
+        if self.udp_session.max_reassembly_bytes_per_session() == 0 {
+            anyhow::bail!(
+                "[udp_session].max_reassembly_bytes_per_session must be greater than zero"
+            );
+        }
+        if self.runtime.max_connection_tasks == 0 {
+            anyhow::bail!("[runtime].max_connection_tasks must be greater than zero");
+        }
+        if self.runtime.max_datagrams_per_connection == 0 {
+            anyhow::bail!("[runtime].max_datagrams_per_connection must be greater than zero");
+        }
+        if let Some(worker_threads) = self.runtime.worker_threads
+            && worker_threads == 0
+        {
+            anyhow::bail!("[runtime].worker_threads must be greater than zero");
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_udp_limits() {
+        let mut config = Config::default();
+        config.udp_session.max_sessions = Some(0);
+
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("[udp_session].max_sessions"));
+    }
+
+    #[test]
+    fn rejects_invalid_runtime_worker_count() {
+        let mut config = Config::default();
+        config.runtime.worker_threads = Some(0);
+
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("[runtime].worker_threads"));
+    }
+
+    #[test]
+    fn rejects_invalid_enabled_tuic_uuid() {
+        let mut config = Config::default();
+        config.tuic.enabled = true;
+        config.tuic.users = vec![UserConfig {
+            uuid: "not-a-uuid".to_string(),
+            password: "password".to_string(),
+        }];
+
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("Invalid TUIC user UUID"));
     }
 }

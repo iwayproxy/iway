@@ -18,10 +18,10 @@ use crate::processor::tuic::command::CommandUniprocessor;
 use crate::processor::tuic::context::RuntimeContext;
 use crate::protocol::tuic::command::Command;
 
-const MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION: usize = 512;
-
 pub struct TuicConnectionProcessor {
     command_processor: Arc<CommandUniprocessor>,
+    connection_tasks: Arc<tokio::sync::Semaphore>,
+    datagram_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl TuicConnectionProcessor {
@@ -54,8 +54,12 @@ impl TuicConnectionProcessor {
 
             let context = Arc::clone(&context);
             let command_processor = Arc::clone(&self.command_processor);
+            let connection_tasks = Arc::clone(&self.connection_tasks);
 
             tokio::spawn(async move {
+                let Ok(_permit) = connection_tasks.acquire_owned().await else {
+                    return;
+                };
                 let _ = command_processor
                     .process(context, Arc::clone(&connection), Some(command))
                     .await;
@@ -71,7 +75,11 @@ impl TuicConnectionProcessor {
         connection: Arc<Connection>,
     ) -> Result<()> {
         let command_processor = self.command_processor.clone();
+        let connection_tasks = Arc::clone(&self.connection_tasks);
         tokio::spawn(async move {
+            let Ok(_permit) = connection_tasks.acquire_owned().await else {
+                return;
+            };
             if let Err(e) = command_processor
                 .process(context, Arc::clone(&connection), None)
                 .await
@@ -88,13 +96,16 @@ impl TuicConnectionProcessor {
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
     ) -> Result<()> {
-        let datagram_slots = Arc::new(tokio::sync::Semaphore::new(
-            MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION,
-        ));
+        let datagram_slots = Arc::clone(&self.datagram_slots);
+        let connection_tasks = Arc::clone(&self.connection_tasks);
 
         while let Ok(bytes) = connection.read_datagram().await {
             let permit = tokio::select! {
                 permit = Arc::clone(&datagram_slots).acquire_owned() => permit?,
+                _ = connection.closed() => return Ok(()),
+            };
+            let task_permit = tokio::select! {
+                permit = Arc::clone(&connection_tasks).acquire_owned() => permit?,
                 _ = connection.closed() => return Ok(()),
             };
 
@@ -110,6 +121,7 @@ impl TuicConnectionProcessor {
             let connection = Arc::clone(&connection);
             tokio::spawn(async move {
                 let _permit = permit;
+                let _task_permit = task_permit;
                 let _ = command_processor
                     .process(context, Arc::clone(&connection), Some(command))
                     .await;
@@ -119,7 +131,11 @@ impl TuicConnectionProcessor {
         Ok(())
     }
 
-    pub fn new<I>(user_entries: I) -> Self
+    pub fn new<I>(
+        user_entries: I,
+        max_connection_tasks: usize,
+        max_datagrams_per_connection: usize,
+    ) -> Self
     where
         I: IntoIterator<Item = (Uuid, Arc<[u8]>)>,
     {
@@ -127,7 +143,11 @@ impl TuicConnectionProcessor {
 
         let command_processor = Arc::new(CommandUniprocessor::new(authentication_manager));
 
-        Self { command_processor }
+        Self {
+            command_processor,
+            connection_tasks: Arc::new(tokio::sync::Semaphore::new(max_connection_tasks)),
+            datagram_slots: Arc::new(tokio::sync::Semaphore::new(max_datagrams_per_connection)),
+        }
     }
 }
 

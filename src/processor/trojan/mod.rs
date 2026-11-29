@@ -293,14 +293,16 @@ async fn receive_udp_packets(
     tx: mpsc::Sender<(SocketAddr, bytes::Bytes)>,
     cancel: CancellationToken,
 ) {
-    let mut buf = vec![0u8; MAX_UDP_DATAGRAM_SIZE];
+    let mut buf = bytes::BytesMut::zeroed(MAX_UDP_DATAGRAM_SIZE);
 
     loop {
         tokio::select! {
-            result = socket.recv_from(&mut buf) => {
+            result = socket.recv_from(&mut buf[..]) => {
                 match result {
                     Ok((len, src)) => {
-                        let data = bytes::Bytes::copy_from_slice(&buf[..len]);
+                        let data = buf.split_to(len).freeze();
+                        buf.reserve(MAX_UDP_DATAGRAM_SIZE);
+                        buf.resize(MAX_UDP_DATAGRAM_SIZE, 0);
                         if tx.send((src, data)).await.is_err() {
                             break;
                         }

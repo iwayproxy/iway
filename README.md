@@ -86,6 +86,15 @@ src/
 
    /path/to/iway config.toml
 
+Runtime limits can be tuned in `config.toml`:
+
+```toml
+[runtime]
+# worker_threads = 4
+max_connection_tasks = 4096
+max_datagrams_per_connection = 512
+```
+
 ## Dependencies
 
 - tokio — async runtime

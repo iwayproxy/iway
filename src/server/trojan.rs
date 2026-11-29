@@ -28,6 +28,7 @@ pub struct TrojanServer {
     shutdown_rx: Option<Receiver<()>>,
     cert_path: std::path::PathBuf,
     key_path: std::path::PathBuf,
+    max_connection_tasks: usize,
 }
 
 impl TrojanServer {
@@ -65,6 +66,7 @@ impl TrojanServer {
             shutdown_rx,
             cert_path: PathBuf::from(config.trojan().cert_path()),
             key_path: PathBuf::from(config.trojan().key_path()),
+            max_connection_tasks: config.runtime().max_connection_tasks(),
         })
     }
 }
@@ -112,9 +114,18 @@ impl Server for TrojanServer {
             // Build a single shared TlsAcceptor and reuse it
             let tls_acceptor = crate::server::tls::build_tls_acceptor(Arc::clone(&cert_key))
                 .with_context(|| "Failed to build TLS acceptor")?;
+            let connection_slots = Arc::new(tokio::sync::Semaphore::new(self.max_connection_tasks));
 
             tokio::spawn(async move {
-                if let Err(e) = accept_loop(listener, tls_acceptor, processor, shutdown_rx).await {
+                if let Err(e) = accept_loop(
+                    listener,
+                    tls_acceptor,
+                    processor,
+                    shutdown_rx,
+                    connection_slots,
+                )
+                .await
+                {
                     error!("[Trojan] Accept loop exited with error: {}", e);
                 }
             });
@@ -151,6 +162,7 @@ async fn accept_loop(
     tls_acceptor: tokio_rustls::TlsAcceptor,
     processor: Arc<TrojanConnectionProcessor>,
     mut shutdown_rx: Option<Receiver<()>>,
+    connection_slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<(), Error> {
     loop {
         let accept_fut = listener.accept();
@@ -164,7 +176,13 @@ async fn accept_loop(
                             debug!("[Trojan] Accepted connection from {}", peer_addr);
                             let acceptor = tls_acceptor.clone();
                             let proc = Arc::clone(&processor);
-                            tokio::spawn(handle_connection(tcp_stream, peer_addr, acceptor, proc));
+                            let slots = Arc::clone(&connection_slots);
+                            tokio::spawn(async move {
+                                let Ok(_permit) = slots.acquire_owned().await else {
+                                    return;
+                                };
+                                handle_connection(tcp_stream, peer_addr, acceptor, proc).await;
+                            });
                         }
                         Err(e) => {
                             error!("[Trojan] Failed to accept connection: {}", e);
@@ -182,7 +200,13 @@ async fn accept_loop(
                     debug!("[Trojan] Accepted connection from {}", peer_addr);
                     let acceptor = tls_acceptor.clone();
                     let proc = Arc::clone(&processor);
-                    tokio::spawn(handle_connection(tcp_stream, peer_addr, acceptor, proc));
+                    let slots = Arc::clone(&connection_slots);
+                    tokio::spawn(async move {
+                        let Ok(_permit) = slots.acquire_owned().await else {
+                            return;
+                        };
+                        handle_connection(tcp_stream, peer_addr, acceptor, proc).await;
+                    });
                 }
                 Err(e) => {
                     error!("[Trojan] Failed to accept connection: {}", e);

@@ -87,7 +87,25 @@ fn recommended_worker_threads(cpu_load_ratio: f64) -> usize {
 fn main() {
     init_logger();
 
-    let num_threads = recommended_worker_threads(1.0);
+    let config_path = env::args()
+        .nth(1)
+        .unwrap_or_else(|| String::from("config.toml"));
+    let config = match load_config(Path::new(&config_path)) {
+        Ok(config) => Arc::new(config),
+        Err(error) => {
+            error!("Application error: {}", error);
+            std::process::exit(1);
+        }
+    };
+
+    let num_threads = config
+        .runtime()
+        .worker_threads()
+        .unwrap_or_else(|| recommended_worker_threads(1.0));
+    if num_threads == 0 {
+        error!("Runtime worker_threads must be greater than zero");
+        std::process::exit(1);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(num_threads)
         .enable_all()
@@ -100,22 +118,15 @@ fn main() {
         }
     };
 
-    if let Err(e) = runtime.block_on(async_main()) {
+    if let Err(e) = runtime.block_on(async_main(config)) {
         error!("Application error: {}", e);
         std::process::exit(1);
     }
 }
 
 // #[tokio::main(flavor = "multi_thread", worker_threads = 16)]
-async fn async_main() -> Result<()> {
+async fn async_main(config: Arc<config::Config>) -> Result<()> {
     let start_time = Instant::now();
-
-    let config_path = env::args()
-        .nth(1)
-        .unwrap_or_else(|| String::from("config.toml"));
-    let config = load_config(Path::new(&config_path))?;
-
-    let config = Arc::new(config);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(());
     let server_manager = ServerManager::new_with_config(Arc::clone(&config), Some(shutdown_rx))?;
