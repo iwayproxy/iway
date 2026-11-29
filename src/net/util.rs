@@ -64,4 +64,3 @@ pub fn is_local_addr(addr: &SocketAddr) -> bool {
         }
     }
 }
-
