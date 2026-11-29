@@ -7,7 +7,6 @@ use tracing::info;
 use trojan::TrojanServer;
 use tuic::TuicServer;
 
-pub mod anytls;
 mod resolver;
 mod tls;
 mod trojan;
@@ -61,18 +60,6 @@ impl ServerManager {
             servers.insert(
                 String::from(TROJAN_SERVER_NAME),
                 Arc::new(Mutex::new(trojan_server)),
-            );
-        }
-
-        if config.anytls().enabled() {
-            let anytls_server =
-                anytls::AnyTlsServer::new_with_config(std::sync::Arc::clone(&config), sr.clone())
-                    .context("Failed to create AnyTLS server")?;
-
-            const ANYTLS_SERVER_NAME: &str = "AnyTls";
-            servers.insert(
-                String::from(ANYTLS_SERVER_NAME),
-                Arc::new(Mutex::new(anytls_server)),
             );
         }
 

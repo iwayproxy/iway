@@ -38,7 +38,6 @@ tokio-rustls = "0.26.4"
 hex = "0.4.3"
 
 chrono = "0.4"
-md5 = "0.8.0"
 rand = "0.10.1"
 
 [profile.release]

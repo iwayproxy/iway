@@ -47,7 +47,6 @@ src/
 ├── lib.rs / main.rs             # Library and binary entry points
 ├── net/                         # TCP and DNS utilities
 ├── processor/                   # Connection and data processing
-│   ├── anytls/
 │   ├── trojan/
 │   └── tuic/                    # TUIC sessions and commands
 ├── protocol/                    # Protocol types and framing

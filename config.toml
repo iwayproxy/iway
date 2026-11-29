@@ -30,14 +30,3 @@ password = "password2"
 [udp_session]
 session_timeout = 30
 socket_timeout = 10
-
-
-[anytls]
-enabled = false
-server_addr = "[::]:443"
-cert_path = "server.crt"
-key_path = "server.key"
-
-[[anytls.users]]
-uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
-password = "anytls_pwd"
