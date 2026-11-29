@@ -165,54 +165,52 @@ async fn accept_loop(
     connection_slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<(), Error> {
     loop {
-        let accept_fut = listener.accept();
-
-        if let Some(ref mut rx) = shutdown_rx {
+        let accepted = if let Some(rx) = shutdown_rx.as_mut() {
             tokio::select! {
                 biased;
-                res = accept_fut => {
-                    match res {
-                        Ok((tcp_stream, peer_addr)) => {
-                            debug!("[Trojan] Accepted connection from {}", peer_addr);
-                            let acceptor = tls_acceptor.clone();
-                            let proc = Arc::clone(&processor);
-                            let slots = Arc::clone(&connection_slots);
-                            tokio::spawn(async move {
-                                let Ok(_permit) = slots.acquire_owned().await else {
-                                    return;
-                                };
-                                handle_connection(tcp_stream, peer_addr, acceptor, proc).await;
-                            });
-                        }
-                        Err(e) => {
-                            error!("[Trojan] Failed to accept connection: {}", e);
-                        }
-                    }
+                result = listener.accept() => Some(result),
+                _ = rx.changed() => {
+                    info!("[Trojan] Shutdown signal received, stopping accept loop");
+                    None
                 }
+            }
+        } else {
+            Some(listener.accept().await)
+        };
+        let Some(accepted) = accepted else {
+            break;
+        };
+
+        let (tcp_stream, peer_addr) = match accepted {
+            Ok(connection) => connection,
+            Err(e) => {
+                error!("[Trojan] Failed to accept connection: {}", e);
+                continue;
+            }
+        };
+
+        let permit = if let Some(rx) = shutdown_rx.as_mut() {
+            tokio::select! {
+                permit = Arc::clone(&connection_slots).acquire_owned() => permit,
                 _ = rx.changed() => {
                     info!("[Trojan] Shutdown signal received, stopping accept loop");
                     break;
                 }
             }
         } else {
-            match accept_fut.await {
-                Ok((tcp_stream, peer_addr)) => {
-                    debug!("[Trojan] Accepted connection from {}", peer_addr);
-                    let acceptor = tls_acceptor.clone();
-                    let proc = Arc::clone(&processor);
-                    let slots = Arc::clone(&connection_slots);
-                    tokio::spawn(async move {
-                        let Ok(_permit) = slots.acquire_owned().await else {
-                            return;
-                        };
-                        handle_connection(tcp_stream, peer_addr, acceptor, proc).await;
-                    });
-                }
-                Err(e) => {
-                    error!("[Trojan] Failed to accept connection: {}", e);
-                }
-            }
-        }
+            Arc::clone(&connection_slots).acquire_owned().await
+        };
+        let Ok(permit) = permit else {
+            break;
+        };
+
+        debug!("[Trojan] Accepted connection from {}", peer_addr);
+        let acceptor = tls_acceptor.clone();
+        let proc = Arc::clone(&processor);
+        tokio::spawn(async move {
+            let _permit = permit;
+            handle_connection(tcp_stream, peer_addr, acceptor, proc).await;
+        });
     }
 
     Ok(())

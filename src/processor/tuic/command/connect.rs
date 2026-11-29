@@ -33,32 +33,43 @@ impl CommandProcessor for ConnectProcessor {
             }
         };
 
-        let mut relay_tasks = Vec::new();
-        while let Ok((send, mut recv)) = connection.accept_bi().await {
-            let connection = Arc::clone(&connection);
+        let mut relay_tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = connection.accept_bi() => {
+                    let (send, mut recv) = match accepted {
+                        Ok(streams) => streams,
+                        Err(_) => break,
+                    };
+                    let connection = Arc::clone(&connection);
 
-            let connect = match Command::read_from(&mut recv).await {
-                Ok(Command::Connect(connect)) => connect,
-                _ => {
-                    bail!(
-                        "Faile to parse command from client: {}",
-                        connection.remote_address()
-                    );
-                }
-            };
+                    relay_tasks.spawn(async move {
+                        let connect = match Command::read_from(&mut recv).await {
+                            Ok(Command::Connect(connect)) => connect,
+                            Ok(command) => bail!(
+                                "Expected Connect command from client {} but received {}",
+                                connection.remote_address(),
+                                command
+                            ),
+                            Err(error) => {
+                                return Err(error).context(format!(
+                                    "Failed to parse Connect command from {}",
+                                    connection.remote_address()
+                                ));
+                            }
+                        };
 
-            let exchange = async move {
-                let socket_addr = connect
+                let socket_addrs = connect
                     .address()
-                    .to_socket_address()
+                    .resolve_socket_addresses()
                     .await
                     .context(format!("Failed to resolve address {}", connect.address()))?;
 
-                let tcp_stream = match net_tcp::connect(socket_addr).await {
+                let tcp_stream = match net_tcp::connect_any(socket_addrs).await {
                     Ok(s) => s,
                     Err(e) => {
-                        debug!("Failed to connect to {}, error:{}", socket_addr, e);
-                        bail!("Failed to connect to {}, error:{}", socket_addr, e);
+                        debug!("Failed to connect to {}, error:{}", connect.address(), e);
+                        bail!("Failed to connect to {}, error:{}", connect.address(), e);
                     }
                 };
 
@@ -93,14 +104,25 @@ impl CommandProcessor for ConnectProcessor {
                     }
                 }
 
-                anyhow::Ok(())
-            };
-
-            relay_tasks.push(tokio::spawn(exchange));
+                        anyhow::Ok(())
+                    });
+                }
+                Some(result) = relay_tasks.join_next(), if !relay_tasks.is_empty() => {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => debug!("TUIC TCP relay failed: {}", error),
+                        Err(error) => debug!("TUIC TCP relay task failed: {}", error),
+                    }
+                }
+            }
         }
 
-        for task in relay_tasks {
-            let _ = task.await;
+        while let Some(result) = relay_tasks.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => debug!("TUIC TCP relay failed: {}", error),
+                Err(error) => debug!("TUIC TCP relay task failed: {}", error),
+            }
         }
 
         Ok(false)

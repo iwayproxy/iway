@@ -83,26 +83,35 @@ impl Address {
     }
 
     pub async fn to_socket_addrs(&self) -> Result<SocketAddr> {
-        let mut sa = match self {
-            Address::Socket(sa) => Ok(*sa),
-            Address::Domain(domain, port) => {
-                let mut addrs = lookup_host((domain.as_str(), *port)).await?;
-                addrs.next().ok_or_else(|| anyhow!("no addresses found"))
-            }
-        }?;
+        self.resolve_socket_addrs()
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("no addresses found"))
+    }
 
-        if is_local_addr(&sa) {
-            sa = match sa.ip() {
-                std::net::IpAddr::V4(_) => {
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sa.port())
-                }
-                std::net::IpAddr::V6(_) => {
-                    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), sa.port())
-                }
-            };
-        }
+    pub async fn resolve_socket_addrs(&self) -> Result<Vec<SocketAddr>> {
+        let addrs = match self {
+            Address::Socket(addr) => vec![*addr],
+            Address::Domain(domain, port) => lookup_host((domain.as_str(), *port)).await?.collect(),
+        };
 
-        Ok(sa)
+        Ok(addrs
+            .into_iter()
+            .map(|mut addr| {
+                if is_local_addr(&addr) {
+                    addr = match addr.ip() {
+                        std::net::IpAddr::V4(_) => {
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
+                        }
+                        std::net::IpAddr::V6(_) => {
+                            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
+                        }
+                    };
+                }
+                addr
+            })
+            .collect())
     }
 }
 

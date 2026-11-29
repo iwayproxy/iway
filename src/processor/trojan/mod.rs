@@ -91,11 +91,11 @@ impl TrojanConnectionProcessor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let target_addr = request.address.to_socket_addrs().await?;
+        let target_addrs = request.address.resolve_socket_addrs().await?;
 
-        let server_stream = net_tcp::connect(target_addr)
+        let server_stream = net_tcp::connect_any(target_addrs)
             .await
-            .with_context(|| format!("Failed to connect to {}", target_addr))?;
+            .with_context(|| format!("Failed to connect to {}", request.address))?;
 
         relay_tcp(tls_stream, server_stream, 32 * 1024).await?;
 

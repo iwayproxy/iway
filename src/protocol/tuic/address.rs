@@ -1,4 +1,3 @@
-use core::str;
 use std::{
     fmt::{self},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -50,32 +49,12 @@ impl Address {
     }
 
     pub async fn to_socket_address(&self) -> Option<SocketAddr> {
-        let socket_addr = match self {
-            Address::Socket(socket_addr) => Some(*socket_addr),
-            Address::Domain(domain, port) => (self.resolve(domain, port).await).ok(),
-            Address::None => None,
-        };
-
-        let socket_addr = if let Some(addr) = socket_addr {
-            if is_local_addr(&addr) {
-                let local = match addr {
-                    SocketAddr::V4(_) => {
-                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
-                    }
-                    SocketAddr::V6(_) => {
-                        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
-                    }
-                };
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!("Using local address for socket: {:?}", local);
-                }
-                Some(local)
-            } else {
-                Some(addr)
-            }
-        } else {
-            None
-        };
+        let socket_addr = self
+            .resolve_socket_addresses()
+            .await
+            .ok()?
+            .into_iter()
+            .next();
 
         if tracing::enabled!(tracing::Level::DEBUG) {
             debug!("Resolved address to {:?}", socket_addr);
@@ -83,15 +62,36 @@ impl Address {
         socket_addr
     }
 
-    async fn resolve(&self, domain: &str, port: &Port) -> Result<SocketAddr> {
-        let query_host = format!("{}:{}", domain, port);
-        let mut addr_itr = tokio::net::lookup_host(&query_host).await?;
+    pub async fn resolve_socket_addresses(&self) -> Result<Vec<SocketAddr>> {
+        let addrs = match self {
+            Address::Socket(addr) => vec![*addr],
+            Address::Domain(domain, port) => tokio::net::lookup_host((domain.as_str(), *port))
+                .await?
+                .collect(),
+            Address::None => bail!("Cannot resolve an empty address"),
+        };
 
-        let addr = addr_itr
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("Failed to resolve address: {}", domain))?;
-
-        Ok(addr)
+        Ok(addrs
+            .into_iter()
+            .map(|addr| {
+                let resolved = if is_local_addr(&addr) {
+                    match addr {
+                        SocketAddr::V4(_) => {
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
+                        }
+                        SocketAddr::V6(_) => {
+                            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
+                        }
+                    }
+                } else {
+                    addr
+                };
+                if tracing::enabled!(tracing::Level::DEBUG) && resolved != addr {
+                    debug!("Using local address for socket: {:?}", resolved);
+                }
+                resolved
+            })
+            .collect())
     }
 
     pub async fn read_from<R>(read: &mut R) -> Result<Self>
