@@ -21,9 +21,14 @@ const DEFAULT_REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_INCOMPLETE_PACKETS_PER_SESSION: usize = 64;
 const UDP_RECEIVE_BUFFER_SIZE: usize = u16::MAX as usize;
+const MAX_SESSION_TOUCH_INTERVAL_NANOS: u64 = 100_000_000;
 
 fn duration_nanos(duration: Duration) -> u64 {
     duration.as_nanos().min(u64::MAX as u128) as u64
+}
+
+fn session_touch_interval_nanos(timeout: Duration) -> u64 {
+    (duration_nanos(timeout) / 4).min(MAX_SESSION_TOUCH_INTERVAL_NANOS)
 }
 
 #[derive(Clone)]
@@ -92,18 +97,24 @@ impl UdpSession {
     pub fn touch_if_active(&self, now: Instant, timeout: Duration) -> bool {
         let now = self.elapsed_nanos(now);
         let last_used = self.inner.last_used.load(Ordering::Relaxed);
-        if now.saturating_sub(last_used) >= duration_nanos(timeout) {
+        let age = now.saturating_sub(last_used);
+        let timeout_nanos = duration_nanos(timeout);
+        let touch_interval = session_touch_interval_nanos(timeout);
+        if age >= timeout_nanos.saturating_add(touch_interval) {
             return false;
         }
 
-        self.inner.last_used.fetch_max(now, Ordering::Relaxed);
+        if age >= touch_interval {
+            self.inner.last_used.fetch_max(now, Ordering::Relaxed);
+        }
         true
     }
 
     pub fn is_expired(&self, now: Instant, timeout: Duration) -> bool {
-        self.elapsed_nanos(now)
-            .saturating_sub(self.inner.last_used.load(Ordering::Relaxed))
-            >= duration_nanos(timeout)
+        let age = self
+            .elapsed_nanos(now)
+            .saturating_sub(self.inner.last_used.load(Ordering::Relaxed));
+        age >= duration_nanos(timeout).saturating_add(session_touch_interval_nanos(timeout))
     }
 
     fn elapsed_nanos(&self, now: Instant) -> u64 {
@@ -135,9 +146,8 @@ impl UdpSession {
             let socket = UdpSocket::bind(bind_addr).await?;
             socket.send_to(data, remote_addr).await?;
 
-            let mut receive_buffer = vec![0; UDP_RECEIVE_BUFFER_SIZE];
-            let (length, _) = socket.recv_from(&mut receive_buffer).await?;
-            receive_buffer.truncate(length);
+            let mut receive_buffer = Vec::with_capacity(UDP_RECEIVE_BUFFER_SIZE);
+            socket.recv_buf(&mut receive_buffer).await?;
             Ok::<_, anyhow::Error>(receive_buffer)
         })
         .await
@@ -370,12 +380,39 @@ mod tests {
         let start = Instant::now();
 
         assert!(session.touch_if_active(start + Duration::from_millis(2), Duration::from_secs(1)));
+        let latest = session.inner.last_used.load(Ordering::Relaxed);
         assert!(session.touch_if_active(start + Duration::from_millis(1), Duration::from_secs(1)));
+        assert_eq!(session.inner.last_used.load(Ordering::Relaxed), latest);
+    }
 
-        assert!(!session.is_expired(
-            start + Duration::from_millis(3),
-            Duration::from_micros(1_500)
-        ));
+    #[test]
+    fn coalesces_session_timestamp_updates() {
+        let session = UdpSession::new();
+        let timeout = Duration::from_secs(30);
+        let start = Instant::now();
+
+        assert!(session.touch_if_active(start + Duration::from_secs(1), timeout));
+        let first_update = session.inner.last_used.load(Ordering::Relaxed);
+
+        assert!(session.touch_if_active(start + Duration::from_millis(1_050), timeout));
+        assert_eq!(
+            session.inner.last_used.load(Ordering::Relaxed),
+            first_update
+        );
+
+        assert!(session.touch_if_active(start + Duration::from_millis(1_150), timeout));
+        assert!(session.inner.last_used.load(Ordering::Relaxed) > first_update);
+    }
+
+    #[test]
+    fn session_expiration_allows_touch_interval_slack() {
+        let session = UdpSession::new();
+        let timeout = Duration::from_secs(1);
+        let start = Instant::now();
+
+        assert!(session.touch_if_active(start + Duration::from_secs(1), timeout));
+        assert!(!session.is_expired(start + Duration::from_millis(2_050), timeout));
+        assert!(session.is_expired(start + Duration::from_millis(2_101), timeout));
     }
 
     #[tokio::test]

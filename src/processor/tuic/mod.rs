@@ -18,6 +18,8 @@ use crate::processor::tuic::command::CommandUniprocessor;
 use crate::processor::tuic::context::RuntimeContext;
 use crate::protocol::tuic::command::Command;
 
+const MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION: usize = 512;
+
 pub struct TuicConnectionProcessor {
     command_processor: Arc<CommandUniprocessor>,
 }
@@ -86,7 +88,16 @@ impl TuicConnectionProcessor {
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
     ) -> Result<()> {
+        let datagram_slots = Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION,
+        ));
+
         while let Ok(bytes) = connection.read_datagram().await {
+            let permit = tokio::select! {
+                permit = Arc::clone(&datagram_slots).acquire_owned() => permit?,
+                _ = connection.closed() => return Ok(()),
+            };
+
             let context = Arc::clone(&context);
             let cursor = Cursor::new(&bytes);
 
@@ -98,6 +109,7 @@ impl TuicConnectionProcessor {
             let command_processor = Arc::clone(&self.command_processor);
             let connection = Arc::clone(&connection);
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ = command_processor
                     .process(context, Arc::clone(&connection), Some(command))
                     .await;
