@@ -2,7 +2,7 @@ use crate::net::tcp as net_tcp;
 use anyhow::{Context as AnyhowContext, Result, bail};
 use async_trait::async_trait;
 use quinn::Connection;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
 
@@ -11,7 +11,19 @@ use crate::{
     protocol::tuic::command::Command,
 };
 
-pub struct ConnectProcessor {}
+pub struct ConnectProcessor {
+    task_slots: Arc<tokio::sync::Semaphore>,
+    connect_timeout: Duration,
+}
+
+impl ConnectProcessor {
+    pub fn new(task_slots: Arc<tokio::sync::Semaphore>, connect_timeout: Duration) -> Self {
+        Self {
+            task_slots,
+            connect_timeout,
+        }
+    }
+}
 
 #[async_trait]
 impl CommandProcessor for ConnectProcessor {
@@ -41,9 +53,15 @@ impl CommandProcessor for ConnectProcessor {
                         Ok(streams) => streams,
                         Err(_) => break,
                     };
+                    let permit = tokio::select! {
+                        permit = Arc::clone(&self.task_slots).acquire_owned() => permit?,
+                        _ = connection.closed() => break,
+                    };
                     let connection = Arc::clone(&connection);
+                    let connect_timeout = self.connect_timeout;
 
                     relay_tasks.spawn(async move {
+                        let _permit = permit;
                         let connect = match Command::read_from(&mut recv).await {
                             Ok(Command::Connect(connect)) => connect,
                             Ok(command) => bail!(
@@ -59,13 +77,23 @@ impl CommandProcessor for ConnectProcessor {
                             }
                         };
 
-                let socket_addrs = connect
-                    .address()
-                    .resolve_socket_addresses()
-                    .await
-                    .context(format!("Failed to resolve address {}", connect.address()))?;
+                let socket_addrs = tokio::time::timeout(
+                    connect_timeout,
+                    connect.address().resolve_socket_addresses(),
+                )
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "Timed out resolving address {}: {}",
+                        connect.address(),
+                        error
+                    )
+                })?
+                .with_context(|| {
+                    format!("Failed to resolve address {}", connect.address())
+                })?;
 
-                let tcp_stream = match net_tcp::connect_any(socket_addrs).await {
+                let tcp_stream = match net_tcp::connect_any(socket_addrs, connect_timeout).await {
                     Ok(s) => s,
                     Err(e) => {
                         debug!("Failed to connect to {}, error:{}", connect.address(), e);

@@ -152,8 +152,16 @@ async fn async_main(config: Arc<config::Config>) -> Result<()> {
         start_time.elapsed()
     );
 
-    let shutdown = setup_shutdown_signal();
-    shutdown.await;
+    if let Err(error) = setup_shutdown_signal().await {
+        let _ = shutdown_tx.send(());
+        if let Err(stop_error) = server_manager.stop().await {
+            error!(
+                "Failed to stop servers after signal setup failure: {}",
+                stop_error
+            );
+        }
+        return Err(error);
+    }
 
     let stop_time = Instant::now();
 
@@ -198,70 +206,37 @@ fn load_config(path: &Path) -> Result<config::Config> {
     }
 }
 
-async fn setup_shutdown_signal() {
+async fn setup_shutdown_signal() -> Result<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
 
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                error!("Failed to install SIGTERM handler: {}", e);
-                return;
-            }
-        };
-        let mut sigint = match signal(SignalKind::interrupt()) {
-            Ok(s) => s,
-            Err(e) => {
-                error!("Failed to install SIGINT handler: {}", e);
-                return;
-            }
-        };
+        let mut sigterm =
+            signal(SignalKind::terminate()).context("Failed to install SIGTERM handler")?;
+        let mut sigint =
+            signal(SignalKind::interrupt()).context("Failed to install SIGINT handler")?;
 
-        let _ = tokio::spawn(async move {
-            tokio::select! {
-                _ = sigterm.recv() => {
-                    info!("Received SIGTERM signal, shutting down");
-                }
-                _ = sigint.recv() => {
-                    info!("Received SIGINT signal, shutting down");
-                }
-            }
-        })
-        .await;
+        tokio::select! {
+            _ = sigterm.recv() => info!("Received SIGTERM signal, shutting down"),
+            _ = sigint.recv() => info!("Received SIGINT signal, shutting down"),
+        }
     }
 
     #[cfg(windows)]
     {
         use tokio::signal::windows;
 
-        let mut ctrl_c = match windows::ctrl_c() {
-            Ok(s) => s,
-            Err(e) => {
-                error!("Failed to install Ctrl+C handler: {}", e);
-                return;
-            }
-        };
-        let mut ctrl_break = match windows::ctrl_break() {
-            Ok(s) => s,
-            Err(e) => {
-                error!("Failed to install Ctrl+Break handler: {}", e);
-                return;
-            }
-        };
+        let mut ctrl_c = windows::ctrl_c().context("Failed to install Ctrl+C handler")?;
+        let mut ctrl_break =
+            windows::ctrl_break().context("Failed to install Ctrl+Break handler")?;
 
-        let _ = tokio::spawn(async move {
-            tokio::select! {
-                _ = ctrl_c.recv() => {
-                    info!("Received Ctrl+C signal, shutting down");
-                }
-                _ = ctrl_break.recv() => {
-                    info!("Received Ctrl+Break signal, shutting down");
-                }
-            }
-        })
-        .await;
+        tokio::select! {
+            _ = ctrl_c.recv() => info!("Received Ctrl+C signal, shutting down"),
+            _ = ctrl_break.recv() => info!("Received Ctrl+Break signal, shutting down"),
+        }
     }
+
+    Ok(())
 }
 
 #[cfg(test)]

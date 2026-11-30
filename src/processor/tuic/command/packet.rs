@@ -92,15 +92,15 @@ impl CommandProcessor for PacketProcessor {
                 let pkt_id = packet.pkt_id;
 
                 if let Some(completed_pkt_id) = session.accept(packet)? {
-                    if let Some(assembled_payload) =
+                    if let Some((assembled_payload, address)) =
                         session.take_fragmented_packet(completed_pkt_id)
                     {
-                        let Some(address) = session.get_address() else {
+                        let Some(address) = address else {
                             error!(
-                                "No address stored in session for associate_id: {}",
-                                assoc_id
+                                "No address stored for fragmented packet: associate_id={}, packet_id={}",
+                                assoc_id, completed_pkt_id
                             );
-                            return Ok(true);
+                            bail!("No address stored for fragmented TUIC packet");
                         };
 
                         let Some(remote_addr) = address.to_socket_address().await else {

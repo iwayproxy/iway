@@ -4,7 +4,7 @@ pub mod dissociate;
 pub mod heartbeat;
 pub mod packet;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -29,10 +29,14 @@ pub struct CommandUniprocessor {
 }
 
 impl CommandUniprocessor {
-    pub fn new(authentication_manager: TuicAuthenticationManager) -> Self {
+    pub fn new(
+        authentication_manager: TuicAuthenticationManager,
+        task_slots: Arc<tokio::sync::Semaphore>,
+        connect_timeout: Duration,
+    ) -> Self {
         let authenticate_processor = Arc::new(AuthenticateProcessor::new(authentication_manager));
 
-        let connect_processor = Arc::new(ConnectProcessor {});
+        let connect_processor = Arc::new(ConnectProcessor::new(task_slots, connect_timeout));
 
         let heartbeat_processor = Arc::new(HeartbeatProcessor {});
 

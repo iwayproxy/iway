@@ -152,6 +152,7 @@ pub const DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION: usize = 1024 * 1024;
 pub const DEFAULT_MAX_UDP_SESSIONS: usize = 1024;
 pub const DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS: usize = 4096;
 pub const DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION: usize = 512;
+pub const DEFAULT_MAX_TUIC_CONNECTIONS: usize = 1024;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RuntimeConfig {
@@ -163,6 +164,18 @@ pub struct RuntimeConfig {
 
     #[serde(default = "default_max_concurrent_datagrams_per_connection")]
     max_datagrams_per_connection: usize,
+
+    #[serde(default = "default_max_tuic_connections")]
+    max_tuic_connections: usize,
+
+    #[serde(default = "default_tcp_connect_timeout")]
+    tcp_connect_timeout: u64,
+
+    #[serde(default = "default_tls_handshake_timeout")]
+    tls_handshake_timeout: u64,
+
+    #[serde(default = "default_shutdown_grace_period")]
+    shutdown_grace_period: u64,
 }
 
 impl Default for RuntimeConfig {
@@ -171,6 +184,10 @@ impl Default for RuntimeConfig {
             worker_threads: None,
             max_connection_tasks: DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS,
             max_datagrams_per_connection: DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION,
+            max_tuic_connections: DEFAULT_MAX_TUIC_CONNECTIONS,
+            tcp_connect_timeout: 10,
+            tls_handshake_timeout: 10,
+            shutdown_grace_period: 5,
         }
     }
 }
@@ -186,6 +203,22 @@ impl RuntimeConfig {
 
     pub fn max_datagrams_per_connection(&self) -> usize {
         self.max_datagrams_per_connection
+    }
+
+    pub fn max_tuic_connections(&self) -> usize {
+        self.max_tuic_connections
+    }
+
+    pub fn tcp_connect_timeout(&self) -> Duration {
+        Duration::from_secs(self.tcp_connect_timeout)
+    }
+
+    pub fn tls_handshake_timeout(&self) -> Duration {
+        Duration::from_secs(self.tls_handshake_timeout)
+    }
+
+    pub fn shutdown_grace_period(&self) -> Duration {
+        Duration::from_secs(self.shutdown_grace_period)
     }
 }
 
@@ -276,6 +309,22 @@ fn default_max_concurrent_datagrams_per_connection() -> usize {
     DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION
 }
 
+fn default_max_tuic_connections() -> usize {
+    DEFAULT_MAX_TUIC_CONNECTIONS
+}
+
+fn default_tcp_connect_timeout() -> u64 {
+    10
+}
+
+fn default_tls_handshake_timeout() -> u64 {
+    10
+}
+
+fn default_shutdown_grace_period() -> u64 {
+    5
+}
+
 impl Config {
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let content = fs::read_to_string(path).context("Failed to read config file")?;
@@ -357,6 +406,18 @@ impl Config {
         if self.runtime.max_datagrams_per_connection == 0 {
             anyhow::bail!("[runtime].max_datagrams_per_connection must be greater than zero");
         }
+        if self.runtime.max_tuic_connections == 0 {
+            anyhow::bail!("[runtime].max_tuic_connections must be greater than zero");
+        }
+        if self.runtime.tcp_connect_timeout == 0 {
+            anyhow::bail!("[runtime].tcp_connect_timeout must be greater than zero");
+        }
+        if self.runtime.tls_handshake_timeout == 0 {
+            anyhow::bail!("[runtime].tls_handshake_timeout must be greater than zero");
+        }
+        if self.runtime.shutdown_grace_period == 0 {
+            anyhow::bail!("[runtime].shutdown_grace_period must be greater than zero");
+        }
         if let Some(worker_threads) = self.runtime.worker_threads
             && worker_threads == 0
         {
@@ -387,6 +448,30 @@ mod tests {
 
         let error = config.validate().unwrap_err();
         assert!(error.to_string().contains("[runtime].worker_threads"));
+    }
+
+    #[test]
+    fn rejects_zero_connection_limits_and_timeouts() {
+        let mut config = Config::default();
+        config.runtime.max_tuic_connections = 0;
+
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[runtime].max_tuic_connections")
+        );
+
+        config.runtime.max_tuic_connections = 1;
+        config.runtime.tcp_connect_timeout = 0;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[runtime].tcp_connect_timeout")
+        );
     }
 
     #[test]

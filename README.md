@@ -27,7 +27,7 @@ Note:
 - TUIC protocol support, compatible with multiple clients
 - QUIC transport for low latency and high throughput
 - UDP / TCP / QUIC multi-protocol forwarding
-- DNS cache and custom DNS resolver support
+- System DNS resolution with multi-address TCP fallback
 - Authentication and session management
 - Automatic port mapping when the proxy target is the server itself:
 
@@ -93,6 +93,10 @@ Runtime limits can be tuned in `config.toml`:
 # worker_threads = 4
 max_connection_tasks = 4096
 max_datagrams_per_connection = 512
+max_tuic_connections = 1024
+tcp_connect_timeout = 10
+tls_handshake_timeout = 10
+shutdown_grace_period = 5
 ```
 
 ## Dependencies

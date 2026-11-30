@@ -20,6 +20,7 @@ use rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::sync::watch::Receiver;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info};
 
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
@@ -55,7 +56,11 @@ pub struct TuicServer {
     max_udp_sessions: usize,
     session_timeout: Duration,
     socket_timeout: Duration,
+    max_connections: usize,
+    connection_handshake_timeout: Duration,
+    shutdown_grace_period: Duration,
     shutdown_rx: Option<Receiver<()>>,
+    accept_task: Option<JoinHandle<()>>,
 }
 
 impl TuicServer {
@@ -84,6 +89,7 @@ impl TuicServer {
             user_entries,
             config.runtime().max_connection_tasks(),
             config.runtime().max_datagrams_per_connection(),
+            config.runtime().tcp_connect_timeout(),
         ));
 
         Ok(Self {
@@ -100,8 +106,140 @@ impl TuicServer {
             max_udp_sessions: config.udp_session().max_sessions(),
             session_timeout: config.udp_session().session_timeout(),
             socket_timeout: config.udp_session().socket_timeout(),
+            max_connections: config.runtime().max_tuic_connections(),
+            connection_handshake_timeout: config.runtime().tls_handshake_timeout(),
+            shutdown_grace_period: config.runtime().shutdown_grace_period(),
             shutdown_rx,
+            accept_task: None,
         })
+    }
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut Option<Receiver<()>>) {
+    if let Some(rx) = shutdown_rx {
+        let _ = rx.changed().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+struct TuicAcceptSettings {
+    max_reassembly_bytes_per_session: usize,
+    max_udp_sessions: usize,
+    session_timeout: Duration,
+    socket_timeout: Duration,
+    max_connections: usize,
+    connection_handshake_timeout: Duration,
+    shutdown_grace_period: Duration,
+}
+
+async fn run_accept_loop(
+    endpoint: Endpoint,
+    processor: Arc<TuicConnectionProcessor>,
+    settings: TuicAcceptSettings,
+    mut shutdown_rx: Option<Receiver<()>>,
+) {
+    let connection_slots = Arc::new(tokio::sync::Semaphore::new(settings.max_connections));
+    let mut connections = JoinSet::new();
+
+    loop {
+        let incoming = tokio::select! {
+            incoming = endpoint.accept() => match incoming {
+                Some(incoming) => incoming,
+                None => break,
+            },
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result {
+                    debug!("TUIC connection task failed: {}", error);
+                }
+                continue;
+            }
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                info!("TUIC server received shutdown signal");
+                break;
+            }
+        };
+
+        let permit = tokio::select! {
+            permit = Arc::clone(&connection_slots).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                info!("TUIC server received shutdown signal");
+                break;
+            }
+        };
+
+        let processor = Arc::clone(&processor);
+        connections.spawn(async move {
+            let _permit = permit;
+            let connecting = match incoming.accept() {
+                Ok(connecting) => connecting,
+                Err(error) => {
+                    debug!("Failed to accept incoming TUIC connection: {}", error);
+                    return;
+                }
+            };
+            let connection =
+                match tokio::time::timeout(settings.connection_handshake_timeout, connecting).await
+                {
+                    Ok(Ok(connection)) => connection,
+                    Ok(Err(error)) => {
+                        debug!("TUIC connection handshake failed: {}", error);
+                        return;
+                    }
+                    Err(_) => {
+                        debug!(
+                            "TUIC connection handshake timed out after {:?}",
+                            settings.connection_handshake_timeout
+                        );
+                        return;
+                    }
+                };
+
+            let context = Arc::new(RuntimeContext::new(
+                OneShotNotifier::default(),
+                settings.max_reassembly_bytes_per_session,
+                settings.session_timeout,
+                settings.socket_timeout,
+                settings.max_udp_sessions,
+            ));
+            let connection = Arc::new(connection);
+            debug!("New TUIC connection (ID: {})", connection.stable_id());
+
+            let (uni_result, bidi_result, datagram_result) = tokio::join!(
+                processor.process_uni(Arc::clone(&context), Arc::clone(&connection)),
+                processor.process_bidirectional(Arc::clone(&context), Arc::clone(&connection)),
+                processor.process_datagram(context, Arc::clone(&connection)),
+            );
+            for result in [uni_result, bidi_result, datagram_result] {
+                if let Err(error) = result {
+                    debug!(
+                        "TUIC connection {} processing failed: {}",
+                        connection.stable_id(),
+                        error
+                    );
+                }
+            }
+            debug!("TUIC connection {} closed", connection.stable_id());
+        });
+    }
+
+    let drain_connections = async {
+        while let Some(result) = connections.join_next().await {
+            if let Err(error) = result {
+                debug!("TUIC connection task failed during shutdown: {}", error);
+            }
+        }
+    };
+    if tokio::time::timeout(settings.shutdown_grace_period, drain_connections)
+        .await
+        .is_err()
+    {
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+        info!("Aborted TUIC connections after shutdown grace period");
     }
 }
 
@@ -198,89 +336,22 @@ impl Server for TuicServer {
                 let max_udp_sessions = self.max_udp_sessions;
                 let session_timeout = self.session_timeout;
                 let socket_timeout = self.socket_timeout;
-                let mut shutdown_rx = self.shutdown_rx.as_mut().cloned();
-
-                tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            incoming = ep_clone.accept() => {
-                                let incoming = match incoming {
-                                    Some(conn) => conn,
-                                    None => {
-                                        debug!("Endpoint incoming stream closed!");
-                                        continue;
-                                    }
-                                };
-
-                                let tuic_processor = Arc::clone(&tuic_processor);
-                                tokio::spawn(async move {
-                                    match incoming.accept() {
-                                        Ok(connecting) => match connecting.await {
-                                            Ok(connection) => {
-                                                let context = Arc::new(RuntimeContext::new(
-                                                    OneShotNotifier::default(),
-                                                    max_reassembly_bytes_per_session,
-                                                    session_timeout,
-                                                    socket_timeout,
-                                                    max_udp_sessions,
-                                                ));
-
-                                                debug!("New connection connected (ID: {})", &connection.stable_id());
-
-                                                let recevied_processor = Arc::clone(&tuic_processor);
-                                                let recevied_conn = Arc::new(connection.clone());
-                                                let recevied_context = Arc::clone(&context);
-
-                                                let conn_for_uni = Arc::clone(&recevied_conn);
-                                                let conn_for_bid = Arc::clone(&recevied_conn);
-                                                let conn_for_dat = Arc::clone(&recevied_conn);
-
-                                                let t_uni = tokio::spawn(async move {
-                                                    let _ = recevied_processor
-                                                        .process_uni(recevied_context, conn_for_uni)
-                                                        .await;
-                                                });
-
-                                                let bidirectional_processor = Arc::clone(&tuic_processor);
-                                                let bidiraction_context = Arc::clone(&context);
-                                                let t_bid = tokio::spawn(async move {
-                                                     let _ = bidirectional_processor
-                                                                        .process_bidirectional(bidiraction_context, conn_for_bid)
-                                                                        .await;
-                                                });
-
-                                                let datagram_processor = Arc::clone(&tuic_processor);
-                                                let datagram_ontext = Arc::clone(&context);
-                                                let t_dat = tokio::spawn(async move {
-                                                    let _ = datagram_processor
-                                                                    .process_datagram(datagram_ontext, conn_for_dat)
-                                                                    .await;
-                                                });
-
-                                                let _ = tokio::join!(t_uni, t_bid, t_dat);
-                                                debug!("The connection (ID:{}) was closed!", &connection.stable_id());
-                                            }
-                                            Err(e) => {
-                                                debug!("Connecting await failed: {}", e);
-                                            }
-                                        },
-                                        Err(e) => {
-                                            debug!("Incoming.accept() failed: {}", e);
-                                        }
-                                    }
-                                });
-                            }
-                            _ = async {
-                                if let Some(rx) = &mut shutdown_rx {
-                                    let _ = rx.changed().await;
-                                }
-                            } => {
-                                info!("TUIC server received shutdown signal, breaking main loop");
-                                break;
-                            }
-                        }
-                    }
-                });
+                let shutdown_rx = self.shutdown_rx.as_mut().cloned();
+                let accept_settings = TuicAcceptSettings {
+                    max_reassembly_bytes_per_session,
+                    max_udp_sessions,
+                    session_timeout,
+                    socket_timeout,
+                    max_connections: self.max_connections,
+                    connection_handshake_timeout: self.connection_handshake_timeout,
+                    shutdown_grace_period: self.shutdown_grace_period,
+                };
+                self.accept_task = Some(tokio::spawn(run_accept_loop(
+                    ep_clone,
+                    tuic_processor,
+                    accept_settings,
+                    shutdown_rx,
+                )));
 
                 return Ok(Instant::now());
             }
@@ -299,6 +370,9 @@ impl Server for TuicServer {
                 if let Some(ep) = &self.ep {
                     ep.close(0u32.into(), b"Server shutdown");
                     info!("TUIC endpoint closed");
+                }
+                if let Some(accept_task) = self.accept_task.take() {
+                    accept_task.await.context("TUIC accept loop task failed")?;
                 }
                 Ok(Instant::now())
             }

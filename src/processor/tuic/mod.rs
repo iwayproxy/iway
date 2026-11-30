@@ -8,6 +8,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 use quinn::Connection;
@@ -21,7 +22,7 @@ use crate::protocol::tuic::command::Command;
 pub struct TuicConnectionProcessor {
     command_processor: Arc<CommandUniprocessor>,
     connection_tasks: Arc<tokio::sync::Semaphore>,
-    datagram_slots: Arc<tokio::sync::Semaphore>,
+    max_datagrams_per_connection: usize,
 }
 
 impl TuicConnectionProcessor {
@@ -30,42 +31,56 @@ impl TuicConnectionProcessor {
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
     ) -> Result<()> {
+        let mut command_tasks = tokio::task::JoinSet::new();
         loop {
-            let connection = Arc::clone(&connection);
-
-            let recv_stream = match connection.accept_uni().await {
-                Ok(recv_stream) => recv_stream,
-                Err(quinn::ConnectionError::ApplicationClosed(_)) => {
-                    break;
+            tokio::select! {
+                accepted = connection.accept_uni() => {
+                    let recv_stream = match accepted {
+                        Ok(recv_stream) => recv_stream,
+                        Err(quinn::ConnectionError::ApplicationClosed(_)
+                            | quinn::ConnectionError::ConnectionClosed(_)) => break,
+                        Err(error) => {
+                            debug!("Failed to accept unidirectional stream: {}", error);
+                            break;
+                        }
+                    };
+                    let permit = tokio::select! {
+                        permit = Arc::clone(&self.connection_tasks).acquire_owned() => permit?,
+                        _ = connection.closed() => break,
+                    };
+                    let context = Arc::clone(&context);
+                    let command_processor = Arc::clone(&self.command_processor);
+                    let connection = Arc::clone(&connection);
+                    command_tasks.spawn(async move {
+                        let _permit = permit;
+                        let command = match Command::read_from(recv_stream).await {
+                            Ok(command) => command,
+                            Err(error) => {
+                                debug!("Failed to read unidirectional command: {}", error);
+                                return Ok(false);
+                            }
+                        };
+                        command_processor
+                            .process(context, connection, Some(command))
+                            .await
+                    });
                 }
-                Err(quinn::ConnectionError::ConnectionClosed(_)) => {
-                    break;
+                Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
+                    match result {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => debug!("TUIC unidirectional command failed: {}", error),
+                        Err(error) => debug!("TUIC command task failed: {}", error),
+                    }
                 }
-                Err(e) => {
-                    debug!("Failed to accept unidirectional stream: {}", e);
-                    break;
-                }
-            };
-
-            let Ok(command) = Command::read_from(recv_stream).await else {
-                debug!("Failed to read command from unidirectional stream");
-                break;
-            };
-
-            let context = Arc::clone(&context);
-            let command_processor = Arc::clone(&self.command_processor);
-            let connection_tasks = Arc::clone(&self.connection_tasks);
-
-            tokio::spawn(async move {
-                let Ok(_permit) = connection_tasks.acquire_owned().await else {
-                    return;
-                };
-                let _ = command_processor
-                    .process(context, Arc::clone(&connection), Some(command))
-                    .await;
-            });
+                _ = connection.closed() => break,
+            }
         }
 
+        while let Some(result) = command_tasks.join_next().await {
+            if let Err(error) = result {
+                debug!("TUIC command task failed while closing: {}", error);
+            }
+        }
         Ok(())
     }
 
@@ -74,20 +89,9 @@ impl TuicConnectionProcessor {
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
     ) -> Result<()> {
-        let command_processor = self.command_processor.clone();
-        let connection_tasks = Arc::clone(&self.connection_tasks);
-        tokio::spawn(async move {
-            let Ok(_permit) = connection_tasks.acquire_owned().await else {
-                return;
-            };
-            if let Err(e) = command_processor
-                .process(context, Arc::clone(&connection), None)
-                .await
-            {
-                debug!("Failed to process Connect command: {}", e);
-            }
-        });
-
+        self.command_processor
+            .process(context, Arc::clone(&connection), None)
+            .await?;
         Ok(())
     }
 
@@ -96,38 +100,61 @@ impl TuicConnectionProcessor {
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
     ) -> Result<()> {
-        let datagram_slots = Arc::clone(&self.datagram_slots);
+        let datagram_slots = Arc::new(tokio::sync::Semaphore::new(
+            self.max_datagrams_per_connection,
+        ));
         let connection_tasks = Arc::clone(&self.connection_tasks);
+        let mut command_tasks = tokio::task::JoinSet::new();
 
-        while let Ok(bytes) = connection.read_datagram().await {
-            let permit = tokio::select! {
-                permit = Arc::clone(&datagram_slots).acquire_owned() => permit?,
-                _ = connection.closed() => return Ok(()),
-            };
-            let task_permit = tokio::select! {
-                permit = Arc::clone(&connection_tasks).acquire_owned() => permit?,
-                _ = connection.closed() => return Ok(()),
-            };
+        loop {
+            tokio::select! {
+                received = connection.read_datagram() => {
+                    let bytes = match received {
+                        Ok(bytes) => bytes,
+                        Err(_) => break,
+                    };
+                    let permit = tokio::select! {
+                        permit = Arc::clone(&datagram_slots).acquire_owned() => permit?,
+                        _ = connection.closed() => break,
+                    };
+                    let task_permit = tokio::select! {
+                        permit = Arc::clone(&connection_tasks).acquire_owned() => permit?,
+                        _ = connection.closed() => break,
+                    };
 
-            let context = Arc::clone(&context);
-            let cursor = Cursor::new(&bytes);
+                    let context = Arc::clone(&context);
+                    let cursor = Cursor::new(&bytes);
+                    let Ok(command) = Command::read_from(cursor).await else {
+                        debug!("Failed to parse command from QUIC datagram");
+                        continue;
+                    };
 
-            let Ok(command) = Command::read_from(cursor).await else {
-                debug!("Failed to read command from unidirectional stream");
-                break;
-            };
-
-            let command_processor = Arc::clone(&self.command_processor);
-            let connection = Arc::clone(&connection);
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _task_permit = task_permit;
-                let _ = command_processor
-                    .process(context, Arc::clone(&connection), Some(command))
-                    .await;
-            });
+                    let command_processor = Arc::clone(&self.command_processor);
+                    let connection = Arc::clone(&connection);
+                    command_tasks.spawn(async move {
+                        let _permit = permit;
+                        let _task_permit = task_permit;
+                        command_processor
+                            .process(context, connection, Some(command))
+                            .await
+                    });
+                }
+                Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
+                    match result {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => debug!("TUIC datagram command failed: {}", error),
+                        Err(error) => debug!("TUIC datagram task failed: {}", error),
+                    }
+                }
+                _ = connection.closed() => break,
+            }
         }
 
+        while let Some(result) = command_tasks.join_next().await {
+            if let Err(error) = result {
+                debug!("TUIC datagram task failed while closing: {}", error);
+            }
+        }
         Ok(())
     }
 
@@ -135,18 +162,24 @@ impl TuicConnectionProcessor {
         user_entries: I,
         max_connection_tasks: usize,
         max_datagrams_per_connection: usize,
+        tcp_connect_timeout: Duration,
     ) -> Self
     where
         I: IntoIterator<Item = (Uuid, Arc<[u8]>)>,
     {
         let authentication_manager = TuicAuthenticationManager::new(user_entries);
+        let connection_tasks = Arc::new(tokio::sync::Semaphore::new(max_connection_tasks));
 
-        let command_processor = Arc::new(CommandUniprocessor::new(authentication_manager));
+        let command_processor = Arc::new(CommandUniprocessor::new(
+            authentication_manager,
+            Arc::clone(&connection_tasks),
+            tcp_connect_timeout,
+        ));
 
         Self {
             command_processor,
-            connection_tasks: Arc::new(tokio::sync::Semaphore::new(max_connection_tasks)),
-            datagram_slots: Arc::new(tokio::sync::Semaphore::new(max_datagrams_per_connection)),
+            connection_tasks,
+            max_datagrams_per_connection,
         }
     }
 }

@@ -35,3 +35,7 @@ socket_timeout = 10
 # worker_threads = 4
 max_connection_tasks = 4096
 max_datagrams_per_connection = 512
+max_tuic_connections = 1024
+tcp_connect_timeout = 10
+tls_handshake_timeout = 10
+shutdown_grace_period = 5

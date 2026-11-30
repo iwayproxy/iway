@@ -2,6 +2,7 @@ use crate::net::tcp as net_tcp;
 use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -32,6 +33,8 @@ impl RuntimeContext {
 pub struct TrojanConnectionProcessor {
     auth: Arc<TrojanAuthenticationManager>,
     fallback_addr: std::net::SocketAddr,
+    connect_timeout: Duration,
+    request_timeout: Duration,
 }
 
 impl TrojanConnectionProcessor {
@@ -42,11 +45,19 @@ impl TrojanConnectionProcessor {
                 std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
                 80,
             ),
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(10),
         }
     }
 
     pub fn with_fallback_addr(mut self, fallback_addr: std::net::SocketAddr) -> Self {
         self.fallback_addr = fallback_addr;
+        self
+    }
+
+    pub fn with_timeouts(mut self, connect_timeout: Duration, request_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.request_timeout = request_timeout;
         self
     }
 
@@ -58,12 +69,21 @@ impl TrojanConnectionProcessor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let trojan_request = match TrojanRequest::read_from(&mut tls_stream, &self.auth).await {
-            Ok(Some(req)) => req,
-            Ok(None) => {
+        let trojan_request = match tokio::time::timeout(
+            self.request_timeout,
+            TrojanRequest::read_from(&mut tls_stream, &self.auth),
+        )
+        .await
+        {
+            Err(_) => bail!(
+                "Timed out waiting for a Trojan request after {:?}",
+                self.request_timeout
+            ),
+            Ok(Ok(Some(req))) => req,
+            Ok(Ok(None)) => {
                 return Ok(());
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 return Err(e);
             }
         };
@@ -91,9 +111,12 @@ impl TrojanConnectionProcessor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let target_addrs = request.address.resolve_socket_addrs().await?;
+        let target_addrs =
+            tokio::time::timeout(self.connect_timeout, request.address.resolve_socket_addrs())
+                .await
+                .context("Timed out resolving Trojan target address")??;
 
-        let server_stream = net_tcp::connect_any(target_addrs)
+        let server_stream = net_tcp::connect_any(target_addrs, self.connect_timeout)
             .await
             .with_context(|| format!("Failed to connect to {}", request.address))?;
 
@@ -118,6 +141,7 @@ impl TrojanConnectionProcessor {
 
         let (udp_resp_tx, mut udp_resp_rx) = mpsc::channel::<(SocketAddr, bytes::Bytes)>(1024);
         let cancel = CancellationToken::new();
+        let _cancel_on_drop = CancelOnDrop(cancel.clone());
 
         // We'll attempt to create a single dual-stack IPv6 socket (IPV6_V6ONLY = false).
         // If that fails, fall back to separate v4 and v6 sockets.
@@ -194,13 +218,18 @@ impl TrojanConnectionProcessor {
             let cancel = cancel.clone();
 
             tokio::spawn(async move {
+                let mut payload = Vec::new();
                 loop {
-                    let frame = match read_trojan_udp_frame(&mut tls_reader).await {
-                        Ok(f) => f,
-                        Err(_) => {
-                            cancel.cancel();
-                            break;
-                        }
+                    let frame = tokio::select! {
+                        result = read_trojan_udp_frame(&mut tls_reader, &mut payload) => match result {
+                            Ok(frame) => frame,
+                            Err(error) => {
+                                tracing::debug!("Failed to read Trojan UDP frame: {}", error);
+                                cancel.cancel();
+                                break;
+                            }
+                        },
+                        _ = cancel.cancelled() => break,
                     };
 
                     let target = match frame.dst.to_socket_addrs().await {
@@ -224,12 +253,12 @@ impl TrojanConnectionProcessor {
                                     0,
                                     0,
                                 ));
-                                if let Err(e) = dual.send_to(&frame.payload, mapped).await {
+                                if let Err(e) = dual.send_to(&payload, mapped).await {
                                     tracing::error!("Failed to send UDP to {}: {}", mapped, e);
                                 }
                             }
                         } else {
-                            if let Err(e) = dual.send_to(&frame.payload, target).await {
+                            if let Err(e) = dual.send_to(&payload, target).await {
                                 tracing::error!("Failed to send UDP to {}: {}", target, e);
                             }
                         }
@@ -239,12 +268,12 @@ impl TrojanConnectionProcessor {
                     // otherwise select based on address family and use v4/v6 sockets
                     if target.is_ipv4() {
                         if let Some(sock) = udp_v4_sock.as_ref()
-                            && let Err(e) = sock.send_to(&frame.payload, target).await
+                            && let Err(e) = sock.send_to(&payload, target).await
                         {
                             tracing::error!("Failed to send UDP to {}: {}", target, e);
                         }
                     } else if let Some(sock) = udp_v6_sock.as_ref()
-                        && let Err(e) = sock.send_to(&frame.payload, target).await
+                        && let Err(e) = sock.send_to(&payload, target).await
                     {
                         tracing::error!("Failed to send UDP to {}: {}", target, e);
                     }
@@ -282,10 +311,17 @@ impl TrojanConnectionProcessor {
     }
 }
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 #[derive(Debug)]
 struct UdpFrame {
     dst: Address,
-    payload: bytes::Bytes,
 }
 
 async fn receive_udp_packets(
@@ -303,8 +339,13 @@ async fn receive_udp_packets(
                         let data = buf.split_to(len).freeze();
                         buf.reserve(MAX_UDP_DATAGRAM_SIZE);
                         buf.resize(MAX_UDP_DATAGRAM_SIZE, 0);
-                        if tx.send((src, data)).await.is_err() {
-                            break;
+                        tokio::select! {
+                            result = tx.send((src, data)) => {
+                                if result.is_err() {
+                                    break;
+                                }
+                            }
+                            _ = cancel.cancelled() => break,
                         }
                     }
                     Err(error) => {
@@ -318,7 +359,10 @@ async fn receive_udp_packets(
     }
 }
 
-async fn read_trojan_udp_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<UdpFrame> {
+async fn read_trojan_udp_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    payload: &mut Vec<u8>,
+) -> Result<UdpFrame> {
     let address = Address::read_from(reader).await?;
 
     let len = reader.read_u16().await?;
@@ -330,13 +374,10 @@ async fn read_trojan_udp_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<U
         bail!("Invalid CRLF");
     }
 
-    let mut payload = vec![0u8; len as usize];
-    reader.read_exact(&mut payload).await?;
+    payload.resize(len as usize, 0);
+    reader.read_exact(payload).await?;
 
-    Ok(UdpFrame {
-        dst: address,
-        payload: payload.into(),
-    })
+    Ok(UdpFrame { dst: address })
 }
 
 pub async fn relay_tcp(

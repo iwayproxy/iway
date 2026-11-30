@@ -38,7 +38,6 @@ pub struct UdpSession {
 
 pub struct UdpSessionInner {
     fragments: RwLock<FragmentStore>,
-    address: RwLock<Option<Arc<Address>>>,
     max_reassembly_bytes: usize,
     reassembly_timeout: Duration,
     socket_timeout: Duration,
@@ -58,6 +57,7 @@ pub struct FragmentedPacket {
     received: Vec<Option<Bytes>>,
     received_bytes: usize,
     created_at: Instant,
+    address: Option<Arc<Address>>,
 }
 
 impl Default for UdpSession {
@@ -84,7 +84,6 @@ impl UdpSession {
         Self {
             inner: Arc::new(UdpSessionInner {
                 fragments: RwLock::new(FragmentStore::default()),
-                address: RwLock::new(None),
                 max_reassembly_bytes,
                 reassembly_timeout,
                 socket_timeout,
@@ -123,14 +122,6 @@ impl UdpSession {
             .min(u64::MAX as u128) as u64
     }
 
-    pub fn get_address(&self) -> Option<Arc<Address>> {
-        self.inner.address.read().as_ref().map(Arc::clone)
-    }
-
-    pub fn set_address(&self, addr: Arc<Address>) {
-        *self.inner.address.write() = Some(addr);
-    }
-
     pub async fn send_and_recv(
         &self,
         remote_addr: std::net::SocketAddr,
@@ -165,9 +156,8 @@ impl UdpSession {
             anyhow::bail!("Single-fragment packets do not need reassembly");
         }
 
-        if !matches!(*packet.address, Address::None) {
-            self.set_address(Arc::clone(&packet.address));
-        }
+        let packet_address =
+            (!matches!(*packet.address, Address::None)).then(|| Arc::clone(&packet.address));
 
         let now = Instant::now();
         let mut fragments = self.inner.fragments.write();
@@ -182,13 +172,24 @@ impl UdpSession {
                 fragments.bytes -= removed.received_bytes;
                 anyhow::bail!("Inconsistent fragment count for TUIC packet {packet_id}");
             }
-            if existing.received[fragment_index].is_some() {
-                return Ok((existing.received_bitmap.count_ones() as u8
-                    == existing.fragment_count)
-                    .then_some(packet_id));
+            let address_missing = existing.address.is_none();
+            let duplicate = existing.received[fragment_index].is_some();
+            let received_bytes = existing.received_bytes;
+            let is_complete =
+                existing.received_bitmap.count_ones() as u8 == existing.fragment_count;
+
+            if address_missing && let Some(address) = packet_address {
+                fragments
+                    .packets
+                    .get_mut(&packet_id)
+                    .expect("entry exists")
+                    .address = Some(address);
+            }
+            if duplicate {
+                return Ok(is_complete.then_some(packet_id));
             }
 
-            if existing.received_bytes.saturating_add(payload_size) > MAX_UDP_PACKET_SIZE {
+            if received_bytes.saturating_add(payload_size) > MAX_UDP_PACKET_SIZE {
                 let removed = fragments.packets.remove(&packet_id).expect("entry exists");
                 fragments.bytes -= removed.received_bytes;
                 anyhow::bail!("Reassembled TUIC UDP payload exceeds the maximum size");
@@ -234,24 +235,26 @@ impl UdpSession {
                 received,
                 received_bytes: payload_size,
                 created_at: now,
+                address: packet_address,
             },
         );
 
         Ok(None)
     }
 
-    pub fn take_fragmented_packet(&self, pkt_id: u16) -> Option<Bytes> {
+    pub fn take_fragmented_packet(&self, pkt_id: u16) -> Option<(Bytes, Option<Arc<Address>>)> {
         let mut fragments = self.inner.fragments.write();
 
         if let Some(frag_pkt) = fragments.packets.remove(&pkt_id) {
             fragments.bytes -= frag_pkt.received_bytes;
+            let address = frag_pkt.address;
             if frag_pkt.received.is_empty() {
                 return None;
             }
 
             if frag_pkt.received.len() == 1 {
                 if let Some(Some(bytes)) = frag_pkt.received.into_iter().next() {
-                    return Some(bytes);
+                    return Some((bytes, address));
                 }
                 return None;
             }
@@ -266,7 +269,7 @@ impl UdpSession {
             for bytes in frag_pkt.received.into_iter().flatten() {
                 assembled.extend_from_slice(&bytes);
             }
-            Some(assembled.freeze())
+            Some((assembled.freeze(), address))
         } else {
             None
         }
@@ -292,8 +295,19 @@ impl FragmentStore {
 mod tests {
     use super::*;
     use crate::protocol::tuic::{command::CommandType, header::Header};
+    use std::net::SocketAddr;
 
     fn packet(pkt_id: u16, frag_total: u8, frag_id: u8, payload: &[u8]) -> Packet {
+        packet_with_address(pkt_id, frag_total, frag_id, payload, Address::None)
+    }
+
+    fn packet_with_address(
+        pkt_id: u16,
+        frag_total: u8,
+        frag_id: u8,
+        payload: &[u8],
+        address: Address,
+    ) -> Packet {
         Packet {
             header: Header::new(CommandType::Packet),
             assoc_id: 1,
@@ -301,7 +315,7 @@ mod tests {
             frag_total,
             frag_id,
             size: payload.len() as u16,
-            address: Arc::new(Address::None),
+            address: Arc::new(address),
             payload: Bytes::copy_from_slice(payload),
         }
     }
@@ -323,10 +337,55 @@ mod tests {
         assert_eq!(session.accept(packet(2, 2, 1, b"world")).unwrap(), None);
         assert_eq!(session.accept(packet(2, 2, 0, b"hello ")).unwrap(), Some(2));
         assert_eq!(
-            session.take_fragmented_packet(2).unwrap().as_ref(),
+            session.take_fragmented_packet(2).unwrap().0.as_ref(),
             b"hello world"
         );
         assert_eq!(session.inner.fragments.read().bytes, 0);
+    }
+
+    #[test]
+    fn interleaved_fragment_packets_keep_their_own_destination() {
+        let session = UdpSession::new();
+        let first_address = SocketAddr::from(([192, 0, 2, 1], 53));
+        let second_address = SocketAddr::from(([192, 0, 2, 2], 53));
+
+        assert_eq!(
+            session
+                .accept(packet_with_address(
+                    10,
+                    2,
+                    0,
+                    b"first ",
+                    Address::Socket(first_address)
+                ))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            session
+                .accept(packet_with_address(
+                    11,
+                    2,
+                    0,
+                    b"second ",
+                    Address::Socket(second_address)
+                ))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            session
+                .accept(packet_with_address(10, 2, 1, b"packet", Address::None))
+                .unwrap(),
+            Some(10)
+        );
+
+        let (payload, address) = session.take_fragmented_packet(10).unwrap();
+        assert_eq!(payload.as_ref(), b"first packet");
+        assert!(matches!(
+            address.as_deref(),
+            Some(Address::Socket(addr)) if *addr == first_address
+        ));
     }
 
     #[test]
