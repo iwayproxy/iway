@@ -23,7 +23,7 @@ pub trait Server: Send + Sync {
 
     async fn stop(&mut self) -> Result<Instant, Error>;
 
-    async fn status(&mut self) -> Result<&ServerStatus, Error>;
+    fn status(&self) -> &ServerStatus;
 }
 
 pub struct ServerManager {
@@ -151,6 +151,7 @@ impl ServerManager {
 #[derive(Debug, PartialEq)]
 pub enum ServerStatus {
     Initializing(Instant),
+    Initialized(Instant),
     Running(Instant),
     Stopped(Instant),
 }
@@ -194,8 +195,8 @@ mod tests {
             Ok(Instant::now())
         }
 
-        async fn status(&mut self) -> Result<&ServerStatus, Error> {
-            Ok(&self.status)
+        fn status(&self) -> &ServerStatus {
+            &self.status
         }
     }
 

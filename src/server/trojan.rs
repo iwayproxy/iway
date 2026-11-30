@@ -7,7 +7,7 @@ use crate::server::tls::{build_certified_key, load_certs, load_key};
 
 use super::{Server, ServerStatus};
 
-use anyhow::{Context, Error, Result};
+use anyhow::{Context, Error, Result, bail};
 use async_trait::async_trait;
 use std::net::SocketAddr;
 use tokio::net::{TcpListener, TcpStream};
@@ -98,7 +98,7 @@ impl Server for TrojanServer {
 
         info!("[Trojan] Initializing server at {}", self.socket_addr);
 
-        self.status = ServerStatus::Initializing(instant);
+        self.status = ServerStatus::Initialized(instant);
 
         info!("[Trojan] Initialization completed");
 
@@ -107,6 +107,15 @@ impl Server for TrojanServer {
 
     async fn start(&mut self) -> Result<Instant, Error> {
         let instant = Instant::now();
+
+        match self.status() {
+            ServerStatus::Initialized(_) => {}
+            ServerStatus::Initializing(_) => bail!("Server is still initializing"),
+            ServerStatus::Running(_) => bail!("Server is already running"),
+            ServerStatus::Stopped(stopped_at) => {
+                bail!("Cannot start: server was stopped at {stopped_at:?}")
+            }
+        }
 
         info!("[Trojan] Starting server at {}", self.socket_addr);
 
@@ -177,8 +186,8 @@ impl Server for TrojanServer {
         Ok(instant)
     }
 
-    async fn status(&mut self) -> Result<&ServerStatus, Error> {
-        Ok(&self.status)
+    fn status(&self) -> &ServerStatus {
+        &self.status
     }
 }
 
@@ -340,5 +349,94 @@ async fn handle_connection(
                 peer_addr, tls_handshake_timeout
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::{
+        ServerConfig,
+        server::{ClientHello, ResolvesServerCert},
+        sign::CertifiedKey,
+    };
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Debug)]
+    struct NoCertificateResolver;
+
+    impl ResolvesServerCert for NoCertificateResolver {
+        fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            None
+        }
+    }
+
+    fn test_tls_acceptor() -> tokio_rustls::TlsAcceptor {
+        let config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(NoCertificateResolver));
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
+
+    #[tokio::test]
+    async fn accept_loop_forwards_plaintext_probe_to_fallback() {
+        let fallback_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback_listener.local_addr().unwrap();
+        let fallback_task = tokio::spawn(async move {
+            let (mut fallback, _) = fallback_listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            fallback.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"GET /probe HTTP/1.1\r\n\r\n");
+            fallback.write_all(b"fallback response").await.unwrap();
+            fallback.shutdown().await.unwrap();
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let accept_task = tokio::spawn(accept_loop(
+            listener,
+            test_tls_acceptor(),
+            Arc::new(TrojanConnectionProcessor::new(Arc::new(
+                crate::authenticate::trojan::TrojanAuthenticationManager::new(vec![]),
+            ))),
+            None,
+            AcceptLoopSettings {
+                connection_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+                fallback_addr,
+                tcp_connect_timeout: Duration::from_secs(1),
+                tls_handshake_timeout: Duration::from_secs(1),
+                shutdown_grace_period: Duration::from_secs(1),
+                shutdown: shutdown.clone(),
+            },
+        ));
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(b"GET /probe HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response, b"fallback response");
+        fallback_task.await.unwrap();
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), accept_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

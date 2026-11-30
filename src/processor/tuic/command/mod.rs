@@ -7,11 +7,9 @@ pub mod packet;
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, bail};
-use async_trait::async_trait;
 use quinn::Connection;
 
 use crate::authenticate::tuic::TuicAuthenticationManager;
-use crate::processor::tuic::CommandProcessor;
 use crate::processor::tuic::command::authenticate::AuthenticateProcessor;
 use crate::processor::tuic::command::connect::ConnectProcessor;
 use crate::processor::tuic::command::dissociate::DissociateProcess;
@@ -52,50 +50,47 @@ impl CommandUniprocessor {
             packet_processor,
         }
     }
-}
 
-#[async_trait]
-impl CommandProcessor for CommandUniprocessor {
-    async fn process(
+    pub async fn process(
         &self,
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
-        command: Option<Command>,
-    ) -> Result<bool> {
-        let command = match command {
-            Some(command) => command,
-            None => {
-                self.connect_processor
-                    .process(context, Arc::clone(&connection), None)
-                    .await?;
-                return Ok(true);
-            }
-        };
-
+        command: Command,
+    ) -> Result<()> {
         match command {
-            Command::Authenticate(_) => {
+            Command::Authenticate(authenticate) => {
                 self.authenticate_processor
-                    .process(context, Arc::clone(&connection), Some(command))
-                    .await?;
+                    .process(context, connection, authenticate)
+                    .await
             }
-            Command::Packet(_) => {
+            Command::Packet(packet) => {
                 self.packet_processor
-                    .process(context, Arc::clone(&connection), Some(command))
-                    .await?;
+                    .process(context, connection, packet)
+                    .await
             }
-            Command::Heartbeat(_) => {
+            Command::Heartbeat(heartbeat) => {
                 self.heartbeat_processor
-                    .process(context, Arc::clone(&connection), Some(command))
-                    .await?;
+                    .process(context, connection, heartbeat)
+                    .await
             }
-            Command::Dissociate(_) => {
+            Command::Dissociate(dissociate) => {
                 self.dissociate_processor
-                    .process(context, Arc::clone(&connection), Some(command))
-                    .await?;
+                    .process(context, connection, dissociate)
+                    .await
             }
-            _ => bail!("This must not happen! command: {}", command),
+            Command::Connect(_) => {
+                bail!("TUIC Connect commands are only valid on bidirectional streams");
+            }
         }
+    }
 
-        Ok(true)
+    pub async fn process_bidirectional(
+        &self,
+        context: Arc<RuntimeContext>,
+        connection: Arc<Connection>,
+    ) -> Result<()> {
+        self.connect_processor
+            .process_bidirectional(context, connection)
+            .await
     }
 }

@@ -308,18 +308,18 @@ impl Server for TuicServer {
         let ep = Endpoint::server(config, self.socket)?;
 
         self.ep = Some(ep);
-        self.status = ServerStatus::Running(Instant::now());
+        self.status = ServerStatus::Initialized(Instant::now());
         Ok(Instant::now())
     }
 
     async fn start(&mut self) -> Result<Instant, Error> {
-        let status = self.status().await?;
+        let status = self.status();
 
         match status {
             ServerStatus::Initializing(_) => {
                 bail!("Server is still initializing");
             }
-            ServerStatus::Running(_) => {
+            ServerStatus::Initialized(_) => {
                 // Spawn the accept loop so start() returns promptly (consistent with Trojan)
                 let ep_clone = if let Some(ep) = &self.ep {
                     let addr = ep
@@ -353,7 +353,12 @@ impl Server for TuicServer {
                     shutdown_rx,
                 )));
 
-                return Ok(Instant::now());
+                let instant = Instant::now();
+                self.status = ServerStatus::Running(instant);
+                return Ok(instant);
+            }
+            ServerStatus::Running(_) => {
+                bail!("Server is already running");
             }
             ServerStatus::Stopped(instant) => {
                 bail!("Cannot start: server was stopped at {:?}", instant)
@@ -363,8 +368,8 @@ impl Server for TuicServer {
 
     async fn stop(&mut self) -> Result<Instant, Error> {
         match self.status {
-            ServerStatus::Running(_) => {
-                info!("Stopping TUIC server that was running");
+            ServerStatus::Running(_) | ServerStatus::Initialized(_) => {
+                info!("Stopping TUIC server");
                 self.status = ServerStatus::Stopped(Instant::now());
 
                 if let Some(ep) = &self.ep {
@@ -381,7 +386,7 @@ impl Server for TuicServer {
         }
     }
 
-    async fn status(&mut self) -> Result<&ServerStatus, Error> {
-        Ok(&self.status)
+    fn status(&self) -> &ServerStatus {
+        &self.status
     }
 }

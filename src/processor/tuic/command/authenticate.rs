@@ -2,33 +2,24 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
-use async_trait::async_trait;
 use quinn::Connection;
 
 use crate::{
-    authenticate::tuic::TuicAuthenticationManager,
-    processor::tuic::{CommandProcessor, context::RuntimeContext},
-    protocol::tuic::command::Command,
+    authenticate::tuic::TuicAuthenticationManager, processor::tuic::context::RuntimeContext,
+    protocol::tuic::command::authenticate::Authenticate,
 };
 
 pub struct AuthenticateProcessor {
     authenticate_manager: TuicAuthenticationManager,
 }
 
-#[async_trait]
-impl CommandProcessor for AuthenticateProcessor {
-    async fn process(
+impl AuthenticateProcessor {
+    pub async fn process(
         &self,
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
-        command: Option<Command>,
-    ) -> Result<bool> {
-        let authenticate = if let Some(Command::Authenticate(authenticate)) = command {
-            authenticate
-        } else {
-            bail!("This must not happen! command: {:?}", command)
-        };
-
+        authenticate: Authenticate,
+    ) -> Result<()> {
         let password = match self.authenticate_manager.password(authenticate.uuid()) {
             Ok(value) => value,
             Err(_) => {
@@ -55,7 +46,7 @@ impl CommandProcessor for AuthenticateProcessor {
         match authenticate.verify_token(&buff) {
             Ok(true) => {
                 context.auth_done(true).await;
-                Ok(true)
+                Ok(())
             }
             _ => {
                 context.auth_done(false).await;

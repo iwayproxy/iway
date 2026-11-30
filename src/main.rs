@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 
 use tokio::sync::watch;
 
-use server::ServerManager;
+use iway::{config, server::ServerManager};
 use std::sync::Arc;
 use std::{cmp::max, env, io::ErrorKind, path::Path, time::Instant};
 use tracing::{error, info};
@@ -12,13 +12,6 @@ use tracing_appender::rolling;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::{Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
-
-mod authenticate;
-mod config;
-mod net;
-mod processor;
-mod protocol;
-mod server;
 
 fn init_logger() {
     #[derive(Clone, Copy, Default)]

@@ -1,35 +1,26 @@
-use async_trait::async_trait;
 use quinn::Connection;
 use std::sync::Arc;
 use tracing::debug;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use crate::{
-    processor::tuic::{CommandProcessor, context::RuntimeContext},
-    protocol::tuic::command::Command,
+    processor::tuic::context::RuntimeContext, protocol::tuic::command::dissociate::Dissociate,
 };
 
 pub struct DissociateProcess {}
 
-#[async_trait]
-impl CommandProcessor for DissociateProcess {
-    async fn process(
+impl DissociateProcess {
+    pub async fn process(
         &self,
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
-        command: Option<Command>,
-    ) -> Result<bool> {
+        dissociate: Dissociate,
+    ) -> Result<()> {
         let auth_result = context.wait_for_auth().await;
         if auth_result != Some(true) {
-            bail!("Authentication failed or timed out");
+            anyhow::bail!("Authentication failed or timed out");
         }
-
-        let dissociate = if let Some(Command::Dissociate(dissociated)) = command {
-            dissociated
-        } else {
-            bail!("This must not happen! command: {:?}", command)
-        };
 
         debug!(
             "Processing dissociate : {:?} from {}",
@@ -38,6 +29,6 @@ impl CommandProcessor for DissociateProcess {
         );
 
         context.remove_session(dissociate.assoc_id());
-        Ok(true)
+        Ok(())
     }
 }

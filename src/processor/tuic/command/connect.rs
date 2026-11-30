@@ -1,15 +1,12 @@
 use crate::net::tcp as net_tcp;
 use anyhow::{Context as AnyhowContext, Result, bail};
-use async_trait::async_trait;
 use quinn::Connection;
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
 
-use crate::{
-    processor::tuic::{CommandProcessor, context::RuntimeContext},
-    protocol::tuic::command::Command,
-};
+use crate::processor::tuic::context::RuntimeContext;
+use crate::protocol::tuic::command::Command;
 
 pub struct ConnectProcessor {
     task_slots: Arc<tokio::sync::Semaphore>,
@@ -25,25 +22,16 @@ impl ConnectProcessor {
     }
 }
 
-#[async_trait]
-impl CommandProcessor for ConnectProcessor {
-    async fn process(
+impl ConnectProcessor {
+    pub async fn process_bidirectional(
         &self,
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
-        command: Option<Command>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let auth_result = context.wait_for_auth().await;
         if auth_result != Some(true) {
             bail!("Authentication failed or timed out");
         }
-
-        match command {
-            None => {}
-            _ => {
-                bail!("This must not happen! command: {:?}", command)
-            }
-        };
 
         let mut relay_tasks = tokio::task::JoinSet::new();
         loop {
@@ -153,7 +141,7 @@ impl CommandProcessor for ConnectProcessor {
             }
         }
 
-        Ok(false)
+        Ok(())
     }
 }
 

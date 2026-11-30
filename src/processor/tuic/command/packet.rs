@@ -1,37 +1,27 @@
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use async_trait::async_trait;
 use bytes::BytesMut;
 
-use crate::processor::tuic::CommandProcessor;
 use crate::processor::tuic::context::RuntimeContext;
 use crate::protocol::tuic::address::Address;
-use crate::protocol::tuic::command::Command;
 use crate::protocol::tuic::command::packet::Packet;
 use quinn::Connection;
 use tracing::{debug, error};
 
 pub struct PacketProcessor {}
 
-#[async_trait]
-impl CommandProcessor for PacketProcessor {
-    async fn process(
+impl PacketProcessor {
+    pub async fn process(
         &self,
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
-        command: Option<Command>,
-    ) -> Result<bool> {
+        packet: Packet,
+    ) -> Result<()> {
         let auth_result = context.wait_for_auth().await;
         if auth_result != Some(true) {
-            bail!("Authentication failed or timed out");
+            anyhow::bail!("Authentication failed or timed out");
         }
-
-        let packet = if let Some(Command::Packet(p)) = command {
-            p
-        } else {
-            bail!("This must not happen! command: {:?}", command)
-        };
 
         let context = context.clone();
 
@@ -84,7 +74,7 @@ impl CommandProcessor for PacketProcessor {
                     );
                 }
 
-                Ok(true)
+                Ok(())
             }
             false => {
                 let session = context.get_session(packet.assoc_id)?;
@@ -154,7 +144,7 @@ impl CommandProcessor for PacketProcessor {
                                         assoc_id, e
                                     );
                                 }
-                                return Ok(true);
+                                return Ok(());
                             }
                         }
                     }
@@ -167,7 +157,7 @@ impl CommandProcessor for PacketProcessor {
                     }
                 }
 
-                Ok(true)
+                Ok(())
             }
         }
     }

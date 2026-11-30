@@ -5,7 +5,6 @@ pub mod notifier;
 pub mod session;
 
 use anyhow::Result;
-use async_trait::async_trait;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,11 +56,11 @@ impl TuicConnectionProcessor {
                             Ok(command) => command,
                             Err(error) => {
                                 debug!("Failed to read unidirectional command: {}", error);
-                                return Ok(false);
+                                return Ok(());
                             }
                         };
                         command_processor
-                            .process(context, connection, Some(command))
+                            .process(context, connection, command)
                             .await
                     });
                 }
@@ -90,9 +89,8 @@ impl TuicConnectionProcessor {
         connection: Arc<Connection>,
     ) -> Result<()> {
         self.command_processor
-            .process(context, Arc::clone(&connection), None)
-            .await?;
-        Ok(())
+            .process_bidirectional(context, connection)
+            .await
     }
 
     pub async fn process_datagram(
@@ -135,7 +133,7 @@ impl TuicConnectionProcessor {
                         let _permit = permit;
                         let _task_permit = task_permit;
                         command_processor
-                            .process(context, connection, Some(command))
+                            .process(context, connection, command)
                             .await
                     });
                 }
@@ -182,14 +180,4 @@ impl TuicConnectionProcessor {
             max_datagrams_per_connection,
         }
     }
-}
-
-#[async_trait]
-pub trait CommandProcessor {
-    async fn process(
-        &self,
-        context: Arc<RuntimeContext>,
-        connection: Arc<Connection>,
-        command: Option<Command>,
-    ) -> Result<bool>;
 }
