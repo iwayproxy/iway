@@ -10,6 +10,7 @@ use anyhow::{Result, bail};
 use quinn::Connection;
 
 use crate::authenticate::tuic::TuicAuthenticationManager;
+use crate::metrics::ServerMetrics;
 use crate::processor::tuic::command::authenticate::AuthenticateProcessor;
 use crate::processor::tuic::command::connect::ConnectProcessor;
 use crate::processor::tuic::command::dissociate::DissociateProcess;
@@ -32,10 +33,15 @@ impl CommandUniprocessor {
         authentication_manager: TuicAuthenticationManager,
         task_slots: Arc<tokio::sync::Semaphore>,
         connect_timeout: Duration,
+        metrics: Arc<ServerMetrics>,
     ) -> Self {
-        let authenticate_processor = Arc::new(AuthenticateProcessor::new(authentication_manager));
+        let authenticate_processor = Arc::new(AuthenticateProcessor::new(
+            authentication_manager,
+            Arc::clone(&metrics),
+        ));
 
-        let connect_processor = Arc::new(ConnectProcessor::new(task_slots, connect_timeout));
+        let connect_processor =
+            Arc::new(ConnectProcessor::new(task_slots, connect_timeout, metrics));
 
         let heartbeat_processor = Arc::new(HeartbeatProcessor {});
 

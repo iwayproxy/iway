@@ -98,6 +98,14 @@ tcp_connect_timeout = 10
 tls_handshake_timeout = 10
 auth_timeout = 10
 shutdown_grace_period = 5
+
+[monitor]
+enabled = false
+listen_addr = "127.0.0.1:9090"
+# auth_token = "replace-with-strong-token"
+refresh_interval_ms = 1000
+max_clients = 16
+# theme = "midnight" # midnight | obsidian | terminal | daylight | nord
 ```
 
 ## Dependencies

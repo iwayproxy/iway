@@ -1,9 +1,11 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::authenticate::trojan::TrojanAuthenticationManager;
+use crate::metrics::ServerMetrics;
 use crate::processor::trojan::{RuntimeContext, TrojanConnectionProcessor};
 use crate::server::tls::{build_certified_key, build_tls_acceptor, load_certs, load_key};
 
@@ -25,7 +27,7 @@ pub struct TrojanServer {
     tls_acceptor: Option<TlsAcceptor>,
     status: ServerStatus,
     processor: Arc<TrojanConnectionProcessor>,
-    fallback_addr: SocketAddr,
+    fallback_addr: Option<SocketAddr>,
     shutdown_rx: Option<Receiver<()>>,
     cert_path: PathBuf,
     key_path: PathBuf,
@@ -34,6 +36,7 @@ pub struct TrojanServer {
     tls_handshake_timeout: Duration,
     shutdown_grace_period: Duration,
     shutdown: CancellationToken,
+    metrics: Arc<ServerMetrics>,
     accept_task: Option<JoinHandle<Result<(), Error>>>,
 }
 
@@ -41,8 +44,9 @@ impl TrojanServer {
     pub fn new_with_config(
         config: Arc<crate::config::Config>,
         shutdown_rx: Option<Receiver<()>>,
+        metrics: Arc<ServerMetrics>,
     ) -> Result<Self, Error> {
-        let socket = config
+        let socket: SocketAddr = config
             .trojan()
             .server_addr()
             .parse()
@@ -57,16 +61,31 @@ impl TrojanServer {
 
         let auth = Arc::new(TrojanAuthenticationManager::new(passwords));
 
-        let fallback_addr: SocketAddr = config.trojan().fallback_addr().parse()?;
+        let fallback_addr: Option<SocketAddr> = config
+            .trojan()
+            .fallback_addr()
+            .map(|addr| {
+                addr.parse()
+                    .with_context(|| format!("Failed to parse [trojan].fallback_addr: {addr}"))
+            })
+            .transpose()?;
+
+        let max_connection_tasks = config.runtime().max_connection_tasks();
+        metrics
+            .trojan
+            .max_connections
+            .store(max_connection_tasks, Ordering::Relaxed);
+        metrics.register_server("Trojan", &socket.to_string(), "Initializing");
 
         let processor = Arc::new(
             TrojanConnectionProcessor::new(auth)
-                .with_fallback_addr(fallback_addr)
+                .with_optional_fallback_addr(fallback_addr)
                 .with_timeouts(
                     config.runtime().tcp_connect_timeout(),
                     config.runtime().tls_handshake_timeout(),
                 )
-                .with_udp_idle_timeout(config.udp_session().session_timeout()),
+                .with_udp_idle_timeout(config.udp_session().session_timeout())
+                .with_metrics(Arc::clone(&metrics)),
         );
 
         Ok(Self {
@@ -80,11 +99,12 @@ impl TrojanServer {
             shutdown_rx,
             cert_path: PathBuf::from(config.trojan().cert_path()),
             key_path: PathBuf::from(config.trojan().key_path()),
-            max_connection_tasks: config.runtime().max_connection_tasks(),
+            max_connection_tasks,
             tcp_connect_timeout: config.runtime().tcp_connect_timeout(),
             tls_handshake_timeout: config.runtime().tls_handshake_timeout(),
             shutdown_grace_period: config.runtime().shutdown_grace_period(),
             shutdown: CancellationToken::new(),
+            metrics,
             accept_task: None,
         })
     }
@@ -116,6 +136,7 @@ impl Server for TrojanServer {
         self.listener = Some(listener);
         self.tls_acceptor = Some(tls_acceptor);
         self.status = ServerStatus::Initialized(instant);
+        self.metrics.set_server_status(self.name, "Initialized");
 
         info!("[Trojan] Initialization completed");
 
@@ -160,10 +181,12 @@ impl Server for TrojanServer {
                 tls_handshake_timeout: self.tls_handshake_timeout,
                 shutdown_grace_period: self.shutdown_grace_period,
                 shutdown: self.shutdown.clone(),
+                metrics: Arc::clone(&self.metrics),
             },
         )));
 
         self.status = ServerStatus::Running(instant);
+        self.metrics.set_server_status(self.name, "Running");
 
         info!("[Trojan] Server started");
 
@@ -180,6 +203,7 @@ impl Server for TrojanServer {
         self.tls_acceptor = None;
 
         self.status = ServerStatus::Stopped(instant);
+        self.metrics.set_server_status(self.name, "Stopped");
 
         if let Some(accept_task) = self.accept_task.take() {
             accept_task
@@ -199,11 +223,12 @@ impl Server for TrojanServer {
 
 struct AcceptLoopSettings {
     connection_slots: Arc<tokio::sync::Semaphore>,
-    fallback_addr: SocketAddr,
+    fallback_addr: Option<SocketAddr>,
     tcp_connect_timeout: Duration,
     tls_handshake_timeout: Duration,
     shutdown_grace_period: Duration,
     shutdown: CancellationToken,
+    metrics: Arc<ServerMetrics>,
 }
 
 async fn accept_loop(
@@ -260,6 +285,7 @@ async fn accept_loop(
         let acceptor = tls_acceptor.clone();
         let proc = Arc::clone(&processor);
         let conn_shutdown = settings.shutdown.child_token();
+        let metrics = Arc::clone(&settings.metrics);
         connections.spawn(async move {
             let _permit = permit;
             handle_connection(
@@ -271,6 +297,7 @@ async fn accept_loop(
                 settings.tcp_connect_timeout,
                 settings.tls_handshake_timeout,
                 conn_shutdown,
+                metrics,
             )
             .await;
         });
@@ -311,11 +338,14 @@ async fn handle_connection(
     peer_addr: SocketAddr,
     tls_acceptor: TlsAcceptor,
     processor: Arc<TrojanConnectionProcessor>,
-    fallback_addr: SocketAddr,
+    fallback_addr: Option<SocketAddr>,
     tcp_connect_timeout: Duration,
     tls_handshake_timeout: Duration,
     shutdown: CancellationToken,
+    metrics: Arc<ServerMetrics>,
 ) {
+    let _conn_guard = metrics.trojan.track_connection();
+    let incoming_guard = metrics.track_incoming("Trojan", peer_addr, "Handshaking");
     let handshake_deadline = tokio::time::Instant::now() + tls_handshake_timeout;
     let mut first_byte = [0u8; 1];
 
@@ -328,17 +358,38 @@ async fn handle_connection(
     match peek_result {
         Ok(Ok(0)) => return,
         Ok(Ok(_)) if first_byte[0] != 0x16 => {
-            let fallback_res = tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => Ok(()),
-                res = crate::server::trojan_fallback::FallbackHandler::handle_fallback(
+            metrics
+                .trojan
+                .plaintext_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            incoming_guard.set_state("Fallback (Plaintext)");
+            if let Some(fallback_addr) = fallback_addr {
+                let outgoing = metrics.track_outgoing(
+                    "Trojan Fallback",
+                    peer_addr.to_string(),
+                    fallback_addr.to_string(),
+                    "Connecting",
+                    Some(incoming_guard.entry()),
+                );
+                let fallback_res = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => Ok(()),
+                    res = crate::server::trojan_fallback::FallbackHandler::handle_fallback_tracked(
+                        tcp_stream,
+                        &[],
+                        fallback_addr,
+                        tcp_connect_timeout,
+                        Some(&outgoing),
+                    ) => res,
+                };
+                if let Err(error) = fallback_res {
+                    debug!("[Trojan] Fallback failed for {}: {:#}", peer_addr, error);
+                }
+            } else {
+                let _ = crate::server::trojan_fallback::FallbackHandler::handle_default_response(
                     tcp_stream,
-                    fallback_addr,
-                    tcp_connect_timeout,
-                ) => res,
-            };
-            if let Err(error) = fallback_res {
-                debug!("[Trojan] Fallback failed for {}: {}", peer_addr, error);
+                )
+                .await;
             }
             return;
         }
@@ -351,6 +402,10 @@ async fn handle_connection(
             return;
         }
         Err(_) => {
+            metrics
+                .trojan
+                .tls_handshake_failures
+                .fetch_add(1, Ordering::Relaxed);
             debug!(
                 "[Trojan] Timed out waiting for a client hello from {}",
                 peer_addr
@@ -368,7 +423,11 @@ async fn handle_connection(
     match tls_result {
         Ok(Ok(tls_stream)) => {
             debug!("[Trojan] TLS handshake completed with {}", peer_addr);
-            let context = Arc::new(RuntimeContext::new(peer_addr));
+            incoming_guard.set_state("Authenticating");
+            let context = Arc::new(RuntimeContext::with_incoming(
+                peer_addr,
+                incoming_guard.entry(),
+            ));
 
             if let Err(e) = processor
                 .process_connection_tls_with_shutdown(tls_stream, context, shutdown)
@@ -378,12 +437,20 @@ async fn handle_connection(
             }
         }
         Ok(Err(e)) => {
+            metrics
+                .trojan
+                .tls_handshake_failures
+                .fetch_add(1, Ordering::Relaxed);
             debug!(
                 "[Trojan] TLS handshake failed with client IP: {}, Error: {}",
                 peer_addr, e
             );
         }
         Err(_) => {
+            metrics
+                .trojan
+                .tls_handshake_failures
+                .fetch_add(1, Ordering::Relaxed);
             debug!(
                 "[Trojan] TLS handshake timed out with {} after {:?}",
                 peer_addr, tls_handshake_timeout
@@ -449,11 +516,12 @@ mod tests {
             None,
             AcceptLoopSettings {
                 connection_slots: Arc::new(tokio::sync::Semaphore::new(1)),
-                fallback_addr,
+                fallback_addr: Some(fallback_addr),
                 tcp_connect_timeout: Duration::from_secs(1),
                 tls_handshake_timeout: Duration::from_secs(1),
                 shutdown_grace_period: Duration::from_secs(1),
                 shutdown: shutdown.clone(),
+                metrics: Arc::new(ServerMetrics::new()),
             },
         ));
 

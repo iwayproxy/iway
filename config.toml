@@ -3,7 +3,7 @@ enabled = false
 server_addr = "[::]:443"
 cert_path = "server.crt"
 key_path = "server.key"
-fallback_addr = "127.0.0.1:80"
+# fallback_addr = "127.0.0.1:80"
 
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
@@ -41,3 +41,11 @@ tcp_connect_timeout = 10
 tls_handshake_timeout = 10
 auth_timeout = 10
 shutdown_grace_period = 5
+
+[monitor]
+enabled = false
+listen_addr = "127.0.0.1:9090"
+# auth_token = "replace-with-strong-token"
+refresh_interval_ms = 1000
+max_clients = 16
+# theme = "midnight" # midnight | obsidian | terminal | daylight | nord

@@ -55,8 +55,8 @@ pub struct TrojanConfig {
     #[serde(default)]
     users: Vec<UserConfig>,
 
-    #[serde(default = "default_trojan_fallback_addr")]
-    fallback_addr: String,
+    #[serde(default)]
+    fallback_addr: Option<String>,
 }
 
 impl Default for TrojanConfig {
@@ -67,7 +67,7 @@ impl Default for TrojanConfig {
             cert_path: DEFAULT_CERT_PATH.to_string(),
             key_path: DEFAULT_KEY_PATH.to_string(),
             users: vec![],
-            fallback_addr: "127.0.0.1:80".to_string(),
+            fallback_addr: None,
         }
     }
 }
@@ -93,8 +93,11 @@ impl TrojanConfig {
         &self.users
     }
 
-    pub fn fallback_addr(&self) -> &str {
-        &self.fallback_addr
+    pub fn fallback_addr(&self) -> Option<&str> {
+        self.fallback_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|addr| !addr.is_empty())
     }
 }
 
@@ -286,6 +289,96 @@ impl UdpSessionConfig {
     }
 }
 
+pub const DEFAULT_MONITOR_LISTEN_ADDR: &str = "127.0.0.1:9090";
+pub const DEFAULT_MONITOR_REFRESH_INTERVAL_MS: u64 = 1000;
+pub const DEFAULT_MONITOR_MAX_CLIENTS: usize = 16;
+pub const DEFAULT_MONITOR_THEME: &str = "midnight";
+pub const VALID_MONITOR_THEMES: &[&str] = &["midnight", "obsidian", "terminal", "daylight", "nord"];
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct MonitorConfig {
+    #[serde(default)]
+    enabled: bool,
+
+    #[serde(default = "default_monitor_listen_addr")]
+    listen_addr: String,
+
+    #[serde(default)]
+    auth_token: Option<String>,
+
+    #[serde(default = "default_monitor_refresh_interval_ms")]
+    refresh_interval_ms: u64,
+
+    #[serde(default = "default_monitor_max_clients")]
+    max_clients: usize,
+
+    #[serde(default = "default_monitor_theme")]
+    theme: String,
+}
+
+impl fmt::Debug for MonitorConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MonitorConfig")
+            .field("enabled", &self.enabled)
+            .field("listen_addr", &self.listen_addr)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("refresh_interval_ms", &self.refresh_interval_ms)
+            .field("max_clients", &self.max_clients)
+            .field("theme", &self.theme)
+            .finish()
+    }
+}
+
+impl Drop for MonitorConfig {
+    fn drop(&mut self) {
+        if let Some(token) = &mut self.auth_token {
+            token.zeroize();
+        }
+    }
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_addr: DEFAULT_MONITOR_LISTEN_ADDR.to_string(),
+            auth_token: None,
+            refresh_interval_ms: DEFAULT_MONITOR_REFRESH_INTERVAL_MS,
+            max_clients: DEFAULT_MONITOR_MAX_CLIENTS,
+            theme: DEFAULT_MONITOR_THEME.to_string(),
+        }
+    }
+}
+
+impl MonitorConfig {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn listen_addr(&self) -> &str {
+        &self.listen_addr
+    }
+
+    pub fn auth_token(&self) -> Option<&str> {
+        self.auth_token.as_deref()
+    }
+
+    pub fn refresh_interval(&self) -> Duration {
+        Duration::from_millis(self.refresh_interval_ms)
+    }
+
+    pub fn max_clients(&self) -> usize {
+        self.max_clients
+    }
+
+    pub fn theme(&self) -> &str {
+        &self.theme
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct Config {
     #[serde(default)]
@@ -297,6 +390,8 @@ pub struct Config {
     udp_session: UdpSessionConfig,
     #[serde(default)]
     runtime: RuntimeConfig,
+    #[serde(default)]
+    monitor: MonitorConfig,
 }
 
 const DEFAULT_SERVER_ADDR: &str = "[::]:443";
@@ -331,10 +426,6 @@ fn default_tuic_enabled() -> bool {
     false
 }
 
-fn default_trojan_fallback_addr() -> String {
-    String::from("127.0.0.1:80")
-}
-
 fn default_max_concurrent_connection_tasks() -> usize {
     DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS
 }
@@ -367,6 +458,22 @@ fn default_shutdown_grace_period() -> u64 {
     5
 }
 
+fn default_monitor_listen_addr() -> String {
+    String::from(DEFAULT_MONITOR_LISTEN_ADDR)
+}
+
+fn default_monitor_refresh_interval_ms() -> u64 {
+    DEFAULT_MONITOR_REFRESH_INTERVAL_MS
+}
+
+fn default_monitor_max_clients() -> usize {
+    DEFAULT_MONITOR_MAX_CLIENTS
+}
+
+fn default_monitor_theme() -> String {
+    String::from(DEFAULT_MONITOR_THEME)
+}
+
 impl Config {
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let content = fs::read_to_string(path).context("Failed to read config file")?;
@@ -397,16 +504,21 @@ impl Config {
         &self.runtime
     }
 
+    pub fn monitor(&self) -> &MonitorConfig {
+        &self.monitor
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.trojan.enabled {
             self.trojan
                 .server_addr
                 .parse::<std::net::SocketAddr>()
                 .context("Invalid [trojan].server_addr")?;
-            self.trojan
-                .fallback_addr
-                .parse::<std::net::SocketAddr>()
-                .context("Invalid [trojan].fallback_addr")?;
+            if let Some(fallback_addr) = self.trojan.fallback_addr() {
+                fallback_addr
+                    .parse::<std::net::SocketAddr>()
+                    .context("Invalid [trojan].fallback_addr")?;
+            }
             if self.trojan.cert_path.trim().is_empty() {
                 anyhow::bail!("[trojan].cert_path must not be empty");
             }
@@ -441,6 +553,31 @@ impl Config {
                 if user.password.is_empty() {
                     anyhow::bail!("TUIC user passwords must not be empty");
                 }
+            }
+        }
+
+        if self.monitor.enabled {
+            self.monitor
+                .listen_addr
+                .parse::<std::net::SocketAddr>()
+                .context("Invalid [monitor].listen_addr")?;
+            if let Some(token) = &self.monitor.auth_token
+                && token.trim().is_empty()
+            {
+                anyhow::bail!("[monitor].auth_token must not be empty when set");
+            }
+            if self.monitor.refresh_interval_ms < 100 {
+                anyhow::bail!("[monitor].refresh_interval_ms must be at least 100");
+            }
+            if self.monitor.max_clients == 0 {
+                anyhow::bail!("[monitor].max_clients must be greater than zero");
+            }
+            if !VALID_MONITOR_THEMES.contains(&self.monitor.theme.as_str()) {
+                anyhow::bail!(
+                    "Invalid [monitor].theme '{}'; expected one of: {}",
+                    self.monitor.theme,
+                    VALID_MONITOR_THEMES.join(", ")
+                );
             }
         }
 
@@ -566,5 +703,64 @@ mod tests {
         config.tuic.users = vec![user.clone(), user];
         let error = config.validate().unwrap_err();
         assert!(error.to_string().contains("Duplicate TUIC user UUID"));
+    }
+
+    #[test]
+    fn validates_monitor_config_and_redacts_token_debug() {
+        let mut config = Config::default();
+        config.monitor.enabled = true;
+        config.monitor.auth_token = Some("my-secret-token".to_string());
+        let debug_str = format!("{:?}", config.monitor);
+        assert!(!debug_str.contains("my-secret-token"));
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(config.validate().is_ok());
+
+        config.monitor.refresh_interval_ms = 50;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[monitor].refresh_interval_ms")
+        );
+
+        config.monitor.refresh_interval_ms = 1000;
+        config.monitor.theme = "daylight".to_string();
+        assert!(config.validate().is_ok());
+
+        config.monitor.theme = "neon-invalid".to_string();
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[monitor].theme")
+        );
+    }
+
+    #[test]
+    fn allows_optional_trojan_fallback_addr() {
+        let mut config = Config::default();
+        config.trojan.enabled = true;
+        config.trojan.fallback_addr = None;
+        assert!(config.validate().is_ok());
+        assert_eq!(config.trojan().fallback_addr(), None);
+
+        config.trojan.fallback_addr = Some("  ".to_string());
+        assert!(config.validate().is_ok());
+        assert_eq!(config.trojan().fallback_addr(), None);
+
+        config.trojan.fallback_addr = Some("127.0.0.1:8080".to_string());
+        assert!(config.validate().is_ok());
+        assert_eq!(config.trojan().fallback_addr(), Some("127.0.0.1:8080"));
+
+        config.trojan.fallback_addr = Some("not-an-addr".to_string());
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[trojan].fallback_addr")
+        );
     }
 }

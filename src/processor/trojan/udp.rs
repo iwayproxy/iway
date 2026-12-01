@@ -3,28 +3,43 @@ use bytes::{BufMut, Bytes, BytesMut};
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::metrics::{IncomingConnEntry, ServerMetrics};
 use crate::net::util::unmap_ipv4_mapped;
 use crate::protocol::trojan::address::Address;
 
 const MAX_UDP_DATAGRAM_SIZE: usize = u16::MAX as usize;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_udp_associate_stream<S>(
     stream: S,
     initial_payload: Vec<u8>,
     dns_timeout: Duration,
     idle_timeout: Duration,
     shutdown: CancellationToken,
+    metrics: Arc<ServerMetrics>,
+    client_addr: SocketAddr,
+    incoming: Option<Arc<IncomingConnEntry>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+
+    let _udp_guard = metrics.trojan.track_udp_session();
+    let outgoing = Arc::new(metrics.track_outgoing(
+        "Trojan UDP",
+        client_addr.to_string(),
+        "UDP Association",
+        "Active",
+        incoming,
+    ));
 
     let (raw_reader, mut stream_writer) = split(stream);
     let mut stream_reader = Cursor::new(initial_payload).chain(raw_reader);
@@ -105,6 +120,8 @@ where
         let udp_v4_sock = udp_v4_sock.clone();
         let udp_v6_sock = udp_v6_sock.clone();
         let cancel = cancel.clone();
+        let metrics = Arc::clone(&metrics);
+        let outgoing = Arc::clone(&outgoing);
 
         tokio::spawn(async move {
             let mut payload = Vec::new();
@@ -147,6 +164,9 @@ where
                         }
                     };
 
+                outgoing.set_target(frame.dst.to_string());
+                outgoing.set_resolved_addr(target);
+
                 if let Some(dual) = udp_dual.as_ref() {
                     let destination = match target {
                         SocketAddr::V4(address) => SocketAddr::V6(std::net::SocketAddrV6::new(
@@ -157,22 +177,43 @@ where
                         )),
                         SocketAddr::V6(_) => target,
                     };
-                    if let Err(error) = dual.send_to(&payload, destination).await {
-                        tracing::error!("Failed to send UDP to {}: {}", destination, error);
+                    match dual.send_to(&payload, destination).await {
+                        Ok(sent) => {
+                            let bytes = sent as u64;
+                            metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
+                            outgoing.add_tx(bytes);
+                        }
+                        Err(error) => {
+                            tracing::error!("Failed to send UDP to {}: {}", destination, error);
+                        }
                     }
                     continue;
                 }
 
                 if target.is_ipv4() {
-                    if let Some(socket) = udp_v4_sock.as_ref()
-                        && let Err(error) = socket.send_to(&payload, target).await
-                    {
-                        tracing::error!("Failed to send UDP to {}: {}", target, error);
+                    if let Some(socket) = udp_v4_sock.as_ref() {
+                        match socket.send_to(&payload, target).await {
+                            Ok(sent) => {
+                                let bytes = sent as u64;
+                                metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
+                                outgoing.add_tx(bytes);
+                            }
+                            Err(error) => {
+                                tracing::error!("Failed to send UDP to {}: {}", target, error);
+                            }
+                        }
                     }
-                } else if let Some(socket) = udp_v6_sock.as_ref()
-                    && let Err(error) = socket.send_to(&payload, target).await
-                {
-                    tracing::error!("Failed to send UDP to {}: {}", target, error);
+                } else if let Some(socket) = udp_v6_sock.as_ref() {
+                    match socket.send_to(&payload, target).await {
+                        Ok(sent) => {
+                            let bytes = sent as u64;
+                            metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
+                            outgoing.add_tx(bytes);
+                        }
+                        Err(error) => {
+                            tracing::error!("Failed to send UDP to {}: {}", target, error);
+                        }
+                    }
                 }
             }
         })
@@ -185,6 +226,9 @@ where
             _ = cancel.cancelled() => break,
             msg = tokio::time::timeout(idle_timeout, udp_resp_rx.recv()) => {
                 let Ok(Some((src, payload))) = msg else { break; };
+                let bytes = payload.len() as u64;
+                metrics.trojan.bytes_rx.fetch_add(bytes, Ordering::Relaxed);
+                outgoing.add_rx(bytes);
                 let addr = Address::Socket(unmap_ipv4_mapped(src));
                 if let Err(error) = write_trojan_udp_frame(&mut stream_writer, &mut frame_buf, &addr, payload.as_ref()).await {
                     tracing::debug!("Failed to write UDP frame to TLS: {}", error);

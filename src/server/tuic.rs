@@ -1,9 +1,11 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::authenticate::tuic::SecretBytes;
+use crate::metrics::ServerMetrics;
 use crate::processor::tuic::TuicConnectionProcessor;
 use crate::processor::tuic::context::RuntimeContext;
 use crate::processor::tuic::notifier::OneShotNotifier;
@@ -39,6 +41,7 @@ pub struct TuicServer {
     auth_timeout: Duration,
     shutdown_grace_period: Duration,
     shutdown_rx: Option<Receiver<()>>,
+    metrics: Arc<ServerMetrics>,
     accept_task: Option<JoinHandle<()>>,
 }
 
@@ -46,8 +49,9 @@ impl TuicServer {
     pub fn new_with_config(
         config: Arc<crate::config::Config>,
         shutdown_rx: Option<Receiver<()>>,
+        metrics: Arc<ServerMetrics>,
     ) -> Result<Self, Error> {
-        let socket = config
+        let socket: SocketAddr = config
             .tuic()
             .server_addr()
             .parse()
@@ -67,12 +71,20 @@ impl TuicServer {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let max_connections = config.runtime().max_tuic_connections();
+        metrics
+            .tuic
+            .max_connections
+            .store(max_connections, Ordering::Relaxed);
+        metrics.register_server("TUIC v5", &socket.to_string(), "Initializing");
+
         let processor = Arc::new(TuicConnectionProcessor::new(
             user_entries,
             config.runtime().max_connection_tasks(),
             config.runtime().max_datagrams_per_connection(),
             config.runtime().tcp_connect_timeout(),
             config.runtime().auth_timeout(),
+            Arc::clone(&metrics),
         ));
 
         Ok(Self {
@@ -89,12 +101,13 @@ impl TuicServer {
             max_udp_sessions: config.udp_session().max_sessions(),
             session_timeout: config.udp_session().session_timeout(),
             socket_timeout: config.udp_session().socket_timeout(),
-            max_connections: config.runtime().max_tuic_connections(),
+            max_connections,
             max_tasks_per_connection: config.runtime().max_tasks_per_connection(),
             connection_handshake_timeout: config.runtime().tls_handshake_timeout(),
             auth_timeout: config.runtime().auth_timeout(),
             shutdown_grace_period: config.runtime().shutdown_grace_period(),
             shutdown_rx,
+            metrics,
             accept_task: None,
         })
     }
@@ -118,6 +131,7 @@ struct TuicAcceptSettings {
     connection_handshake_timeout: Duration,
     auth_timeout: Duration,
     shutdown_grace_period: Duration,
+    metrics: Arc<ServerMetrics>,
 }
 
 async fn run_accept_loop(
@@ -161,11 +175,16 @@ async fn run_accept_loop(
         };
 
         let processor = Arc::clone(&processor);
+        let metrics = Arc::clone(&settings.metrics);
         connections.spawn(async move {
             let _permit = permit;
             let connecting = match incoming.accept() {
                 Ok(connecting) => connecting,
                 Err(error) => {
+                    metrics
+                        .tuic
+                        .handshake_failures
+                        .fetch_add(1, Ordering::Relaxed);
                     debug!("Failed to accept incoming TUIC connection: {}", error);
                     return;
                 }
@@ -175,10 +194,18 @@ async fn run_accept_loop(
                 {
                     Ok(Ok(connection)) => connection,
                     Ok(Err(error)) => {
+                        metrics
+                            .tuic
+                            .handshake_failures
+                            .fetch_add(1, Ordering::Relaxed);
                         debug!("TUIC connection handshake failed: {}", error);
                         return;
                     }
                     Err(_) => {
+                        metrics
+                            .tuic
+                            .handshake_failures
+                            .fetch_add(1, Ordering::Relaxed);
                         debug!(
                             "TUIC connection handshake timed out after {:?}",
                             settings.connection_handshake_timeout
@@ -187,6 +214,9 @@ async fn run_accept_loop(
                     }
                 };
 
+            let _conn_guard = metrics.tuic.track_connection();
+            let incoming_guard =
+                metrics.track_incoming("TUIC v5", connection.remote_address(), "Authenticating");
             let context = Arc::new(RuntimeContext::with_task_limit(
                 OneShotNotifier::with_timeout(settings.auth_timeout),
                 settings.max_reassembly_bytes_per_session,
@@ -194,6 +224,8 @@ async fn run_accept_loop(
                 settings.socket_timeout,
                 settings.max_udp_sessions,
                 settings.max_tasks_per_connection,
+                Some(metrics),
+                Some(incoming_guard.entry()),
             ));
             let connection = Arc::new(connection);
             debug!("New TUIC connection (ID: {})", connection.stable_id());
@@ -291,6 +323,7 @@ impl Server for TuicServer {
 
         self.ep = Some(ep);
         self.status = ServerStatus::Initialized(Instant::now());
+        self.metrics.set_server_status(self.name, "Initialized");
         Ok(Instant::now())
     }
 
@@ -325,6 +358,7 @@ impl Server for TuicServer {
                     connection_handshake_timeout: self.connection_handshake_timeout,
                     auth_timeout: self.auth_timeout,
                     shutdown_grace_period: self.shutdown_grace_period,
+                    metrics: Arc::clone(&self.metrics),
                 };
                 self.accept_task = Some(tokio::spawn(run_accept_loop(
                     ep_clone,
@@ -335,6 +369,7 @@ impl Server for TuicServer {
 
                 let instant = Instant::now();
                 self.status = ServerStatus::Running(instant);
+                self.metrics.set_server_status(self.name, "Running");
                 Ok(instant)
             }
             ServerStatus::Running(_) => {
@@ -351,6 +386,7 @@ impl Server for TuicServer {
             ServerStatus::Running(_) | ServerStatus::Initialized(_) => {
                 info!("Stopping TUIC server");
                 self.status = ServerStatus::Stopped(Instant::now());
+                self.metrics.set_server_status(self.name, "Stopped");
 
                 if let Some(ep) = &self.ep {
                     ep.close(0u32.into(), b"Server shutdown");

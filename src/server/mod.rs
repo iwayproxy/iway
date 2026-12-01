@@ -2,11 +2,15 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use anyhow::{Context, Error, Result, bail};
 use async_trait::async_trait;
+use monitor::MonitorServer;
 use tokio::sync::{Mutex, watch::Receiver};
 use tracing::info;
 use trojan::TrojanServer;
 use tuic::TuicServer;
 
+use crate::metrics::ServerMetrics;
+
+mod monitor;
 mod resolver;
 mod tls;
 mod trojan;
@@ -28,6 +32,7 @@ pub trait Server: Send + Sync {
 
 pub struct ServerManager {
     servers: HashMap<String, Arc<Mutex<dyn Server>>>,
+    metrics: Arc<ServerMetrics>,
 }
 
 impl ServerManager {
@@ -36,13 +41,17 @@ impl ServerManager {
         shutdown_rx: Option<Receiver<()>>,
     ) -> Result<Self, Error> {
         let mut servers: HashMap<String, Arc<Mutex<dyn Server>>> = HashMap::new();
+        let metrics = Arc::new(ServerMetrics::new());
 
         let sr = shutdown_rx.as_ref().cloned();
 
         if config.tuic().enabled() {
-            let tuic_server =
-                TuicServer::new_with_config(std::sync::Arc::clone(&config), sr.clone())
-                    .context("Failed to create TUIC server")?;
+            let tuic_server = TuicServer::new_with_config(
+                std::sync::Arc::clone(&config),
+                sr.clone(),
+                Arc::clone(&metrics),
+            )
+            .context("Failed to create TUIC server")?;
 
             const TUIC_SERVER_NAME: &str = "Tuic";
             servers.insert(
@@ -52,9 +61,12 @@ impl ServerManager {
         }
 
         if config.trojan().enabled() {
-            let trojan_server =
-                TrojanServer::new_with_config(std::sync::Arc::clone(&config), sr.clone())
-                    .context("Failed to create Trojan server")?;
+            let trojan_server = TrojanServer::new_with_config(
+                std::sync::Arc::clone(&config),
+                sr.clone(),
+                Arc::clone(&metrics),
+            )
+            .context("Failed to create Trojan server")?;
 
             const TROJAN_SERVER_NAME: &str = "Trojan";
             servers.insert(
@@ -63,11 +75,30 @@ impl ServerManager {
             );
         }
 
+        if config.monitor().enabled() {
+            let monitor_server = MonitorServer::new_with_config(
+                std::sync::Arc::clone(&config),
+                sr.clone(),
+                Arc::clone(&metrics),
+            )
+            .context("Failed to create Monitor server")?;
+
+            const MONITOR_SERVER_NAME: &str = "Monitor";
+            servers.insert(
+                String::from(MONITOR_SERVER_NAME),
+                Arc::new(Mutex::new(monitor_server)),
+            );
+        }
+
         if servers.is_empty() {
             bail!("No servers are enabled");
         }
 
-        Ok(Self { servers })
+        Ok(Self { servers, metrics })
+    }
+
+    pub fn metrics(&self) -> Arc<ServerMetrics> {
+        Arc::clone(&self.metrics)
     }
 
     pub async fn init(&self) -> Result<Instant, Error> {
@@ -203,7 +234,10 @@ mod tests {
     fn manager_with(server: TestServer) -> ServerManager {
         let mut servers: HashMap<String, Arc<Mutex<dyn Server>>> = HashMap::new();
         servers.insert(server.name().to_string(), Arc::new(Mutex::new(server)));
-        ServerManager { servers }
+        ServerManager {
+            servers,
+            metrics: Arc::new(ServerMetrics::new()),
+        }
     }
 
     fn test_server(fail_init: bool, fail_start: bool, fail_stop: bool) -> TestServer {

@@ -1,9 +1,13 @@
 use anyhow::Result;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
+
+use crate::metrics::{CountingStream, OutgoingConnGuard};
 
 pub struct FallbackHandler;
 
@@ -13,11 +17,12 @@ impl FallbackHandler {
         fallback_addr: SocketAddr,
         connect_timeout: Duration,
     ) -> Result<()> {
-        Self::handle_fallback_with_prefix(client_stream, &[], fallback_addr, connect_timeout).await
+        Self::handle_fallback_tracked(client_stream, &[], fallback_addr, connect_timeout, None)
+            .await
     }
 
     pub async fn handle_fallback_with_prefix<S>(
-        mut client_stream: S,
+        client_stream: S,
         prefix: &[u8],
         fallback_addr: SocketAddr,
         connect_timeout: Duration,
@@ -25,18 +30,55 @@ impl FallbackHandler {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        Self::handle_fallback_tracked(client_stream, prefix, fallback_addr, connect_timeout, None)
+            .await
+    }
+
+    pub async fn handle_fallback_tracked<S>(
+        mut client_stream: S,
+        prefix: &[u8],
+        fallback_addr: SocketAddr,
+        connect_timeout: Duration,
+        outgoing: Option<&OutgoingConnGuard>,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         match crate::net::tcp::connect_any([fallback_addr], connect_timeout).await {
             Ok(mut fallback_stream) => {
+                if let Some(guard) = outgoing {
+                    guard.set_resolved_addr(fallback_addr);
+                    guard.set_state("Relaying");
+                }
                 if !prefix.is_empty() {
                     fallback_stream.write_all(prefix).await?;
+                    if let Some(guard) = outgoing {
+                        guard.add_tx(prefix.len() as u64);
+                    }
                 }
-                tokio::io::copy_bidirectional(&mut client_stream, &mut fallback_stream).await?;
+                if let Some(guard) = outgoing {
+                    let dummy_rx = Arc::new(AtomicU64::new(0));
+                    let dummy_tx = Arc::new(AtomicU64::new(0));
+                    let mut counted = CountingStream::new(fallback_stream, dummy_rx, dummy_tx)
+                        .with_connection_counters(
+                            guard.rx_counter(),
+                            guard.tx_counter(),
+                            guard.parent_rx_counter(),
+                            guard.parent_tx_counter(),
+                        );
+                    tokio::io::copy_bidirectional(&mut client_stream, &mut counted).await?;
+                } else {
+                    tokio::io::copy_bidirectional(&mut client_stream, &mut fallback_stream).await?;
+                }
                 debug!("[Trojan] Fallback connection closed");
                 Ok(())
             }
             Err(error) => {
+                if let Some(guard) = outgoing {
+                    guard.mark_failed(format!("{error:#}"));
+                }
                 warn!(
-                    "[Trojan] Failed to connect to fallback server {}: {}",
+                    "[Trojan] Failed to connect to fallback server {}: {:#}",
                     fallback_addr, error
                 );
 
@@ -52,6 +94,25 @@ impl FallbackHandler {
                 Err(error.context("Fallback server connection failed"))
             }
         }
+    }
+
+    /// Serves a lightweight built-in HTTP response when no external `fallback_addr` is configured.
+    pub async fn handle_default_response<S>(mut client_stream: S) -> Result<()>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        let _ = client_stream
+            .write_all(
+                b"HTTP/1.1 404 Not Found\r\n\
+                  Content-Type: text/plain\r\n\
+                  Content-Length: 9\r\n\
+                  Connection: close\r\n\
+                  \r\n\
+                  Not Found",
+            )
+            .await;
+        let _ = client_stream.shutdown().await;
+        Ok(())
     }
 }
 
@@ -121,5 +182,17 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_response_returns_clean_404_when_no_fallback_configured() {
+        let (mut client, server) = tokio::io::duplex(256);
+        FallbackHandler::handle_default_response(server)
+            .await
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        assert!(response.ends_with("\r\n\r\nNot Found"));
     }
 }

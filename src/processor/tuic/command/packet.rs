@@ -64,6 +64,7 @@ impl PacketProcessor {
             .with_context(|| format!("Timed out resolving UDP target address {address}"))?
             .ok_or_else(|| anyhow::anyhow!("Failed to resolve UDP target address {address}"))?;
 
+        session.set_last_target(address.to_string());
         session
             .send_packet(assoc_id, remote_addr, &payload, relay_mode, connection)
             .await?;

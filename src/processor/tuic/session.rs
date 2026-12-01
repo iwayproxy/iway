@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::config::DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION;
+use crate::metrics::{ActiveGuard, IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
 use crate::net::util::unmap_ipv4_mapped;
 use crate::protocol::tuic::{
     address::Address,
@@ -65,6 +66,9 @@ pub struct UdpSessionInner {
     next_pkt_id: AtomicU16,
     cancel: CancellationToken,
     sockets: OnceCell<PersistentSockets>,
+    metrics: Option<Arc<ServerMetrics>>,
+    outgoing: Option<OutgoingConnGuard>,
+    _session_guard: Option<ActiveGuard>,
 }
 
 #[derive(Default)]
@@ -102,7 +106,39 @@ impl UdpSession {
         reassembly_timeout: Duration,
         socket_timeout: Duration,
     ) -> Self {
+        Self::with_metrics(
+            max_reassembly_bytes,
+            reassembly_timeout,
+            socket_timeout,
+            None,
+            0,
+            None,
+        )
+    }
+
+    pub fn with_metrics(
+        max_reassembly_bytes: usize,
+        reassembly_timeout: Duration,
+        socket_timeout: Duration,
+        metrics: Option<Arc<ServerMetrics>>,
+        assoc_id: u16,
+        incoming: Option<Arc<IncomingConnEntry>>,
+    ) -> Self {
         let now = Instant::now();
+        let session_guard = metrics.as_ref().map(|m| m.tuic.track_udp_session());
+        let outgoing = metrics.as_ref().map(|m| {
+            let client_addr = incoming
+                .as_ref()
+                .map(|i| i.peer_addr.clone())
+                .unwrap_or_else(|| "unknown".to_string());
+            m.track_outgoing(
+                "TUIC UDP",
+                client_addr,
+                format!("UDP Assoc #{assoc_id}"),
+                "Active",
+                incoming,
+            )
+        });
         Self {
             inner: Arc::new(UdpSessionInner {
                 fragments: RwLock::new(FragmentStore::default()),
@@ -114,12 +150,21 @@ impl UdpSession {
                 next_pkt_id: AtomicU16::new(0),
                 cancel: CancellationToken::new(),
                 sockets: OnceCell::new(),
+                metrics,
+                outgoing,
+                _session_guard: session_guard,
             }),
         }
     }
 
     pub fn close(&self) {
         self.inner.cancel.cancel();
+    }
+
+    pub fn set_last_target(&self, target: impl Into<String>) {
+        if let Some(outgoing) = &self.inner.outgoing {
+            outgoing.set_target(target);
+        }
     }
 
     pub fn touch_if_active(&self, now: Instant, timeout: Duration) -> bool {
@@ -177,6 +222,9 @@ impl UdpSession {
             .await?;
 
         self.touch_if_active(Instant::now(), self.inner.reassembly_timeout);
+        if let Some(outgoing) = &self.inner.outgoing {
+            outgoing.set_resolved_addr(remote_addr);
+        }
 
         if let Some(dual) = sockets.dual.as_ref() {
             let destination = match remote_addr {
@@ -185,25 +233,41 @@ impl UdpSession {
                 }
                 SocketAddr::V6(_) => remote_addr,
             };
-            dual.send_to(data, destination).await?;
+            let sent = dual.send_to(data, destination).await?;
+            let bytes = sent as u64;
+            if let Some(metrics) = &self.inner.metrics {
+                metrics.tuic.udp_packets_tx.fetch_add(1, Ordering::Relaxed);
+                metrics.tuic.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
+            }
+            if let Some(outgoing) = &self.inner.outgoing {
+                outgoing.add_tx(bytes);
+            }
             return Ok(());
         }
 
-        match remote_addr {
+        let sent = match remote_addr {
             SocketAddr::V4(_) => {
                 let socket = sockets
                     .v4
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("IPv4 UDP socket unavailable"))?;
-                socket.send_to(data, remote_addr).await?;
+                socket.send_to(data, remote_addr).await?
             }
             SocketAddr::V6(_) => {
                 let socket = sockets
                     .v6
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("IPv6 UDP socket unavailable"))?;
-                socket.send_to(data, remote_addr).await?;
+                socket.send_to(data, remote_addr).await?
             }
+        };
+        let bytes = sent as u64;
+        if let Some(metrics) = &self.inner.metrics {
+            metrics.tuic.udp_packets_tx.fetch_add(1, Ordering::Relaxed);
+            metrics.tuic.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if let Some(outgoing) = &self.inner.outgoing {
+            outgoing.add_tx(bytes);
         }
 
         Ok(())
@@ -474,6 +538,14 @@ async fn run_udp_recv_loop(
         };
 
         session.touch_if_active(Instant::now(), idle_timeout);
+        let bytes = len as u64;
+        if let Some(metrics) = &session.inner.metrics {
+            metrics.tuic.udp_packets_rx.fetch_add(1, Ordering::Relaxed);
+            metrics.tuic.bytes_rx.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if let Some(outgoing) = &session.inner.outgoing {
+            outgoing.add_rx(bytes);
+        }
         let src = unmap_ipv4_mapped(src);
         let pkt_id = session.inner.next_pkt_id.fetch_add(1, Ordering::Relaxed);
         let response_address = Arc::new(Address::Socket(src));

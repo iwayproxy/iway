@@ -7,6 +7,7 @@ use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
 use crate::config::DEFAULT_MAX_TASKS_PER_CONNECTION;
+use crate::metrics::{IncomingConnEntry, ServerMetrics};
 use crate::processor::tuic::{notifier::OneShotNotifier, session::UdpSession};
 
 pub struct RuntimeContext {
@@ -17,6 +18,8 @@ pub struct RuntimeContext {
     socket_timeout: Duration,
     max_sessions: usize,
     task_slots: Arc<Semaphore>,
+    metrics: Option<Arc<ServerMetrics>>,
+    incoming: Option<Arc<IncomingConnEntry>>,
     session_gate: Mutex<()>,
 }
 
@@ -35,9 +38,12 @@ impl RuntimeContext {
             socket_timeout,
             max_sessions,
             DEFAULT_MAX_TASKS_PER_CONNECTION,
+            None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn with_task_limit(
         notifier: OneShotNotifier,
         max_reassembly_bytes: usize,
@@ -45,6 +51,8 @@ impl RuntimeContext {
         socket_timeout: Duration,
         max_sessions: usize,
         max_tasks_per_connection: usize,
+        metrics: Option<Arc<ServerMetrics>>,
+        incoming: Option<Arc<IncomingConnEntry>>,
     ) -> Self {
         Self {
             notifier,
@@ -54,8 +62,14 @@ impl RuntimeContext {
             socket_timeout,
             max_sessions,
             task_slots: Arc::new(Semaphore::new(max_tasks_per_connection.max(1))),
+            metrics,
+            incoming,
             session_gate: Mutex::new(()),
         }
+    }
+
+    pub fn incoming(&self) -> Option<Arc<IncomingConnEntry>> {
+        self.incoming.clone()
     }
 
     pub fn task_slots(&self) -> Arc<Semaphore> {
@@ -114,10 +128,13 @@ impl RuntimeContext {
             anyhow::bail!("TUIC UDP association session limit reached");
         }
 
-        let session = UdpSession::with_reassembly_limits(
+        let session = UdpSession::with_metrics(
             self.max_reassembly_bytes,
             self.reassembly_timeout,
             self.socket_timeout,
+            self.metrics.clone(),
+            associate_id,
+            self.incoming.clone(),
         );
         self.udp_sessions.insert(associate_id, session.clone());
         Ok(session)

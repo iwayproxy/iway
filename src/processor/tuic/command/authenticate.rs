@@ -1,16 +1,18 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use anyhow::{Result, bail};
 use quinn::Connection;
 use zeroize::Zeroize;
 
 use crate::{
-    authenticate::tuic::TuicAuthenticationManager, processor::tuic::context::RuntimeContext,
-    protocol::tuic::command::authenticate::Authenticate,
+    authenticate::tuic::TuicAuthenticationManager, metrics::ServerMetrics,
+    processor::tuic::context::RuntimeContext, protocol::tuic::command::authenticate::Authenticate,
 };
 
 pub struct AuthenticateProcessor {
     authenticate_manager: TuicAuthenticationManager,
+    metrics: Arc<ServerMetrics>,
 }
 
 impl AuthenticateProcessor {
@@ -23,6 +25,10 @@ impl AuthenticateProcessor {
         let password = match self.authenticate_manager.password(authenticate.uuid()) {
             Ok(value) => value,
             Err(_) => {
+                self.metrics
+                    .tuic
+                    .auth_failures
+                    .fetch_add(1, Ordering::Relaxed);
                 context.auth_done(false).await;
                 connection.close(0u32.into(), b"authentication failed");
                 bail!(
@@ -38,6 +44,10 @@ impl AuthenticateProcessor {
             connection.export_keying_material(&mut buff, authenticate.uuid().as_bytes(), &password)
         {
             buff.zeroize();
+            self.metrics
+                .tuic
+                .auth_failures
+                .fetch_add(1, Ordering::Relaxed);
             context.auth_done(false).await;
             connection.close(0u32.into(), b"authentication failed");
             bail!(
@@ -53,10 +63,21 @@ impl AuthenticateProcessor {
 
         match verified {
             Ok(true) => {
+                self.metrics
+                    .tuic
+                    .auth_successes
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(incoming) = context.incoming() {
+                    incoming.set_state("Active");
+                }
                 context.auth_done(true).await;
                 Ok(())
             }
             _ => {
+                self.metrics
+                    .tuic
+                    .auth_failures
+                    .fetch_add(1, Ordering::Relaxed);
                 context.auth_done(false).await;
                 connection.close(0u32.into(), b"authentication failed");
                 bail!(
@@ -70,9 +91,13 @@ impl AuthenticateProcessor {
 }
 
 impl AuthenticateProcessor {
-    pub fn new(authenticate_manager: TuicAuthenticationManager) -> Self {
+    pub fn new(
+        authenticate_manager: TuicAuthenticationManager,
+        metrics: Arc<ServerMetrics>,
+    ) -> Self {
         Self {
             authenticate_manager,
+            metrics,
         }
     }
 }

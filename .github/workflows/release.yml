@@ -6,6 +6,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  IWAY_GIT_COMMIT: ${{ github.sha }}
 
 jobs:
   build:
@@ -187,6 +188,8 @@ jobs:
           echo "EXECUTABLE_NAME=$PROJECT_NAME" >> $GITHUB_OUTPUT
 
       - name: Build (musl)
+        env:
+          CROSS_CONTAINER_OPTS: -e IWAY_GIT_COMMIT=${{ github.sha }}
         run: cross build --release --target x86_64-unknown-linux-musl
 
       - name: Package (musl)

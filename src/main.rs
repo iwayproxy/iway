@@ -111,7 +111,19 @@ fn recommended_worker_threads(cpu_load_ratio: f64) -> usize {
 }
 
 fn main() {
+    if let Some(arg) = env::args().nth(1)
+        && matches!(arg.as_str(), "-V" | "--version")
+    {
+        println!("iway {}", iway::VERSION_WITH_COMMIT);
+        return;
+    }
+
     let _log_guard = init_logger();
+    info!(
+        "Starting iWay v{} (commit {})",
+        iway::VERSION,
+        iway::GIT_COMMIT
+    );
 
     let config_path = env::args()
         .nth(1)
@@ -144,18 +156,19 @@ fn main() {
         }
     };
 
-    if let Err(e) = runtime.block_on(async_main(config)) {
+    if let Err(e) = runtime.block_on(async_main(config, num_threads)) {
         error!("Application error: {}", e);
         std::process::exit(1);
     }
 }
 
 // #[tokio::main(flavor = "multi_thread", worker_threads = 16)]
-async fn async_main(config: Arc<config::Config>) -> Result<()> {
+async fn async_main(config: Arc<config::Config>, worker_threads: usize) -> Result<()> {
     let start_time = Instant::now();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(());
     let server_manager = ServerManager::new_with_config(Arc::clone(&config), Some(shutdown_rx))?;
+    server_manager.metrics().set_worker_threads(worker_threads);
 
     server_manager.init().await?;
     info!(

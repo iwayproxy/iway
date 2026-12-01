@@ -1,6 +1,8 @@
+use crate::metrics::ServerMetrics;
 use crate::net::tcp as net_tcp;
 use anyhow::{Context as AnyhowContext, Result, bail};
 use quinn::Connection;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
@@ -11,13 +13,19 @@ use crate::protocol::tuic::command::Command;
 pub struct ConnectProcessor {
     task_slots: Arc<tokio::sync::Semaphore>,
     connect_timeout: Duration,
+    metrics: Arc<ServerMetrics>,
 }
 
 impl ConnectProcessor {
-    pub fn new(task_slots: Arc<tokio::sync::Semaphore>, connect_timeout: Duration) -> Self {
+    pub fn new(
+        task_slots: Arc<tokio::sync::Semaphore>,
+        connect_timeout: Duration,
+        metrics: Arc<ServerMetrics>,
+    ) -> Self {
         Self {
             task_slots,
             connect_timeout,
+            metrics,
         }
     }
 }
@@ -39,6 +47,7 @@ impl ConnectProcessor {
         }
 
         let conn_task_slots = context.task_slots();
+        let incoming = context.incoming();
         let mut relay_tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -61,6 +70,8 @@ impl ConnectProcessor {
                     };
                     let connection = Arc::clone(&connection);
                     let connect_timeout = self.connect_timeout;
+                    let metrics = Arc::clone(&self.metrics);
+                    let incoming = incoming.clone();
 
                     relay_tasks.spawn(async move {
                         let _conn_permit = conn_permit;
@@ -92,44 +103,94 @@ impl ConnectProcessor {
                             }
                         };
 
-                        let socket_addrs = tokio::time::timeout(
+                        let outgoing = metrics.track_outgoing(
+                            "TUIC TCP",
+                            connection.remote_address().to_string(),
+                            connect.address().to_string(),
+                            "Connecting",
+                            incoming,
+                        );
+
+                        let socket_addrs = match tokio::time::timeout(
                             connect_timeout,
                             connect.address().resolve_socket_addresses(),
                         )
                         .await
-                        .map_err(|error| {
-                            anyhow::anyhow!(
-                                "Timed out resolving address {}: {}",
-                                connect.address(),
-                                error
-                            )
-                        })?
-                        .with_context(|| {
-                            format!("Failed to resolve address {}", connect.address())
-                        })?;
+                        {
+                            Ok(Ok(addrs)) => addrs,
+                            Ok(Err(error)) => {
+                                metrics
+                                    .tuic
+                                    .tcp_dial_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                                outgoing.mark_failed(error.to_string());
+                                return Err(error).with_context(|| {
+                                    format!("Failed to resolve address {}", connect.address())
+                                });
+                            }
+                            Err(error) => {
+                                metrics
+                                    .tuic
+                                    .tcp_dial_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                                outgoing.mark_failed("DNS resolution timeout");
+                                bail!(
+                                    "Timed out resolving address {}: {}",
+                                    connect.address(),
+                                    error
+                                );
+                            }
+                        };
 
                         let tcp_stream =
                             match net_tcp::connect_any(socket_addrs, connect_timeout).await {
                                 Ok(s) => s,
                                 Err(e) => {
+                                    metrics
+                                        .tuic
+                                        .tcp_dial_failures
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    outgoing.mark_failed(format!("{e:#}"));
                                     debug!(
-                                        "Failed to connect to {}, error:{}",
+                                        "Failed to connect to {}, error:{:#}",
                                         connect.address(),
                                         e
                                     );
-                                    bail!("Failed to connect to {}, error:{}", connect.address(), e);
+                                    bail!(
+                                        "Failed to connect to {}, error:{:#}",
+                                        connect.address(),
+                                        e
+                                    );
                                 }
                             };
 
+                        if let Ok(peer) = tcp_stream.peer_addr() {
+                            outgoing.set_resolved_addr(peer);
+                        }
+                        outgoing.set_state("Relaying");
+
+                        let _relay_guard = metrics.tuic.track_tcp_relay();
                         let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
 
                         let mut quic_recv = recv;
                         let mut quic_send = send;
 
-                        let mut quic_to_tcp =
-                            Box::pin(copy_with_buf(&mut quic_recv, &mut tcp_write, 16 * 1024));
-                        let mut tcp_to_quic =
-                            Box::pin(copy_with_buf(&mut tcp_read, &mut quic_send, 16 * 1024));
+                        let mut quic_to_tcp = Box::pin(copy_with_buf_counted(
+                            &mut quic_recv,
+                            &mut tcp_write,
+                            16 * 1024,
+                            Arc::clone(&metrics.tuic.bytes_tx),
+                            outgoing.tx_counter(),
+                            outgoing.parent_tx_counter(),
+                        ));
+                        let mut tcp_to_quic = Box::pin(copy_with_buf_counted(
+                            &mut tcp_read,
+                            &mut quic_send,
+                            16 * 1024,
+                            Arc::clone(&metrics.tuic.bytes_rx),
+                            outgoing.rx_counter(),
+                            outgoing.parent_rx_counter(),
+                        ));
 
                         tokio::select! {
                             result = &mut quic_to_tcp => {
@@ -203,6 +264,41 @@ where
         writer.write_all(&buf).await?;
         buf.clear();
         total += n as u64;
+    }
+
+    Ok(total)
+}
+
+async fn copy_with_buf_counted<R, W>(
+    mut reader: R,
+    mut writer: W,
+    buf_size: usize,
+    global_counter: Arc<AtomicU64>,
+    conn_counter: Arc<AtomicU64>,
+    parent_counter: Option<Arc<AtomicU64>>,
+) -> Result<u64>
+where
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let mut buf = bytes::BytesMut::with_capacity(buf_size);
+    let mut total = 0;
+
+    loop {
+        let n = reader.read_buf(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+
+        writer.write_all(&buf).await?;
+        buf.clear();
+        let delta = n as u64;
+        global_counter.fetch_add(delta, Ordering::Relaxed);
+        conn_counter.fetch_add(delta, Ordering::Relaxed);
+        if let Some(parent) = &parent_counter {
+            parent.fetch_add(delta, Ordering::Relaxed);
+        }
+        total += delta;
     }
 
     Ok(total)

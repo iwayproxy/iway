@@ -1,6 +1,6 @@
 [package]
 name = "iway"
-version = "3.0.1"
+version = "4.0.1"
 edition = "2024"
 [dependencies]
 async-trait = "0.1.89"
@@ -9,15 +9,27 @@ dashmap = "6.1.0"
 thiserror = "2.0.18"
 anyhow = "1.0.100"
 
-tokio = { version = "1.53.2", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.53.2", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
 tokio-util = "0.7.18"
 quinn = "0.11.12"
 socket2 = "0.6.1"
-rustls = { version = "0.23.40", default-features = false, features = ["logging", "ring", "std"] }
+rustls = { version = "0.23.40", default-features = false, features = [
+    "logging",
+    "ring",
+    "std",
+] }
 uuid = "1.27.0"
 serde = { version = "1.0.228", features = ["derive"] }
 toml = "1.1.2"
-sha2 = "0.11.0"
+sha2 = "0.11.3"
 
 arc-swap = "1.5"
 
@@ -29,10 +41,22 @@ zeroize = { version = "1.6", features = ["derive"] }
 subtle = "2.5"
 parking_lot = "0.13.0"
 if-addrs = "0.15.0"
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["logging", "ring"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = [
+    "logging",
+    "ring",
+] }
 hex = "0.4.3"
 
 chrono = "0.4"
+axum = { version = "0.8", default-features = false, features = [
+    "http1",
+    "json",
+    "tokio",
+] }
+serde_json = "1.0"
+tokio-stream = { version = "0.1", default-features = false, features = [
+    "sync",
+] }
 
 [profile.release]
 opt-level = 3

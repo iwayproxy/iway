@@ -14,6 +14,7 @@ use quinn::Connection;
 use tracing::debug;
 
 use crate::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
+use crate::metrics::ServerMetrics;
 use crate::processor::tuic::command::CommandUniprocessor;
 use crate::processor::tuic::context::RuntimeContext;
 use crate::processor::tuic::session::UdpRelayMode;
@@ -194,6 +195,7 @@ impl TuicConnectionProcessor {
         max_datagrams_per_connection: usize,
         tcp_connect_timeout: Duration,
         command_read_timeout: Duration,
+        metrics: Arc<ServerMetrics>,
     ) -> Self
     where
         I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
@@ -205,6 +207,7 @@ impl TuicConnectionProcessor {
             authentication_manager,
             Arc::clone(&connection_tasks),
             tcp_connect_timeout,
+            metrics,
         ));
 
         Self {
