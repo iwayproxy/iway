@@ -1,164 +1,80 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Result, bail};
-use bytes::BytesMut;
-
-use crate::processor::tuic::context::RuntimeContext;
-use crate::protocol::tuic::address::Address;
-use crate::protocol::tuic::command::packet::Packet;
+use anyhow::{Context, Result, bail};
 use quinn::Connection;
 use tracing::{debug, error};
 
-pub struct PacketProcessor {}
+use crate::processor::tuic::context::RuntimeContext;
+use crate::processor::tuic::session::UdpRelayMode;
+use crate::protocol::tuic::command::packet::Packet;
+
+pub struct PacketProcessor {
+    resolve_timeout: Duration,
+}
 
 impl PacketProcessor {
+    pub fn new(resolve_timeout: Duration) -> Self {
+        Self { resolve_timeout }
+    }
+
     pub async fn process(
         &self,
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
         packet: Packet,
+        relay_mode: UdpRelayMode,
     ) -> Result<()> {
         let auth_result = context.wait_for_auth().await;
         if auth_result != Some(true) {
             anyhow::bail!("Authentication failed or timed out");
         }
 
-        let context = context.clone();
+        let assoc_id = packet.assoc_id;
+        let pkt_id = packet.pkt_id;
+        let session = context.get_session(assoc_id)?;
 
-        match packet.only_one_frag() {
-            true => {
-                let session = context.get_session(packet.assoc_id)?;
-
-                let Some(remote_addr) = packet.address.to_socket_address().await else {
-                    bail!("Failed to resolve address");
-                };
-
-                let response_buf = session.send_and_recv(remote_addr, &packet.payload).await?;
-
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!(
-                        "associate(ID:{}) packet(ID: {}) sent and recv {} bytes",
-                        &packet.assoc_id,
-                        &packet.pkt_id,
-                        response_buf.len()
-                    );
-                }
-
-                let response_address = Arc::new(Address::Socket(remote_addr));
-
-                let response_packets = Packet::get_packets_from(
-                    &response_buf,
-                    packet.assoc_id,
-                    packet.pkt_id,
-                    &response_address,
+        let (address, payload) = if packet.only_one_frag() {
+            (packet.address, packet.payload)
+        } else if let Some(completed_pkt_id) = session.accept(packet)? {
+            let Some((assembled_payload, address)) =
+                session.take_fragmented_packet(completed_pkt_id)
+            else {
+                return Ok(());
+            };
+            let Some(address) = address else {
+                error!(
+                    "No address stored for fragmented packet: associate_id={}, packet_id={}",
+                    assoc_id, completed_pkt_id
                 );
-
-                for packet in response_packets {
-                    let packet_size = packet.estimate_size();
-                    let mut bytes = BytesMut::with_capacity(packet_size);
-                    packet.write_to_buf(&mut bytes);
-                    connection.send_datagram(bytes.freeze()).map_err(|e| {
-                        anyhow::anyhow!(
-                            "Failed to send data to client: {}: {}",
-                            connection.remote_address(),
-                            e
-                        )
-                    })?;
-                }
-
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!(
-                        "✅ Successfully processed UDP packet, dest: {} size: {}",
-                        &packet.address,
-                        response_buf.len()
-                    );
-                }
-
-                Ok(())
+                bail!("No address stored for fragmented TUIC packet");
+            };
+            (address, assembled_payload)
+        } else {
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                debug!(
+                    "associate(ID:{assoc_id}) packet(ID: {pkt_id}) received fragment, waiting for more"
+                );
             }
-            false => {
-                let session = context.get_session(packet.assoc_id)?;
-                let assoc_id = packet.assoc_id;
-                let pkt_id = packet.pkt_id;
+            return Ok(());
+        };
 
-                if let Some(completed_pkt_id) = session.accept(packet)? {
-                    if let Some((assembled_payload, address)) =
-                        session.take_fragmented_packet(completed_pkt_id)
-                    {
-                        let Some(address) = address else {
-                            error!(
-                                "No address stored for fragmented packet: associate_id={}, packet_id={}",
-                                assoc_id, completed_pkt_id
-                            );
-                            bail!("No address stored for fragmented TUIC packet");
-                        };
+        let remote_addr = tokio::time::timeout(self.resolve_timeout, address.to_socket_address())
+            .await
+            .with_context(|| format!("Timed out resolving UDP target address {address}"))?
+            .ok_or_else(|| anyhow::anyhow!("Failed to resolve UDP target address {address}"))?;
 
-                        let Some(remote_addr) = address.to_socket_address().await else {
-                            error!("Failed to resolve address: {:?}", address);
-                            bail!("Failed to resolve address");
-                        };
+        session
+            .send_packet(assoc_id, remote_addr, &payload, relay_mode, connection)
+            .await?;
 
-                        match session.send_and_recv(remote_addr, &assembled_payload).await {
-                            Ok(response_buf) => {
-                                let recv_n = response_buf.len();
-                                if tracing::enabled!(tracing::Level::DEBUG) {
-                                    debug!(
-                                        "associate(ID:{}) fragmented packet(ID: {}) sent and recv {} bytes from {}",
-                                        assoc_id, completed_pkt_id, recv_n, &address
-                                    );
-                                }
-
-                                let response_address = Arc::new(Address::Socket(remote_addr));
-
-                                let response_packets = Packet::get_packets_from(
-                                    &response_buf,
-                                    assoc_id,
-                                    completed_pkt_id,
-                                    &response_address,
-                                );
-
-                                for resp_packet in response_packets {
-                                    let packet_size = resp_packet.estimate_size();
-                                    let mut bytes = BytesMut::with_capacity(packet_size);
-                                    resp_packet.write_to_buf(&mut bytes);
-                                    connection.send_datagram(bytes.freeze()).map_err(|e| {
-                                        anyhow::anyhow!(
-                                            "Failed to send data to client: {}: {}",
-                                            connection.remote_address(),
-                                            e
-                                        )
-                                    })?;
-                                }
-
-                                if tracing::enabled!(tracing::Level::DEBUG) {
-                                    debug!(
-                                        "✅ Successfully processed fragmented UDP packet, dest: {} size: {}",
-                                        &address, recv_n
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                if tracing::enabled!(tracing::Level::DEBUG) {
-                                    debug!(
-                                        "Failed to send/recv fragmented packet for associate(ID:{}): {}",
-                                        assoc_id, e
-                                    );
-                                }
-                                return Ok(());
-                            }
-                        }
-                    }
-                } else {
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        debug!(
-                            "associate(ID:{}) packet(ID: {}) received fragment, waiting for more",
-                            assoc_id, pkt_id
-                        );
-                    }
-                }
-
-                Ok(())
-            }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            debug!(
+                "associate(ID:{assoc_id}) packet(ID:{pkt_id}) forwarded {} bytes to {remote_addr} ({relay_mode:?})",
+                payload.len()
+            );
         }
+
+        Ok(())
     }
 }

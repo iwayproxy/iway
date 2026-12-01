@@ -8,77 +8,110 @@ use std::{cmp::max, env, io::ErrorKind, path::Path, time::Instant};
 use tracing::{error, info};
 
 use chrono::Local;
-use tracing_appender::rolling;
+use tracing_appender::{
+    non_blocking::WorkerGuard,
+    rolling::{self, Rotation},
+};
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::{Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-fn init_logger() {
+fn parse_env_log_level(default_level: LevelFilter) -> LevelFilter {
+    let Ok(raw) = env::var("RUST_LOG") else {
+        return default_level;
+    };
+
+    raw.trim().parse::<LevelFilter>().unwrap_or(default_level)
+}
+
+fn init_logger() -> Option<WorkerGuard> {
     #[derive(Clone, Copy, Default)]
     struct LocalTime;
 
     impl FormatTime for LocalTime {
         fn format_time(&self, w: &mut Writer<'_>) -> std::fmt::Result {
             let ts = Local::now().format("%Y-%m-%d %H:%M:%S%:z");
-            write!(w, "{}", ts)
+            write!(w, "{ts}")
         }
     }
 
-    // Ensure log directory exists. Prefer a `logs` folder next to the executable
-    // so service/systemd runs with different working directories still write logs.
-    let log_dir = std::env::current_exe()
-        .ok()
-        .map(|mut p| {
-            p.pop();
-            p.push("logs");
-            p
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from("logs"));
+    let default_console_level = if cfg!(debug_assertions) {
+        LevelFilter::DEBUG
+    } else {
+        LevelFilter::INFO
+    };
+    let console_level = parse_env_log_level(default_console_level);
+    let file_level = parse_env_log_level(LevelFilter::INFO);
 
-    if let Err(e) = std::fs::create_dir_all(&log_dir) {
-        eprintln!("Failed to create log directory {:?}: {}", log_dir, e);
-    }
+    // Ensure log directory exists. Allow overriding with IWAY_LOG_DIR, otherwise prefer
+    // a `logs` folder next to the executable, falling back cleanly if read-only.
+    let log_dir = env::var_os("IWAY_LOG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_exe().ok().map_or_else(
+                || std::path::PathBuf::from("logs"),
+                |mut p| {
+                    p.pop();
+                    p.push("logs");
+                    p
+                },
+            )
+        });
 
-    let file_appender = rolling::daily(log_dir, "iway.log");
+    let (file_layer, guard) = match std::fs::create_dir_all(&log_dir).and_then(|()| {
+        rolling::Builder::new()
+            .rotation(Rotation::DAILY)
+            .filename_prefix("iway.log")
+            .build(&log_dir)
+            .map_err(std::io::Error::other)
+    }) {
+        Ok(file_appender) => {
+            let (non_blocking_writer, guard) = tracing_appender::non_blocking(file_appender);
+            let layer = fmt::layer()
+                .with_writer(non_blocking_writer)
+                .with_ansi(false)
+                .with_target(false)
+                .with_level(true)
+                .with_line_number(true)
+                .with_thread_names(true)
+                .with_timer(LocalTime)
+                .with_filter(file_level);
+            (Some(layer), Some(guard))
+        }
+        Err(e) => {
+            eprintln!(
+                "Warning: file logging disabled (could not open log directory {}): {e}",
+                log_dir.display()
+            );
+            (None, None)
+        }
+    };
 
-    let file_layer = fmt::layer()
-        .with_writer(file_appender)
-        .with_ansi(false)
-        .with_target(false)
-        .with_level(true)
-        .with_line_number(true)
-        .with_thread_names(true)
-        .with_timer(LocalTime)
-        .with_filter(tracing_subscriber::filter::LevelFilter::INFO);
-
-    #[cfg(debug_assertions)]
     let console_layer = fmt::layer()
         .with_target(false)
         .with_line_number(true)
         .pretty()
         .with_timer(LocalTime)
-        .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG);
+        .with_filter(console_level);
 
-    #[cfg(not(debug_assertions))]
-    let console_layer = fmt::layer()
-        .with_target(false)
-        .with_line_number(true)
-        .pretty()
-        .with_timer(LocalTime)
-        .with_filter(tracing_subscriber::filter::LevelFilter::INFO);
     tracing_subscriber::registry()
         .with(console_layer)
         .with(file_layer)
         .init();
+
+    guard
 }
 
 fn recommended_worker_threads(cpu_load_ratio: f64) -> usize {
-    let cpus = num_cpus::get();
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
     max(1, (cpus as f64 * cpu_load_ratio).round() as usize)
 }
 
 fn main() {
-    init_logger();
+    let _log_guard = init_logger();
 
     let config_path = env::args()
         .nth(1)

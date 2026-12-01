@@ -1,17 +1,24 @@
 use std::{
     collections::HashMap,
+    net::{Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU16, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use bytes::{Bytes, BytesMut};
 use parking_lot::RwLock;
+use quinn::Connection;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::UdpSocket;
+use tokio::sync::OnceCell;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
 
 use crate::config::DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION;
+use crate::net::util::unmap_ipv4_mapped;
 use crate::protocol::tuic::{
     address::Address,
     command::packet::{MAX_UDP_PACKET_SIZE, Packet},
@@ -23,12 +30,24 @@ const MAX_INCOMPLETE_PACKETS_PER_SESSION: usize = 64;
 const UDP_RECEIVE_BUFFER_SIZE: usize = u16::MAX as usize;
 const MAX_SESSION_TOUCH_INTERVAL_NANOS: u64 = 100_000_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpRelayMode {
+    Native,
+    Quic,
+}
+
 fn duration_nanos(duration: Duration) -> u64 {
     duration.as_nanos().min(u64::MAX as u128) as u64
 }
 
 fn session_touch_interval_nanos(timeout: Duration) -> u64 {
     (duration_nanos(timeout) / 4).min(MAX_SESSION_TOUCH_INTERVAL_NANOS)
+}
+
+struct PersistentSockets {
+    dual: Option<Arc<UdpSocket>>,
+    v4: Option<Arc<UdpSocket>>,
+    v6: Option<Arc<UdpSocket>>,
 }
 
 #[derive(Clone)]
@@ -43,6 +62,9 @@ pub struct UdpSessionInner {
     socket_timeout: Duration,
     created_at: Instant,
     last_used: AtomicU64,
+    next_pkt_id: AtomicU16,
+    cancel: CancellationToken,
+    sockets: OnceCell<PersistentSockets>,
 }
 
 #[derive(Default)]
@@ -89,11 +111,21 @@ impl UdpSession {
                 socket_timeout,
                 created_at: now,
                 last_used: AtomicU64::new(0),
+                next_pkt_id: AtomicU16::new(0),
+                cancel: CancellationToken::new(),
+                sockets: OnceCell::new(),
             }),
         }
     }
 
+    pub fn close(&self) {
+        self.inner.cancel.cancel();
+    }
+
     pub fn touch_if_active(&self, now: Instant, timeout: Duration) -> bool {
+        if self.inner.cancel.is_cancelled() {
+            return false;
+        }
         let now = self.elapsed_nanos(now);
         let last_used = self.inner.last_used.load(Ordering::Relaxed);
         let age = now.saturating_sub(last_used);
@@ -110,6 +142,9 @@ impl UdpSession {
     }
 
     pub fn is_expired(&self, now: Instant, timeout: Duration) -> bool {
+        if self.inner.cancel.is_cancelled() {
+            return true;
+        }
         let age = self
             .elapsed_nanos(now)
             .saturating_sub(self.inner.last_used.load(Ordering::Relaxed));
@@ -122,20 +157,73 @@ impl UdpSession {
             .min(u64::MAX as u128) as u64
     }
 
+    /// Sends a UDP payload via this association's persistent Full-Cone socket,
+    /// spawning its receive loop on first use to forward incoming replies back
+    /// over `connection` using `relay_mode`.
+    pub async fn send_packet(
+        &self,
+        assoc_id: u16,
+        remote_addr: SocketAddr,
+        data: &[u8],
+        relay_mode: UdpRelayMode,
+        connection: Arc<Connection>,
+    ) -> anyhow::Result<()> {
+        let sockets = self
+            .inner
+            .sockets
+            .get_or_try_init(|| async {
+                init_persistent_sockets(self.clone(), assoc_id, relay_mode, connection).await
+            })
+            .await?;
+
+        self.touch_if_active(Instant::now(), self.inner.reassembly_timeout);
+
+        if let Some(dual) = sockets.dual.as_ref() {
+            let destination = match remote_addr {
+                SocketAddr::V4(v4) => {
+                    SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+                }
+                SocketAddr::V6(_) => remote_addr,
+            };
+            dual.send_to(data, destination).await?;
+            return Ok(());
+        }
+
+        match remote_addr {
+            SocketAddr::V4(_) => {
+                let socket = sockets
+                    .v4
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("IPv4 UDP socket unavailable"))?;
+                socket.send_to(data, remote_addr).await?;
+            }
+            SocketAddr::V6(_) => {
+                let socket = sockets
+                    .v6
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("IPv6 UDP socket unavailable"))?;
+                socket.send_to(data, remote_addr).await?;
+            }
+        }
+
+        Ok(())
+    }
+
     pub async fn send_and_recv(
         &self,
-        remote_addr: std::net::SocketAddr,
+        remote_addr: SocketAddr,
         data: &[u8],
     ) -> anyhow::Result<Vec<u8>> {
         let deadline = tokio::time::Instant::now() + self.inner.socket_timeout;
         let bind_addr = match remote_addr {
-            std::net::SocketAddr::V4(_) => "0.0.0.0:0",
-            std::net::SocketAddr::V6(_) => "[::]:0",
+            SocketAddr::V4(_) => "0.0.0.0:0",
+            SocketAddr::V6(_) => "[::]:0",
         };
 
         tokio::time::timeout_at(deadline, async {
             let socket = UdpSocket::bind(bind_addr).await?;
-            socket.send_to(data, remote_addr).await?;
+            socket.connect(remote_addr).await?;
+            socket.send(data).await?;
 
             let mut receive_buffer = Vec::with_capacity(UDP_RECEIVE_BUFFER_SIZE);
             socket.recv_buf(&mut receive_buffer).await?;
@@ -219,7 +307,7 @@ impl UdpSession {
         if fragments.packets.len() >= MAX_INCOMPLETE_PACKETS_PER_SESSION {
             anyhow::bail!("Too many incomplete TUIC packets in one session");
         }
-        if payload_size > self.inner.max_reassembly_bytes {
+        if fragments.bytes.saturating_add(payload_size) > self.inner.max_reassembly_bytes {
             anyhow::bail!("TUIC reassembly byte limit exceeded");
         }
 
@@ -276,6 +364,186 @@ impl UdpSession {
     }
 }
 
+async fn init_persistent_sockets(
+    session: UdpSession,
+    assoc_id: u16,
+    relay_mode: UdpRelayMode,
+    connection: Arc<Connection>,
+) -> anyhow::Result<PersistentSockets> {
+    let dual = (|| -> anyhow::Result<Arc<UdpSocket>> {
+        let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        sock.set_only_v6(false)?;
+        let bind_addr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
+        sock.bind(&SockAddr::from(bind_addr))?;
+        sock.set_nonblocking(true)?;
+        let std_sock: std::net::UdpSocket = sock.into();
+        Ok(Arc::new(UdpSocket::from_std(std_sock)?))
+    })()
+    .ok();
+
+    if let Some(dual_sock) = dual {
+        tokio::spawn(run_udp_recv_loop(
+            Arc::clone(&dual_sock),
+            session,
+            assoc_id,
+            relay_mode,
+            connection,
+        ));
+        return Ok(PersistentSockets {
+            dual: Some(dual_sock),
+            v4: None,
+            v6: None,
+        });
+    }
+
+    let v4 = match UdpSocket::bind("0.0.0.0:0").await {
+        Ok(socket) => {
+            let socket = Arc::new(socket);
+            tokio::spawn(run_udp_recv_loop(
+                Arc::clone(&socket),
+                session.clone(),
+                assoc_id,
+                relay_mode,
+                Arc::clone(&connection),
+            ));
+            Some(socket)
+        }
+        Err(error) => {
+            warn!("Failed to bind TUIC IPv4 UDP socket: {error}");
+            None
+        }
+    };
+
+    let v6 = match UdpSocket::bind("[::]:0").await {
+        Ok(socket) => {
+            let socket = Arc::new(socket);
+            tokio::spawn(run_udp_recv_loop(
+                Arc::clone(&socket),
+                session,
+                assoc_id,
+                relay_mode,
+                connection,
+            ));
+            Some(socket)
+        }
+        Err(error) => {
+            warn!("Failed to bind TUIC IPv6 UDP socket: {error}");
+            None
+        }
+    };
+
+    if v4.is_none() && v6.is_none() {
+        anyhow::bail!("Failed to bind any UDP socket for TUIC association {assoc_id}");
+    }
+
+    Ok(PersistentSockets { dual: None, v4, v6 })
+}
+
+async fn run_udp_recv_loop(
+    socket: Arc<UdpSocket>,
+    session: UdpSession,
+    assoc_id: u16,
+    relay_mode: UdpRelayMode,
+    connection: Arc<Connection>,
+) {
+    let mut buf = vec![0u8; UDP_RECEIVE_BUFFER_SIZE];
+    let idle_timeout = session.inner.reassembly_timeout;
+
+    loop {
+        let received = tokio::select! {
+            biased;
+            _ = session.inner.cancel.cancelled() => break,
+            _ = connection.closed() => break,
+            result = tokio::time::timeout(idle_timeout, socket.recv_from(&mut buf)) => result,
+        };
+
+        let (len, src) = match received {
+            Ok(Ok(item)) => item,
+            Ok(Err(error)) => {
+                debug!("TUIC UDP socket recv error for assoc_id={assoc_id}: {error}");
+                break;
+            }
+            Err(_) => {
+                if session.is_expired(Instant::now(), idle_timeout) {
+                    debug!("TUIC UDP association {assoc_id} expired due to inactivity");
+                    session.close();
+                    break;
+                }
+                continue;
+            }
+        };
+
+        session.touch_if_active(Instant::now(), idle_timeout);
+        let src = unmap_ipv4_mapped(src);
+        let pkt_id = session.inner.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+        let response_address = Arc::new(Address::Socket(src));
+
+        if let Err(error) = send_udp_response(
+            &connection,
+            relay_mode,
+            assoc_id,
+            pkt_id,
+            &response_address,
+            &buf[..len],
+        )
+        .await
+        {
+            debug!(
+                "Failed to forward TUIC UDP response for assoc_id={assoc_id} from {src}: {error}"
+            );
+            if connection.close_reason().is_some() {
+                break;
+            }
+        }
+    }
+}
+
+async fn send_udp_response(
+    connection: &Connection,
+    relay_mode: UdpRelayMode,
+    assoc_id: u16,
+    pkt_id: u16,
+    response_address: &Arc<Address>,
+    payload: &[u8],
+) -> anyhow::Result<()> {
+    let max_datagram_size = match relay_mode {
+        UdpRelayMode::Native => Some(connection.max_datagram_size().unwrap_or(1200)),
+        UdpRelayMode::Quic => None,
+    };
+
+    let response_packets = Packet::get_packets_for_mtu(
+        payload,
+        assoc_id,
+        pkt_id,
+        response_address,
+        max_datagram_size,
+    )?;
+
+    for resp_packet in response_packets {
+        let mut bytes = BytesMut::with_capacity(resp_packet.estimate_size());
+        resp_packet.write_to_buf(&mut bytes);
+        let encoded = bytes.freeze();
+
+        match relay_mode {
+            UdpRelayMode::Native => {
+                connection.send_datagram(encoded).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to send UDP datagram to client {}: {e}",
+                        connection.remote_address()
+                    )
+                })?;
+            }
+            UdpRelayMode::Quic => {
+                let mut stream = connection.open_uni().await?;
+                stream.write_all(&encoded).await?;
+                stream.finish()?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 impl FragmentStore {
     fn expire(&mut self, now: Instant, timeout: Duration) {
         let mut expired_bytes = 0;
@@ -325,8 +593,28 @@ mod tests {
         let session = UdpSession::new();
 
         assert!(session.accept(packet(1, 2, 2, b"x")).is_err());
-        assert!(packet(1, 56, 0, b"x").validate_fragmentation().is_err());
+        assert!(
+            packet(
+                1,
+                crate::protocol::tuic::command::packet::MAX_FRAGMENT_COUNT + 1,
+                0,
+                b"x"
+            )
+            .validate_fragmentation()
+            .is_err()
+        );
         assert!(session.inner.fragments.read().packets.is_empty());
+    }
+
+    #[test]
+    fn enforces_session_reassembly_byte_limit_across_multiple_packets() {
+        let session =
+            UdpSession::with_reassembly_limits(5, Duration::from_secs(30), DEFAULT_SOCKET_TIMEOUT);
+
+        assert_eq!(session.accept(packet(10, 2, 0, b"abc")).unwrap(), None);
+        assert!(session.accept(packet(11, 2, 0, b"def")).is_err());
+        assert_eq!(session.inner.fragments.read().packets.len(), 1);
+        assert_eq!(session.inner.fragments.read().bytes, 3);
     }
 
     #[test]

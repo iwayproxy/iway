@@ -11,7 +11,7 @@ use super::CommandType;
 
 const MAX_PAYLOAD_PER_PACKET: usize = 1200;
 pub const MAX_UDP_PACKET_SIZE: usize = 65_507;
-const MAX_FRAGMENT_COUNT: u8 = MAX_UDP_PACKET_SIZE.div_ceil(MAX_PAYLOAD_PER_PACKET) as u8;
+pub const MAX_FRAGMENT_COUNT: u8 = 128;
 
 #[derive(Debug)]
 pub struct Packet {
@@ -25,6 +25,15 @@ pub struct Packet {
     pub payload: Bytes,
 }
 
+fn encoded_address_len(address: &Address) -> usize {
+    match address {
+        Address::Socket(SocketAddr::V4(_)) => 1 + 4 + 2,
+        Address::Socket(SocketAddr::V6(_)) => 1 + 16 + 2,
+        Address::Domain(domain, _) => 1 + 1 + domain.len().min(u8::MAX as usize) + 2,
+        Address::None => 1,
+    }
+}
+
 impl Packet {
     pub fn get_packets_from(
         full_payload: &[u8],
@@ -32,16 +41,84 @@ impl Packet {
         pkt_id: u16,
         address: &Arc<Address>,
     ) -> Vec<Packet> {
-        let total_len = full_payload.len();
-        let frag_total = total_len.div_ceil(MAX_PAYLOAD_PER_PACKET) as u8;
+        Self::get_packets_with_max_payload(
+            full_payload,
+            assoc_id,
+            pkt_id,
+            address,
+            MAX_PAYLOAD_PER_PACKET,
+        )
+    }
 
-        let mut packets = Vec::with_capacity(frag_total as usize);
-        for (frag_id, chunk) in full_payload.chunks(MAX_PAYLOAD_PER_PACKET).enumerate() {
+    /// Splits `full_payload` into TUIC `Packet`s sized to fit within `max_datagram_size`
+    /// (including the TUIC packet header and encoded address) when provided.
+    pub fn get_packets_for_mtu(
+        full_payload: &[u8],
+        assoc_id: u16,
+        pkt_id: u16,
+        address: &Arc<Address>,
+        max_datagram_size: Option<usize>,
+    ) -> Result<Vec<Packet>> {
+        let base_overhead = 10 + encoded_address_len(address);
+        let max_payload = match max_datagram_size {
+            Some(mtu) if mtu > base_overhead => (mtu - base_overhead).min(MAX_PAYLOAD_PER_PACKET),
+            Some(mtu) => {
+                anyhow::bail!(
+                    "QUIC max datagram size ({mtu}) is too small for TUIC packet header ({base_overhead})"
+                );
+            }
+            None => MAX_PAYLOAD_PER_PACKET,
+        };
+
+        let packets = Self::get_packets_with_max_payload(
+            full_payload,
+            assoc_id,
+            pkt_id,
+            address,
+            max_payload,
+        );
+        if packets.len() > MAX_FRAGMENT_COUNT as usize {
+            anyhow::bail!(
+                "TUIC UDP packet requires {} fragments, exceeding limit of {}",
+                packets.len(),
+                MAX_FRAGMENT_COUNT
+            );
+        }
+        Ok(packets)
+    }
+
+    fn get_packets_with_max_payload(
+        full_payload: &[u8],
+        assoc_id: u16,
+        pkt_id: u16,
+        address: &Arc<Address>,
+        max_payload: usize,
+    ) -> Vec<Packet> {
+        let max_payload = max_payload.max(1);
+        if full_payload.is_empty() {
+            return vec![Packet {
+                header: Header::new(CommandType::Packet),
+                assoc_id,
+                pkt_id,
+                frag_total: 1,
+                frag_id: 0,
+                size: 0,
+                address: Arc::clone(address),
+                payload: Bytes::new(),
+            }];
+        }
+
+        let total_len = full_payload.len();
+        let frag_total = total_len.div_ceil(max_payload);
+        let frag_total_u8 = u8::try_from(frag_total).unwrap_or(u8::MAX);
+
+        let mut packets = Vec::with_capacity(frag_total);
+        for (frag_id, chunk) in full_payload.chunks(max_payload).enumerate() {
             packets.push(Packet {
                 header: Header::new(CommandType::Packet),
                 assoc_id,
                 pkt_id,
-                frag_total,
+                frag_total: frag_total_u8,
                 frag_id: frag_id as u8,
                 size: chunk.len() as u16,
                 address: if 0 < frag_id {
@@ -49,7 +126,7 @@ impl Packet {
                 } else {
                     Arc::clone(address)
                 },
-                payload: BytesMut::from(chunk).freeze(),
+                payload: Bytes::copy_from_slice(chunk),
             });
         }
 
@@ -164,5 +241,35 @@ impl Display for Packet {
             self.address,
             self.payload.len()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_payload_produces_single_valid_packet() {
+        let addr = Arc::new(Address::Socket("198.51.100.1:53".parse().unwrap()));
+        let packets = Packet::get_packets_from(&[], 7, 42, &addr);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].frag_total, 1);
+        assert_eq!(packets[0].frag_id, 0);
+        assert_eq!(packets[0].size, 0);
+        assert!(packets[0].validate_fragmentation().is_ok());
+    }
+
+    #[test]
+    fn fragments_respect_tight_quic_mtu() {
+        let addr = Arc::new(Address::Socket("[2001:db8::1]:443".parse().unwrap()));
+        let payload = vec![0xAB; 2500];
+        let mtu = 900;
+        let packets = Packet::get_packets_for_mtu(&payload, 1, 2, &addr, Some(mtu)).unwrap();
+        assert!(packets.len() >= 3);
+        for packet in &packets {
+            assert!(packet.estimate_size() <= mtu);
+            assert!(packet.validate_fragmentation().is_ok());
+        }
+        assert!(Packet::get_packets_for_mtu(&payload, 1, 2, &addr, Some(10)).is_err());
     }
 }

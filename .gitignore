@@ -8,3 +8,5 @@ Icon?
 .Trashes
 /logs
 third_party/
+server.crt
+server.key

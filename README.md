@@ -45,13 +45,12 @@ src/
 ├── authenticate/                # Protocol authentication
 ├── config.rs                    # Configuration types and loading
 ├── lib.rs / main.rs             # Library and binary entry points
-├── net/                         # TCP and DNS utilities
+├── net/                         # TCP and network utilities
 ├── processor/                   # Connection and data processing
 │   ├── trojan/
 │   └── tuic/                    # TUIC sessions and commands
 ├── protocol/                    # Protocol types and framing
-├── server/                      # Protocol servers and lifecycle
-└── sockets/                     # Socket utilities
+└── server/                      # Protocol servers and lifecycle
 ```
 
 ## Quick Start
@@ -92,10 +91,12 @@ Runtime limits can be tuned in `config.toml`:
 [runtime]
 # worker_threads = 4
 max_connection_tasks = 4096
+max_tasks_per_connection = 512
 max_datagrams_per_connection = 512
 max_tuic_connections = 1024
 tcp_connect_timeout = 10
 tls_handshake_timeout = 10
+auth_timeout = 10
 shutdown_grace_period = 5
 ```
 

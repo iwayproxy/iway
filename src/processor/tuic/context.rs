@@ -3,8 +3,10 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
+use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
+use crate::config::DEFAULT_MAX_TASKS_PER_CONNECTION;
 use crate::processor::tuic::{notifier::OneShotNotifier, session::UdpSession};
 
 pub struct RuntimeContext {
@@ -14,6 +16,7 @@ pub struct RuntimeContext {
     reassembly_timeout: Duration,
     socket_timeout: Duration,
     max_sessions: usize,
+    task_slots: Arc<Semaphore>,
     session_gate: Mutex<()>,
 }
 
@@ -25,6 +28,24 @@ impl RuntimeContext {
         socket_timeout: Duration,
         max_sessions: usize,
     ) -> Self {
+        Self::with_task_limit(
+            notifier,
+            max_reassembly_bytes,
+            reassembly_timeout,
+            socket_timeout,
+            max_sessions,
+            DEFAULT_MAX_TASKS_PER_CONNECTION,
+        )
+    }
+
+    pub fn with_task_limit(
+        notifier: OneShotNotifier,
+        max_reassembly_bytes: usize,
+        reassembly_timeout: Duration,
+        socket_timeout: Duration,
+        max_sessions: usize,
+        max_tasks_per_connection: usize,
+    ) -> Self {
         Self {
             notifier,
             udp_sessions: Arc::new(DashMap::new()),
@@ -32,8 +53,13 @@ impl RuntimeContext {
             reassembly_timeout,
             socket_timeout,
             max_sessions,
+            task_slots: Arc::new(Semaphore::new(max_tasks_per_connection.max(1))),
             session_gate: Mutex::new(()),
         }
+    }
+
+    pub fn task_slots(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.task_slots)
     }
 
     pub async fn auth_done(&self, result: bool) {
@@ -61,15 +87,22 @@ impl RuntimeContext {
         });
         match existing_session {
             Some((session, true)) => return Ok(session),
-            Some((_, false)) => {
+            Some((session, false)) => {
+                session.close();
                 self.udp_sessions.remove(&associate_id);
             }
             None => {}
         }
 
         if self.udp_sessions.len() >= self.max_sessions {
-            self.udp_sessions
-                .retain(|_, session| !session.is_expired(now, self.reassembly_timeout));
+            self.udp_sessions.retain(|_, session| {
+                if session.is_expired(now, self.reassembly_timeout) {
+                    session.close();
+                    false
+                } else {
+                    true
+                }
+            });
         }
 
         if self.udp_sessions.len() >= self.max_sessions {
@@ -96,23 +129,35 @@ impl RuntimeContext {
             self.udp_sessions.remove(&associate_id)
         };
         match r {
-            Some((_associate_id, _session)) => {
+            Some((_associate_id, session)) => {
+                session.close();
                 if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!(
-                        "Success to remove all sessions with associate_id : {}",
-                        &associate_id
-                    );
+                    debug!("Removed UDP session with associate_id: {}", associate_id);
                 }
             }
             None => {
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     debug!(
-                        "Failed to remove session: no such associate_id : {}",
-                        &associate_id
+                        "Failed to remove session: no such associate_id: {}",
+                        associate_id
                     );
                 }
             }
         }
+    }
+
+    pub fn close_all_sessions(&self) {
+        let _gate = self.session_gate.lock();
+        for entry in self.udp_sessions.iter() {
+            entry.value().close();
+        }
+        self.udp_sessions.clear();
+    }
+}
+
+impl Drop for RuntimeContext {
+    fn drop(&mut self) {
+        self.close_all_sessions();
     }
 }
 

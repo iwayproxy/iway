@@ -16,6 +16,7 @@ use crate::processor::tuic::command::dissociate::DissociateProcess;
 use crate::processor::tuic::command::heartbeat::HeartbeatProcessor;
 use crate::processor::tuic::command::packet::PacketProcessor;
 use crate::processor::tuic::context::RuntimeContext;
+use crate::processor::tuic::session::UdpRelayMode;
 use crate::protocol::tuic::command::Command;
 
 pub struct CommandUniprocessor {
@@ -38,7 +39,7 @@ impl CommandUniprocessor {
 
         let heartbeat_processor = Arc::new(HeartbeatProcessor {});
 
-        let packet_processor = Arc::new(PacketProcessor {});
+        let packet_processor = Arc::new(PacketProcessor::new(connect_timeout));
 
         let dissociate_processor = Arc::new(DissociateProcess {});
 
@@ -56,6 +57,7 @@ impl CommandUniprocessor {
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
         command: Command,
+        relay_mode: UdpRelayMode,
     ) -> Result<()> {
         match command {
             Command::Authenticate(authenticate) => {
@@ -65,7 +67,7 @@ impl CommandUniprocessor {
             }
             Command::Packet(packet) => {
                 self.packet_processor
-                    .process(context, connection, packet)
+                    .process(context, connection, packet, relay_mode)
                     .await
             }
             Command::Heartbeat(heartbeat) => {

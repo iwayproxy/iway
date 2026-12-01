@@ -1,11 +1,13 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use std::{net::SocketAddr, path::Path, time::Instant};
+use std::time::{Duration, Instant};
 
+use crate::authenticate::tuic::SecretBytes;
 use crate::processor::tuic::TuicConnectionProcessor;
 use crate::processor::tuic::context::RuntimeContext;
 use crate::processor::tuic::notifier::OneShotNotifier;
+use crate::server::tls::{TLS_PROTOCOL_VERSIONS, build_ring_provider, load_certs, load_key};
 
 use super::{Server, ServerStatus};
 
@@ -14,35 +16,10 @@ use async_trait::async_trait;
 use quinn::congestion::BbrConfig;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, ServerConfig, TransportConfig, VarInt};
-use rustls::CipherSuite;
-use rustls::crypto;
-use rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
 use tokio::sync::watch::Receiver;
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info};
-
-fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let certs = CertificateDer::pem_file_iter(path)
-        .with_context(|| format!("Failed to read certificate file: {:?}", path))?
-        .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()
-        .with_context(|| "Failed to parse certificates!")?;
-
-    if certs.is_empty() {
-        bail!("No certificates found in file");
-    }
-
-    Ok(certs)
-}
-
-fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
-    let key = PrivateKeyDer::from_pem_file(path)
-        .with_context(|| format!("Failed to read private key file: {:?}", path))?;
-    Ok(key)
-}
-
-pub static TLS_PROTOCOL_VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
 pub struct TuicServer {
     name: &'static str,
@@ -57,7 +34,9 @@ pub struct TuicServer {
     session_timeout: Duration,
     socket_timeout: Duration,
     max_connections: usize,
+    max_tasks_per_connection: usize,
     connection_handshake_timeout: Duration,
+    auth_timeout: Duration,
     shutdown_grace_period: Duration,
     shutdown_rx: Option<Receiver<()>>,
     accept_task: Option<JoinHandle<()>>,
@@ -65,31 +44,35 @@ pub struct TuicServer {
 
 impl TuicServer {
     pub fn new_with_config(
-        config: std::sync::Arc<crate::config::Config>,
+        config: Arc<crate::config::Config>,
         shutdown_rx: Option<Receiver<()>>,
     ) -> Result<Self, Error> {
         let socket = config
             .tuic()
             .server_addr()
             .parse()
-            .with_context(|| "Failed to parse server adress with error")?;
+            .with_context(|| "Failed to parse TUIC server address")?;
 
         let user_entries = config
             .tuic()
             .users()
             .iter()
-            .filter_map(|u| {
-                uuid::Uuid::parse_str(u.uuid())
-                    .ok()
-                    .map(|id| (id, Arc::from(u.password().as_bytes())))
+            .map(|u| {
+                let id = uuid::Uuid::parse_str(u.uuid())
+                    .with_context(|| format!("Invalid TUIC user UUID: {}", u.uuid()))?;
+                Ok((
+                    id,
+                    Arc::new(SecretBytes::from_slice(u.password().as_bytes())),
+                ))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
 
         let processor = Arc::new(TuicConnectionProcessor::new(
             user_entries,
             config.runtime().max_connection_tasks(),
             config.runtime().max_datagrams_per_connection(),
             config.runtime().tcp_connect_timeout(),
+            config.runtime().auth_timeout(),
         ));
 
         Ok(Self {
@@ -107,7 +90,9 @@ impl TuicServer {
             session_timeout: config.udp_session().session_timeout(),
             socket_timeout: config.udp_session().socket_timeout(),
             max_connections: config.runtime().max_tuic_connections(),
+            max_tasks_per_connection: config.runtime().max_tasks_per_connection(),
             connection_handshake_timeout: config.runtime().tls_handshake_timeout(),
+            auth_timeout: config.runtime().auth_timeout(),
             shutdown_grace_period: config.runtime().shutdown_grace_period(),
             shutdown_rx,
             accept_task: None,
@@ -129,7 +114,9 @@ struct TuicAcceptSettings {
     session_timeout: Duration,
     socket_timeout: Duration,
     max_connections: usize,
+    max_tasks_per_connection: usize,
     connection_handshake_timeout: Duration,
+    auth_timeout: Duration,
     shutdown_grace_period: Duration,
 }
 
@@ -144,6 +131,11 @@ async fn run_accept_loop(
 
     loop {
         let incoming = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                info!("TUIC server received shutdown signal");
+                break;
+            }
             incoming = endpoint.accept() => match incoming {
                 Some(incoming) => incoming,
                 None => break,
@@ -154,21 +146,18 @@ async fn run_accept_loop(
                 }
                 continue;
             }
+        };
+
+        let permit = tokio::select! {
+            biased;
             _ = wait_for_shutdown(&mut shutdown_rx) => {
                 info!("TUIC server received shutdown signal");
                 break;
             }
-        };
-
-        let permit = tokio::select! {
             permit = Arc::clone(&connection_slots).acquire_owned() => match permit {
                 Ok(permit) => permit,
                 Err(_) => break,
             },
-            _ = wait_for_shutdown(&mut shutdown_rx) => {
-                info!("TUIC server received shutdown signal");
-                break;
-            }
         };
 
         let processor = Arc::clone(&processor);
@@ -198,12 +187,13 @@ async fn run_accept_loop(
                     }
                 };
 
-            let context = Arc::new(RuntimeContext::new(
-                OneShotNotifier::default(),
+            let context = Arc::new(RuntimeContext::with_task_limit(
+                OneShotNotifier::with_timeout(settings.auth_timeout),
                 settings.max_reassembly_bytes_per_session,
                 settings.session_timeout,
                 settings.socket_timeout,
                 settings.max_udp_sessions,
+                settings.max_tasks_per_connection,
             ));
             let connection = Arc::new(connection);
             debug!("New TUIC connection (ID: {})", connection.stable_id());
@@ -211,8 +201,9 @@ async fn run_accept_loop(
             let (uni_result, bidi_result, datagram_result) = tokio::join!(
                 processor.process_uni(Arc::clone(&context), Arc::clone(&connection)),
                 processor.process_bidirectional(Arc::clone(&context), Arc::clone(&connection)),
-                processor.process_datagram(context, Arc::clone(&connection)),
+                processor.process_datagram(Arc::clone(&context), Arc::clone(&connection)),
             );
+            context.close_all_sessions();
             for result in [uni_result, bidi_result, datagram_result] {
                 if let Err(error) = result {
                     debug!(
@@ -253,21 +244,12 @@ impl Server for TuicServer {
         let certs = load_certs(&self.cert_path)?;
         let key = load_key(&self.key_path)?;
 
-        let mut provider = crypto::ring::default_provider();
-
-        provider.cipher_suites.retain(|suite| {
-            matches!(
-                suite.suite(),
-                CipherSuite::TLS13_AES_256_GCM_SHA384 | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
-            )
-        });
-
-        let mut rustls_config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        let mut rustls_config = rustls::ServerConfig::builder_with_provider(build_ring_provider())
             .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
-            .with_context(|| "Failed to set TLS protocol versions!")?
+            .with_context(|| "Failed to set TLS protocol versions")?
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .with_context(|| "Failed to configure TLS certificate!")?;
+            .with_context(|| "Failed to configure TLS certificate")?;
 
         rustls_config.alpn_protocols = vec![b"h3".to_vec()];
         rustls_config.max_early_data_size = u32::MAX;
@@ -281,7 +263,7 @@ impl Server for TuicServer {
                 .quic_suite()
                 .ok_or_else(|| anyhow!("Failed to get QUIC cipher suite"))?,
         )
-        .with_context(|| "Failed to create QUIC server config!")?;
+        .with_context(|| "Failed to create QUIC server config")?;
 
         let mut config = ServerConfig::with_crypto(Arc::new(quic_server_config));
 
@@ -298,7 +280,7 @@ impl Server for TuicServer {
                 .max_idle_timeout(Some(
                     Duration::from_secs(30)
                         .try_into()
-                        .with_context(|| "Invalid idle timeout!")?,
+                        .with_context(|| "Invalid idle timeout")?,
                 ));
             tc
         };
@@ -328,22 +310,20 @@ impl Server for TuicServer {
                     info!("Starting TUIC server on {}", addr);
                     ep.clone()
                 } else {
-                    bail!("Need to initialize EndPoint first, call init() method",);
+                    bail!("Need to initialize EndPoint first, call init() method");
                 };
 
                 let tuic_processor = Arc::clone(&self.processor);
-                let max_reassembly_bytes_per_session = self.max_reassembly_bytes_per_session;
-                let max_udp_sessions = self.max_udp_sessions;
-                let session_timeout = self.session_timeout;
-                let socket_timeout = self.socket_timeout;
                 let shutdown_rx = self.shutdown_rx.as_mut().cloned();
                 let accept_settings = TuicAcceptSettings {
-                    max_reassembly_bytes_per_session,
-                    max_udp_sessions,
-                    session_timeout,
-                    socket_timeout,
+                    max_reassembly_bytes_per_session: self.max_reassembly_bytes_per_session,
+                    max_udp_sessions: self.max_udp_sessions,
+                    session_timeout: self.session_timeout,
+                    socket_timeout: self.socket_timeout,
                     max_connections: self.max_connections,
+                    max_tasks_per_connection: self.max_tasks_per_connection,
                     connection_handshake_timeout: self.connection_handshake_timeout,
+                    auth_timeout: self.auth_timeout,
                     shutdown_grace_period: self.shutdown_grace_period,
                 };
                 self.accept_task = Some(tokio::spawn(run_accept_loop(
@@ -355,7 +335,7 @@ impl Server for TuicServer {
 
                 let instant = Instant::now();
                 self.status = ServerStatus::Running(instant);
-                return Ok(instant);
+                Ok(instant)
             }
             ServerStatus::Running(_) => {
                 bail!("Server is already running");
@@ -381,7 +361,7 @@ impl Server for TuicServer {
                 }
                 Ok(Instant::now())
             }
-            ServerStatus::Initializing(_) => bail!("Cannot stop: server is still initializing",),
+            ServerStatus::Initializing(_) => bail!("Cannot stop: server is still initializing"),
             ServerStatus::Stopped(instant) => bail!("Server is already stopped at {:?}", instant),
         }
     }

@@ -1,19 +1,19 @@
 use std::{
-    fmt::{self},
+    fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     result,
 };
 
-use anyhow::{Context, Ok, Result, bail};
-use bytes::{BufMut, BytesMut};
+use anyhow::{Context, Result, bail};
+use bytes::BufMut;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::debug;
 
-use crate::net::util::is_local_addr;
+use crate::net::util::normalize_local_addr;
 
 type Port = u16;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Address {
     Socket(SocketAddr),
     Domain(String, Port),
@@ -26,22 +26,21 @@ impl Address {
             Address::Socket(socket_addr) => match socket_addr {
                 SocketAddr::V4(v4) => {
                     buf.put_u8(AddressType::IpV4 as u8);
-                    let octets = v4.ip().octets();
-                    buf.put_slice(&octets);
+                    buf.put_slice(&v4.ip().octets());
                     buf.put_u16(v4.port());
                 }
                 SocketAddr::V6(v6) => {
                     buf.put_u8(AddressType::IpV6 as u8);
-                    let segments = v6.ip().octets();
-                    buf.put_slice(&segments);
+                    buf.put_slice(&v6.ip().octets());
                     buf.put_u16(v6.port());
                 }
             },
             Address::Domain(domain, port) => {
-                buf.put_u8(AddressType::Domain as u8);
                 let domain_bytes = domain.as_bytes();
-                buf.put_u8(domain_bytes.len() as u8);
-                buf.put_slice(domain_bytes);
+                let len = domain_bytes.len().min(u8::MAX as usize);
+                buf.put_u8(AddressType::Domain as u8);
+                buf.put_u8(len as u8);
+                buf.put_slice(&domain_bytes[..len]);
                 buf.put_u16(*port);
             }
             Address::None => buf.put_u8(AddressType::None as u8),
@@ -74,18 +73,7 @@ impl Address {
         Ok(addrs
             .into_iter()
             .map(|addr| {
-                let resolved = if is_local_addr(&addr) {
-                    match addr {
-                        SocketAddr::V4(_) => {
-                            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
-                        }
-                        SocketAddr::V6(_) => {
-                            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
-                        }
-                    }
-                } else {
-                    addr
-                };
+                let resolved = normalize_local_addr(addr);
                 if tracing::enabled!(tracing::Level::DEBUG) && resolved != addr {
                     debug!("Using local address for socket: {:?}", resolved);
                 }
@@ -103,12 +91,14 @@ impl Address {
         match address_type {
             AddressType::Domain => {
                 let len = read.read_u8().await?;
+                if len == 0 {
+                    bail!("Domain name must not be empty");
+                }
 
-                let mut domain_buf = BytesMut::with_capacity(len as usize);
-                domain_buf.resize(len as usize, 0);
+                let mut domain_buf = vec![0u8; len as usize];
                 read.read_exact(&mut domain_buf).await?;
 
-                let address = String::from_utf8(domain_buf.to_vec())?;
+                let address = String::from_utf8(domain_buf)?;
 
                 let port = read.read_u16().await?;
 
@@ -116,7 +106,6 @@ impl Address {
             }
             AddressType::IpV4 => {
                 let ip_value = read.read_u32().await?;
-
                 let port = read.read_u16().await?;
 
                 let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip_value)), port);
@@ -124,7 +113,6 @@ impl Address {
             }
             AddressType::IpV6 => {
                 let ip_value = read.read_u128().await?;
-
                 let port = read.read_u16().await?;
 
                 let socket_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_value)), port);
@@ -172,7 +160,7 @@ impl AddressType {
         AddressType::try_from(value)
     }
 
-    pub async fn from_address(value: Address) -> Self {
+    pub fn from_address(value: &Address) -> Self {
         match value {
             Address::Socket(socket_address) => match socket_address {
                 SocketAddr::V4(_) => AddressType::IpV4,
@@ -215,5 +203,36 @@ impl fmt::Display for AddressType {
             AddressType::IpV6 => write!(f, "IpV6"),
             AddressType::None => write!(f, "None"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::BytesMut;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn round_trips_all_tuic_address_variants() {
+        let cases = vec![
+            Address::Socket("198.51.100.7:53".parse().unwrap()),
+            Address::Socket("[2001:db8::9]:443".parse().unwrap()),
+            Address::Domain("tuic.example".to_string(), 8443),
+            Address::None,
+        ];
+
+        for expected in cases {
+            let mut buf = BytesMut::new();
+            expected.write_to_buf(&mut buf);
+            let mut cursor = Cursor::new(buf.freeze());
+            let decoded = Address::read_from(&mut cursor).await.unwrap();
+            assert_eq!(decoded, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_tuic_domain() {
+        let mut cursor = Cursor::new(vec![0x00, 0x00, 0x00, 0x50]);
+        assert!(Address::read_from(&mut cursor).await.is_err());
     }
 }

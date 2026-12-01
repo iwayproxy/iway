@@ -1,13 +1,31 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
+use zeroize::Zeroize;
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct UserConfig {
     uuid: String,
     password: String,
+}
+
+impl fmt::Debug for UserConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserConfig")
+            .field("uuid", &self.uuid)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for UserConfig {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 impl UserConfig {
@@ -55,7 +73,6 @@ impl Default for TrojanConfig {
 }
 
 impl TrojanConfig {
-    #[allow(dead_code)]
     pub fn enabled(&self) -> bool {
         self.enabled
     }
@@ -151,6 +168,7 @@ pub struct UdpSessionConfig {
 pub const DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION: usize = 1024 * 1024;
 pub const DEFAULT_MAX_UDP_SESSIONS: usize = 1024;
 pub const DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS: usize = 4096;
+pub const DEFAULT_MAX_TASKS_PER_CONNECTION: usize = 512;
 pub const DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION: usize = 512;
 pub const DEFAULT_MAX_TUIC_CONNECTIONS: usize = 1024;
 
@@ -161,6 +179,9 @@ pub struct RuntimeConfig {
 
     #[serde(default = "default_max_concurrent_connection_tasks")]
     max_connection_tasks: usize,
+
+    #[serde(default = "default_max_tasks_per_connection")]
+    max_tasks_per_connection: usize,
 
     #[serde(default = "default_max_concurrent_datagrams_per_connection")]
     max_datagrams_per_connection: usize,
@@ -174,6 +195,9 @@ pub struct RuntimeConfig {
     #[serde(default = "default_tls_handshake_timeout")]
     tls_handshake_timeout: u64,
 
+    #[serde(default = "default_auth_timeout")]
+    auth_timeout: u64,
+
     #[serde(default = "default_shutdown_grace_period")]
     shutdown_grace_period: u64,
 }
@@ -183,10 +207,12 @@ impl Default for RuntimeConfig {
         Self {
             worker_threads: None,
             max_connection_tasks: DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS,
+            max_tasks_per_connection: DEFAULT_MAX_TASKS_PER_CONNECTION,
             max_datagrams_per_connection: DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION,
             max_tuic_connections: DEFAULT_MAX_TUIC_CONNECTIONS,
             tcp_connect_timeout: 10,
             tls_handshake_timeout: 10,
+            auth_timeout: 10,
             shutdown_grace_period: 5,
         }
     }
@@ -199,6 +225,10 @@ impl RuntimeConfig {
 
     pub fn max_connection_tasks(&self) -> usize {
         self.max_connection_tasks
+    }
+
+    pub fn max_tasks_per_connection(&self) -> usize {
+        self.max_tasks_per_connection
     }
 
     pub fn max_datagrams_per_connection(&self) -> usize {
@@ -215,6 +245,10 @@ impl RuntimeConfig {
 
     pub fn tls_handshake_timeout(&self) -> Duration {
         Duration::from_secs(self.tls_handshake_timeout)
+    }
+
+    pub fn auth_timeout(&self) -> Duration {
+        Duration::from_secs(self.auth_timeout)
     }
 
     pub fn shutdown_grace_period(&self) -> Duration {
@@ -305,6 +339,10 @@ fn default_max_concurrent_connection_tasks() -> usize {
     DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS
 }
 
+fn default_max_tasks_per_connection() -> usize {
+    DEFAULT_MAX_TASKS_PER_CONNECTION
+}
+
 fn default_max_concurrent_datagrams_per_connection() -> usize {
     DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION
 }
@@ -318,6 +356,10 @@ fn default_tcp_connect_timeout() -> u64 {
 }
 
 fn default_tls_handshake_timeout() -> u64 {
+    10
+}
+
+fn default_auth_timeout() -> u64 {
     10
 }
 
@@ -365,6 +407,12 @@ impl Config {
                 .fallback_addr
                 .parse::<std::net::SocketAddr>()
                 .context("Invalid [trojan].fallback_addr")?;
+            if self.trojan.cert_path.trim().is_empty() {
+                anyhow::bail!("[trojan].cert_path must not be empty");
+            }
+            if self.trojan.key_path.trim().is_empty() {
+                anyhow::bail!("[trojan].key_path must not be empty");
+            }
             for user in &self.trojan.users {
                 if user.password.is_empty() {
                     anyhow::bail!("Trojan user passwords must not be empty");
@@ -377,9 +425,19 @@ impl Config {
                 .server_addr
                 .parse::<std::net::SocketAddr>()
                 .context("Invalid [tuic].server_addr")?;
+            if self.tuic.cert_path.trim().is_empty() {
+                anyhow::bail!("[tuic].cert_path must not be empty");
+            }
+            if self.tuic.key_path.trim().is_empty() {
+                anyhow::bail!("[tuic].key_path must not be empty");
+            }
+            let mut seen_uuids = HashSet::with_capacity(self.tuic.users.len());
             for user in &self.tuic.users {
-                uuid::Uuid::parse_str(&user.uuid)
+                let parsed = uuid::Uuid::parse_str(&user.uuid)
                     .with_context(|| format!("Invalid TUIC user UUID: {}", user.uuid))?;
+                if !seen_uuids.insert(parsed) {
+                    anyhow::bail!("Duplicate TUIC user UUID: {parsed}");
+                }
                 if user.password.is_empty() {
                     anyhow::bail!("TUIC user passwords must not be empty");
                 }
@@ -403,6 +461,9 @@ impl Config {
         if self.runtime.max_connection_tasks == 0 {
             anyhow::bail!("[runtime].max_connection_tasks must be greater than zero");
         }
+        if self.runtime.max_tasks_per_connection == 0 {
+            anyhow::bail!("[runtime].max_tasks_per_connection must be greater than zero");
+        }
         if self.runtime.max_datagrams_per_connection == 0 {
             anyhow::bail!("[runtime].max_datagrams_per_connection must be greater than zero");
         }
@@ -414,6 +475,9 @@ impl Config {
         }
         if self.runtime.tls_handshake_timeout == 0 {
             anyhow::bail!("[runtime].tls_handshake_timeout must be greater than zero");
+        }
+        if self.runtime.auth_timeout == 0 {
+            anyhow::bail!("[runtime].auth_timeout must be greater than zero");
         }
         if self.runtime.shutdown_grace_period == 0 {
             anyhow::bail!("[runtime].shutdown_grace_period must be greater than zero");
@@ -485,5 +549,22 @@ mod tests {
 
         let error = config.validate().unwrap_err();
         assert!(error.to_string().contains("Invalid TUIC user UUID"));
+    }
+
+    #[test]
+    fn rejects_duplicate_tuic_uuids_and_redacts_password_debug() {
+        let user = UserConfig {
+            uuid: "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b".to_string(),
+            password: "super-secret-password".to_string(),
+        };
+        let debug_str = format!("{user:?}");
+        assert!(!debug_str.contains("super-secret-password"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        let mut config = Config::default();
+        config.tuic.enabled = true;
+        config.tuic.users = vec![user.clone(), user];
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("Duplicate TUIC user UUID"));
     }
 }

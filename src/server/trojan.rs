@@ -1,33 +1,34 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::authenticate::trojan::TrojanAuthenticationManager;
 use crate::processor::trojan::{RuntimeContext, TrojanConnectionProcessor};
-use crate::server::tls::{build_certified_key, load_certs, load_key};
+use crate::server::tls::{build_certified_key, build_tls_acceptor, load_certs, load_key};
 
 use super::{Server, ServerStatus};
 
 use anyhow::{Context, Error, Result, bail};
 use async_trait::async_trait;
-use std::net::SocketAddr;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch::Receiver;
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
-use std::path::PathBuf;
-
 pub struct TrojanServer {
     name: &'static str,
-    socket_addr: std::net::SocketAddr,
+    socket_addr: SocketAddr,
     listener: Option<TcpListener>,
+    tls_acceptor: Option<TlsAcceptor>,
     status: ServerStatus,
     processor: Arc<TrojanConnectionProcessor>,
-    fallback_addr: std::net::SocketAddr,
+    fallback_addr: SocketAddr,
     shutdown_rx: Option<Receiver<()>>,
-    cert_path: std::path::PathBuf,
-    key_path: std::path::PathBuf,
+    cert_path: PathBuf,
+    key_path: PathBuf,
     max_connection_tasks: usize,
     tcp_connect_timeout: Duration,
     tls_handshake_timeout: Duration,
@@ -38,7 +39,7 @@ pub struct TrojanServer {
 
 impl TrojanServer {
     pub fn new_with_config(
-        config: std::sync::Arc<crate::config::Config>,
+        config: Arc<crate::config::Config>,
         shutdown_rx: Option<Receiver<()>>,
     ) -> Result<Self, Error> {
         let socket = config
@@ -56,7 +57,7 @@ impl TrojanServer {
 
         let auth = Arc::new(TrojanAuthenticationManager::new(passwords));
 
-        let fallback_addr: std::net::SocketAddr = config.trojan().fallback_addr().parse()?;
+        let fallback_addr: SocketAddr = config.trojan().fallback_addr().parse()?;
 
         let processor = Arc::new(
             TrojanConnectionProcessor::new(auth)
@@ -64,13 +65,15 @@ impl TrojanServer {
                 .with_timeouts(
                     config.runtime().tcp_connect_timeout(),
                     config.runtime().tls_handshake_timeout(),
-                ),
+                )
+                .with_udp_idle_timeout(config.udp_session().session_timeout()),
         );
 
         Ok(Self {
             name: "Trojan",
             socket_addr: socket,
             listener: None,
+            tls_acceptor: None,
             status: ServerStatus::Initializing(Instant::now()),
             processor,
             fallback_addr,
@@ -98,6 +101,20 @@ impl Server for TrojanServer {
 
         info!("[Trojan] Initializing server at {}", self.socket_addr);
 
+        let certs = load_certs(&self.cert_path)?;
+        let key = load_key(&self.key_path)?;
+        let cert_key = build_certified_key(certs, key)?;
+        let tls_acceptor =
+            build_tls_acceptor(cert_key).with_context(|| "Failed to build TLS acceptor")?;
+
+        let listener = TcpListener::bind(self.socket_addr)
+            .await
+            .with_context(|| format!("Failed to bind to {}", self.socket_addr))?;
+
+        info!("[Trojan] Bound listener on {}", self.socket_addr);
+
+        self.listener = Some(listener);
+        self.tls_acceptor = Some(tls_acceptor);
         self.status = ServerStatus::Initialized(instant);
 
         info!("[Trojan] Initialization completed");
@@ -117,46 +134,34 @@ impl Server for TrojanServer {
             }
         }
 
-        info!("[Trojan] Starting server at {}", self.socket_addr);
+        let listener = self
+            .listener
+            .take()
+            .context("Trojan listener not initialized; call init() first")?;
+        let tls_acceptor = self
+            .tls_acceptor
+            .take()
+            .context("Trojan TLS acceptor not initialized; call init() first")?;
 
-        let certs = load_certs(&self.cert_path)?;
-        let key = load_key(&self.key_path)?;
+        info!("[Trojan] Starting server on {}", self.socket_addr);
 
-        let cert_key = build_certified_key(certs, key)?;
+        let processor = Arc::clone(&self.processor);
+        let shutdown_rx = self.shutdown_rx.take();
 
-        let listener = TcpListener::bind(self.socket_addr)
-            .await
-            .with_context(|| format!("Failed to bind to {}", self.socket_addr))?;
-
-        info!("[Trojan] Listening on {}", self.socket_addr);
-
-        self.listener = Some(listener);
-
-        if let Some(listener) = self.listener.take() {
-            let processor = Arc::clone(&self.processor);
-            let shutdown_rx = self.shutdown_rx.take();
-
-            // Build a single shared TlsAcceptor and reuse it
-            let tls_acceptor = crate::server::tls::build_tls_acceptor(Arc::clone(&cert_key))
-                .with_context(|| "Failed to build TLS acceptor")?;
-
-            self.accept_task = Some(tokio::spawn(accept_loop(
-                listener,
-                tls_acceptor,
-                processor,
-                shutdown_rx,
-                AcceptLoopSettings {
-                    connection_slots: Arc::new(tokio::sync::Semaphore::new(
-                        self.max_connection_tasks,
-                    )),
-                    fallback_addr: self.fallback_addr,
-                    tcp_connect_timeout: self.tcp_connect_timeout,
-                    tls_handshake_timeout: self.tls_handshake_timeout,
-                    shutdown_grace_period: self.shutdown_grace_period,
-                    shutdown: self.shutdown.clone(),
-                },
-            )));
-        }
+        self.accept_task = Some(tokio::spawn(accept_loop(
+            listener,
+            tls_acceptor,
+            processor,
+            shutdown_rx,
+            AcceptLoopSettings {
+                connection_slots: Arc::new(tokio::sync::Semaphore::new(self.max_connection_tasks)),
+                fallback_addr: self.fallback_addr,
+                tcp_connect_timeout: self.tcp_connect_timeout,
+                tls_handshake_timeout: self.tls_handshake_timeout,
+                shutdown_grace_period: self.shutdown_grace_period,
+                shutdown: self.shutdown.clone(),
+            },
+        )));
 
         self.status = ServerStatus::Running(instant);
 
@@ -172,6 +177,7 @@ impl Server for TrojanServer {
 
         self.shutdown.cancel();
         self.listener = None;
+        self.tls_acceptor = None;
 
         self.status = ServerStatus::Stopped(instant);
 
@@ -202,7 +208,7 @@ struct AcceptLoopSettings {
 
 async fn accept_loop(
     listener: TcpListener,
-    tls_acceptor: tokio_rustls::TlsAcceptor,
+    tls_acceptor: TlsAcceptor,
     processor: Arc<TrojanConnectionProcessor>,
     mut shutdown_rx: Option<Receiver<()>>,
     settings: AcceptLoopSettings,
@@ -212,7 +218,10 @@ async fn accept_loop(
         let accepted = tokio::select! {
             biased;
             _ = settings.shutdown.cancelled() => None,
-            _ = wait_for_shutdown(&mut shutdown_rx) => None,
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                settings.shutdown.cancel();
+                None
+            }
             result = listener.accept() => Some(result),
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result {
@@ -232,11 +241,16 @@ async fn accept_loop(
                 continue;
             }
         };
+        let _ = tcp_stream.set_nodelay(true);
 
         let permit = tokio::select! {
-            permit = Arc::clone(&settings.connection_slots).acquire_owned() => permit,
+            biased;
             _ = settings.shutdown.cancelled() => break,
-            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                settings.shutdown.cancel();
+                break;
+            }
+            permit = Arc::clone(&settings.connection_slots).acquire_owned() => permit,
         };
         let Ok(permit) = permit else {
             break;
@@ -245,6 +259,7 @@ async fn accept_loop(
         debug!("[Trojan] Accepted connection from {}", peer_addr);
         let acceptor = tls_acceptor.clone();
         let proc = Arc::clone(&processor);
+        let conn_shutdown = settings.shutdown.child_token();
         connections.spawn(async move {
             let _permit = permit;
             handle_connection(
@@ -255,10 +270,13 @@ async fn accept_loop(
                 settings.fallback_addr,
                 settings.tcp_connect_timeout,
                 settings.tls_handshake_timeout,
+                conn_shutdown,
             )
             .await;
         });
     }
+
+    settings.shutdown.cancel();
 
     let drain_connections = async {
         while let Some(result) = connections.join_next().await {
@@ -287,26 +305,39 @@ async fn wait_for_shutdown(shutdown_rx: &mut Option<Receiver<()>>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     tcp_stream: TcpStream,
     peer_addr: SocketAddr,
-    tls_acceptor: tokio_rustls::TlsAcceptor,
+    tls_acceptor: TlsAcceptor,
     processor: Arc<TrojanConnectionProcessor>,
     fallback_addr: SocketAddr,
     tcp_connect_timeout: Duration,
     tls_handshake_timeout: Duration,
+    shutdown: CancellationToken,
 ) {
+    let handshake_deadline = tokio::time::Instant::now() + tls_handshake_timeout;
     let mut first_byte = [0u8; 1];
-    match tokio::time::timeout(tls_handshake_timeout, tcp_stream.peek(&mut first_byte)).await {
+
+    let peek_result = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return,
+        res = tokio::time::timeout_at(handshake_deadline, tcp_stream.peek(&mut first_byte)) => res,
+    };
+
+    match peek_result {
         Ok(Ok(0)) => return,
         Ok(Ok(_)) if first_byte[0] != 0x16 => {
-            if let Err(error) = crate::server::trojan_fallback::FallbackHandler::handle_fallback(
-                tcp_stream,
-                fallback_addr,
-                tcp_connect_timeout,
-            )
-            .await
-            {
+            let fallback_res = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => Ok(()),
+                res = crate::server::trojan_fallback::FallbackHandler::handle_fallback(
+                    tcp_stream,
+                    fallback_addr,
+                    tcp_connect_timeout,
+                ) => res,
+            };
+            if let Err(error) = fallback_res {
                 debug!("[Trojan] Fallback failed for {}: {}", peer_addr, error);
             }
             return;
@@ -328,12 +359,21 @@ async fn handle_connection(
         }
     }
 
-    match tokio::time::timeout(tls_handshake_timeout, tls_acceptor.accept(tcp_stream)).await {
+    let tls_result = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return,
+        res = tokio::time::timeout_at(handshake_deadline, tls_acceptor.accept(tcp_stream)) => res,
+    };
+
+    match tls_result {
         Ok(Ok(tls_stream)) => {
             debug!("[Trojan] TLS handshake completed with {}", peer_addr);
             let context = Arc::new(RuntimeContext::new(peer_addr));
 
-            if let Err(e) = processor.process_connection_tls(tls_stream, context).await {
+            if let Err(e) = processor
+                .process_connection_tls_with_shutdown(tls_stream, context, shutdown)
+                .await
+            {
                 debug!("[Trojan] Connection processing error: {}", e);
             }
         }
