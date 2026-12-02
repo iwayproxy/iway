@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -20,6 +21,7 @@ pub struct RuntimeContext {
     task_slots: Arc<Semaphore>,
     metrics: Option<Arc<ServerMetrics>>,
     incoming: Option<Arc<IncomingConnEntry>>,
+    auth_recorded: AtomicBool,
     session_gate: Mutex<()>,
 }
 
@@ -64,12 +66,18 @@ impl RuntimeContext {
             task_slots: Arc::new(Semaphore::new(max_tasks_per_connection.max(1))),
             metrics,
             incoming,
+            auth_recorded: AtomicBool::new(false),
             session_gate: Mutex::new(()),
         }
     }
 
     pub fn incoming(&self) -> Option<Arc<IncomingConnEntry>> {
         self.incoming.clone()
+    }
+
+    /// Returns `true` on the first call so authentication outcome events are recorded once.
+    pub fn mark_auth_recorded(&self) -> bool {
+        !self.auth_recorded.swap(true, Ordering::AcqRel)
     }
 
     pub fn task_slots(&self) -> Arc<Semaphore> {

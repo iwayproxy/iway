@@ -1,32 +1,36 @@
 use std::fmt;
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use sha2::{Digest, Sha224};
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::Zeroize;
 
-pub struct TrojanAuthenticationManager {
-    valid_hashes: Vec<[u8; 28]>,
-}
+struct ZeroizingHashes(Vec<[u8; 28]>);
 
-impl fmt::Debug for TrojanAuthenticationManager {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TrojanAuthenticationManager")
-            .field("user_count", &self.valid_hashes.len())
-            .finish()
-    }
-}
-
-impl Drop for TrojanAuthenticationManager {
+impl Drop for ZeroizingHashes {
     fn drop(&mut self) {
-        for hash in &mut self.valid_hashes {
+        for hash in &mut self.0 {
             hash.zeroize();
         }
     }
 }
 
+pub struct TrojanAuthenticationManager {
+    valid_hashes: ArcSwap<ZeroizingHashes>,
+}
+
+impl fmt::Debug for TrojanAuthenticationManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrojanAuthenticationManager")
+            .field("user_count", &self.valid_hashes.load().0.len())
+            .finish()
+    }
+}
+
 impl TrojanAuthenticationManager {
-    pub fn new(passwords: Vec<String>) -> Self {
-        let valid_hashes = passwords
+    fn hash_passwords(passwords: Vec<String>) -> ZeroizingHashes {
+        let hashes = passwords
             .into_iter()
             .map(|mut pwd| {
                 let mut hasher = Sha224::new();
@@ -35,8 +39,18 @@ impl TrojanAuthenticationManager {
                 hasher.finalize().into()
             })
             .collect();
+        ZeroizingHashes(hashes)
+    }
 
-        Self { valid_hashes }
+    pub fn new(passwords: Vec<String>) -> Self {
+        Self {
+            valid_hashes: ArcSwap::from(Arc::new(Self::hash_passwords(passwords))),
+        }
+    }
+
+    pub fn update_passwords(&self, passwords: Vec<String>) {
+        self.valid_hashes
+            .store(Arc::new(Self::hash_passwords(passwords)));
     }
 
     pub fn verify_password_hash(&self, received_hash: &str) -> bool {
@@ -55,8 +69,9 @@ impl TrojanAuthenticationManager {
             return false;
         }
 
+        let hashes = self.valid_hashes.load();
         let mut matched = Choice::from(0u8);
-        for valid_hash in &self.valid_hashes {
+        for valid_hash in &hashes.0 {
             matched |= valid_hash.ct_eq(&received);
         }
         received.zeroize();

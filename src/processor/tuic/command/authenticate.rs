@@ -6,12 +6,14 @@ use quinn::Connection;
 use zeroize::Zeroize;
 
 use crate::{
-    authenticate::tuic::TuicAuthenticationManager, metrics::ServerMetrics,
-    processor::tuic::context::RuntimeContext, protocol::tuic::command::authenticate::Authenticate,
+    authenticate::tuic::TuicAuthenticationManager,
+    metrics::{ClientEventKind, ServerMetrics},
+    processor::tuic::context::RuntimeContext,
+    protocol::tuic::command::authenticate::Authenticate,
 };
 
 pub struct AuthenticateProcessor {
-    authenticate_manager: TuicAuthenticationManager,
+    authenticate_manager: Arc<TuicAuthenticationManager>,
     metrics: Arc<ServerMetrics>,
 }
 
@@ -22,18 +24,27 @@ impl AuthenticateProcessor {
         connection: Arc<Connection>,
         authenticate: Authenticate,
     ) -> Result<()> {
+        let peer_addr = connection.remote_address();
         let password = match self.authenticate_manager.password(authenticate.uuid()) {
             Ok(value) => value,
             Err(_) => {
-                self.metrics
-                    .tuic
-                    .auth_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                if context.mark_auth_recorded() {
+                    self.metrics
+                        .tuic
+                        .auth_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics.record_client_event(
+                        "TUIC v5",
+                        ClientEventKind::AuthFailed,
+                        peer_addr,
+                        format!("Unknown UUID {}", authenticate.uuid()),
+                    );
+                }
                 context.auth_done(false).await;
                 connection.close(0u32.into(), b"authentication failed");
                 bail!(
                     "Failed to authenticate client: {}, uuid: {} does not exist",
-                    connection.remote_address(),
+                    peer_addr,
                     authenticate.uuid()
                 );
             }
@@ -44,16 +55,24 @@ impl AuthenticateProcessor {
             connection.export_keying_material(&mut buff, authenticate.uuid().as_bytes(), &password)
         {
             buff.zeroize();
-            self.metrics
-                .tuic
-                .auth_failures
-                .fetch_add(1, Ordering::Relaxed);
+            if context.mark_auth_recorded() {
+                self.metrics
+                    .tuic
+                    .auth_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                self.metrics.record_client_event(
+                    "TUIC v5",
+                    ClientEventKind::AuthFailed,
+                    peer_addr,
+                    format!("Keying export failed (UUID {})", authenticate.uuid()),
+                );
+            }
             context.auth_done(false).await;
             connection.close(0u32.into(), b"authentication failed");
             bail!(
                 "Failed to export keying material for uuid={} from={} err={:?}",
                 authenticate.uuid(),
-                connection.remote_address(),
+                peer_addr,
                 e
             );
         }
@@ -63,10 +82,14 @@ impl AuthenticateProcessor {
 
         match verified {
             Ok(true) => {
-                self.metrics
-                    .tuic
-                    .auth_successes
-                    .fetch_add(1, Ordering::Relaxed);
+                if context.mark_auth_recorded() {
+                    self.metrics
+                        .tuic
+                        .auth_successes
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .record_client_auth_success(peer_addr.ip(), "TUIC v5");
+                }
                 if let Some(incoming) = context.incoming() {
                     incoming.set_state("Active");
                 }
@@ -74,15 +97,23 @@ impl AuthenticateProcessor {
                 Ok(())
             }
             _ => {
-                self.metrics
-                    .tuic
-                    .auth_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                if context.mark_auth_recorded() {
+                    self.metrics
+                        .tuic
+                        .auth_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics.record_client_event(
+                        "TUIC v5",
+                        ClientEventKind::AuthFailed,
+                        peer_addr,
+                        format!("Invalid token (UUID {})", authenticate.uuid()),
+                    );
+                }
                 context.auth_done(false).await;
                 connection.close(0u32.into(), b"authentication failed");
                 bail!(
                     "Failed to verify client token! client: {}, uuid: {}",
-                    connection.remote_address(),
+                    peer_addr,
                     authenticate.uuid()
                 )
             }
@@ -92,7 +123,7 @@ impl AuthenticateProcessor {
 
 impl AuthenticateProcessor {
     pub fn new(
-        authenticate_manager: TuicAuthenticationManager,
+        authenticate_manager: Arc<TuicAuthenticationManager>,
         metrics: Arc<ServerMetrics>,
     ) -> Self {
         Self {

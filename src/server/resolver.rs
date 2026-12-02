@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use rustls::{
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
@@ -7,12 +8,18 @@ use rustls::{
 
 #[derive(Debug)]
 pub struct PeerAwareCertResolver {
-    cert: Arc<CertifiedKey>,
+    cert: ArcSwap<CertifiedKey>,
 }
 
 impl PeerAwareCertResolver {
     pub fn new(cert: Arc<CertifiedKey>) -> Self {
-        Self { cert }
+        Self {
+            cert: ArcSwap::from(cert),
+        }
+    }
+
+    pub fn update(&self, cert: Arc<CertifiedKey>) {
+        self.cert.store(cert);
     }
 }
 
@@ -22,6 +29,6 @@ impl ResolvesServerCert for PeerAwareCertResolver {
             tracing::debug!("[TLS] ClientHello SNI={}", sni);
         }
 
-        Some(self.cert.clone())
+        Some(self.cert.load_full())
     }
 }

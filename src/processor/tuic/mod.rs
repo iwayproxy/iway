@@ -189,18 +189,14 @@ impl TuicConnectionProcessor {
         Ok(())
     }
 
-    pub fn new<I>(
-        user_entries: I,
+    pub fn with_auth(
+        authentication_manager: Arc<TuicAuthenticationManager>,
         max_connection_tasks: usize,
         max_datagrams_per_connection: usize,
         tcp_connect_timeout: Duration,
         command_read_timeout: Duration,
         metrics: Arc<ServerMetrics>,
-    ) -> Self
-    where
-        I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
-    {
-        let authentication_manager = TuicAuthenticationManager::new(user_entries);
+    ) -> Self {
         let connection_tasks = Arc::new(tokio::sync::Semaphore::new(max_connection_tasks));
 
         let command_processor = Arc::new(CommandUniprocessor::new(
@@ -216,5 +212,27 @@ impl TuicConnectionProcessor {
             max_datagrams_per_connection,
             command_read_timeout,
         }
+    }
+
+    pub fn new<I>(
+        user_entries: I,
+        max_connection_tasks: usize,
+        max_datagrams_per_connection: usize,
+        tcp_connect_timeout: Duration,
+        command_read_timeout: Duration,
+        metrics: Arc<ServerMetrics>,
+    ) -> Self
+    where
+        I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
+    {
+        let authentication_manager = Arc::new(TuicAuthenticationManager::new(user_entries));
+        Self::with_auth(
+            authentication_manager,
+            max_connection_tasks,
+            max_datagrams_per_connection,
+            tcp_connect_timeout,
+            command_read_timeout,
+            metrics,
+        )
     }
 }

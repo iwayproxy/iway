@@ -30,7 +30,7 @@ pub struct CommandUniprocessor {
 
 impl CommandUniprocessor {
     pub fn new(
-        authentication_manager: TuicAuthenticationManager,
+        authentication_manager: Arc<TuicAuthenticationManager>,
         task_slots: Arc<tokio::sync::Semaphore>,
         connect_timeout: Duration,
         metrics: Arc<ServerMetrics>,

@@ -1,6 +1,7 @@
 use std::{collections::HashMap, fmt, ops::Deref, sync::Arc};
 
 use anyhow::{Result, anyhow};
+use arc_swap::ArcSwap;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
@@ -33,13 +34,13 @@ impl Drop for SecretBytes {
 }
 
 pub struct TuicAuthenticationManager {
-    users: HashMap<Uuid, Arc<SecretBytes>>,
+    users: ArcSwap<HashMap<Uuid, Arc<SecretBytes>>>,
 }
 
 impl fmt::Debug for TuicAuthenticationManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TuicAuthenticationManager")
-            .field("user_count", &self.users.len())
+            .field("user_count", &self.users.load().len())
             .finish()
     }
 }
@@ -49,12 +50,23 @@ impl TuicAuthenticationManager {
     where
         I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
     {
-        let users = user_entries.into_iter().collect();
-        TuicAuthenticationManager { users }
+        let users: HashMap<Uuid, Arc<SecretBytes>> = user_entries.into_iter().collect();
+        TuicAuthenticationManager {
+            users: ArcSwap::from(Arc::new(users)),
+        }
+    }
+
+    pub fn update_users<I>(&self, user_entries: I)
+    where
+        I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
+    {
+        let users: HashMap<Uuid, Arc<SecretBytes>> = user_entries.into_iter().collect();
+        self.users.store(Arc::new(users));
     }
 
     pub fn password(&self, uuid: &Uuid) -> Result<Arc<SecretBytes>> {
         self.users
+            .load()
             .get(uuid)
             .map(Arc::clone)
             .ok_or_else(|| anyhow!("Illegal UUID {uuid} tries to access the server."))

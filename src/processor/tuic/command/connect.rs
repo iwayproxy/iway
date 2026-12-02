@@ -1,4 +1,4 @@
-use crate::metrics::ServerMetrics;
+use crate::metrics::{ClientEventKind, ServerMetrics};
 use crate::net::tcp as net_tcp;
 use anyhow::{Context as AnyhowContext, Result, bail};
 use quinn::Connection;
@@ -42,6 +42,18 @@ impl ConnectProcessor {
             res = context.wait_for_auth() => res,
         };
         if auth_result != Some(true) {
+            if context.mark_auth_recorded() {
+                self.metrics
+                    .tuic
+                    .auth_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                self.metrics.record_client_event(
+                    "TUIC v5",
+                    ClientEventKind::RequestTimeout,
+                    connection.remote_address(),
+                    "Authentication timed out",
+                );
+            }
             connection.close(0u32.into(), b"authentication failed");
             bail!("Authentication failed or timed out");
         }

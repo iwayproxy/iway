@@ -1,7 +1,7 @@
 mod udp;
 
 use crate::authenticate::trojan::TrojanAuthenticationManager;
-use crate::metrics::{CountingStream, IncomingConnEntry, ServerMetrics};
+use crate::metrics::{ClientEventKind, CountingStream, IncomingConnEntry, ServerMetrics};
 use crate::net::tcp as net_tcp;
 use crate::protocol::trojan::command::{CommandType, ReadTrojanRequest, TrojanRequest};
 use crate::server::trojan_fallback::FallbackHandler;
@@ -129,16 +129,43 @@ impl TrojanConnectionProcessor {
         };
 
         let (trojan_request, initial_payload) = match read_result {
-            Err(_) => bail!(
-                "Timed out waiting for a Trojan request after {:?}",
-                self.request_timeout
-            ),
+            Err(_) => {
+                self.metrics.record_client_event(
+                    "Trojan",
+                    ClientEventKind::RequestTimeout,
+                    context.client_addr,
+                    format!("Timed out waiting for request ({:?})", self.request_timeout),
+                );
+                bail!(
+                    "Timed out waiting for a Trojan request after {:?}",
+                    self.request_timeout
+                );
+            }
             Ok(Ok(ReadTrojanRequest::Eof)) => return Ok(()),
             Ok(Ok(ReadTrojanRequest::Fallback(prefix))) => {
                 self.metrics
                     .trojan
                     .tls_fallbacks
                     .fetch_add(1, Ordering::Relaxed);
+                let is_hash_mismatch = prefix.len() >= 58
+                    && &prefix[56..58] == b"\r\n"
+                    && prefix[..56].iter().all(u8::is_ascii_hexdigit);
+                if is_hash_mismatch {
+                    self.metrics.record_client_event(
+                        "Trojan",
+                        ClientEventKind::AuthFailed,
+                        context.client_addr,
+                        "Invalid Trojan password hash",
+                    );
+                } else {
+                    let preview = summarize_probe_prefix(&prefix);
+                    self.metrics.record_client_event(
+                        "Trojan",
+                        ClientEventKind::TlsFallback,
+                        context.client_addr,
+                        preview,
+                    );
+                }
                 if let Some(incoming) = &context.incoming {
                     incoming.set_state("Fallback (TLS)");
                 }
@@ -181,6 +208,8 @@ impl TrojanConnectionProcessor {
                     .trojan
                     .auth_successes
                     .fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .record_client_auth_success(context.client_addr.ip(), "Trojan");
                 if let Some(incoming) = &context.incoming {
                     incoming.set_state("Active");
                 }
@@ -314,6 +343,24 @@ impl TrojanConnectionProcessor {
             outgoing.mark_failed(err.to_string());
         }
         res
+    }
+}
+
+fn summarize_probe_prefix(prefix: &[u8]) -> String {
+    let first_line = prefix
+        .split(|&b| b == b'\r' || b == b'\n')
+        .next()
+        .unwrap_or(&[]);
+    let printable: String = first_line
+        .iter()
+        .take(48)
+        .take_while(|b| b.is_ascii_graphic() || **b == b' ')
+        .map(|&b| b as char)
+        .collect();
+    if printable.len() >= 4 {
+        format!("Non-Trojan TLS probe: {printable}")
+    } else {
+        format!("Non-Trojan TLS payload ({} bytes)", prefix.len())
     }
 }
 

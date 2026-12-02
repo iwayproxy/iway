@@ -3,9 +3,10 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::watch;
 
 use iway::{config, server::ServerManager};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::{cmp::max, env, io::ErrorKind, path::Path, time::Instant};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use chrono::Local;
 use tracing_appender::{
@@ -156,18 +157,25 @@ fn main() {
         }
     };
 
-    if let Err(e) = runtime.block_on(async_main(config, num_threads)) {
+    if let Err(e) = runtime.block_on(async_main(config, PathBuf::from(&config_path), num_threads)) {
         error!("Application error: {}", e);
         std::process::exit(1);
     }
 }
 
 // #[tokio::main(flavor = "multi_thread", worker_threads = 16)]
-async fn async_main(config: Arc<config::Config>, worker_threads: usize) -> Result<()> {
+async fn async_main(
+    config: Arc<config::Config>,
+    config_path: PathBuf,
+    worker_threads: usize,
+) -> Result<()> {
     let start_time = Instant::now();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(());
-    let server_manager = ServerManager::new_with_config(Arc::clone(&config), Some(shutdown_rx))?;
+    let server_manager = Arc::new(ServerManager::new_with_config(
+        Arc::clone(&config),
+        Some(shutdown_rx.clone()),
+    )?);
     server_manager.metrics().set_worker_threads(worker_threads);
 
     server_manager.init().await?;
@@ -191,8 +199,28 @@ async fn async_main(config: Arc<config::Config>, worker_threads: usize) -> Resul
         start_time.elapsed()
     );
 
-    if let Err(error) = setup_shutdown_signal().await {
+    // Background TLS certificate watcher: checks file mtimes periodically and hot-reloads on renewal.
+    let cert_check_interval = config.security().cert_check_interval();
+    let watcher_manager = Arc::clone(&server_manager);
+    let mut watcher_shutdown = shutdown_rx;
+    let cert_watcher = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(cert_check_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = watcher_shutdown.changed() => break,
+                _ = ticker.tick() => {
+                    watcher_manager.reload_certificates_if_changed().await;
+                }
+            }
+        }
+    });
+
+    if let Err(error) = run_signal_loop(&server_manager, &config_path).await {
         let _ = shutdown_tx.send(());
+        let _ = cert_watcher.await;
         if let Err(stop_error) = server_manager.stop().await {
             error!(
                 "Failed to stop servers after signal setup failure: {}",
@@ -205,6 +233,7 @@ async fn async_main(config: Arc<config::Config>, worker_threads: usize) -> Resul
     let stop_time = Instant::now();
 
     let _ = shutdown_tx.send(());
+    let _ = cert_watcher.await;
 
     info!("Received shutdown signal, stopping servers...");
     server_manager.stop().await?;
@@ -245,7 +274,7 @@ fn load_config(path: &Path) -> Result<config::Config> {
     }
 }
 
-async fn setup_shutdown_signal() -> Result<()> {
+async fn run_signal_loop(server_manager: &ServerManager, config_path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -254,15 +283,45 @@ async fn setup_shutdown_signal() -> Result<()> {
             signal(SignalKind::terminate()).context("Failed to install SIGTERM handler")?;
         let mut sigint =
             signal(SignalKind::interrupt()).context("Failed to install SIGINT handler")?;
+        let mut sighup =
+            signal(SignalKind::hangup()).context("Failed to install SIGHUP handler")?;
 
-        tokio::select! {
-            _ = sigterm.recv() => info!("Received SIGTERM signal, shutting down"),
-            _ = sigint.recv() => info!("Received SIGINT signal, shutting down"),
+        loop {
+            tokio::select! {
+                _ = sigterm.recv() => {
+                    info!("Received SIGTERM signal, shutting down");
+                    break;
+                }
+                _ = sigint.recv() => {
+                    info!("Received SIGINT signal, shutting down");
+                    break;
+                }
+                _ = sighup.recv() => {
+                    info!("Received SIGHUP signal, reloading configuration from {}", config_path.display());
+                    match config::Config::from_file(config_path) {
+                        Ok(new_config) => {
+                            if let Err(err) = server_manager.reload_config(&new_config).await {
+                                warn!("Hot-reload failed (keeping previous configuration): {}", err);
+                            } else {
+                                info!("Configuration hot-reloaded successfully");
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Failed to parse {} during SIGHUP reload (keeping previous configuration): {}",
+                                config_path.display(),
+                                err
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
     #[cfg(windows)]
     {
+        let _ = (server_manager, config_path);
         use tokio::signal::windows;
 
         let mut ctrl_c = windows::ctrl_c().context("Failed to install Ctrl+C handler")?;

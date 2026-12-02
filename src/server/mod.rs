@@ -28,6 +28,14 @@ pub trait Server: Send + Sync {
     async fn stop(&mut self) -> Result<Instant, Error>;
 
     fn status(&self) -> &ServerStatus;
+
+    async fn reload_config(&mut self, _config: &crate::config::Config) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn reload_cert_if_changed(&mut self) -> Result<bool, Error> {
+        Ok(false)
+    }
 }
 
 pub struct ServerManager {
@@ -42,6 +50,7 @@ impl ServerManager {
     ) -> Result<Self, Error> {
         let mut servers: HashMap<String, Arc<Mutex<dyn Server>>> = HashMap::new();
         let metrics = Arc::new(ServerMetrics::new());
+        metrics.configure_security(config.security());
 
         let sr = shutdown_rx.as_ref().cloned();
 
@@ -99,6 +108,39 @@ impl ServerManager {
 
     pub fn metrics(&self) -> Arc<ServerMetrics> {
         Arc::clone(&self.metrics)
+    }
+
+    pub async fn reload_config(&self, config: &crate::config::Config) -> Result<(), Error> {
+        self.metrics.configure_security(config.security());
+        let mut first_error = None;
+        for (name, server) in &self.servers {
+            let mut server = server.lock().await;
+            if let Err(err) = server
+                .reload_config(config)
+                .await
+                .with_context(|| format!("Failed to reload server {name}"))
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub async fn reload_certificates_if_changed(&self) {
+        for (name, server) in &self.servers {
+            let mut server = server.lock().await;
+            match server.reload_cert_if_changed().await {
+                Ok(true) => info!("Hot-reloaded TLS certificate for {}", name),
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!("Failed to hot-reload TLS certificate for {}: {}", name, err);
+                }
+            }
+        }
     }
 
     pub async fn init(&self) -> Result<Instant, Error> {

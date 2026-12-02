@@ -2,14 +2,18 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::authenticate::tuic::SecretBytes;
-use crate::metrics::ServerMetrics;
+use crate::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
+use crate::metrics::{ClientEventKind, ServerMetrics};
 use crate::processor::tuic::TuicConnectionProcessor;
 use crate::processor::tuic::context::RuntimeContext;
 use crate::processor::tuic::notifier::OneShotNotifier;
-use crate::server::tls::{TLS_PROTOCOL_VERSIONS, build_ring_provider, load_certs, load_key};
+use crate::server::resolver::PeerAwareCertResolver;
+use crate::server::tls::{
+    TLS_PROTOCOL_VERSIONS, build_certified_key, build_ring_provider, file_mtime, load_certs,
+    load_key, parse_cert_not_after_unix,
+};
 
 use super::{Server, ServerStatus};
 
@@ -27,6 +31,9 @@ pub struct TuicServer {
     name: &'static str,
     socket: SocketAddr,
     ep: Option<Endpoint>,
+    cert_resolver: Option<Arc<PeerAwareCertResolver>>,
+    cert_mtimes: (Option<SystemTime>, Option<SystemTime>),
+    auth: Arc<TuicAuthenticationManager>,
     status: ServerStatus,
     processor: Arc<TuicConnectionProcessor>,
     cert_path: PathBuf,
@@ -78,8 +85,9 @@ impl TuicServer {
             .store(max_connections, Ordering::Relaxed);
         metrics.register_server("TUIC v5", &socket.to_string(), "Initializing");
 
-        let processor = Arc::new(TuicConnectionProcessor::new(
-            user_entries,
+        let auth = Arc::new(TuicAuthenticationManager::new(user_entries));
+        let processor = Arc::new(TuicConnectionProcessor::with_auth(
+            Arc::clone(&auth),
             config.runtime().max_connection_tasks(),
             config.runtime().max_datagrams_per_connection(),
             config.runtime().tcp_connect_timeout(),
@@ -91,6 +99,9 @@ impl TuicServer {
             name: "TUIC v5",
             socket,
             ep: None,
+            cert_resolver: None,
+            cert_mtimes: (None, None),
+            auth,
             status: ServerStatus::Initializing(Instant::now()),
             processor,
             cert_path: PathBuf::from(config.tuic().cert_path()),
@@ -162,6 +173,18 @@ async fn run_accept_loop(
             }
         };
 
+        if settings
+            .metrics
+            .check_and_count_banned(incoming.remote_address().ip())
+        {
+            debug!(
+                "Rejected TUIC connection from banned IP {}",
+                incoming.remote_address()
+            );
+            incoming.ignore();
+            continue;
+        }
+
         let permit = tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown_rx) => {
@@ -178,6 +201,8 @@ async fn run_accept_loop(
         let metrics = Arc::clone(&settings.metrics);
         connections.spawn(async move {
             let _permit = permit;
+            let peer_addr = incoming.remote_address();
+            metrics.record_client_connection(peer_addr.ip(), "TUIC v5");
             let connecting = match incoming.accept() {
                 Ok(connecting) => connecting,
                 Err(error) => {
@@ -185,6 +210,12 @@ async fn run_accept_loop(
                         .tuic
                         .handshake_failures
                         .fetch_add(1, Ordering::Relaxed);
+                    metrics.record_client_event(
+                        "TUIC v5",
+                        ClientEventKind::HandshakeFailed,
+                        peer_addr,
+                        format!("QUIC accept failed: {error}"),
+                    );
                     debug!("Failed to accept incoming TUIC connection: {}", error);
                     return;
                 }
@@ -198,6 +229,12 @@ async fn run_accept_loop(
                             .tuic
                             .handshake_failures
                             .fetch_add(1, Ordering::Relaxed);
+                        metrics.record_client_event(
+                            "TUIC v5",
+                            ClientEventKind::HandshakeFailed,
+                            peer_addr,
+                            format!("QUIC handshake failed: {error}"),
+                        );
                         debug!("TUIC connection handshake failed: {}", error);
                         return;
                     }
@@ -206,6 +243,15 @@ async fn run_accept_loop(
                             .tuic
                             .handshake_failures
                             .fetch_add(1, Ordering::Relaxed);
+                        metrics.record_client_event(
+                            "TUIC v5",
+                            ClientEventKind::HandshakeFailed,
+                            peer_addr,
+                            format!(
+                                "QUIC handshake timed out ({:?})",
+                                settings.connection_handshake_timeout
+                            ),
+                        );
                         debug!(
                             "TUIC connection handshake timed out after {:?}",
                             settings.connection_handshake_timeout
@@ -266,6 +312,25 @@ async fn run_accept_loop(
     }
 }
 
+impl TuicServer {
+    fn reload_tls_certificate(&mut self) -> Result<()> {
+        let certs = load_certs(&self.cert_path)?;
+        let expires_at = certs.first().and_then(parse_cert_not_after_unix);
+        let key = load_key(&self.key_path)?;
+        let cert_key = build_certified_key(certs, key)?;
+        if let Some(resolver) = &self.cert_resolver {
+            resolver.update(cert_key);
+        }
+        self.cert_mtimes = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
+        self.metrics.register_certificate(
+            self.name,
+            self.cert_path.display().to_string(),
+            expires_at,
+        );
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Server for TuicServer {
     fn name(&self) -> &'static str {
@@ -274,14 +339,18 @@ impl Server for TuicServer {
 
     async fn init(&mut self) -> Result<Instant, Error> {
         let certs = load_certs(&self.cert_path)?;
+        let expires_at = certs.first().and_then(parse_cert_not_after_unix);
         let key = load_key(&self.key_path)?;
+        let cert_key = build_certified_key(certs, key)?;
+        let cert_resolver = Arc::new(PeerAwareCertResolver::new(cert_key));
 
         let mut rustls_config = rustls::ServerConfig::builder_with_provider(build_ring_provider())
             .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
             .with_context(|| "Failed to set TLS protocol versions")?
             .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .with_context(|| "Failed to configure TLS certificate")?;
+            .with_cert_resolver(
+                Arc::clone(&cert_resolver) as Arc<dyn rustls::server::ResolvesServerCert>
+            );
 
         rustls_config.alpn_protocols = vec![b"h3".to_vec()];
         rustls_config.max_early_data_size = u32::MAX;
@@ -322,6 +391,13 @@ impl Server for TuicServer {
         let ep = Endpoint::server(config, self.socket)?;
 
         self.ep = Some(ep);
+        self.cert_resolver = Some(cert_resolver);
+        self.cert_mtimes = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
+        self.metrics.register_certificate(
+            self.name,
+            self.cert_path.display().to_string(),
+            expires_at,
+        );
         self.status = ServerStatus::Initialized(Instant::now());
         self.metrics.set_server_status(self.name, "Initialized");
         Ok(Instant::now())
@@ -404,5 +480,43 @@ impl Server for TuicServer {
 
     fn status(&self) -> &ServerStatus {
         &self.status
+    }
+
+    async fn reload_config(&mut self, config: &crate::config::Config) -> Result<(), Error> {
+        let user_entries = config
+            .tuic()
+            .users()
+            .iter()
+            .map(|u| {
+                let id = uuid::Uuid::parse_str(u.uuid())
+                    .with_context(|| format!("Invalid TUIC user UUID: {}", u.uuid()))?;
+                Ok((
+                    id,
+                    Arc::new(SecretBytes::from_slice(u.password().as_bytes())),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let user_count = user_entries.len();
+        self.auth.update_users(user_entries);
+        self.cert_path = PathBuf::from(config.tuic().cert_path());
+        self.key_path = PathBuf::from(config.tuic().key_path());
+        self.reload_tls_certificate()?;
+        info!(
+            "[TUIC v5] Hot-reloaded TLS certificate and {} user(s)",
+            user_count
+        );
+        Ok(())
+    }
+
+    async fn reload_cert_if_changed(&mut self) -> Result<bool, Error> {
+        if self.cert_resolver.is_none() {
+            return Ok(false);
+        }
+        let current = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
+        if current == self.cert_mtimes || current.0.is_none() || current.1.is_none() {
+            return Ok(false);
+        }
+        self.reload_tls_certificate()?;
+        Ok(true)
     }
 }

@@ -379,6 +379,71 @@ impl MonitorConfig {
     }
 }
 
+pub const DEFAULT_SECURITY_MAX_FAILURES: u64 = 20;
+pub const DEFAULT_SECURITY_WINDOW_SECS: u64 = 300;
+pub const DEFAULT_SECURITY_BAN_DURATION_SECS: u64 = 900;
+pub const DEFAULT_CERT_CHECK_INTERVAL_SECS: u64 = 60;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SecurityConfig {
+    #[serde(default = "default_security_auto_ban_enabled")]
+    auto_ban_enabled: bool,
+
+    #[serde(default = "default_security_max_failures")]
+    max_failures: u64,
+
+    #[serde(default = "default_security_window_secs")]
+    window_secs: u64,
+
+    #[serde(default = "default_security_ban_duration_secs")]
+    ban_duration_secs: u64,
+
+    #[serde(default)]
+    whitelist: Vec<String>,
+
+    #[serde(default = "default_cert_check_interval_secs")]
+    cert_check_interval_secs: u64,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            auto_ban_enabled: default_security_auto_ban_enabled(),
+            max_failures: DEFAULT_SECURITY_MAX_FAILURES,
+            window_secs: DEFAULT_SECURITY_WINDOW_SECS,
+            ban_duration_secs: DEFAULT_SECURITY_BAN_DURATION_SECS,
+            whitelist: Vec::new(),
+            cert_check_interval_secs: DEFAULT_CERT_CHECK_INTERVAL_SECS,
+        }
+    }
+}
+
+impl SecurityConfig {
+    pub fn auto_ban_enabled(&self) -> bool {
+        self.auto_ban_enabled
+    }
+
+    pub fn max_failures(&self) -> u64 {
+        self.max_failures
+    }
+
+    pub fn window_secs(&self) -> u64 {
+        self.window_secs
+    }
+
+    pub fn ban_duration_secs(&self) -> u64 {
+        self.ban_duration_secs
+    }
+
+    pub fn whitelist(&self) -> &[String] {
+        &self.whitelist
+    }
+
+    pub fn cert_check_interval(&self) -> Duration {
+        Duration::from_secs(self.cert_check_interval_secs)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct Config {
     #[serde(default)]
@@ -392,6 +457,8 @@ pub struct Config {
     runtime: RuntimeConfig,
     #[serde(default)]
     monitor: MonitorConfig,
+    #[serde(default)]
+    security: SecurityConfig,
 }
 
 const DEFAULT_SERVER_ADDR: &str = "[::]:443";
@@ -474,6 +541,26 @@ fn default_monitor_theme() -> String {
     String::from(DEFAULT_MONITOR_THEME)
 }
 
+fn default_security_auto_ban_enabled() -> bool {
+    true
+}
+
+fn default_security_max_failures() -> u64 {
+    DEFAULT_SECURITY_MAX_FAILURES
+}
+
+fn default_security_window_secs() -> u64 {
+    DEFAULT_SECURITY_WINDOW_SECS
+}
+
+fn default_security_ban_duration_secs() -> u64 {
+    DEFAULT_SECURITY_BAN_DURATION_SECS
+}
+
+fn default_cert_check_interval_secs() -> u64 {
+    DEFAULT_CERT_CHECK_INTERVAL_SECS
+}
+
 impl Config {
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let content = fs::read_to_string(path).context("Failed to read config file")?;
@@ -506,6 +593,10 @@ impl Config {
 
     pub fn monitor(&self) -> &MonitorConfig {
         &self.monitor
+    }
+
+    pub fn security(&self) -> &SecurityConfig {
+        &self.security
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -579,6 +670,23 @@ impl Config {
                     VALID_MONITOR_THEMES.join(", ")
                 );
             }
+        }
+
+        if self.security.max_failures == 0 {
+            anyhow::bail!("[security].max_failures must be greater than zero");
+        }
+        if self.security.window_secs == 0 {
+            anyhow::bail!("[security].window_secs must be greater than zero");
+        }
+        if self.security.ban_duration_secs == 0 {
+            anyhow::bail!("[security].ban_duration_secs must be greater than zero");
+        }
+        if self.security.cert_check_interval_secs == 0 {
+            anyhow::bail!("[security].cert_check_interval_secs must be greater than zero");
+        }
+        for ip in &self.security.whitelist {
+            ip.parse::<std::net::IpAddr>()
+                .with_context(|| format!("Invalid IP in [security].whitelist: {ip}"))?;
         }
 
         if self.udp_session.session_timeout == 0 {
