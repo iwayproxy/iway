@@ -5,7 +5,7 @@ pub mod heartbeat;
 pub mod packet;
 
 use anyhow::{Context, Result};
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use std::{convert::TryFrom, fmt};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -16,6 +16,7 @@ use crate::protocol::tuic::{
         packet::Packet,
     },
     header::Header,
+    version::Version,
 };
 
 #[derive(Debug)]
@@ -28,6 +29,40 @@ pub enum Command {
 }
 
 impl Command {
+    /// Synchronously parses a TUIC command from an in-memory `Bytes` datagram,
+    /// slicing packet payloads zero-copy without allocating a second buffer.
+    pub fn parse_bytes(bytes: Bytes) -> Result<Self> {
+        if bytes.len() < 2 {
+            anyhow::bail!("Truncated TUIC command header");
+        }
+        let _version = Version::try_from(bytes[0])
+            .with_context(|| format!("Failed to parse version from value: 0x{:02X}", bytes[0]))?;
+        let command_type = CommandType::try_from(bytes[1]).with_context(|| {
+            format!("Failed to parse CommandType from byte: 0x{:02x}", bytes[1])
+        })?;
+        let header = Header::new(command_type);
+
+        match header.command_type() {
+            CommandType::Packet => Packet::parse_bytes(header, bytes, 2)
+                .map(Command::Packet)
+                .context("Failed to parse Packet command"),
+            CommandType::Dissociate => {
+                if bytes.len() < 4 {
+                    anyhow::bail!("Truncated TUIC Dissociate command");
+                }
+                let assoc_id = u16::from_be_bytes([bytes[2], bytes[3]]);
+                Ok(Command::Dissociate(Dissociate::new(header, assoc_id)))
+            }
+            CommandType::Heartbeat => Ok(Command::Heartbeat(Heartbeat::new(header))),
+            CommandType::Authenticate | CommandType::Connect => {
+                anyhow::bail!(
+                    "Command {} is not valid in datagram mode",
+                    header.command_type()
+                )
+            }
+        }
+    }
+
     pub async fn read_from<R>(mut read: R) -> Result<Self>
     where
         R: AsyncRead + Unpin,

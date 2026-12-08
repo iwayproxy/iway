@@ -11,11 +11,19 @@ use tuic::TuicServer;
 use crate::metrics::ServerMetrics;
 
 mod monitor;
-mod resolver;
-mod tls;
+pub mod resolver;
+pub mod tls;
 mod trojan;
 pub mod trojan_fallback;
 mod tuic;
+
+pub(super) async fn wait_for_shutdown(shutdown_rx: &mut Option<Receiver<()>>) {
+    if let Some(rx) = shutdown_rx {
+        let _ = rx.changed().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
 
 #[async_trait]
 pub trait Server: Send + Sync {
@@ -51,6 +59,11 @@ impl ServerManager {
         let mut servers: HashMap<String, Arc<Mutex<dyn Server>>> = HashMap::new();
         let metrics = Arc::new(ServerMetrics::new());
         metrics.configure_security(config.security());
+        crate::net::acl::configure_outbound_acl(
+            config.security().block_private_outbound(),
+            config.security().blocked_outbound_cidrs(),
+        )
+        .context("Failed to configure outbound ACL")?;
 
         let sr = shutdown_rx.as_ref().cloned();
 
@@ -111,6 +124,11 @@ impl ServerManager {
     }
 
     pub async fn reload_config(&self, config: &crate::config::Config) -> Result<(), Error> {
+        crate::net::acl::configure_outbound_acl(
+            config.security().block_private_outbound(),
+            config.security().blocked_outbound_cidrs(),
+        )
+        .context("Failed to reload outbound ACL")?;
         self.metrics.configure_security(config.security());
         let mut first_error = None;
         for (name, server) in &self.servers {

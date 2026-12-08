@@ -9,7 +9,10 @@ use bytes::BufMut;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::debug;
 
-use crate::net::util::normalize_local_addr;
+use crate::net::{
+    dns::{lookup_cached, lookup_cached_all, resolve_host},
+    util::normalize_local_addr,
+};
 
 type Port = u16;
 
@@ -47,7 +50,28 @@ impl Address {
         }
     }
 
+    /// Zero-allocation synchronous resolution for IP literals and DNS-cached domains.
+    pub fn resolve_cached(&self) -> Option<SocketAddr> {
+        match self {
+            Address::Socket(addr) => Some(normalize_local_addr(*addr)),
+            Address::Domain(domain, port) => lookup_cached(domain, *port),
+            Address::None => None,
+        }
+    }
+
+    /// Synchronous lookup returning all cached `SocketAddr`s for Happy Eyeballs dialing.
+    pub fn resolve_cached_all(&self) -> Option<Vec<SocketAddr>> {
+        match self {
+            Address::Socket(addr) => Some(vec![normalize_local_addr(*addr)]),
+            Address::Domain(domain, port) => lookup_cached_all(domain, *port),
+            Address::None => None,
+        }
+    }
+
     pub async fn to_socket_address(&self) -> Option<SocketAddr> {
+        if let Some(addr) = self.resolve_cached() {
+            return Some(addr);
+        }
         let socket_addr = self
             .resolve_socket_addresses()
             .await
@@ -62,24 +86,65 @@ impl Address {
     }
 
     pub async fn resolve_socket_addresses(&self) -> Result<Vec<SocketAddr>> {
-        let addrs = match self {
-            Address::Socket(addr) => vec![*addr],
-            Address::Domain(domain, port) => tokio::net::lookup_host((domain.as_str(), *port))
-                .await?
-                .collect(),
-            Address::None => bail!("Cannot resolve an empty address"),
-        };
-
-        Ok(addrs
-            .into_iter()
-            .map(|addr| {
-                let resolved = normalize_local_addr(addr);
-                if tracing::enabled!(tracing::Level::DEBUG) && resolved != addr {
+        match self {
+            Address::Socket(addr) => {
+                let resolved = normalize_local_addr(*addr);
+                if tracing::enabled!(tracing::Level::DEBUG) && resolved != *addr {
                     debug!("Using local address for socket: {:?}", resolved);
                 }
-                resolved
-            })
-            .collect())
+                Ok(vec![resolved])
+            }
+            Address::Domain(domain, port) => resolve_host(domain, *port).await,
+            Address::None => bail!("Cannot resolve an empty address"),
+        }
+    }
+
+    /// Synchronously parses a TUIC address from a byte slice, returning `(Address, bytes_consumed)`.
+    pub fn parse_slice(buf: &[u8]) -> Result<(Self, usize)> {
+        let &type_byte = buf
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("Unexpected EOF reading TUIC address type"))?;
+        let address_type = AddressType::try_from(type_byte)?;
+        match address_type {
+            AddressType::None => Ok((Address::None, 1)),
+            AddressType::IpV4 => {
+                if buf.len() < 1 + 4 + 2 {
+                    bail!("Unexpected EOF reading TUIC IPv4 address");
+                }
+                let ip = Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
+                let port = u16::from_be_bytes([buf[5], buf[6]]);
+                Ok((Address::Socket(SocketAddr::new(IpAddr::V4(ip), port)), 7))
+            }
+            AddressType::IpV6 => {
+                if buf.len() < 1 + 16 + 2 {
+                    bail!("Unexpected EOF reading TUIC IPv6 address");
+                }
+                let octets: [u8; 16] = buf[1..17].try_into().expect("16 bytes");
+                let port = u16::from_be_bytes([buf[17], buf[18]]);
+                Ok((
+                    Address::Socket(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port)),
+                    19,
+                ))
+            }
+            AddressType::Domain => {
+                let &len_u8 = buf
+                    .get(1)
+                    .ok_or_else(|| anyhow::anyhow!("Unexpected EOF reading TUIC domain length"))?;
+                let len = len_u8 as usize;
+                if len == 0 {
+                    bail!("Domain name must not be empty");
+                }
+                let total = 2 + len + 2;
+                if buf.len() < total {
+                    bail!("Unexpected EOF reading TUIC domain address");
+                }
+                let domain = std::str::from_utf8(&buf[2..2 + len])
+                    .context("Invalid UTF-8 in TUIC domain name")?
+                    .to_string();
+                let port = u16::from_be_bytes([buf[2 + len], buf[3 + len]]);
+                Ok((Address::Domain(domain, port), total))
+            }
+        }
     }
 
     pub async fn read_from<R>(read: &mut R) -> Result<Self>
@@ -95,28 +160,32 @@ impl Address {
                     bail!("Domain name must not be empty");
                 }
 
-                let mut domain_buf = vec![0u8; len as usize];
+                let mut domain_buf = vec![0u8; len as usize + 2];
                 read.read_exact(&mut domain_buf).await?;
 
+                let port =
+                    u16::from_be_bytes([domain_buf[len as usize], domain_buf[len as usize + 1]]);
+                domain_buf.truncate(len as usize);
                 let address = String::from_utf8(domain_buf)?;
-
-                let port = read.read_u16().await?;
 
                 Ok(Address::Domain(address, port))
             }
             AddressType::IpV4 => {
-                let ip_value = read.read_u32().await?;
-                let port = read.read_u16().await?;
-
-                let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip_value)), port);
-                Ok(Address::Socket(socket_addr))
+                let mut buf = [0u8; 6];
+                read.read_exact(&mut buf).await?;
+                let ip = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
+                let port = u16::from_be_bytes([buf[4], buf[5]]);
+                Ok(Address::Socket(SocketAddr::new(IpAddr::V4(ip), port)))
             }
             AddressType::IpV6 => {
-                let ip_value = read.read_u128().await?;
-                let port = read.read_u16().await?;
-
-                let socket_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_value)), port);
-                Ok(Address::Socket(socket_addr))
+                let mut buf = [0u8; 18];
+                read.read_exact(&mut buf).await?;
+                let octets: [u8; 16] = buf[..16].try_into().expect("16 bytes");
+                let port = u16::from_be_bytes([buf[16], buf[17]]);
+                Ok(Address::Socket(SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::from(octets)),
+                    port,
+                )))
             }
             AddressType::None => Ok(Address::None),
         }

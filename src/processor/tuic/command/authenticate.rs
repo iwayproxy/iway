@@ -50,6 +50,20 @@ impl AuthenticateProcessor {
             }
         };
 
+        let handshake_ok = tokio::select! {
+            biased;
+            _ = connection.closed() => false,
+            ok = context.wait_for_handshake() => ok,
+        };
+        if !handshake_ok {
+            context.mark_auth_recorded();
+            context.auth_done(false).await;
+            bail!(
+                "QUIC handshake did not complete before authentication for client {}",
+                peer_addr
+            );
+        }
+
         let mut buff: [u8; 32] = [0; 32];
         if let Err(e) =
             connection.export_keying_material(&mut buff, authenticate.uuid().as_bytes(), &password)

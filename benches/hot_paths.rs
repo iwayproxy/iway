@@ -1,0 +1,507 @@
+use std::io::Cursor;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use sha2::{Digest, Sha224};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use uuid::Uuid;
+
+use iway::authenticate::trojan::TrojanAuthenticationManager;
+use iway::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
+use iway::metrics::CountingStream;
+use iway::net::dns::{lookup_cached, resolve_host};
+use iway::processor::trojan::relay_tcp;
+use iway::processor::tuic::session::UdpSession;
+use iway::protocol::trojan::address::AddressType as TrojanAddressType;
+use iway::protocol::trojan::command::{
+    CommandType as TrojanCommandType, ReadTrojanRequest, TrojanRequest,
+};
+use iway::protocol::tuic::address::Address as TuicAddress;
+use iway::protocol::tuic::command::Command as TuicCommand;
+use iway::protocol::tuic::command::packet::Packet as TuicPacket;
+use iway::server::resolver::PeerAwareCertResolver;
+use iway::server::tls::{
+    TLS_PROTOCOL_VERSIONS, build_certified_key, build_tls_provider, build_tls_server_config,
+    load_certs, load_key,
+};
+
+fn bench_tuic_packet_codecs(c: &mut Criterion) {
+    let mut group = c.benchmark_group("tuic_packet_codec");
+    let src: SocketAddr = "198.51.100.7:5353".parse().unwrap();
+
+    for payload_size in [1200usize, 8192usize] {
+        let payload = vec![0xABu8; payload_size];
+        group.throughput(Throughput::Bytes(payload_size as u64));
+        group.bench_with_input(
+            BenchmarkId::new("encode_slab", payload_size),
+            &payload,
+            |b, data| {
+                let mut slab = BytesMut::with_capacity(64 * 1024);
+                let mut pkt_id = 0u16;
+                b.iter(|| {
+                    pkt_id = pkt_id.wrapping_add(1);
+                    let mut frames = 0usize;
+                    TuicPacket::encode_socket_packets_into(
+                        black_box(data),
+                        1,
+                        pkt_id,
+                        src,
+                        Some(1280),
+                        &mut slab,
+                        |frame| {
+                            black_box(frame);
+                            frames += 1;
+                        },
+                    )
+                    .unwrap();
+                    black_box(frames)
+                });
+            },
+        );
+    }
+
+    // Pre-encode a single 1200B IPv4 datagram for zero-copy parse benchmarking.
+    let mut slab = BytesMut::with_capacity(4096);
+    let mut single_frame = Bytes::new();
+    TuicPacket::encode_socket_packets_into(
+        &vec![0xCDu8; 1180],
+        7,
+        42,
+        src,
+        Some(1280),
+        &mut slab,
+        |frame| single_frame = frame,
+    )
+    .unwrap();
+
+    group.throughput(Throughput::Bytes(single_frame.len() as u64));
+    group.bench_function("parse_bytes_1200b_ipv4", |b| {
+        b.iter(|| {
+            let cmd = TuicCommand::parse_bytes(black_box(single_frame.clone())).unwrap();
+            black_box(cmd)
+        });
+    });
+
+    // Fragment reassembly of a 4-fragment 4800B UDP datagram.
+    let large_payload = vec![0xEFu8; 4800];
+    let mut frag_frames = Vec::new();
+    TuicPacket::encode_socket_packets_into(
+        &large_payload,
+        9,
+        100,
+        src,
+        Some(1280),
+        &mut slab,
+        |frame| frag_frames.push(frame),
+    )
+    .unwrap();
+
+    let session = UdpSession::new();
+    group.throughput(Throughput::Bytes(large_payload.len() as u64));
+    group.bench_function("reassemble_4800b_udp", |b| {
+        let mut pkt_id = 0u16;
+        b.iter(|| {
+            pkt_id = pkt_id.wrapping_add(1);
+            let mut completed = None;
+            for frame in &frag_frames {
+                let TuicCommand::Packet(mut pkt) = TuicCommand::parse_bytes(frame.clone()).unwrap()
+                else {
+                    unreachable!();
+                };
+                pkt.pkt_id = pkt_id;
+                completed = session.accept(pkt).unwrap();
+            }
+            let assembled = session.take_fragmented_packet(completed.unwrap()).unwrap();
+            black_box(assembled)
+        });
+    });
+
+    // TUIC address slice parsing (IPv4 vs Domain).
+    let mut ipv4_buf = BytesMut::new();
+    TuicAddress::Socket(src).write_to_buf(&mut ipv4_buf);
+    let ipv4_bytes = ipv4_buf.freeze();
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("address_parse_slice_ipv4", |b| {
+        b.iter(|| black_box(TuicAddress::parse_slice(black_box(&ipv4_bytes)).unwrap()));
+    });
+
+    let mut domain_buf = BytesMut::new();
+    TuicAddress::Domain("api.example.com".to_string(), 443).write_to_buf(&mut domain_buf);
+    let domain_bytes = domain_buf.freeze();
+    group.bench_function("address_parse_slice_domain", |b| {
+        b.iter(|| black_box(TuicAddress::parse_slice(black_box(&domain_bytes)).unwrap()));
+    });
+
+    group.finish();
+}
+
+fn bench_auth_and_dns(c: &mut Criterion) {
+    let mut group = c.benchmark_group("auth_and_dns");
+
+    // Trojan constant-time auth across 10 configured users.
+    let passwords: Vec<String> = (0..10).map(|i| format!("trojan-secret-{i}")).collect();
+    let trojan_auth = TrojanAuthenticationManager::new(passwords);
+    let mut hasher = Sha224::new();
+    hasher.update(b"trojan-secret-7");
+    let valid_hash = hex::encode(hasher.finalize());
+
+    group.bench_function("trojan_auth_verify_10_users", |b| {
+        b.iter(|| {
+            black_box(trojan_auth.verify_password_hash_bytes(black_box(valid_hash.as_bytes())))
+        });
+    });
+
+    // TUIC ArcSwap<HashMap> UUID lookup across 100 users.
+    let mut uuids = Vec::with_capacity(100);
+    let entries: Vec<(Uuid, Arc<SecretBytes>)> = (0..100)
+        .map(|i| {
+            let id = Uuid::from_u128(0x1000 + i as u128);
+            uuids.push(id);
+            (id, Arc::new(SecretBytes::from_slice(b"tuic-password")))
+        })
+        .collect();
+    let tuic_auth = TuicAuthenticationManager::new(entries);
+    let target_uuid = uuids[73];
+
+    group.bench_function("tuic_auth_lookup_100_users", |b| {
+        b.iter(|| black_box(tuic_auth.password(black_box(&target_uuid)).unwrap()));
+    });
+
+    // Synchronous IP-literal and cached-domain DNS lookups.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let _ = resolve_host("localhost", 443).await;
+    });
+
+    group.bench_function("dns_lookup_cached_ip_literal", |b| {
+        b.iter(|| black_box(lookup_cached(black_box("203.0.113.9"), 443)));
+    });
+
+    group.bench_function("dns_lookup_cached_domain_hit", |b| {
+        b.iter(|| black_box(lookup_cached(black_box("localhost"), 443)));
+    });
+
+    group.bench_function("dns_resolve_host_cached_async", |b| {
+        b.to_async(&rt)
+            .iter(|| async { black_box(resolve_host(black_box("localhost"), 443).await.unwrap()) });
+    });
+
+    // Trojan wire request parsing with initial payload.
+    let mut wire = Vec::new();
+    wire.extend_from_slice(valid_hash.as_bytes());
+    wire.extend_from_slice(b"\r\n");
+    wire.push(TrojanCommandType::Connect as u8);
+    wire.push(TrojanAddressType::DomainName as u8);
+    wire.push(11);
+    wire.extend_from_slice(b"example.com");
+    wire.extend_from_slice(&443u16.to_be_bytes());
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+
+    group.bench_function("trojan_request_parse_with_fallback", |b| {
+        b.to_async(&rt).iter(|| async {
+            let mut cursor = Cursor::new(black_box(wire.as_slice()));
+            let parsed = TrojanRequest::read_from_with_fallback(&mut cursor, &trojan_auth)
+                .await
+                .unwrap();
+            assert!(matches!(parsed, ReadTrojanRequest::Request { .. }));
+            black_box(parsed)
+        });
+    });
+
+    group.finish();
+}
+
+#[derive(Debug)]
+struct BenchAcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for BenchAcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn load_bench_resolver() -> Arc<PeerAwareCertResolver> {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let certs = load_certs(&manifest_dir.join("server.crt")).unwrap();
+    let key = load_key(&manifest_dir.join("server.key")).unwrap();
+    Arc::new(PeerAwareCertResolver::new(
+        build_certified_key(certs, key).unwrap(),
+    ))
+}
+
+fn run_tls_handshake(
+    server_cfg: &Arc<rustls::ServerConfig>,
+    client_cfg: &Arc<rustls::ClientConfig>,
+    buf: &mut Vec<u8>,
+) -> rustls::NamedGroup {
+    let server_name = ServerName::try_from("localhost").unwrap();
+    let mut client = rustls::ClientConnection::new(Arc::clone(client_cfg), server_name).unwrap();
+    let mut server = rustls::ServerConnection::new(Arc::clone(server_cfg)).unwrap();
+
+    while client.is_handshaking() || server.is_handshaking() {
+        buf.clear();
+        while client.wants_write() {
+            client.write_tls(buf).unwrap();
+        }
+        if !buf.is_empty() {
+            let mut slice = buf.as_slice();
+            server.read_tls(&mut slice).unwrap();
+            server.process_new_packets().unwrap();
+        }
+        buf.clear();
+        while server.wants_write() {
+            server.write_tls(buf).unwrap();
+        }
+        if !buf.is_empty() {
+            let mut slice = buf.as_slice();
+            client.read_tls(&mut slice).unwrap();
+            client.process_new_packets().unwrap();
+        }
+    }
+    server.negotiated_key_exchange_group().unwrap().name()
+}
+
+fn bench_tls13_handshakes(c: &mut Criterion) {
+    let mut group = c.benchmark_group("tls13_handshake");
+    group.sample_size(50);
+
+    let server_cfg = Arc::new(build_tls_server_config(load_bench_resolver()).unwrap());
+
+    let pq_provider = build_tls_provider();
+    let pq_client_cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::clone(&pq_provider))
+            .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(BenchAcceptAnyCert(pq_provider)))
+            .with_no_client_auth(),
+    );
+
+    let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+    classical.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let classical_provider = Arc::new(classical);
+    let classical_client_cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::clone(&classical_provider))
+            .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(BenchAcceptAnyCert(classical_provider)))
+            .with_no_client_auth(),
+    );
+
+    group.bench_function("x25519mlkem768_pq", |b| {
+        let mut buf = Vec::with_capacity(8192);
+        b.iter(|| {
+            let kx = run_tls_handshake(&server_cfg, &pq_client_cfg, &mut buf);
+            debug_assert_eq!(kx, rustls::NamedGroup::X25519MLKEM768);
+            black_box(kx)
+        });
+    });
+
+    group.bench_function("x25519_classical", |b| {
+        let mut buf = Vec::with_capacity(8192);
+        b.iter(|| {
+            let kx = run_tls_handshake(&server_cfg, &classical_client_cfg, &mut buf);
+            debug_assert_eq!(kx, rustls::NamedGroup::X25519);
+            black_box(kx)
+        });
+    });
+
+    group.finish();
+}
+
+fn bench_relay_throughput(c: &mut Criterion) {
+    let mut group = c.benchmark_group("relay_throughput");
+    const TRANSFER_BYTES: usize = 1024 * 1024;
+    let payload = Arc::new(vec![0x5Au8; TRANSFER_BYTES]);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    group.throughput(Throughput::Bytes(TRANSFER_BYTES as u64));
+    group.sample_size(30);
+
+    // Trojan bidirectional TCP relay + CountingStream over in-memory duplex (1 MiB).
+    group.bench_function("trojan_tcp_relay_1mib", |b| {
+        b.to_async(&rt).iter(|| {
+            let payload = Arc::clone(&payload);
+            async move {
+                let (mut client, proxy_left) = tokio::io::duplex(64 * 1024);
+                let (proxy_right, mut upstream) = tokio::io::duplex(64 * 1024);
+
+                let rx_counter = Arc::new(AtomicU64::new(0));
+                let tx_counter = Arc::new(AtomicU64::new(0));
+                let counted = CountingStream::new(
+                    proxy_right,
+                    Arc::clone(&rx_counter),
+                    Arc::clone(&tx_counter),
+                );
+
+                let relay_task = tokio::spawn(relay_tcp(proxy_left, counted, 64 * 1024));
+                let sink_task = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut total = 0usize;
+                    loop {
+                        let n = upstream.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                    }
+                    total
+                });
+
+                client.write_all(&payload).await.unwrap();
+                client.shutdown().await.unwrap();
+                let received = sink_task.await.unwrap();
+                relay_task.await.unwrap().unwrap();
+                assert_eq!(received, TRANSFER_BYTES);
+                black_box(tx_counter.load(std::sync::atomic::Ordering::Relaxed))
+            }
+        });
+    });
+
+    // Real loopback QUIC post-quantum stream throughput (1 MiB per iteration over a live conn).
+    let (server_ep, client_ep, client_conn, server_accept_handle) = rt.block_on(async {
+        let mut server_tls = build_tls_server_config(load_bench_resolver()).unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+        let mut tc = quinn::TransportConfig::default();
+        tc.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024))
+            .receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024))
+            .send_window(16 * 1024 * 1024)
+            .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        server_cfg.transport_config(Arc::new(tc));
+
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+
+        let accept_handle = tokio::spawn({
+            let server_ep = server_ep.clone();
+            async move {
+                let incoming = server_ep.accept().await.unwrap();
+                let conn = incoming.await.unwrap();
+                while let Ok(mut recv) = conn.accept_uni().await {
+                    let mut chunks = [const { Bytes::new() }; 16];
+                    while let Ok(Some(_)) = recv.read_chunks(&mut chunks).await {}
+                }
+            }
+        });
+
+        let client_provider = build_tls_provider();
+        let mut client_tls =
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&client_provider))
+                .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(BenchAcceptAnyCert(client_provider)))
+                .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_client = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_client));
+        let mut ctc = quinn::TransportConfig::default();
+        ctc.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024))
+            .receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024))
+            .send_window(16 * 1024 * 1024);
+        client_cfg.transport_config(Arc::new(ctc));
+
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+        let conn = client_ep
+            .connect(server_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        (server_ep, client_ep, conn, accept_handle)
+    });
+
+    let chunk_bytes = Bytes::from(vec![0x77u8; 64 * 1024]);
+    group.measurement_time(Duration::from_secs(5));
+    group.bench_function("quic_pq_uni_stream_1mib", |b| {
+        b.to_async(&rt).iter(|| {
+            let conn = client_conn.clone();
+            let chunk = chunk_bytes.clone();
+            async move {
+                let mut send = conn.open_uni().await.unwrap();
+                for _ in 0..(TRANSFER_BYTES / (64 * 1024)) {
+                    send.write_chunk(chunk.clone()).await.unwrap();
+                }
+                send.finish().unwrap();
+                let _ = send.stopped().await;
+            }
+        });
+    });
+
+    rt.block_on(async {
+        client_conn.close(0u32.into(), b"bench done");
+        client_ep.wait_idle().await;
+        server_ep.close(0u32.into(), b"bench done");
+        server_ep.wait_idle().await;
+        let _ = server_accept_handle.await;
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_tuic_packet_codecs,
+    bench_auth_and_dns,
+    bench_tls13_handshakes,
+    bench_relay_throughput
+);
+criterion_main!(benches);

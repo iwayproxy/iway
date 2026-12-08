@@ -2,27 +2,23 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
 use crate::metrics::{ClientEventKind, ServerMetrics};
+use crate::net::util::bind_tuned_udp_socket_with_reuse_port;
 use crate::processor::tuic::TuicConnectionProcessor;
 use crate::processor::tuic::context::RuntimeContext;
 use crate::processor::tuic::notifier::OneShotNotifier;
-use crate::server::resolver::PeerAwareCertResolver;
-use crate::server::tls::{
-    TLS_PROTOCOL_VERSIONS, build_certified_key, build_ring_provider, file_mtime, load_certs,
-    load_key, parse_cert_not_after_unix,
-};
+use crate::server::tls::{TlsCertManager, build_quic_tls_server_config};
 
-use super::{Server, ServerStatus};
+use super::{Server, ServerStatus, wait_for_shutdown};
 
-use anyhow::{Context, Error, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, bail};
 use async_trait::async_trait;
 use quinn::congestion::BbrConfig;
 use quinn::crypto::rustls::QuicServerConfig;
-use quinn::{Endpoint, ServerConfig, TransportConfig, VarInt};
-use rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
+use quinn::{Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig, VarInt};
 use tokio::sync::watch::Receiver;
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info};
@@ -30,14 +26,12 @@ use tracing::{debug, info};
 pub struct TuicServer {
     name: &'static str,
     socket: SocketAddr,
-    ep: Option<Endpoint>,
-    cert_resolver: Option<Arc<PeerAwareCertResolver>>,
-    cert_mtimes: (Option<SystemTime>, Option<SystemTime>),
+    udp_endpoints: usize,
+    eps: Vec<Endpoint>,
+    certs: TlsCertManager,
     auth: Arc<TuicAuthenticationManager>,
     status: ServerStatus,
     processor: Arc<TuicConnectionProcessor>,
-    cert_path: PathBuf,
-    key_path: PathBuf,
     max_reassembly_bytes_per_session: usize,
     max_udp_sessions: usize,
     session_timeout: Duration,
@@ -49,7 +43,7 @@ pub struct TuicServer {
     shutdown_grace_period: Duration,
     shutdown_rx: Option<Receiver<()>>,
     metrics: Arc<ServerMetrics>,
-    accept_task: Option<JoinHandle<()>>,
+    accept_tasks: Vec<JoinHandle<()>>,
 }
 
 impl TuicServer {
@@ -98,14 +92,16 @@ impl TuicServer {
         Ok(Self {
             name: "TUIC v5",
             socket,
-            ep: None,
-            cert_resolver: None,
-            cert_mtimes: (None, None),
+            udp_endpoints: config.tuic().udp_endpoints().max(1),
+            eps: Vec::new(),
+            certs: TlsCertManager::new(
+                "TUIC v5",
+                PathBuf::from(config.tuic().cert_path()),
+                PathBuf::from(config.tuic().key_path()),
+            ),
             auth,
             status: ServerStatus::Initializing(Instant::now()),
             processor,
-            cert_path: PathBuf::from(config.tuic().cert_path()),
-            key_path: PathBuf::from(config.tuic().key_path()),
             max_reassembly_bytes_per_session: config
                 .udp_session()
                 .max_reassembly_bytes_per_session(),
@@ -119,17 +115,32 @@ impl TuicServer {
             shutdown_grace_period: config.runtime().shutdown_grace_period(),
             shutdown_rx,
             metrics,
-            accept_task: None,
+            accept_tasks: Vec::new(),
         })
     }
 }
 
-async fn wait_for_shutdown(shutdown_rx: &mut Option<Receiver<()>>) {
-    if let Some(rx) = shutdown_rx {
-        let _ = rx.changed().await;
-    } else {
-        std::future::pending::<()>().await;
-    }
+fn record_handshake_failure(
+    metrics: &ServerMetrics,
+    peer_addr: SocketAddr,
+    hs_meta: Option<&str>,
+    reason: &str,
+) {
+    metrics
+        .tuic
+        .handshake_failures
+        .fetch_add(1, Ordering::Relaxed);
+    let detail = match hs_meta {
+        Some(meta) => format!("QUIC handshake {reason} [{meta}]"),
+        None => format!("QUIC handshake {reason}"),
+    };
+    metrics.record_client_event(
+        "TUIC v5",
+        ClientEventKind::HandshakeFailed,
+        peer_addr,
+        detail.clone(),
+    );
+    debug!("TUIC connection {detail}");
 }
 
 struct TuicAcceptSettings {
@@ -137,7 +148,7 @@ struct TuicAcceptSettings {
     max_udp_sessions: usize,
     session_timeout: Duration,
     socket_timeout: Duration,
-    max_connections: usize,
+    connection_slots: Arc<tokio::sync::Semaphore>,
     max_tasks_per_connection: usize,
     connection_handshake_timeout: Duration,
     auth_timeout: Duration,
@@ -151,7 +162,7 @@ async fn run_accept_loop(
     settings: TuicAcceptSettings,
     mut shutdown_rx: Option<Receiver<()>>,
 ) {
-    let connection_slots = Arc::new(tokio::sync::Semaphore::new(settings.max_connections));
+    let connection_slots = settings.connection_slots;
     let mut connections = JoinSet::new();
 
     loop {
@@ -203,80 +214,155 @@ async fn run_accept_loop(
             let _permit = permit;
             let peer_addr = incoming.remote_address();
             metrics.record_client_connection(peer_addr.ip(), "TUIC v5");
-            let connecting = match incoming.accept() {
+            let mut connecting = match incoming.accept() {
                 Ok(connecting) => connecting,
                 Err(error) => {
-                    metrics
-                        .tuic
-                        .handshake_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                    metrics.record_client_event(
-                        "TUIC v5",
-                        ClientEventKind::HandshakeFailed,
+                    record_handshake_failure(
+                        &metrics,
                         peer_addr,
-                        format!("QUIC accept failed: {error}"),
+                        None,
+                        &format!("accept failed: {error}"),
                     );
-                    debug!("Failed to accept incoming TUIC connection: {}", error);
                     return;
                 }
             };
-            let connection =
-                match tokio::time::timeout(settings.connection_handshake_timeout, connecting).await
-                {
-                    Ok(Ok(connection)) => connection,
-                    Ok(Err(error)) => {
-                        metrics
-                            .tuic
-                            .handshake_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                        metrics.record_client_event(
-                            "TUIC v5",
-                            ClientEventKind::HandshakeFailed,
-                            peer_addr,
-                            format!("QUIC handshake failed: {error}"),
-                        );
-                        debug!("TUIC connection handshake failed: {}", error);
-                        return;
+            let handshake_deadline =
+                tokio::time::Instant::now() + settings.connection_handshake_timeout;
+            let hs_meta = match tokio::time::timeout_at(
+                handshake_deadline,
+                connecting.handshake_data(),
+            )
+            .await
+            {
+                Ok(Ok(data)) => data
+                    .downcast_ref::<quinn::crypto::rustls::HandshakeData>()
+                    .map(|hs| {
+                        let sni = hs.server_name.as_deref().unwrap_or("-");
+                        let alpn = hs
+                            .protocol
+                            .as_deref()
+                            .map(|p| String::from_utf8_lossy(p).into_owned())
+                            .unwrap_or_else(|| "-".to_string());
+                        format!("sni={sni}, alpn={alpn}")
+                    }),
+                Ok(Err(error)) => {
+                    record_handshake_failure(
+                        &metrics,
+                        peer_addr,
+                        None,
+                        &format!("failed: {error}"),
+                    );
+                    return;
+                }
+                Err(_) => {
+                    record_handshake_failure(
+                        &metrics,
+                        peer_addr,
+                        None,
+                        &format!("timed out ({:?})", settings.connection_handshake_timeout),
+                    );
+                    return;
+                }
+            };
+            let (connection, zero_rtt_accepted) = match connecting.into_0rtt() {
+                Ok((connection, zero_rtt_accepted)) => (connection, Some(zero_rtt_accepted)),
+                Err(connecting) => {
+                    match tokio::time::timeout_at(handshake_deadline, connecting).await {
+                        Ok(Ok(connection)) => (connection, None),
+                        Ok(Err(error)) => {
+                            record_handshake_failure(
+                                &metrics,
+                                peer_addr,
+                                hs_meta.as_deref(),
+                                &format!("failed: {error}"),
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            record_handshake_failure(
+                                &metrics,
+                                peer_addr,
+                                hs_meta.as_deref(),
+                                &format!("timed out ({:?})", settings.connection_handshake_timeout),
+                            );
+                            return;
+                        }
                     }
-                    Err(_) => {
-                        metrics
-                            .tuic
-                            .handshake_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                        metrics.record_client_event(
-                            "TUIC v5",
-                            ClientEventKind::HandshakeFailed,
-                            peer_addr,
-                            format!(
-                                "QUIC handshake timed out ({:?})",
-                                settings.connection_handshake_timeout
-                            ),
-                        );
-                        debug!(
-                            "TUIC connection handshake timed out after {:?}",
-                            settings.connection_handshake_timeout
-                        );
-                        return;
-                    }
-                };
+                }
+            };
 
             let _conn_guard = metrics.tuic.track_connection();
             let incoming_guard =
                 metrics.track_incoming("TUIC v5", connection.remote_address(), "Authenticating");
-            let context = Arc::new(RuntimeContext::with_task_limit(
-                OneShotNotifier::with_timeout(settings.auth_timeout),
-                settings.max_reassembly_bytes_per_session,
-                settings.session_timeout,
-                settings.socket_timeout,
-                settings.max_udp_sessions,
-                settings.max_tasks_per_connection,
-                Some(metrics),
-                Some(incoming_guard.entry()),
-            ));
+            let (hs_tx, hs_rx) =
+                tokio::sync::watch::channel::<Option<bool>>(if zero_rtt_accepted.is_some() {
+                    None
+                } else {
+                    Some(true)
+                });
+            let context = Arc::new(
+                RuntimeContext::with_task_limit(
+                    OneShotNotifier::with_timeout(settings.auth_timeout),
+                    settings.max_reassembly_bytes_per_session,
+                    settings.session_timeout,
+                    settings.socket_timeout,
+                    settings.max_udp_sessions,
+                    settings.max_tasks_per_connection,
+                    Some(Arc::clone(&metrics)),
+                    Some(incoming_guard.entry()),
+                )
+                .with_handshake_done(hs_rx)
+                .with_handshake_meta(hs_meta.clone()),
+            );
             let connection = Arc::new(connection);
             debug!("New TUIC connection (ID: {})", connection.stable_id());
 
-            let (uni_result, bidi_result, datagram_result) = tokio::join!(
+            let hs_conn = Arc::clone(&connection);
+            let hs_metrics = Arc::clone(&metrics);
+            let hs_context = Arc::clone(&context);
+            let hs_timeout = settings.connection_handshake_timeout;
+            let handshake_monitor = async move {
+                let Some(zero_rtt_accepted) = zero_rtt_accepted else {
+                    return;
+                };
+                tokio::select! {
+                    biased;
+                    accepted_0rtt = zero_rtt_accepted => {
+                        if !accepted_0rtt
+                            && let Some(error) = hs_conn.close_reason()
+                        {
+                            if !matches!(error, quinn::ConnectionError::LocallyClosed) {
+                                record_handshake_failure(
+                                    &hs_metrics,
+                                    peer_addr,
+                                    hs_meta.as_deref(),
+                                    &format!("failed: {error}"),
+                                );
+                            }
+                            hs_context.mark_auth_recorded();
+                            let _ = hs_tx.send(Some(false));
+                            hs_context.auth_done(false).await;
+                            return;
+                        }
+                        let _ = hs_tx.send(Some(true));
+                    }
+                    _ = tokio::time::sleep_until(handshake_deadline) => {
+                        hs_context.mark_auth_recorded();
+                        let _ = hs_tx.send(Some(false));
+                        hs_context.auth_done(false).await;
+                        record_handshake_failure(
+                            &hs_metrics,
+                            peer_addr,
+                            hs_meta.as_deref(),
+                            &format!("timed out ({hs_timeout:?})"),
+                        );
+                        hs_conn.close(0u32.into(), b"handshake timeout");
+                    }
+                }
+            };
+
+            let ((), uni_result, bidi_result, datagram_result) = tokio::join!(
+                handshake_monitor,
                 processor.process_uni(Arc::clone(&context), Arc::clone(&connection)),
                 processor.process_bidirectional(Arc::clone(&context), Arc::clone(&connection)),
                 processor.process_datagram(Arc::clone(&context), Arc::clone(&connection)),
@@ -312,25 +398,6 @@ async fn run_accept_loop(
     }
 }
 
-impl TuicServer {
-    fn reload_tls_certificate(&mut self) -> Result<()> {
-        let certs = load_certs(&self.cert_path)?;
-        let expires_at = certs.first().and_then(parse_cert_not_after_unix);
-        let key = load_key(&self.key_path)?;
-        let cert_key = build_certified_key(certs, key)?;
-        if let Some(resolver) = &self.cert_resolver {
-            resolver.update(cert_key);
-        }
-        self.cert_mtimes = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
-        self.metrics.register_certificate(
-            self.name,
-            self.cert_path.display().to_string(),
-            expires_at,
-        );
-        Ok(())
-    }
-}
-
 #[async_trait]
 impl Server for TuicServer {
     fn name(&self) -> &'static str {
@@ -338,33 +405,14 @@ impl Server for TuicServer {
     }
 
     async fn init(&mut self) -> Result<Instant, Error> {
-        let certs = load_certs(&self.cert_path)?;
-        let expires_at = certs.first().and_then(parse_cert_not_after_unix);
-        let key = load_key(&self.key_path)?;
-        let cert_key = build_certified_key(certs, key)?;
-        let cert_resolver = Arc::new(PeerAwareCertResolver::new(cert_key));
+        let cert_resolver = self.certs.init(&self.metrics)?;
 
-        let mut rustls_config = rustls::ServerConfig::builder_with_provider(build_ring_provider())
-            .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
-            .with_context(|| "Failed to set TLS protocol versions")?
-            .with_no_client_auth()
-            .with_cert_resolver(
-                Arc::clone(&cert_resolver) as Arc<dyn rustls::server::ResolvesServerCert>
-            );
+        let mut rustls_config = build_quic_tls_server_config(cert_resolver)?;
 
-        rustls_config.alpn_protocols = vec![b"h3".to_vec()];
-        rustls_config.max_early_data_size = u32::MAX;
-        rustls_config.send_half_rtt_data = true;
+        rustls_config.alpn_protocols = vec![b"h3".to_vec(), b"h3-29".to_vec(), b"tuic".to_vec()];
 
-        let quic_server_config = QuicServerConfig::with_initial(
-            Arc::new(rustls_config),
-            TLS13_AES_128_GCM_SHA256
-                .tls13()
-                .ok_or_else(|| anyhow!("Failed to get TLS 1.3 cipher suite"))?
-                .quic_suite()
-                .ok_or_else(|| anyhow!("Failed to get QUIC cipher suite"))?,
-        )
-        .with_context(|| "Failed to create QUIC server config")?;
+        let quic_server_config = QuicServerConfig::try_from(rustls_config)
+            .with_context(|| "Failed to create QUIC server config")?;
 
         let mut config = ServerConfig::with_crypto(Arc::new(quic_server_config));
 
@@ -373,9 +421,12 @@ impl Server for TuicServer {
 
             tc.max_concurrent_bidi_streams(1024u32.into())
                 .max_concurrent_uni_streams(1024u32.into())
-                .stream_receive_window(VarInt::from_u32(1 << 21))
-                .receive_window(VarInt::from_u32(1 << 22))
-                .send_window(1 << 22)
+                .stream_receive_window(VarInt::from_u32(8 * 1024 * 1024))
+                .receive_window(VarInt::from_u32(16 * 1024 * 1024))
+                .send_window(16 * 1024 * 1024)
+                .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+                .datagram_send_buffer_size(2 * 1024 * 1024)
+                .initial_rtt(Duration::from_millis(150))
                 .keep_alive_interval(Some(Duration::from_secs(10)))
                 .congestion_controller_factory(Arc::new(BbrConfig::default()))
                 .max_idle_timeout(Some(
@@ -388,18 +439,56 @@ impl Server for TuicServer {
 
         config.transport_config(Arc::new(transport_config));
 
-        let ep = Endpoint::server(config, self.socket)?;
+        const QUIC_UDP_SOCKET_BUF_BYTES: usize = 8 * 1024 * 1024;
+        let requested_endpoints = self.udp_endpoints.max(1);
+        #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+        let endpoint_count = requested_endpoints;
+        #[cfg(not(all(unix, not(any(target_os = "solaris", target_os = "illumos")))))]
+        let endpoint_count = {
+            if requested_endpoints > 1 {
+                tracing::warn!(
+                    "[TUIC v5] SO_REUSEPORT multi-endpoint sharding is unsupported on this OS; falling back to 1 endpoint"
+                );
+            }
+            1
+        };
+        let reuse_port = endpoint_count > 1;
 
-        self.ep = Some(ep);
-        self.cert_resolver = Some(cert_resolver);
-        self.cert_mtimes = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
-        self.metrics.register_certificate(
-            self.name,
-            self.cert_path.display().to_string(),
-            expires_at,
-        );
+        let mut eps = Vec::with_capacity(endpoint_count);
+        for idx in 0..endpoint_count {
+            let std_socket = bind_tuned_udp_socket_with_reuse_port(
+                self.socket,
+                QUIC_UDP_SOCKET_BUF_BYTES,
+                reuse_port,
+            )
+            .with_context(|| format!("Failed to bind TUIC UDP socket #{idx} on {}", self.socket))?;
+            if idx == 0 {
+                let sock_ref = socket2::SockRef::from(&std_socket);
+                if let (Ok(rcv), Ok(snd)) =
+                    (sock_ref.recv_buffer_size(), sock_ref.send_buffer_size())
+                {
+                    info!(
+                        "[TUIC v5] UDP socket buffers: rcvbuf={} KiB, sndbuf={} KiB (endpoints={})",
+                        rcv / 1024,
+                        snd / 1024,
+                        endpoint_count
+                    );
+                }
+            }
+            let ep = Endpoint::new(
+                EndpointConfig::default(),
+                Some(config.clone()),
+                std_socket,
+                Arc::new(TokioRuntime),
+            )?;
+            eps.push(ep);
+        }
+
+        let local_addr = eps[0].local_addr().unwrap_or(self.socket);
+        self.eps = eps;
         self.status = ServerStatus::Initialized(Instant::now());
-        self.metrics.set_server_status(self.name, "Initialized");
+        self.metrics
+            .register_server(self.name, &local_addr.to_string(), "Initialized");
         Ok(Instant::now())
     }
 
@@ -411,37 +500,43 @@ impl Server for TuicServer {
                 bail!("Server is still initializing");
             }
             ServerStatus::Initialized(_) => {
-                // Spawn the accept loop so start() returns promptly (consistent with Trojan)
-                let ep_clone = if let Some(ep) = &self.ep {
-                    let addr = ep
-                        .local_addr()
-                        .with_context(|| "Failed to get local address")?;
-                    info!("Starting TUIC server on {}", addr);
-                    ep.clone()
-                } else {
+                // Spawn the accept loop(s) so start() returns promptly (consistent with Trojan)
+                if self.eps.is_empty() {
                     bail!("Need to initialize EndPoint first, call init() method");
-                };
+                }
+                let addr = self.eps[0]
+                    .local_addr()
+                    .with_context(|| "Failed to get local address")?;
+                info!(
+                    "Starting TUIC server on {} ({} UDP endpoint(s))",
+                    addr,
+                    self.eps.len()
+                );
 
-                let tuic_processor = Arc::clone(&self.processor);
-                let shutdown_rx = self.shutdown_rx.as_mut().cloned();
-                let accept_settings = TuicAcceptSettings {
-                    max_reassembly_bytes_per_session: self.max_reassembly_bytes_per_session,
-                    max_udp_sessions: self.max_udp_sessions,
-                    session_timeout: self.session_timeout,
-                    socket_timeout: self.socket_timeout,
-                    max_connections: self.max_connections,
-                    max_tasks_per_connection: self.max_tasks_per_connection,
-                    connection_handshake_timeout: self.connection_handshake_timeout,
-                    auth_timeout: self.auth_timeout,
-                    shutdown_grace_period: self.shutdown_grace_period,
-                    metrics: Arc::clone(&self.metrics),
-                };
-                self.accept_task = Some(tokio::spawn(run_accept_loop(
-                    ep_clone,
-                    tuic_processor,
-                    accept_settings,
-                    shutdown_rx,
-                )));
+                let connection_slots = Arc::new(tokio::sync::Semaphore::new(self.max_connections));
+                self.accept_tasks.clear();
+                for ep in &self.eps {
+                    let tuic_processor = Arc::clone(&self.processor);
+                    let shutdown_rx = self.shutdown_rx.as_mut().cloned();
+                    let accept_settings = TuicAcceptSettings {
+                        max_reassembly_bytes_per_session: self.max_reassembly_bytes_per_session,
+                        max_udp_sessions: self.max_udp_sessions,
+                        session_timeout: self.session_timeout,
+                        socket_timeout: self.socket_timeout,
+                        connection_slots: Arc::clone(&connection_slots),
+                        max_tasks_per_connection: self.max_tasks_per_connection,
+                        connection_handshake_timeout: self.connection_handshake_timeout,
+                        auth_timeout: self.auth_timeout,
+                        shutdown_grace_period: self.shutdown_grace_period,
+                        metrics: Arc::clone(&self.metrics),
+                    };
+                    self.accept_tasks.push(tokio::spawn(run_accept_loop(
+                        ep.clone(),
+                        tuic_processor,
+                        accept_settings,
+                        shutdown_rx,
+                    )));
+                }
 
                 let instant = Instant::now();
                 self.status = ServerStatus::Running(instant);
@@ -464,11 +559,13 @@ impl Server for TuicServer {
                 self.status = ServerStatus::Stopped(Instant::now());
                 self.metrics.set_server_status(self.name, "Stopped");
 
-                if let Some(ep) = &self.ep {
+                for ep in &self.eps {
                     ep.close(0u32.into(), b"Server shutdown");
-                    info!("TUIC endpoint closed");
                 }
-                if let Some(accept_task) = self.accept_task.take() {
+                if !self.eps.is_empty() {
+                    info!("TUIC endpoint(s) closed");
+                }
+                for accept_task in self.accept_tasks.drain(..) {
                     accept_task.await.context("TUIC accept loop task failed")?;
                 }
                 Ok(Instant::now())
@@ -497,10 +594,12 @@ impl Server for TuicServer {
             })
             .collect::<Result<Vec<_>>>()?;
         let user_count = user_entries.len();
+        let cert_path = PathBuf::from(config.tuic().cert_path());
+        let key_path = PathBuf::from(config.tuic().key_path());
+
+        // Load and validate the new TLS certificate before mutating auth or stored paths.
+        self.certs.reload_from(cert_path, key_path, &self.metrics)?;
         self.auth.update_users(user_entries);
-        self.cert_path = PathBuf::from(config.tuic().cert_path());
-        self.key_path = PathBuf::from(config.tuic().key_path());
-        self.reload_tls_certificate()?;
         info!(
             "[TUIC v5] Hot-reloaded TLS certificate and {} user(s)",
             user_count
@@ -509,14 +608,6 @@ impl Server for TuicServer {
     }
 
     async fn reload_cert_if_changed(&mut self) -> Result<bool, Error> {
-        if self.cert_resolver.is_none() {
-            return Ok(false);
-        }
-        let current = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
-        if current == self.cert_mtimes || current.0.is_none() || current.1.is_none() {
-            return Ok(false);
-        }
-        self.reload_tls_certificate()?;
-        Ok(true)
+        self.certs.reload_if_changed(&self.metrics)
     }
 }

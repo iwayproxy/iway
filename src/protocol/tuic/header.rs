@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use std::fmt;
 
 use bytes::BufMut;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::{command::CommandType, version::Version};
 
@@ -28,16 +28,18 @@ impl Header {
         self.command_type.write_to(w);
     }
 
-    pub async fn read_from<R>(mut read: &mut R) -> Result<Self>
+    pub async fn read_from<R>(read: &mut R) -> Result<Self>
     where
         R: AsyncRead + Unpin,
     {
-        let version = Version::read_from(&mut read)
+        let mut buf = [0u8; 2];
+        read.read_exact(&mut buf)
             .await
-            .context("Failed to parse version!")?;
-        let command_type = CommandType::read_from(&mut read)
-            .await
-            .context("Failed to parse command type")?;
+            .context("Failed to read TUIC header")?;
+        let version = Version::try_from(buf[0])
+            .with_context(|| format!("Failed to parse version from value: 0x{:02X}", buf[0]))?;
+        let command_type = CommandType::try_from(buf[1])
+            .with_context(|| format!("Failed to parse command type from byte: 0x{:02x}", buf[1]))?;
 
         Ok(Self {
             version,

@@ -266,35 +266,57 @@ impl TrojanConnectionProcessor {
             context.incoming.clone(),
         );
 
-        let target_addrs = match tokio::time::timeout(
-            self.connect_timeout,
-            request.address.resolve_socket_addrs(),
-        )
-        .await
-        {
-            Ok(Ok(addrs)) => addrs,
-            Ok(Err(err)) => {
-                self.metrics
-                    .trojan
-                    .tcp_dial_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                outgoing.mark_failed(err.to_string());
-                return Err(err);
+        let target_addrs = if let Some(cached) = request.address.resolve_cached_all() {
+            cached
+        } else {
+            let resolve_result = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return Ok(()),
+                res = tokio::time::timeout(
+                    self.connect_timeout,
+                    request.address.resolve_socket_addrs(),
+                ) => res,
+            };
+            match resolve_result {
+                Ok(Ok(addrs)) => addrs,
+                Ok(Err(err)) => {
+                    self.metrics
+                        .trojan
+                        .tcp_dial_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    outgoing.mark_failed(err.to_string());
+                    return Err(err);
+                }
+                Err(err) => {
+                    self.metrics
+                        .trojan
+                        .tcp_dial_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    outgoing.mark_failed("DNS resolution timeout");
+                    return Err(anyhow::Error::from(err)
+                        .context("Timed out resolving Trojan target address"));
+                }
             }
+        };
+
+        let target_addrs = match crate::net::acl::filter_allowed_addrs(target_addrs) {
+            Ok(addrs) => addrs,
             Err(err) => {
                 self.metrics
                     .trojan
                     .tcp_dial_failures
                     .fetch_add(1, Ordering::Relaxed);
-                outgoing.mark_failed("DNS resolution timeout");
-                return Err(
-                    anyhow::Error::from(err).context("Timed out resolving Trojan target address")
-                );
+                outgoing.mark_failed(err.to_string());
+                return Err(err.context(format!("Blocked Trojan TCP target {}", request.address)));
             }
         };
 
-        let mut server_stream = match net_tcp::connect_any(target_addrs, self.connect_timeout).await
-        {
+        let connect_result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Ok(()),
+            res = net_tcp::connect_any(target_addrs, self.connect_timeout) => res,
+        };
+        let mut server_stream = match connect_result {
             Ok(s) => s,
             Err(err) => {
                 self.metrics
@@ -337,7 +359,7 @@ impl TrojanConnectionProcessor {
         let res = tokio::select! {
             biased;
             _ = shutdown.cancelled() => Ok(()),
-            res = relay_tcp(stream, counted_upstream, 32 * 1024) => res,
+            res = relay_tcp(stream, counted_upstream, 64 * 1024) => res,
         };
         if let Err(err) = &res {
             outgoing.mark_failed(err.to_string());

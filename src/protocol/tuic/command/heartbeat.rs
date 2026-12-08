@@ -11,6 +11,10 @@ pub struct Heartbeat {
 }
 
 impl Heartbeat {
+    pub fn new(header: Header) -> Self {
+        Self { header }
+    }
+
     pub async fn read_from<R>(header: Header, mut _read: &mut R) -> Result<Self>
     where
         R: AsyncRead + Unpin,

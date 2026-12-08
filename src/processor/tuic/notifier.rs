@@ -5,6 +5,19 @@ use tracing::debug;
 
 const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthWaitResult {
+    Authenticated,
+    Rejected,
+    TimedOut,
+}
+
+impl AuthWaitResult {
+    pub fn is_authenticated(self) -> bool {
+        matches!(self, Self::Authenticated)
+    }
+}
+
 pub struct OneShotNotifier {
     tx: watch::Sender<Option<bool>>,
     _rx: watch::Receiver<Option<bool>>,
@@ -21,6 +34,10 @@ impl OneShotNotifier {
         }
     }
 
+    pub fn timeout_duration(&self) -> Duration {
+        self.auth_timeout
+    }
+
     pub fn notify(&self, v: bool) {
         if self.tx.borrow().is_some() {
             return;
@@ -28,23 +45,33 @@ impl OneShotNotifier {
         let _ = self.tx.send(Some(v));
     }
 
-    pub async fn wait(&self) -> Option<bool> {
+    pub fn is_authenticated(&self) -> bool {
+        matches!(*self.tx.borrow(), Some(true))
+    }
+
+    pub async fn wait(&self) -> AuthWaitResult {
         self.wait_timeout(self.auth_timeout).await
     }
 
-    pub async fn wait_timeout(&self, dur: Duration) -> Option<bool> {
+    pub async fn wait_timeout(&self, dur: Duration) -> AuthWaitResult {
         let mut rx = self.tx.subscribe();
 
         if let Some(v) = *rx.borrow() {
-            return Some(v);
+            return if v {
+                AuthWaitResult::Authenticated
+            } else {
+                AuthWaitResult::Rejected
+            };
         }
 
         match timeout(dur, rx.changed()).await {
-            Ok(Ok(())) => *rx.borrow(),
-            Ok(Err(_)) => *rx.borrow(),
+            Ok(Ok(())) | Ok(Err(_)) => match *rx.borrow() {
+                Some(true) => AuthWaitResult::Authenticated,
+                Some(false) | None => AuthWaitResult::Rejected,
+            },
             Err(_) => {
                 debug!("Wait for authentication timeout after {:?}", dur);
-                Some(false)
+                AuthWaitResult::TimedOut
             }
         }
     }
@@ -70,12 +97,16 @@ mod tests {
             tx.notify(true);
         });
 
-        assert_eq!(notifier.wait().await, Some(true));
+        assert_eq!(notifier.wait().await, AuthWaitResult::Authenticated);
     }
 
     #[tokio::test]
-    async fn respects_configured_timeout() {
-        let notifier = OneShotNotifier::with_timeout(Duration::from_millis(20));
-        assert_eq!(notifier.wait().await, Some(false));
+    async fn respects_configured_timeout_and_distinguishes_rejection() {
+        let timed_out = OneShotNotifier::with_timeout(Duration::from_millis(20));
+        assert_eq!(timed_out.wait().await, AuthWaitResult::TimedOut);
+
+        let rejected = OneShotNotifier::with_timeout(Duration::from_secs(5));
+        rejected.notify(false);
+        assert_eq!(rejected.wait().await, AuthWaitResult::Rejected);
     }
 }

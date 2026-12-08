@@ -2,18 +2,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::authenticate::trojan::TrojanAuthenticationManager;
 use crate::metrics::{ClientEventKind, ServerMetrics};
 use crate::processor::trojan::{RuntimeContext, TrojanConnectionProcessor};
-use crate::server::resolver::PeerAwareCertResolver;
-use crate::server::tls::{
-    build_certified_key, build_tls_acceptor_with_resolver, file_mtime, load_certs, load_key,
-    parse_cert_not_after_unix,
-};
+use crate::server::tls::{TlsCertManager, build_tls_acceptor_from_resolver};
 
-use super::{Server, ServerStatus};
+use super::{Server, ServerStatus, wait_for_shutdown};
 
 use anyhow::{Context, Error, Result, bail};
 use async_trait::async_trait;
@@ -29,15 +25,12 @@ pub struct TrojanServer {
     socket_addr: SocketAddr,
     listener: Option<TcpListener>,
     tls_acceptor: Option<TlsAcceptor>,
-    cert_resolver: Option<Arc<PeerAwareCertResolver>>,
-    cert_mtimes: (Option<SystemTime>, Option<SystemTime>),
+    certs: TlsCertManager,
     auth: Arc<TrojanAuthenticationManager>,
     status: ServerStatus,
     processor: Arc<TrojanConnectionProcessor>,
     fallback_addr: Option<SocketAddr>,
     shutdown_rx: Option<Receiver<()>>,
-    cert_path: PathBuf,
-    key_path: PathBuf,
     max_connection_tasks: usize,
     tcp_connect_timeout: Duration,
     tls_handshake_timeout: Duration,
@@ -100,15 +93,16 @@ impl TrojanServer {
             socket_addr: socket,
             listener: None,
             tls_acceptor: None,
-            cert_resolver: None,
-            cert_mtimes: (None, None),
+            certs: TlsCertManager::new(
+                "Trojan",
+                PathBuf::from(config.trojan().cert_path()),
+                PathBuf::from(config.trojan().key_path()),
+            ),
             auth,
             status: ServerStatus::Initializing(Instant::now()),
             processor,
             fallback_addr,
             shutdown_rx,
-            cert_path: PathBuf::from(config.trojan().cert_path()),
-            key_path: PathBuf::from(config.trojan().key_path()),
             max_connection_tasks,
             tcp_connect_timeout: config.runtime().tcp_connect_timeout(),
             tls_handshake_timeout: config.runtime().tls_handshake_timeout(),
@@ -117,23 +111,6 @@ impl TrojanServer {
             metrics,
             accept_task: None,
         })
-    }
-
-    fn reload_tls_certificate(&mut self) -> Result<()> {
-        let certs = load_certs(&self.cert_path)?;
-        let expires_at = certs.first().and_then(parse_cert_not_after_unix);
-        let key = load_key(&self.key_path)?;
-        let cert_key = build_certified_key(certs, key)?;
-        if let Some(resolver) = &self.cert_resolver {
-            resolver.update(cert_key);
-        }
-        self.cert_mtimes = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
-        self.metrics.register_certificate(
-            self.name,
-            self.cert_path.display().to_string(),
-            expires_at,
-        );
-        Ok(())
     }
 }
 
@@ -148,30 +125,22 @@ impl Server for TrojanServer {
 
         info!("[Trojan] Initializing server at {}", self.socket_addr);
 
-        let certs = load_certs(&self.cert_path)?;
-        let expires_at = certs.first().and_then(parse_cert_not_after_unix);
-        let key = load_key(&self.key_path)?;
-        let cert_key = build_certified_key(certs, key)?;
-        let (tls_acceptor, cert_resolver) = build_tls_acceptor_with_resolver(cert_key)
+        let resolver = self.certs.init(&self.metrics)?;
+        let tls_acceptor = build_tls_acceptor_from_resolver(resolver)
             .with_context(|| "Failed to build TLS acceptor")?;
 
         let listener = TcpListener::bind(self.socket_addr)
             .await
             .with_context(|| format!("Failed to bind to {}", self.socket_addr))?;
 
-        info!("[Trojan] Bound listener on {}", self.socket_addr);
+        let local_addr = listener.local_addr().unwrap_or(self.socket_addr);
+        info!("[Trojan] Bound listener on {}", local_addr);
 
         self.listener = Some(listener);
         self.tls_acceptor = Some(tls_acceptor);
-        self.cert_resolver = Some(cert_resolver);
-        self.cert_mtimes = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
-        self.metrics.register_certificate(
-            self.name,
-            self.cert_path.display().to_string(),
-            expires_at,
-        );
         self.status = ServerStatus::Initialized(instant);
-        self.metrics.set_server_status(self.name, "Initialized");
+        self.metrics
+            .register_server(self.name, &local_addr.to_string(), "Initialized");
 
         info!("[Trojan] Initialization completed");
 
@@ -263,10 +232,12 @@ impl Server for TrojanServer {
             .map(|u| u.password().to_string())
             .collect();
         let user_count = passwords.len();
+        let cert_path = PathBuf::from(config.trojan().cert_path());
+        let key_path = PathBuf::from(config.trojan().key_path());
+
+        // Load and validate the new TLS certificate before mutating auth or stored paths.
+        self.certs.reload_from(cert_path, key_path, &self.metrics)?;
         self.auth.update_passwords(passwords);
-        self.cert_path = PathBuf::from(config.trojan().cert_path());
-        self.key_path = PathBuf::from(config.trojan().key_path());
-        self.reload_tls_certificate()?;
         info!(
             "[Trojan] Hot-reloaded TLS certificate and {} user(s)",
             user_count
@@ -275,15 +246,7 @@ impl Server for TrojanServer {
     }
 
     async fn reload_cert_if_changed(&mut self) -> Result<bool, Error> {
-        if self.cert_resolver.is_none() {
-            return Ok(false);
-        }
-        let current = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
-        if current == self.cert_mtimes || current.0.is_none() || current.1.is_none() {
-            return Ok(false);
-        }
-        self.reload_tls_certificate()?;
-        Ok(true)
+        self.certs.reload_if_changed(&self.metrics)
     }
 }
 
@@ -329,6 +292,15 @@ async fn accept_loop(
             Ok(connection) => connection,
             Err(e) => {
                 error!("[Trojan] Failed to accept connection: {}", e);
+                tokio::select! {
+                    biased;
+                    _ = settings.shutdown.cancelled() => break,
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        settings.shutdown.cancel();
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
                 continue;
             }
         };
@@ -337,7 +309,7 @@ async fn accept_loop(
             drop(tcp_stream);
             continue;
         }
-        let _ = tcp_stream.set_nodelay(true);
+        crate::net::tcp::configure_tcp_stream(&tcp_stream);
 
         let permit = tokio::select! {
             biased;
@@ -393,14 +365,6 @@ async fn accept_loop(
     }
 
     Ok(())
-}
-
-async fn wait_for_shutdown(shutdown_rx: &mut Option<Receiver<()>>) {
-    if let Some(rx) = shutdown_rx {
-        let _ = rx.changed().await;
-    } else {
-        std::future::pending::<()>().await;
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -516,7 +480,21 @@ async fn handle_connection(
 
     match tls_result {
         Ok(Ok(tls_stream)) => {
-            debug!("[Trojan] TLS handshake completed with {}", peer_addr);
+            {
+                let conn = tls_stream.get_ref().1;
+                let kx = conn
+                    .negotiated_key_exchange_group()
+                    .map(|g| format!("{:?}", g.name()))
+                    .unwrap_or_else(|| "-".to_string());
+                let suite = conn
+                    .negotiated_cipher_suite()
+                    .map(|s| format!("{:?}", s.suite()))
+                    .unwrap_or_else(|| "-".to_string());
+                debug!(
+                    "[Trojan] TLS handshake completed with {} (kx={}, suite={})",
+                    peer_addr, kx, suite
+                );
+            }
             incoming_guard.set_state("Authenticating");
             let context = Arc::new(RuntimeContext::with_incoming(
                 peer_addr,
@@ -588,12 +566,11 @@ mod tests {
     }
 
     fn test_tls_acceptor() -> tokio_rustls::TlsAcceptor {
-        let config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(NoCertificateResolver));
+        let config = ServerConfig::builder_with_provider(crate::server::tls::build_tls_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(NoCertificateResolver));
         tokio_rustls::TlsAcceptor::from(Arc::new(config))
     }
 
@@ -652,5 +629,55 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_reload_config_preserves_existing_auth_and_cert_paths() {
+        use sha2::{Digest, Sha224};
+
+        let initial_toml = r#"
+[trojan]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "server.crt"
+key_path = "server.key"
+
+[[trojan.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "original-password"
+"#;
+        let initial_cfg: crate::config::Config = toml::from_str(initial_toml).unwrap();
+        let mut server = TrojanServer::new_with_config(
+            Arc::new(initial_cfg),
+            None,
+            Arc::new(ServerMetrics::new()),
+        )
+        .unwrap();
+
+        let bad_toml = r#"
+[trojan]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "/nonexistent/cert.pem"
+key_path = "/nonexistent/key.pem"
+
+[[trojan.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "new-password"
+"#;
+        let bad_cfg: crate::config::Config = toml::from_str(bad_toml).unwrap();
+        assert!(server.reload_config(&bad_cfg).await.is_err());
+
+        let mut hasher = Sha224::new();
+        hasher.update(b"original-password");
+        let original_hash = hex::encode(hasher.finalize());
+        assert!(server.auth.verify_password_hash(&original_hash));
+        assert_eq!(
+            server.certs.paths(),
+            (
+                std::path::Path::new("server.crt"),
+                std::path::Path::new("server.key")
+            )
+        );
     }
 }

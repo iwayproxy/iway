@@ -4,12 +4,15 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tracing::{debug, warn};
 
 use crate::config::DEFAULT_MAX_TASKS_PER_CONNECTION;
 use crate::metrics::{IncomingConnEntry, ServerMetrics};
-use crate::processor::tuic::{notifier::OneShotNotifier, session::UdpSession};
+use crate::processor::tuic::{
+    notifier::{AuthWaitResult, OneShotNotifier},
+    session::UdpSession,
+};
 
 pub struct RuntimeContext {
     notifier: OneShotNotifier,
@@ -21,6 +24,8 @@ pub struct RuntimeContext {
     task_slots: Arc<Semaphore>,
     metrics: Option<Arc<ServerMetrics>>,
     incoming: Option<Arc<IncomingConnEntry>>,
+    handshake_done: Option<watch::Receiver<Option<bool>>>,
+    handshake_meta: Option<Arc<str>>,
     auth_recorded: AtomicBool,
     session_gate: Mutex<()>,
 }
@@ -66,9 +71,47 @@ impl RuntimeContext {
             task_slots: Arc::new(Semaphore::new(max_tasks_per_connection.max(1))),
             metrics,
             incoming,
+            handshake_done: None,
+            handshake_meta: None,
             auth_recorded: AtomicBool::new(false),
             session_gate: Mutex::new(()),
         }
+    }
+
+    pub fn with_handshake_done(mut self, rx: watch::Receiver<Option<bool>>) -> Self {
+        self.handshake_done = Some(rx);
+        self
+    }
+
+    pub fn with_handshake_meta(mut self, meta: Option<String>) -> Self {
+        self.handshake_meta = meta.map(Arc::from);
+        self
+    }
+
+    pub fn handshake_meta(&self) -> Option<&str> {
+        self.handshake_meta.as_deref()
+    }
+
+    pub fn auth_timeout(&self) -> Duration {
+        self.notifier.timeout_duration()
+    }
+
+    /// Waits for the 1-RTT QUIC/TLS handshake to complete (required before TLS keying
+    /// material export on 0-RTT connections). Returns `true` if the handshake succeeded.
+    pub async fn wait_for_handshake(&self) -> bool {
+        let Some(rx) = &self.handshake_done else {
+            return true;
+        };
+        let mut rx = rx.clone();
+        if let Some(done) = *rx.borrow() {
+            return done;
+        }
+        while rx.changed().await.is_ok() {
+            if let Some(done) = *rx.borrow() {
+                return done;
+            }
+        }
+        false
     }
 
     pub fn incoming(&self) -> Option<Arc<IncomingConnEntry>> {
@@ -88,8 +131,12 @@ impl RuntimeContext {
         self.notifier.notify(result);
     }
 
-    pub async fn wait_for_auth(&self) -> Option<bool> {
+    pub async fn wait_for_auth(&self) -> AuthWaitResult {
         self.notifier.wait().await
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.notifier.is_authenticated()
     }
 
     pub fn get_session(&self, associate_id: u16) -> anyhow::Result<UdpSession> {
@@ -143,7 +190,8 @@ impl RuntimeContext {
             self.metrics.clone(),
             associate_id,
             self.incoming.clone(),
-        );
+        )
+        .with_registry(Arc::downgrade(&self.udp_sessions));
         self.udp_sessions.insert(associate_id, session.clone());
         Ok(session)
     }

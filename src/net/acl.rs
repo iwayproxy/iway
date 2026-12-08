@@ -1,0 +1,278 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
+use std::sync::{Arc, LazyLock};
+
+use anyhow::{Context, Result, bail};
+use arc_swap::ArcSwap;
+
+/// Parsed IPv4 or IPv6 CIDR network range for constant-time bitmask matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl IpCidr {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        match (*self, canonical) {
+            (IpCidr::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
+            (IpCidr::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
+            _ => false,
+        }
+    }
+}
+
+impl FromStr for IpCidr {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        let s = raw.trim();
+        let (addr_str, prefix_opt) = match s.split_once('/') {
+            Some((a, p)) => (a.trim(), Some(p.trim())),
+            None => (s, None),
+        };
+        let ip: IpAddr = addr_str
+            .parse()
+            .with_context(|| format!("Invalid IP address in CIDR '{raw}'"))?;
+        match ip {
+            IpAddr::V4(v4) => {
+                let prefix: u32 = match prefix_opt {
+                    Some(p) => p
+                        .parse()
+                        .with_context(|| format!("Invalid IPv4 prefix length in '{raw}'"))?,
+                    None => 32,
+                };
+                if prefix > 32 {
+                    bail!("IPv4 prefix length {prefix} exceeds 32 in '{raw}'");
+                }
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                Ok(IpCidr::V4 {
+                    network: u32::from(v4) & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let prefix: u32 = match prefix_opt {
+                    Some(p) => p
+                        .parse()
+                        .with_context(|| format!("Invalid IPv6 prefix length in '{raw}'"))?,
+                    None => 128,
+                };
+                if prefix > 128 {
+                    bail!("IPv6 prefix length {prefix} exceeds 128 in '{raw}'");
+                }
+                // Canonicalize IPv4-mapped IPv6 CIDRs (e.g. `::ffff:10.0.0.0/104`) into IPv4 CIDRs
+                // so they match `IpAddr::to_canonical()` symmetrically in `contains()`.
+                if prefix >= 96
+                    && let Some(v4) = v6.to_ipv4_mapped()
+                {
+                    let v4_prefix = prefix - 96;
+                    let mask = if v4_prefix == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - v4_prefix)
+                    };
+                    return Ok(IpCidr::V4 {
+                        network: u32::from(v4) & mask,
+                        mask,
+                    });
+                }
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                Ok(IpCidr::V6 {
+                    network: u128::from(v6) & mask,
+                    mask,
+                })
+            }
+        }
+    }
+}
+
+/// Returns true if `ip` is a loopback, private, link-local (including cloud IMDS 169.254.169.254),
+/// CGNAT (100.64.0.0/10), unspecified, broadcast, or multicast address.
+/// IPv4-mapped IPv6 addresses (`::ffff:x.x.x.x`) are canonicalized to IPv4 first so they
+/// cannot bypass IPv4 private-network checks.
+#[inline]
+pub fn is_private_or_reserved(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => is_private_or_reserved_v4(v4),
+        IpAddr::V6(v6) => is_private_or_reserved_v6(v6),
+    }
+}
+
+#[inline]
+fn is_private_or_reserved_v4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        // Shared Address Space / CGNAT (RFC 6598): 100.64.0.0/10
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        // "This network" (RFC 1122): 0.0.0.0/8
+        || octets[0] == 0
+}
+
+#[inline]
+fn is_private_or_reserved_v6(v6: Ipv6Addr) -> bool {
+    let seg0 = v6.segments()[0];
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        // Unique Local Addresses (RFC 4193): fc00::/7
+        || (seg0 & 0xfe00) == 0xfc00
+        // Link-local unicast: fe80::/10
+        || (seg0 & 0xffc0) == 0xfe80
+}
+
+/// Runtime outbound IP access control policy.
+#[derive(Debug, Clone, Default)]
+pub struct OutboundAcl {
+    block_private: bool,
+    blocked_cidrs: Vec<IpCidr>,
+}
+
+impl OutboundAcl {
+    pub fn from_raw(block_private: bool, cidrs: &[String]) -> Result<Self> {
+        let mut parsed = Vec::with_capacity(cidrs.len());
+        for raw in cidrs {
+            parsed.push(raw.parse::<IpCidr>()?);
+        }
+        Ok(Self {
+            block_private,
+            blocked_cidrs: parsed,
+        })
+    }
+
+    /// Fast check: returns `false` immediately when no rules are configured.
+    #[inline]
+    pub fn is_permissive(&self) -> bool {
+        !self.block_private && self.blocked_cidrs.is_empty()
+    }
+
+    #[inline]
+    pub fn is_blocked(&self, ip: IpAddr) -> bool {
+        if self.is_permissive() {
+            return false;
+        }
+        if self.block_private && is_private_or_reserved(ip) {
+            return true;
+        }
+        self.blocked_cidrs.iter().any(|cidr| cidr.contains(ip))
+    }
+}
+
+static GLOBAL_OUTBOUND_ACL: LazyLock<ArcSwap<OutboundAcl>> =
+    LazyLock::new(|| ArcSwap::from_pointee(OutboundAcl::default()));
+
+/// Updates the global outbound ACL policy atomically (lock-free, safe for SIGHUP hot-reload).
+pub fn configure_outbound_acl(block_private: bool, cidrs: &[String]) -> Result<()> {
+    let acl = OutboundAcl::from_raw(block_private, cidrs)?;
+    GLOBAL_OUTBOUND_ACL.store(Arc::new(acl));
+    Ok(())
+}
+
+/// Checks whether an outbound connection to `ip` is permitted by the active ACL policy.
+#[inline]
+pub fn is_outbound_allowed(ip: IpAddr) -> bool {
+    let acl = GLOBAL_OUTBOUND_ACL.load();
+    !acl.is_blocked(ip)
+}
+
+/// Filters a list of resolved outbound socket addresses through the active ACL policy.
+/// Returns an error if all resolved addresses are blocked.
+pub fn filter_allowed_addrs(addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
+    let acl = GLOBAL_OUTBOUND_ACL.load();
+    if acl.is_permissive() {
+        return Ok(addrs);
+    }
+    let allowed: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|addr| !acl.is_blocked(addr.ip()))
+        .collect();
+    if allowed.is_empty() {
+        bail!("Outbound destination blocked by security ACL policy");
+    }
+    Ok(allowed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ipv4_ipv6_cidrs_and_matches_canonical_addresses() {
+        let imds: IpCidr = "169.254.169.254/32".parse().unwrap();
+        assert!(imds.contains("169.254.169.254".parse().unwrap()));
+        // IPv4-mapped IPv6 must not bypass IPv4 CIDR rules.
+        assert!(imds.contains("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(!imds.contains("169.254.169.253".parse().unwrap()));
+
+        let v4_net: IpCidr = "10.0.0.0/8".parse().unwrap();
+        assert!(v4_net.contains("10.255.0.1".parse().unwrap()));
+        assert!(!v4_net.contains("11.0.0.1".parse().unwrap()));
+
+        let v6_net: IpCidr = "fc00::/7".parse().unwrap();
+        assert!(v6_net.contains("fd12:3456::1".parse().unwrap()));
+        assert!(!v6_net.contains("2001:db8::1".parse().unwrap()));
+
+        // IPv4-mapped IPv6 CIDRs canonicalize to IPv4 so both forms match symmetrically.
+        let mapped_net: IpCidr = "::ffff:10.0.0.0/104".parse().unwrap();
+        assert!(mapped_net.contains("10.20.30.40".parse().unwrap()));
+        assert!(mapped_net.contains("::ffff:10.20.30.40".parse().unwrap()));
+        assert!(!mapped_net.contains("11.0.0.1".parse().unwrap()));
+
+        let bare_ip: IpCidr = "203.0.113.5".parse().unwrap();
+        assert!(bare_ip.contains("203.0.113.5".parse().unwrap()));
+        assert!(!bare_ip.contains("203.0.113.6".parse().unwrap()));
+
+        assert!("10.0.0.0/33".parse::<IpCidr>().is_err());
+        assert!("fc00::/129".parse::<IpCidr>().is_err());
+        assert!("not-a-cidr".parse::<IpCidr>().is_err());
+    }
+
+    #[test]
+    fn block_private_catches_loopback_rfc1918_imds_cgnat_and_mapped_v6() {
+        let acl = OutboundAcl::from_raw(true, &[]).unwrap();
+        for blocked in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(
+                acl.is_blocked(blocked.parse().unwrap()),
+                "expected {blocked} to be blocked"
+            );
+        }
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(
+                !acl.is_blocked(allowed.parse().unwrap()),
+                "expected {allowed} to be allowed"
+            );
+        }
+    }
+}

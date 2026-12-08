@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, bail};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use tokio::sync::watch;
 
 use iway::{config, server::ServerManager};
@@ -111,13 +114,191 @@ fn recommended_worker_threads(cpu_load_ratio: f64) -> usize {
     max(1, (cpus as f64 * cpu_load_ratio).round() as usize)
 }
 
-fn main() {
-    if let Some(arg) = env::args().nth(1)
-        && matches!(arg.as_str(), "-V" | "--version")
-    {
-        println!("iway {}", iway::VERSION_WITH_COMMIT);
-        return;
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Run(PathBuf),
+    Check(PathBuf),
+    Version,
+    Help,
+}
+
+fn parse_cli_args<I>(args: I) -> Result<CliAction>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut check_only = false;
+    let mut config_path: Option<PathBuf> = None;
+
+    for arg in args {
+        match arg.as_str() {
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-t" | "--check" | "--test-config" => check_only = true,
+            flag if flag.starts_with('-') => {
+                bail!("Unknown option '{flag}'. Run 'iway --help' for usage.");
+            }
+            path => {
+                if config_path.is_some() {
+                    bail!(
+                        "Unexpected extra positional argument '{path}'. Run 'iway --help' for usage."
+                    );
+                }
+                config_path = Some(PathBuf::from(path));
+            }
+        }
     }
+
+    let path = config_path.unwrap_or_else(|| PathBuf::from("config.toml"));
+    if check_only {
+        Ok(CliAction::Check(path))
+    } else {
+        Ok(CliAction::Run(path))
+    }
+}
+
+fn print_help() {
+    println!(
+        "iWay {} — High-performance TUIC v5 & Trojan proxy server\n\n\
+         USAGE:\n    \
+           iway [OPTIONS] [CONFIG_PATH]\n\n\
+         ARGS:\n    \
+           [CONFIG_PATH]    Path to TOML configuration file (default: config.toml)\n\n\
+         OPTIONS:\n    \
+           -t, --check      Validate configuration and TLS certificate/key files, then exit\n    \
+           -V, --version    Print version and git commit\n    \
+           -h, --help       Print this help message",
+        iway::VERSION_WITH_COMMIT
+    );
+}
+
+fn format_cert_expiry_status(expires: Option<u64>) -> String {
+    let Some(ts) = expires else {
+        return "unknown".to_string();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if ts <= now {
+        format!("{ts} [WARNING: certificate expired]")
+    } else {
+        let days = (ts - now) / 86_400;
+        format!("{ts} ({days}d remaining)")
+    }
+}
+
+fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
+    let config = config::Config::from_file(path)
+        .with_context(|| format!("Failed to validate configuration from {}", path.display()))?;
+
+    let mut summary = Vec::new();
+    let mut enabled_servers = 0usize;
+
+    if config.tuic().enabled() {
+        enabled_servers += 1;
+        let cert_path = Path::new(config.tuic().cert_path());
+        let key_path = Path::new(config.tuic().key_path());
+        let certs = iway::server::tls::load_certs(cert_path)
+            .with_context(|| format!("[tuic] invalid cert_path {}", cert_path.display()))?;
+        let key = iway::server::tls::load_key(key_path)
+            .with_context(|| format!("[tuic] invalid key_path {}", key_path.display()))?;
+        let expires = certs
+            .first()
+            .and_then(iway::server::tls::parse_cert_not_after_unix);
+        let _ = iway::server::tls::build_certified_key(certs, key)
+            .context("[tuic] failed to build TLS certified key")?;
+        summary.push(format!(
+            "TUIC v5: listen={}, users={}, udp_endpoints={}, cert_expires={}",
+            config.tuic().server_addr(),
+            config.tuic().users().len(),
+            config.tuic().udp_endpoints(),
+            format_cert_expiry_status(expires)
+        ));
+    }
+
+    if config.trojan().enabled() {
+        enabled_servers += 1;
+        let cert_path = Path::new(config.trojan().cert_path());
+        let key_path = Path::new(config.trojan().key_path());
+        let certs = iway::server::tls::load_certs(cert_path)
+            .with_context(|| format!("[trojan] invalid cert_path {}", cert_path.display()))?;
+        let key = iway::server::tls::load_key(key_path)
+            .with_context(|| format!("[trojan] invalid key_path {}", key_path.display()))?;
+        let expires = certs
+            .first()
+            .and_then(iway::server::tls::parse_cert_not_after_unix);
+        let _ = iway::server::tls::build_certified_key(certs, key)
+            .context("[trojan] failed to build TLS certified key")?;
+        summary.push(format!(
+            "Trojan: listen={}, users={}, fallback={}, cert_expires={}",
+            config.trojan().server_addr(),
+            config.trojan().users().len(),
+            config.trojan().fallback_addr().unwrap_or("none"),
+            format_cert_expiry_status(expires)
+        ));
+    }
+
+    if config.monitor().enabled() {
+        enabled_servers += 1;
+        summary.push(format!(
+            "Monitor: listen={}, auth={}, theme={}",
+            config.monitor().listen_addr(),
+            if config.monitor().auth_token().is_some() {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            config.monitor().theme()
+        ));
+    }
+
+    if enabled_servers == 0 {
+        bail!("Configuration is valid TOML, but no servers (tuic, trojan, monitor) are enabled");
+    }
+
+    summary.push(format!(
+        "Security: auto_ban={}, block_private_outbound={}, blocked_cidrs={}",
+        config.security().auto_ban_enabled(),
+        config.security().block_private_outbound(),
+        config.security().blocked_outbound_cidrs().len()
+    ));
+
+    Ok(summary)
+}
+
+fn main() {
+    let action = match parse_cli_args(env::args().skip(1)) {
+        Ok(action) => action,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    let config_path = match action {
+        CliAction::Version => {
+            println!("iway {}", iway::VERSION_WITH_COMMIT);
+            return;
+        }
+        CliAction::Help => {
+            print_help();
+            return;
+        }
+        CliAction::Check(path) => match check_config_and_certs(&path) {
+            Ok(lines) => {
+                println!("Configuration OK ({})", path.display());
+                for line in lines {
+                    println!("  - {line}");
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("Configuration check failed: {err:#}");
+                std::process::exit(1);
+            }
+        },
+        CliAction::Run(path) => path,
+    };
 
     let _log_guard = init_logger();
     info!(
@@ -126,10 +307,7 @@ fn main() {
         iway::GIT_COMMIT
     );
 
-    let config_path = env::args()
-        .nth(1)
-        .unwrap_or_else(|| String::from("config.toml"));
-    let config = match load_config(Path::new(&config_path)) {
+    let config = match load_config(&config_path) {
         Ok(config) => Arc::new(config),
         Err(error) => {
             error!("Application error: {}", error);
@@ -157,7 +335,7 @@ fn main() {
         }
     };
 
-    if let Err(e) = runtime.block_on(async_main(config, PathBuf::from(&config_path), num_threads)) {
+    if let Err(e) = runtime.block_on(async_main(config, config_path, num_threads)) {
         error!("Application error: {}", e);
         std::process::exit(1);
     }
@@ -375,6 +553,48 @@ mod tests {
 
         assert!(load_config(&path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), malformed);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cli_parses_flags_and_config_paths() {
+        assert_eq!(
+            parse_cli_args(Vec::<String>::new()).unwrap(),
+            CliAction::Run(PathBuf::from("config.toml"))
+        );
+        assert_eq!(
+            parse_cli_args(vec!["custom.toml".into()]).unwrap(),
+            CliAction::Run(PathBuf::from("custom.toml"))
+        );
+        assert_eq!(
+            parse_cli_args(vec!["--check".into(), "prod.toml".into()]).unwrap(),
+            CliAction::Check(PathBuf::from("prod.toml"))
+        );
+        assert_eq!(
+            parse_cli_args(vec!["-t".into()]).unwrap(),
+            CliAction::Check(PathBuf::from("config.toml"))
+        );
+        assert_eq!(
+            parse_cli_args(vec!["--version".into()]).unwrap(),
+            CliAction::Version
+        );
+        assert_eq!(parse_cli_args(vec!["-h".into()]).unwrap(), CliAction::Help);
+        assert!(parse_cli_args(vec!["--unknown".into()]).is_err());
+    }
+
+    #[test]
+    fn check_config_and_certs_validates_repo_template() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let path = temporary_config_path();
+        let cfg = format!(
+            "[tuic]\nenabled = true\nserver_addr = \"127.0.0.1:0\"\ncert_path = \"{}\"\nkey_path = \"{}\"\n",
+            manifest_dir.join("server.crt").display(),
+            manifest_dir.join("server.key").display(),
+        );
+        fs::write(&path, cfg).unwrap();
+
+        let summary = check_config_and_certs(&path).unwrap();
+        assert!(summary.iter().any(|line| line.starts_with("TUIC v5:")));
         fs::remove_file(path).unwrap();
     }
 }

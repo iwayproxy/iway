@@ -12,6 +12,10 @@ pub struct Dissociate {
 }
 
 impl Dissociate {
+    pub fn new(header: Header, asso_id: u16) -> Self {
+        Self { header, asso_id }
+    }
+
     pub async fn read_from<R>(header: Header, read: &mut R) -> Result<Self>
     where
         R: AsyncRead + Unpin,

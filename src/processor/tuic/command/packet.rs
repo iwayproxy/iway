@@ -26,7 +26,7 @@ impl PacketProcessor {
         relay_mode: UdpRelayMode,
     ) -> Result<()> {
         let auth_result = context.wait_for_auth().await;
-        if auth_result != Some(true) {
+        if !auth_result.is_authenticated() {
             anyhow::bail!("Authentication failed or timed out");
         }
 
@@ -59,12 +59,20 @@ impl PacketProcessor {
             return Ok(());
         };
 
-        let remote_addr = tokio::time::timeout(self.resolve_timeout, address.to_socket_address())
-            .await
-            .with_context(|| format!("Timed out resolving UDP target address {address}"))?
-            .ok_or_else(|| anyhow::anyhow!("Failed to resolve UDP target address {address}"))?;
+        let remote_addr = if let Some(cached) = address.resolve_cached() {
+            cached
+        } else {
+            tokio::time::timeout(self.resolve_timeout, address.to_socket_address())
+                .await
+                .with_context(|| format!("Timed out resolving UDP target address {address}"))?
+                .ok_or_else(|| anyhow::anyhow!("Failed to resolve UDP target address {address}"))?
+        };
 
-        session.set_last_target(address.to_string());
+        if !crate::net::acl::is_outbound_allowed(remote_addr.ip()) {
+            bail!("Blocked TUIC UDP destination {remote_addr} by security ACL policy");
+        }
+
+        session.set_last_target_resolved(&address, remote_addr);
         session
             .send_packet(assoc_id, remote_addr, &payload, relay_mode, connection)
             .await?;

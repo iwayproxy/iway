@@ -1,7 +1,8 @@
 [package]
 name = "iway"
-version = "4.0.1"
+version = "4.1.0"
 edition = "2024"
+license = "MIT"
 [dependencies]
 async-trait = "0.1.89"
 bytes = "1.11.0"
@@ -19,11 +20,17 @@ tokio = { version = "1.53.2", features = [
     "time",
 ] }
 tokio-util = "0.7.18"
-quinn = "0.11.12"
+quinn = { version = "0.11.12", default-features = false, features = [
+    "bloom",
+    "log",
+    "runtime-tokio",
+    "rustls-aws-lc-rs",
+] }
 socket2 = "0.6.1"
 rustls = { version = "0.23.40", default-features = false, features = [
+    "aws_lc_rs",
     "logging",
-    "ring",
+    "prefer-post-quantum",
     "std",
 ] }
 uuid = "1.27.0"
@@ -42,8 +49,8 @@ subtle = "2.5"
 parking_lot = "0.13.0"
 if-addrs = "0.15.0"
 tokio-rustls = { version = "0.26.4", default-features = false, features = [
+    "aws_lc_rs",
     "logging",
-    "ring",
 ] }
 hex = "0.4.3"
 
@@ -57,10 +64,21 @@ serde_json = "1.0"
 tokio-stream = { version = "0.1", default-features = false, features = [
     "sync",
 ] }
+mimalloc = "0.1"
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = [
+    "async_tokio",
+    "cargo_bench_support",
+] }
+
+[[bench]]
+name = "hot_paths"
+harness = false
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true

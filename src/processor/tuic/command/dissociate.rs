@@ -18,7 +18,7 @@ impl DissociateProcess {
         dissociate: Dissociate,
     ) -> Result<()> {
         let auth_result = context.wait_for_auth().await;
-        if auth_result != Some(true) {
+        if !auth_result.is_authenticated() {
             anyhow::bail!("Authentication failed or timed out");
         }
 

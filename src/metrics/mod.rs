@@ -1,20 +1,38 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+mod connections;
+mod history;
+mod process;
+mod security;
+mod stream;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-pub const HISTORY_CAPACITY: usize = 900;
-pub const HISTORY_10S_CAPACITY: usize = 360;
-pub const HISTORY_1M_CAPACITY: usize = 1_440;
-pub const HISTORY_15M_CAPACITY: usize = 672;
+pub use connections::{
+    ClosedConnectionSnapshot, IncomingConnEntry, IncomingConnGuard, IncomingConnectionSnapshot,
+    OutgoingConnEntry, OutgoingConnGuard, OutgoingConnectionSnapshot,
+};
+pub use history::{
+    HISTORY_1M_CAPACITY, HISTORY_10S_CAPACITY, HISTORY_15M_CAPACITY, HISTORY_CAPACITY,
+    HistoryPayload, HistoryPoint, HistoryRange,
+};
+pub use process::ProcessHealthSnapshot;
+pub use security::{
+    BannedIpSnapshot, CertInfoSnapshot, ClientEventKind, ClientEventSnapshot,
+    ClientProfileSnapshot, SecuritySnapshot,
+};
+pub use stream::CountingStream;
+
+use history::HistoryState;
+use process::{CachedProcessHealth, collect_process_health};
+use security::{BanEntry, CertRecord, ClientProfile, SecurityPolicy};
+
 pub const RECENT_CLOSED_CAPACITY: usize = 100;
 pub const RECENT_CLIENT_EVENTS_CAPACITY: usize = 200;
 pub const MAX_TRACKED_CLIENTS: usize = 1024;
@@ -27,7 +45,7 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn truncate_detail(mut msg: String, max_len: usize) -> String {
+pub(super) fn truncate_detail(mut msg: String, max_len: usize) -> String {
     if msg.chars().count() > max_len {
         let mut truncated: String = msg.chars().take(max_len.saturating_sub(3)).collect();
         truncated.push_str("...");
@@ -252,521 +270,6 @@ pub struct TuicSnapshot {
     pub bytes_rx: u64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct HistoryPoint {
-    pub timestamp_secs: u64,
-    pub uptime_secs: u64,
-    pub active_connections: usize,
-    pub active_relays: usize,
-    pub active_udp_sessions: usize,
-    pub tx_bps: u64,
-    pub rx_bps: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HistoryRange {
-    FiveMin,
-    FifteenMin,
-    OneHour,
-    SixHours,
-    TwentyFourHours,
-    SevenDays,
-}
-
-impl HistoryRange {
-    pub fn parse(raw: Option<&str>) -> Self {
-        match raw.map(str::trim) {
-            Some("5m") => Self::FiveMin,
-            Some("15m") => Self::FifteenMin,
-            Some("1h") => Self::OneHour,
-            Some("6h") => Self::SixHours,
-            Some("24h") => Self::TwentyFourHours,
-            Some("7d") => Self::SevenDays,
-            _ => Self::OneHour,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::FiveMin => "5m",
-            Self::FifteenMin => "15m",
-            Self::OneHour => "1h",
-            Self::SixHours => "6h",
-            Self::TwentyFourHours => "24h",
-            Self::SevenDays => "7d",
-        }
-    }
-
-    pub fn window_secs(self) -> u64 {
-        match self {
-            Self::FiveMin => 300,
-            Self::FifteenMin => 900,
-            Self::OneHour => 3_600,
-            Self::SixHours => 21_600,
-            Self::TwentyFourHours => 86_400,
-            Self::SevenDays => 604_800,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct HistoryPayload {
-    pub range: &'static str,
-    pub window_secs: u64,
-    pub bucket_secs: u64,
-    pub points: Vec<HistoryPoint>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct IncomingConnectionSnapshot {
-    pub id: u64,
-    pub protocol: &'static str,
-    pub peer_addr: String,
-    pub state: String,
-    pub active_streams: usize,
-    pub bytes_tx: u64,
-    pub bytes_rx: u64,
-    pub duration_secs: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct OutgoingConnectionSnapshot {
-    pub id: u64,
-    pub incoming_id: Option<u64>,
-    pub protocol: &'static str,
-    pub client_addr: String,
-    pub target: String,
-    pub resolved_addr: Option<String>,
-    pub state: String,
-    pub bytes_tx: u64,
-    pub bytes_rx: u64,
-    pub duration_secs: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ClosedConnectionSnapshot {
-    pub id: u64,
-    pub incoming_id: Option<u64>,
-    pub protocol: &'static str,
-    pub client_addr: String,
-    pub target: String,
-    pub resolved_addr: Option<String>,
-    pub outcome: String,
-    pub bytes_tx: u64,
-    pub bytes_rx: u64,
-    pub duration_ms: u64,
-    pub closed_uptime_secs: u64,
-}
-
-pub struct IncomingConnEntry {
-    pub id: u64,
-    pub protocol: &'static str,
-    pub peer_ip: IpAddr,
-    pub peer_addr: String,
-    pub started_at: Instant,
-    state: RwLock<String>,
-    pub active_streams: AtomicUsize,
-    pub bytes_tx: Arc<AtomicU64>,
-    pub bytes_rx: Arc<AtomicU64>,
-}
-
-impl IncomingConnEntry {
-    pub fn set_state(&self, state: impl Into<String>) {
-        *self.state.write() = state.into();
-    }
-
-    pub fn add_tx(&self, bytes: u64) {
-        if bytes > 0 {
-            self.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
-        }
-    }
-
-    pub fn add_rx(&self, bytes: u64) {
-        if bytes > 0 {
-            self.bytes_rx.fetch_add(bytes, Ordering::Relaxed);
-        }
-    }
-
-    fn snapshot(&self, now: Instant) -> IncomingConnectionSnapshot {
-        IncomingConnectionSnapshot {
-            id: self.id,
-            protocol: self.protocol,
-            peer_addr: self.peer_addr.clone(),
-            state: self.state.read().clone(),
-            active_streams: self.active_streams.load(Ordering::Relaxed),
-            bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
-            bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
-            duration_secs: now.saturating_duration_since(self.started_at).as_secs(),
-        }
-    }
-}
-
-pub struct IncomingConnGuard {
-    metrics: Arc<ServerMetrics>,
-    entry: Arc<IncomingConnEntry>,
-}
-
-impl IncomingConnGuard {
-    pub fn id(&self) -> u64 {
-        self.entry.id
-    }
-
-    pub fn entry(&self) -> Arc<IncomingConnEntry> {
-        Arc::clone(&self.entry)
-    }
-
-    pub fn set_state(&self, state: impl Into<String>) {
-        self.entry.set_state(state);
-    }
-}
-
-impl Drop for IncomingConnGuard {
-    fn drop(&mut self) {
-        let tx = self.entry.bytes_tx.load(Ordering::Relaxed);
-        let rx = self.entry.bytes_rx.load(Ordering::Relaxed);
-        if tx > 0 || rx > 0 {
-            self.metrics
-                .add_client_closed_bytes(self.entry.peer_ip, self.entry.protocol, tx, rx);
-        }
-        self.metrics.incoming_connections.remove(&self.entry.id);
-    }
-}
-
-pub struct OutgoingConnEntry {
-    pub id: u64,
-    pub incoming_id: Option<u64>,
-    pub protocol: &'static str,
-    pub client_addr: String,
-    pub started_at: Instant,
-    target: RwLock<String>,
-    resolved_addr: RwLock<Option<String>>,
-    state: RwLock<String>,
-    failure_reason: RwLock<Option<String>>,
-    pub bytes_tx: Arc<AtomicU64>,
-    pub bytes_rx: Arc<AtomicU64>,
-}
-
-impl OutgoingConnEntry {
-    fn snapshot(&self, now: Instant) -> OutgoingConnectionSnapshot {
-        OutgoingConnectionSnapshot {
-            id: self.id,
-            incoming_id: self.incoming_id,
-            protocol: self.protocol,
-            client_addr: self.client_addr.clone(),
-            target: self.target.read().clone(),
-            resolved_addr: self.resolved_addr.read().clone(),
-            state: self.state.read().clone(),
-            bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
-            bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
-            duration_secs: now.saturating_duration_since(self.started_at).as_secs(),
-        }
-    }
-}
-
-pub struct OutgoingConnGuard {
-    metrics: Arc<ServerMetrics>,
-    entry: Arc<OutgoingConnEntry>,
-    parent: Option<Arc<IncomingConnEntry>>,
-}
-
-impl OutgoingConnGuard {
-    pub fn id(&self) -> u64 {
-        self.entry.id
-    }
-
-    pub fn set_state(&self, state: impl Into<String>) {
-        *self.entry.state.write() = state.into();
-    }
-
-    pub fn set_target(&self, target: impl Into<String>) {
-        *self.entry.target.write() = target.into();
-    }
-
-    pub fn set_resolved_addr(&self, addr: SocketAddr) {
-        *self.entry.resolved_addr.write() = Some(addr.to_string());
-    }
-
-    pub fn mark_failed(&self, reason: impl Into<String>) {
-        let mut msg = reason.into();
-        if msg.len() > 96 {
-            msg.truncate(93);
-            msg.push_str("...");
-        }
-        *self.entry.state.write() = "Failed".to_string();
-        *self.entry.failure_reason.write() = Some(msg);
-    }
-
-    pub fn add_tx(&self, bytes: u64) {
-        if bytes > 0 {
-            self.entry.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
-            if let Some(parent) = &self.parent {
-                parent.add_tx(bytes);
-            }
-        }
-    }
-
-    pub fn add_rx(&self, bytes: u64) {
-        if bytes > 0 {
-            self.entry.bytes_rx.fetch_add(bytes, Ordering::Relaxed);
-            if let Some(parent) = &self.parent {
-                parent.add_rx(bytes);
-            }
-        }
-    }
-
-    pub fn tx_counter(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.entry.bytes_tx)
-    }
-
-    pub fn rx_counter(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.entry.bytes_rx)
-    }
-
-    pub fn parent_tx_counter(&self) -> Option<Arc<AtomicU64>> {
-        self.parent.as_ref().map(|p| Arc::clone(&p.bytes_tx))
-    }
-
-    pub fn parent_rx_counter(&self) -> Option<Arc<AtomicU64>> {
-        self.parent.as_ref().map(|p| Arc::clone(&p.bytes_rx))
-    }
-}
-
-impl Drop for OutgoingConnGuard {
-    fn drop(&mut self) {
-        self.metrics.outgoing_connections.remove(&self.entry.id);
-        if let Some(parent) = &self.parent {
-            parent.active_streams.fetch_sub(1, Ordering::Relaxed);
-        }
-
-        let now = Instant::now();
-        let outcome = match self.entry.failure_reason.read().as_ref() {
-            Some(reason) => format!("Failed: {reason}"),
-            None => "Closed".to_string(),
-        };
-        let record = ClosedConnectionSnapshot {
-            id: self.entry.id,
-            incoming_id: self.entry.incoming_id,
-            protocol: self.entry.protocol,
-            client_addr: self.entry.client_addr.clone(),
-            target: self.entry.target.read().clone(),
-            resolved_addr: self.entry.resolved_addr.read().clone(),
-            outcome,
-            bytes_tx: self.entry.bytes_tx.load(Ordering::Relaxed),
-            bytes_rx: self.entry.bytes_rx.load(Ordering::Relaxed),
-            duration_ms: now
-                .saturating_duration_since(self.entry.started_at)
-                .as_millis()
-                .min(u64::MAX as u128) as u64,
-            closed_uptime_secs: now
-                .saturating_duration_since(self.metrics.started_at)
-                .as_secs(),
-        };
-        self.metrics.push_closed_connection(record);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClientEventKind {
-    HandshakeFailed,
-    AuthFailed,
-    PlaintextProbe,
-    TlsFallback,
-    RequestTimeout,
-    IpBanned,
-}
-
-impl ClientEventKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ClientEventKind::HandshakeFailed => "Handshake Failed",
-            ClientEventKind::AuthFailed => "Auth Failed",
-            ClientEventKind::PlaintextProbe => "Plaintext Probe",
-            ClientEventKind::TlsFallback => "TLS Fallback",
-            ClientEventKind::RequestTimeout => "Request Timeout",
-            ClientEventKind::IpBanned => "IP Banned",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ClientEventSnapshot {
-    pub id: u64,
-    pub timestamp_secs: u64,
-    pub uptime_secs: u64,
-    pub protocol: &'static str,
-    pub event_type: &'static str,
-    pub client_ip: String,
-    pub client_addr: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ClientProfileSnapshot {
-    pub ip: String,
-    pub protocols: Vec<&'static str>,
-    pub first_seen_secs: u64,
-    pub last_seen_secs: u64,
-    pub total_connections: u64,
-    pub auth_successes: u64,
-    pub auth_failures: u64,
-    pub handshake_failures: u64,
-    pub fallbacks: u64,
-    pub bytes_tx: u64,
-    pub bytes_rx: u64,
-    pub is_banned: bool,
-    pub ban_expires_secs: Option<u64>,
-    pub last_event: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ProcessHealthSnapshot {
-    pub rss_bytes: Option<u64>,
-    pub open_fds: Option<usize>,
-    pub fd_limit: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct CertInfoSnapshot {
-    pub protocol: String,
-    pub path: String,
-    pub expires_at_secs: Option<u64>,
-    pub days_remaining: Option<i64>,
-    pub last_reloaded_secs: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BannedIpSnapshot {
-    pub ip: String,
-    pub banned_at_secs: u64,
-    pub expires_at_secs: u64,
-    pub remaining_secs: u64,
-    pub reason: String,
-    pub auto: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SecuritySnapshot {
-    pub auto_ban_enabled: bool,
-    pub max_failures: u64,
-    pub window_secs: u64,
-    pub ban_duration_secs: u64,
-    pub banned_rejections: u64,
-    pub active_bans: usize,
-}
-
-struct CertRecord {
-    protocol: String,
-    path: String,
-    expires_at_secs: Option<u64>,
-    last_reloaded_secs: u64,
-}
-
-struct BanEntry {
-    banned_at_secs: u64,
-    expires_at_secs: u64,
-    reason: String,
-    auto: bool,
-}
-
-struct SecurityPolicy {
-    auto_ban_enabled: bool,
-    max_failures: u64,
-    window_secs: u64,
-    ban_duration_secs: u64,
-    whitelist: HashSet<IpAddr>,
-}
-
-impl Default for SecurityPolicy {
-    fn default() -> Self {
-        Self {
-            auto_ban_enabled: true,
-            max_failures: crate::config::DEFAULT_SECURITY_MAX_FAILURES,
-            window_secs: crate::config::DEFAULT_SECURITY_WINDOW_SECS,
-            ban_duration_secs: crate::config::DEFAULT_SECURITY_BAN_DURATION_SECS,
-            whitelist: HashSet::new(),
-        }
-    }
-}
-
-struct CachedProcessHealth {
-    sampled_at: Instant,
-    snapshot: ProcessHealthSnapshot,
-}
-
-struct ClientProfile {
-    seen_tuic: bool,
-    seen_trojan: bool,
-    first_seen_secs: u64,
-    last_seen_secs: u64,
-    total_connections: u64,
-    auth_successes: u64,
-    auth_failures: u64,
-    handshake_failures: u64,
-    fallbacks: u64,
-    closed_bytes_tx: u64,
-    closed_bytes_rx: u64,
-    last_event: String,
-}
-
-impl ClientProfile {
-    fn new(now_secs: u64, protocol: &'static str, last_event: String) -> Self {
-        Self {
-            seen_tuic: protocol == "TUIC v5",
-            seen_trojan: protocol == "Trojan",
-            first_seen_secs: now_secs,
-            last_seen_secs: now_secs,
-            total_connections: 0,
-            auth_successes: 0,
-            auth_failures: 0,
-            handshake_failures: 0,
-            fallbacks: 0,
-            closed_bytes_tx: 0,
-            closed_bytes_rx: 0,
-            last_event,
-        }
-    }
-
-    fn mark_protocol(&mut self, protocol: &'static str) {
-        if protocol == "TUIC v5" {
-            self.seen_tuic = true;
-        } else if protocol == "Trojan" {
-            self.seen_trojan = true;
-        }
-    }
-
-    fn snapshot(
-        &self,
-        ip: IpAddr,
-        active_tx: u64,
-        active_rx: u64,
-        ban_expires_secs: Option<u64>,
-    ) -> ClientProfileSnapshot {
-        let mut protocols = Vec::with_capacity(2);
-        if self.seen_tuic {
-            protocols.push("TUIC v5");
-        }
-        if self.seen_trojan {
-            protocols.push("Trojan");
-        }
-        ClientProfileSnapshot {
-            ip: ip.to_string(),
-            protocols,
-            first_seen_secs: self.first_seen_secs,
-            last_seen_secs: self.last_seen_secs,
-            total_connections: self.total_connections,
-            auth_successes: self.auth_successes,
-            auth_failures: self.auth_failures,
-            handshake_failures: self.handshake_failures,
-            fallbacks: self.fallbacks,
-            bytes_tx: self.closed_bytes_tx.saturating_add(active_tx),
-            bytes_rx: self.closed_bytes_rx.saturating_add(active_rx),
-            is_banned: ban_expires_secs.is_some(),
-            ban_expires_secs,
-            last_event: self.last_event.clone(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct MetricsSnapshot {
     pub version: &'static str,
@@ -801,243 +304,8 @@ pub struct StatusPayload {
     pub history: Vec<HistoryPoint>,
 }
 
-struct RollupBucket {
-    bucket_id: u64,
-    timestamp_secs: u64,
-    uptime_secs: u64,
-    samples: u64,
-    tx_bps_sum: u128,
-    rx_bps_sum: u128,
-    max_connections: usize,
-    max_relays: usize,
-    max_udp_sessions: usize,
-}
-
-impl RollupBucket {
-    fn new(bucket_id: u64, pt: HistoryPoint) -> Self {
-        Self {
-            bucket_id,
-            timestamp_secs: pt.timestamp_secs,
-            uptime_secs: pt.uptime_secs,
-            samples: 1,
-            tx_bps_sum: u128::from(pt.tx_bps),
-            rx_bps_sum: u128::from(pt.rx_bps),
-            max_connections: pt.active_connections,
-            max_relays: pt.active_relays,
-            max_udp_sessions: pt.active_udp_sessions,
-        }
-    }
-
-    fn merge(&mut self, pt: HistoryPoint) {
-        self.timestamp_secs = pt.timestamp_secs;
-        self.uptime_secs = pt.uptime_secs;
-        self.samples = self.samples.saturating_add(1);
-        self.tx_bps_sum = self.tx_bps_sum.saturating_add(u128::from(pt.tx_bps));
-        self.rx_bps_sum = self.rx_bps_sum.saturating_add(u128::from(pt.rx_bps));
-        self.max_connections = self.max_connections.max(pt.active_connections);
-        self.max_relays = self.max_relays.max(pt.active_relays);
-        self.max_udp_sessions = self.max_udp_sessions.max(pt.active_udp_sessions);
-    }
-
-    fn to_point(&self) -> HistoryPoint {
-        let count = u128::from(self.samples.max(1));
-        HistoryPoint {
-            timestamp_secs: self.timestamp_secs,
-            uptime_secs: self.uptime_secs,
-            active_connections: self.max_connections,
-            active_relays: self.max_relays,
-            active_udp_sessions: self.max_udp_sessions,
-            tx_bps: (self.tx_bps_sum / count) as u64,
-            rx_bps: (self.rx_bps_sum / count) as u64,
-        }
-    }
-}
-
-struct RollupRing {
-    bucket_secs: u64,
-    capacity: usize,
-    buckets: VecDeque<RollupBucket>,
-}
-
-impl RollupRing {
-    fn new(bucket_secs: u64, capacity: usize) -> Self {
-        Self {
-            bucket_secs: bucket_secs.max(1),
-            capacity: capacity.max(1),
-            buckets: VecDeque::with_capacity(capacity.min(256)),
-        }
-    }
-
-    fn push(&mut self, pt: HistoryPoint) {
-        let bucket_id = pt.uptime_secs / self.bucket_secs;
-        if let Some(last) = self.buckets.back_mut()
-            && last.bucket_id == bucket_id
-        {
-            last.merge(pt);
-            return;
-        }
-        if self.buckets.len() == self.capacity {
-            self.buckets.pop_front();
-        }
-        self.buckets.push_back(RollupBucket::new(bucket_id, pt));
-    }
-
-    fn len(&self) -> usize {
-        self.buckets.len()
-    }
-
-    fn collect_window(&self, window_secs: u64, group_size: usize) -> Vec<HistoryPoint> {
-        let Some(latest) = self.buckets.back() else {
-            return Vec::new();
-        };
-        let cutoff = latest.uptime_secs.saturating_sub(window_secs);
-        let raw: Vec<HistoryPoint> = self
-            .buckets
-            .iter()
-            .filter(|b| b.uptime_secs >= cutoff)
-            .map(RollupBucket::to_point)
-            .collect();
-        if group_size <= 1 || raw.len() <= 360 {
-            return raw;
-        }
-
-        let mut out = Vec::with_capacity(raw.len().div_ceil(group_size));
-        for chunk in raw.chunks(group_size) {
-            let last = chunk[chunk.len() - 1];
-            let count = chunk.len() as u128;
-            let tx_sum: u128 = chunk.iter().map(|p| u128::from(p.tx_bps)).sum();
-            let rx_sum: u128 = chunk.iter().map(|p| u128::from(p.rx_bps)).sum();
-            out.push(HistoryPoint {
-                timestamp_secs: last.timestamp_secs,
-                uptime_secs: last.uptime_secs,
-                active_connections: chunk
-                    .iter()
-                    .map(|p| p.active_connections)
-                    .max()
-                    .unwrap_or(0),
-                active_relays: chunk.iter().map(|p| p.active_relays).max().unwrap_or(0),
-                active_udp_sessions: chunk
-                    .iter()
-                    .map(|p| p.active_udp_sessions)
-                    .max()
-                    .unwrap_or(0),
-                tx_bps: (tx_sum / count) as u64,
-                rx_bps: (rx_sum / count) as u64,
-            });
-        }
-        out
-    }
-}
-
-struct HistoryState {
-    points: VecDeque<HistoryPoint>,
-    rollup_10s: RollupRing,
-    rollup_1m: RollupRing,
-    rollup_15m: RollupRing,
-    last_tx: u64,
-    last_rx: u64,
-    last_sampled: Instant,
-    last_tx_bps: u64,
-    last_rx_bps: u64,
-}
-
-impl HistoryState {
-    fn record_point(&mut self, pt: HistoryPoint) {
-        if self.points.len() == HISTORY_CAPACITY {
-            self.points.pop_front();
-        }
-        self.points.push_back(pt);
-        self.rollup_10s.push(pt);
-        self.rollup_1m.push(pt);
-        self.rollup_15m.push(pt);
-    }
-
-    fn collect_raw_window(&self, window_secs: u64) -> Vec<HistoryPoint> {
-        let Some(latest) = self.points.back() else {
-            return Vec::new();
-        };
-        let cutoff = latest.uptime_secs.saturating_sub(window_secs);
-        self.points
-            .iter()
-            .copied()
-            .filter(|p| p.uptime_secs >= cutoff)
-            .collect()
-    }
-
-    fn select_range(&self, range: HistoryRange) -> HistoryPayload {
-        let window_secs = range.window_secs();
-        let (bucket_secs, points) = match range {
-            HistoryRange::FiveMin => (1, self.collect_raw_window(window_secs)),
-            HistoryRange::FifteenMin => (1, self.collect_raw_window(window_secs)),
-            HistoryRange::OneHour => {
-                if self.rollup_10s.len() < 12 && self.points.len() > self.rollup_10s.len() {
-                    (1, self.collect_raw_window(window_secs))
-                } else {
-                    (10, self.rollup_10s.collect_window(window_secs, 1))
-                }
-            }
-            HistoryRange::SixHours => {
-                if self.rollup_1m.len() < 12 {
-                    if self.rollup_10s.len() < 12 && self.points.len() > self.rollup_10s.len() {
-                        (1, self.collect_raw_window(window_secs))
-                    } else {
-                        (10, self.rollup_10s.collect_window(window_secs, 1))
-                    }
-                } else {
-                    (60, self.rollup_1m.collect_window(window_secs, 1))
-                }
-            }
-            HistoryRange::TwentyFourHours => {
-                if self.rollup_1m.len() < 12 {
-                    if self.rollup_10s.len() < 12 && self.points.len() > self.rollup_10s.len() {
-                        (1, self.collect_raw_window(window_secs))
-                    } else {
-                        (10, self.rollup_10s.collect_window(window_secs, 1))
-                    }
-                } else {
-                    let group = if self.rollup_1m.len() > 360 { 4 } else { 1 };
-                    (
-                        60 * group as u64,
-                        self.rollup_1m.collect_window(window_secs, group),
-                    )
-                }
-            }
-            HistoryRange::SevenDays => {
-                if self.rollup_15m.len() < 12 {
-                    if self.rollup_1m.len() >= 12 {
-                        let group = if self.rollup_1m.len() > 360 { 4 } else { 1 };
-                        (
-                            60 * group as u64,
-                            self.rollup_1m.collect_window(window_secs, group),
-                        )
-                    } else if self.rollup_10s.len() < 12
-                        && self.points.len() > self.rollup_10s.len()
-                    {
-                        (1, self.collect_raw_window(window_secs))
-                    } else {
-                        (10, self.rollup_10s.collect_window(window_secs, 1))
-                    }
-                } else {
-                    let group = if self.rollup_15m.len() > 360 { 2 } else { 1 };
-                    (
-                        900 * group as u64,
-                        self.rollup_15m.collect_window(window_secs, group),
-                    )
-                }
-            }
-        };
-
-        HistoryPayload {
-            range: range.as_str(),
-            window_secs,
-            bucket_secs,
-            points,
-        }
-    }
-}
-
 pub struct ServerMetrics {
-    started_at: Instant,
+    pub(super) started_at: Instant,
     worker_threads: AtomicUsize,
     next_conn_id: AtomicU64,
     next_event_id: AtomicU64,
@@ -1048,8 +316,8 @@ pub struct ServerMetrics {
     banned_ips: DashMap<IpAddr, BanEntry>,
     banned_rejections: AtomicU64,
     process_health: RwLock<Option<CachedProcessHealth>>,
-    incoming_connections: DashMap<u64, Arc<IncomingConnEntry>>,
-    outgoing_connections: DashMap<u64, Arc<OutgoingConnEntry>>,
+    pub(super) incoming_connections: DashMap<u64, Arc<IncomingConnEntry>>,
+    pub(super) outgoing_connections: DashMap<u64, Arc<OutgoingConnEntry>>,
     recent_closed: RwLock<VecDeque<ClosedConnectionSnapshot>>,
     clients: DashMap<IpAddr, ClientProfile>,
     recent_client_events: RwLock<VecDeque<ClientEventSnapshot>>,
@@ -1091,17 +359,7 @@ impl ServerMetrics {
             )),
             trojan: TrojanMetrics::default(),
             tuic: TuicMetrics::default(),
-            history: RwLock::new(HistoryState {
-                points: VecDeque::with_capacity(HISTORY_CAPACITY),
-                rollup_10s: RollupRing::new(10, HISTORY_10S_CAPACITY),
-                rollup_1m: RollupRing::new(60, HISTORY_1M_CAPACITY),
-                rollup_15m: RollupRing::new(900, HISTORY_15M_CAPACITY),
-                last_tx: 0,
-                last_rx: 0,
-                last_sampled: now,
-                last_tx_bps: 0,
-                last_rx_bps: 0,
-            }),
+            history: RwLock::new(HistoryState::new(now)),
         }
     }
 
@@ -1164,7 +422,7 @@ impl ServerMetrics {
         }
     }
 
-    fn push_closed_connection(&self, record: ClosedConnectionSnapshot) {
+    pub(super) fn push_closed_connection(&self, record: ClosedConnectionSnapshot) {
         let mut closed = self.recent_closed.write();
         if closed.len() == RECENT_CLOSED_CAPACITY {
             closed.pop_back();
@@ -1186,7 +444,13 @@ impl ServerMetrics {
         }
     }
 
-    fn add_client_closed_bytes(&self, ip: IpAddr, protocol: &'static str, tx: u64, rx: u64) {
+    pub(super) fn add_client_closed_bytes(
+        &self,
+        ip: IpAddr,
+        protocol: &'static str,
+        tx: u64,
+        rx: u64,
+    ) {
         let ip = ip.to_canonical();
         let now_secs = unix_now_secs();
         self.ensure_client_capacity(ip);
@@ -1257,6 +521,24 @@ impl ServerMetrics {
         let duration_secs = duration_secs.max(1);
         let reason = truncate_detail(reason.into(), 140);
         let expires_at_secs = now_secs.saturating_add(duration_secs);
+
+        if self.banned_ips.len() >= MAX_TRACKED_CLIENTS && !self.banned_ips.contains_key(&ip) {
+            self.banned_ips
+                .retain(|_, entry| entry.expires_at_secs > now_secs);
+            if self.banned_ips.len() >= MAX_TRACKED_CLIENTS {
+                if auto {
+                    return;
+                }
+                if let Some(soonest) = self
+                    .banned_ips
+                    .iter()
+                    .min_by_key(|entry| entry.value().expires_at_secs)
+                    .map(|entry| *entry.key())
+                {
+                    self.banned_ips.remove(&soonest);
+                }
+            }
+        }
 
         self.banned_ips.insert(
             ip,
@@ -1721,166 +1003,13 @@ impl ServerMetrics {
         self.history.read().select_range(range)
     }
 
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
     pub fn all_servers_running(&self) -> bool {
         let servers = self.servers.read();
         !servers.is_empty() && servers.values().all(|s| s.status == "Running")
-    }
-}
-
-fn collect_process_health() -> ProcessHealthSnapshot {
-    #[cfg(target_os = "linux")]
-    {
-        let rss_bytes = std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|s| {
-                s.lines().find_map(|line| {
-                    let rest = line.strip_prefix("VmRSS:")?.trim();
-                    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-                    Some(kb.saturating_mul(1024))
-                })
-            });
-        let open_fds = std::fs::read_dir("/proc/self/fd")
-            .ok()
-            .map(|iter| iter.count());
-        let fd_limit = std::fs::read_to_string("/proc/self/limits")
-            .ok()
-            .and_then(|s| {
-                s.lines().find_map(|line| {
-                    let rest = line.strip_prefix("Max open files")?.trim();
-                    rest.split_whitespace().next()?.parse::<u64>().ok()
-                })
-            });
-        ProcessHealthSnapshot {
-            rss_bytes,
-            open_fds,
-            fd_limit,
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let open_fds = std::fs::read_dir("/dev/fd").ok().map(|iter| iter.count());
-        let rss_bytes = std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| {
-                let s = String::from_utf8_lossy(&out.stdout);
-                s.trim()
-                    .parse::<u64>()
-                    .ok()
-                    .map(|kb| kb.saturating_mul(1024))
-            });
-        ProcessHealthSnapshot {
-            rss_bytes,
-            open_fds,
-            fd_limit: None,
-        }
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        ProcessHealthSnapshot {
-            rss_bytes: None,
-            open_fds: None,
-            fd_limit: None,
-        }
-    }
-}
-
-/// Zero-allocation `AsyncRead`/`AsyncWrite` wrapper that updates atomic byte counters on each I/O.
-/// `read_bytes` counts bytes read from the inner stream; `write_bytes` counts bytes written to it.
-pub struct CountingStream<S> {
-    inner: S,
-    read_bytes: Arc<AtomicU64>,
-    write_bytes: Arc<AtomicU64>,
-    extra_read: Option<Arc<AtomicU64>>,
-    extra_write: Option<Arc<AtomicU64>>,
-    parent_read: Option<Arc<AtomicU64>>,
-    parent_write: Option<Arc<AtomicU64>>,
-}
-
-impl<S> CountingStream<S> {
-    pub fn new(inner: S, read_bytes: Arc<AtomicU64>, write_bytes: Arc<AtomicU64>) -> Self {
-        Self {
-            inner,
-            read_bytes,
-            write_bytes,
-            extra_read: None,
-            extra_write: None,
-            parent_read: None,
-            parent_write: None,
-        }
-    }
-
-    pub fn with_connection_counters(
-        mut self,
-        read_bytes: Arc<AtomicU64>,
-        write_bytes: Arc<AtomicU64>,
-        parent_read: Option<Arc<AtomicU64>>,
-        parent_write: Option<Arc<AtomicU64>>,
-    ) -> Self {
-        self.extra_read = Some(read_bytes);
-        self.extra_write = Some(write_bytes);
-        self.parent_read = parent_read;
-        self.parent_write = parent_write;
-        self
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = &res {
-            let delta = buf.filled().len().saturating_sub(before) as u64;
-            if delta > 0 {
-                self.read_bytes.fetch_add(delta, Ordering::Relaxed);
-                if let Some(c) = &self.extra_read {
-                    c.fetch_add(delta, Ordering::Relaxed);
-                }
-                if let Some(c) = &self.parent_read {
-                    c.fetch_add(delta, Ordering::Relaxed);
-                }
-            }
-        }
-        res
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = &res
-            && *n > 0
-        {
-            let delta = *n as u64;
-            self.write_bytes.fetch_add(delta, Ordering::Relaxed);
-            if let Some(c) = &self.extra_write {
-                c.fetch_add(delta, Ordering::Relaxed);
-            }
-            if let Some(c) = &self.parent_write {
-                c.fetch_add(delta, Ordering::Relaxed);
-            }
-        }
-        res
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -2175,5 +1304,26 @@ mod tests {
             .unwrap();
         assert_eq!(cli.bytes_tx, 1500);
         assert_eq!(cli.bytes_rx, 3200);
+    }
+
+    #[test]
+    fn mark_failed_truncates_multibyte_utf8_safely() {
+        let metrics = Arc::new(ServerMetrics::new());
+        {
+            let outgoing = metrics.track_outgoing(
+                "Trojan TCP",
+                "192.0.2.1:1234",
+                "example.com:443",
+                "Connecting",
+                None,
+            );
+            // 100 multi-byte UTF-8 characters would panic with byte-based truncate(93).
+            outgoing.mark_failed("连接超时🚀".repeat(25));
+        }
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.recent_closed.len(), 1);
+        assert!(snap.recent_closed[0].outcome.starts_with("Failed: "));
+        assert!(snap.recent_closed[0].outcome.ends_with("..."));
     }
 }

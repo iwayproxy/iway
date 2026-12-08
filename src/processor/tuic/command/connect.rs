@@ -1,13 +1,16 @@
 use crate::metrics::{ClientEventKind, ServerMetrics};
 use crate::net::tcp as net_tcp;
 use anyhow::{Context as AnyhowContext, Result, bail};
-use quinn::Connection;
+use bytes::{Buf, Bytes, BytesMut};
+use quinn::{Connection, RecvStream, SendStream};
+use std::io::IoSlice;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
 
 use crate::processor::tuic::context::RuntimeContext;
+use crate::processor::tuic::notifier::AuthWaitResult;
 use crate::protocol::tuic::command::Command;
 
 pub struct ConnectProcessor {
@@ -36,26 +39,54 @@ impl ConnectProcessor {
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
     ) -> Result<()> {
+        // Wait for the QUIC/TLS handshake to finish before starting the auth_timeout clock so
+        // slow or failed handshakes are never misreported as authentication timeouts.
+        let handshake_ok = tokio::select! {
+            biased;
+            _ = connection.closed() => return Ok(()),
+            ok = context.wait_for_handshake() => ok,
+        };
+        if !handshake_ok {
+            return Ok(());
+        }
+
         let auth_result = tokio::select! {
             biased;
             _ = connection.closed() => return Ok(()),
             res = context.wait_for_auth() => res,
         };
-        if auth_result != Some(true) {
-            if context.mark_auth_recorded() {
-                self.metrics
-                    .tuic
-                    .auth_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                self.metrics.record_client_event(
-                    "TUIC v5",
-                    ClientEventKind::RequestTimeout,
-                    connection.remote_address(),
-                    "Authentication timed out",
-                );
+        match auth_result {
+            AuthWaitResult::Authenticated => {}
+            AuthWaitResult::Rejected => {
+                connection.close(0u32.into(), b"authentication failed");
+                bail!("Authentication rejected");
             }
-            connection.close(0u32.into(), b"authentication failed");
-            bail!("Authentication failed or timed out");
+            AuthWaitResult::TimedOut => {
+                if context.mark_auth_recorded() {
+                    self.metrics
+                        .tuic
+                        .auth_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    let detail = match context.handshake_meta() {
+                        Some(meta) => format!(
+                            "Authentication timed out after {:?} [{meta}]",
+                            context.auth_timeout()
+                        ),
+                        None => format!(
+                            "Authentication timed out after {:?}",
+                            context.auth_timeout()
+                        ),
+                    };
+                    self.metrics.record_client_event(
+                        "TUIC v5",
+                        ClientEventKind::RequestTimeout,
+                        connection.remote_address(),
+                        detail,
+                    );
+                }
+                connection.close(0u32.into(), b"authentication timeout");
+                bail!("Authentication timed out");
+            }
         }
 
         let conn_task_slots = context.task_slots();
@@ -123,34 +154,57 @@ impl ConnectProcessor {
                             incoming,
                         );
 
-                        let socket_addrs = match tokio::time::timeout(
-                            connect_timeout,
-                            connect.address().resolve_socket_addresses(),
-                        )
-                        .await
+                        let socket_addrs =
+                            if let Some(cached) = connect.address().resolve_cached_all() {
+                                cached
+                            } else {
+                                match tokio::time::timeout(
+                                    connect_timeout,
+                                    connect.address().resolve_socket_addresses(),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(addrs)) => addrs,
+                                    Ok(Err(error)) => {
+                                        metrics
+                                            .tuic
+                                            .tcp_dial_failures
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        outgoing.mark_failed(error.to_string());
+                                        return Err(error).with_context(|| {
+                                            format!(
+                                                "Failed to resolve address {}",
+                                                connect.address()
+                                            )
+                                        });
+                                    }
+                                    Err(error) => {
+                                        metrics
+                                            .tuic
+                                            .tcp_dial_failures
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        outgoing.mark_failed("DNS resolution timeout");
+                                        bail!(
+                                            "Timed out resolving address {}: {}",
+                                            connect.address(),
+                                            error
+                                        );
+                                    }
+                                }
+                            };
+
+                        let socket_addrs = match crate::net::acl::filter_allowed_addrs(socket_addrs)
                         {
-                            Ok(Ok(addrs)) => addrs,
-                            Ok(Err(error)) => {
+                            Ok(addrs) => addrs,
+                            Err(error) => {
                                 metrics
                                     .tuic
                                     .tcp_dial_failures
                                     .fetch_add(1, Ordering::Relaxed);
                                 outgoing.mark_failed(error.to_string());
                                 return Err(error).with_context(|| {
-                                    format!("Failed to resolve address {}", connect.address())
+                                    format!("Blocked TUIC TCP target {}", connect.address())
                                 });
-                            }
-                            Err(error) => {
-                                metrics
-                                    .tuic
-                                    .tcp_dial_failures
-                                    .fetch_add(1, Ordering::Relaxed);
-                                outgoing.mark_failed("DNS resolution timeout");
-                                bail!(
-                                    "Timed out resolving address {}: {}",
-                                    connect.address(),
-                                    error
-                                );
                             }
                         };
 
@@ -187,18 +241,16 @@ impl ConnectProcessor {
                         let mut quic_recv = recv;
                         let mut quic_send = send;
 
-                        let mut quic_to_tcp = Box::pin(copy_with_buf_counted(
+                        let mut quic_to_tcp = Box::pin(copy_quic_to_tcp_counted(
                             &mut quic_recv,
                             &mut tcp_write,
-                            16 * 1024,
                             Arc::clone(&metrics.tuic.bytes_tx),
                             outgoing.tx_counter(),
                             outgoing.parent_tx_counter(),
                         ));
-                        let mut tcp_to_quic = Box::pin(copy_with_buf_counted(
+                        let mut tcp_to_quic = Box::pin(copy_tcp_to_quic_counted(
                             &mut tcp_read,
                             &mut quic_send,
-                            16 * 1024,
                             Arc::clone(&metrics.tuic.bytes_rx),
                             outgoing.rx_counter(),
                             outgoing.parent_rx_counter(),
@@ -281,37 +333,168 @@ where
     Ok(total)
 }
 
-async fn copy_with_buf_counted<R, W>(
-    mut reader: R,
-    mut writer: W,
-    buf_size: usize,
+async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    chunks: &mut [Bytes],
+) -> std::io::Result<usize> {
+    let mut total = 0;
+    let mut idx = 0;
+    while idx < chunks.len() {
+        if chunks[idx].is_empty() {
+            idx += 1;
+            continue;
+        }
+        let mut slices = [IoSlice::new(&[]); 16];
+        let mut count = 0;
+        for chunk in &chunks[idx..] {
+            if !chunk.is_empty() {
+                slices[count] = IoSlice::new(chunk);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        let written = writer.write_vectored(&slices[..count]).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        total += written;
+        let mut remaining = written;
+        while remaining > 0 && idx < chunks.len() {
+            let len = chunks[idx].len();
+            if remaining >= len {
+                remaining -= len;
+                chunks[idx] = Bytes::new();
+                idx += 1;
+            } else {
+                chunks[idx].advance(remaining);
+                remaining = 0;
+            }
+        }
+    }
+    Ok(total)
+}
+
+const COUNTER_FLUSH_THRESHOLD: u64 = 64 * 1024;
+const INTERACTIVE_CHUNK_THRESHOLD: u64 = 8 * 1024;
+
+struct BatchedCounters {
+    global: Arc<AtomicU64>,
+    conn: Arc<AtomicU64>,
+    parent: Option<Arc<AtomicU64>>,
+    pending: u64,
+}
+
+impl BatchedCounters {
+    fn new(global: Arc<AtomicU64>, conn: Arc<AtomicU64>, parent: Option<Arc<AtomicU64>>) -> Self {
+        Self {
+            global,
+            conn,
+            parent,
+            pending: 0,
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, delta: u64) {
+        self.pending += delta;
+        if self.pending >= COUNTER_FLUSH_THRESHOLD || delta < INTERACTIVE_CHUNK_THRESHOLD {
+            self.flush();
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        let pending = self.pending;
+        if pending == 0 {
+            return;
+        }
+        self.pending = 0;
+        self.global.fetch_add(pending, Ordering::Relaxed);
+        self.conn.fetch_add(pending, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.fetch_add(pending, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for BatchedCounters {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
+    quic_recv: &mut RecvStream,
+    tcp_write: &mut W,
     global_counter: Arc<AtomicU64>,
     conn_counter: Arc<AtomicU64>,
     parent_counter: Option<Arc<AtomicU64>>,
-) -> Result<u64>
-where
-    R: AsyncReadExt + Unpin,
-    W: AsyncWriteExt + Unpin,
-{
-    let mut buf = bytes::BytesMut::with_capacity(buf_size);
-    let mut total = 0;
+) -> Result<u64> {
+    let mut chunks = [const { Bytes::new() }; 16];
+    let mut counters = BatchedCounters::new(global_counter, conn_counter, parent_counter);
+    let mut total = 0u64;
 
     loop {
-        let n = reader.read_buf(&mut buf).await?;
+        let Some(n) = quic_recv.read_chunks(&mut chunks).await? else {
+            break;
+        };
+        if n == 0 {
+            continue;
+        }
+        let written = write_all_vectored(tcp_write, &mut chunks[..n]).await?;
+        if written > 0 {
+            let delta = written as u64;
+            counters.record(delta);
+            total += delta;
+        }
+    }
+
+    counters.flush();
+    Ok(total)
+}
+
+async fn copy_tcp_to_quic_counted<R: AsyncReadExt + Unpin>(
+    tcp_read: &mut R,
+    quic_send: &mut SendStream,
+    global_counter: Arc<AtomicU64>,
+    conn_counter: Arc<AtomicU64>,
+    parent_counter: Option<Arc<AtomicU64>>,
+) -> Result<u64> {
+    const INITIAL_SLAB_CAPACITY: usize = 16 * 1024;
+    const MAX_SLAB_CAPACITY: usize = 256 * 1024;
+    const MIN_READ_CAPACITY: usize = 16 * 1024;
+    const MAX_READ_CAPACITY: usize = 64 * 1024;
+
+    let mut slab_capacity = INITIAL_SLAB_CAPACITY;
+    let mut min_read_capacity = MIN_READ_CAPACITY;
+    let mut buf = BytesMut::with_capacity(slab_capacity);
+    let mut counters = BatchedCounters::new(global_counter, conn_counter, parent_counter);
+    let mut total = 0u64;
+
+    loop {
+        if buf.capacity() < min_read_capacity {
+            buf.reserve(slab_capacity);
+        }
+        let n = tcp_read.read_buf(&mut buf).await?;
         if n == 0 {
             break;
         }
-
-        writer.write_all(&buf).await?;
-        buf.clear();
-        let delta = n as u64;
-        global_counter.fetch_add(delta, Ordering::Relaxed);
-        conn_counter.fetch_add(delta, Ordering::Relaxed);
-        if let Some(parent) = &parent_counter {
-            parent.fetch_add(delta, Ordering::Relaxed);
+        if n >= min_read_capacity {
+            slab_capacity = (slab_capacity * 2).min(MAX_SLAB_CAPACITY);
+            min_read_capacity = (min_read_capacity * 2).min(MAX_READ_CAPACITY);
         }
+        let chunk = buf.split().freeze();
+        quic_send.write_chunk(chunk).await?;
+        let delta = n as u64;
+        counters.record(delta);
         total += delta;
     }
 
+    counters.flush();
     Ok(total)
 }

@@ -57,16 +57,17 @@ async fn ensure_bytes<R: AsyncRead + Unpin>(
     buf: &mut Vec<u8>,
     needed: usize,
 ) -> Result<bool> {
-    let mut chunk = [0u8; 512];
     while buf.len() < needed {
+        if buf.capacity() - buf.len() < 512 {
+            buf.reserve((needed - buf.len()).max(512));
+        }
         let n = reader
-            .read(&mut chunk)
+            .read_buf(buf)
             .await
             .context("Failed to read Trojan request")?;
         if n == 0 {
             return Ok(false);
         }
-        buf.extend_from_slice(&chunk[..n]);
     }
     Ok(true)
 }
@@ -79,16 +80,14 @@ impl TrojanRequest {
         auth_manager: &TrojanAuthenticationManager,
     ) -> Result<ReadTrojanRequest> {
         let mut buf = Vec::with_capacity(INITIAL_READ_CHUNK);
-        let mut chunk = [0u8; INITIAL_READ_CHUNK];
 
         let first_n = reader
-            .read(&mut chunk)
+            .read_buf(&mut buf)
             .await
             .context("Failed to read initial Trojan bytes")?;
         if first_n == 0 {
             return Ok(ReadTrojanRequest::Eof);
         }
-        buf.extend_from_slice(&chunk[..first_n]);
 
         // Fail fast to fallback if any byte within the 56-byte hash window is not ASCII hex.
         // This prevents short HTTPS probes (e.g. `GET / HTTP/1.1\r\n\r\n`) from stalling.
@@ -98,14 +97,16 @@ impl TrojanRequest {
         }
 
         while buf.len() < PASSWORD_HASH_LENGTH + CRLF.len() {
+            if buf.capacity() - buf.len() < 512 {
+                buf.reserve(512);
+            }
             let n = reader
-                .read(&mut chunk)
+                .read_buf(&mut buf)
                 .await
                 .context("Failed to read Trojan password hash")?;
             if n == 0 {
                 return Ok(ReadTrojanRequest::Fallback(buf));
             }
-            buf.extend_from_slice(&chunk[..n]);
             let check_len = buf.len().min(PASSWORD_HASH_LENGTH);
             if !buf[..check_len].iter().all(u8::is_ascii_hexdigit) {
                 return Ok(ReadTrojanRequest::Fallback(buf));

@@ -1,0 +1,848 @@
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::{BufMut, BytesMut};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use sha2::{Digest, Sha224};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{RwLock, watch};
+use uuid::Uuid;
+
+use iway::config::Config;
+use iway::net::acl::configure_outbound_acl;
+use iway::protocol::trojan::address::{Address as TrojanAddress, AddressType as TrojanAddressType};
+use iway::protocol::trojan::command::CommandType as TrojanCommandType;
+use iway::protocol::tuic::address::Address as TuicAddress;
+use iway::protocol::tuic::command::{Command as TuicCommand, CommandType as TuicCommandType};
+use iway::protocol::tuic::header::Header as TuicHeader;
+use iway::server::ServerManager;
+use iway::server::tls::{TLS_PROTOCOL_VERSIONS, build_tls_provider};
+
+/// Coordinates tests that mutate the process-global outbound ACL so permissive tests
+/// can run concurrently while ACL-enforcement tests have exclusive access.
+static ACL_TEST_LOCK: RwLock<()> = RwLock::const_new(());
+
+struct ResetAclOnDrop;
+impl Drop for ResetAclOnDrop {
+    fn drop(&mut self) {
+        let _ = configure_outbound_acl(false, &[]);
+    }
+}
+
+#[derive(Debug)]
+struct TestAcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for TestAcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn repo_cert_paths() -> (String, String) {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    (
+        manifest_dir.join("server.crt").display().to_string(),
+        manifest_dir.join("server.key").display().to_string(),
+    )
+}
+
+fn bound_addr_for(manager: &ServerManager, server_name: &str) -> SocketAddr {
+    let snap = manager.metrics().snapshot();
+    snap.servers
+        .iter()
+        .find(|s| s.name == server_name)
+        .unwrap_or_else(|| panic!("server {server_name} not registered"))
+        .listen_addr
+        .parse()
+        .expect("bound listen_addr should parse as SocketAddr")
+}
+
+fn build_pq_tls_client_config(alpn: Vec<Vec<u8>>) -> Arc<rustls::ClientConfig> {
+    let provider = build_tls_provider();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TestAcceptAnyCert(provider)))
+        .with_no_client_auth();
+    cfg.alpn_protocols = alpn;
+    Arc::new(cfg)
+}
+
+fn sha224_hex(password: &str) -> String {
+    let mut hasher = Sha224::new();
+    hasher.update(password.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+async fn spawn_tcp_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+async fn spawn_udp_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            let _ = sock.send_to(&buf[..n], peer).await;
+        }
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn tuic_v5_end_to_end_auth_tcp_and_native_udp_relay() {
+    let _acl_read = ACL_TEST_LOCK.read().await;
+    let (cert_path, key_path) = repo_cert_paths();
+    let user_uuid = Uuid::parse_str("e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b").unwrap();
+    let password = "tuic-e2e-password";
+
+    let toml_cfg = format!(
+        r#"
+[tuic]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[tuic.users]]
+uuid = "{user_uuid}"
+password = "{password}"
+"#
+    );
+    let config: Config = toml::from_str(&toml_cfg).unwrap();
+    let (_tx, rx) = watch::channel(());
+    let manager = ServerManager::new_with_config(Arc::new(config), Some(rx)).unwrap();
+    manager.init().await.unwrap();
+    manager.start().await.unwrap();
+
+    let tuic_addr = bound_addr_for(&manager, "TUIC v5");
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
+    let (udp_echo_addr, udp_echo_task) = spawn_udp_echo_server().await;
+
+    // Connect a real post-quantum QUIC client.
+    let client_tls = build_pq_tls_client_config(vec![b"h3".to_vec()]);
+    let quic_client =
+        quinn::crypto::rustls::QuicClientConfig::try_from((*client_tls).clone()).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
+
+    let conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        endpoint.connect(tuic_addr, "localhost").unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // 1. Send TUIC v5 Authenticate command using real RFC 5705 keying material.
+    let mut token = [0u8; 32];
+    conn.export_keying_material(&mut token, user_uuid.as_bytes(), password.as_bytes())
+        .unwrap();
+    let mut auth_buf = BytesMut::with_capacity(50);
+    TuicHeader::new(TuicCommandType::Authenticate).write_to(&mut auth_buf);
+    auth_buf.put_slice(user_uuid.as_bytes());
+    auth_buf.put_slice(&token);
+    let mut auth_uni = conn.open_uni().await.unwrap();
+    auth_uni.write_all(&auth_buf).await.unwrap();
+    auth_uni.finish().unwrap();
+
+    // 2. TCP Connect relay over a bidirectional QUIC stream.
+    let (mut bi_send, mut bi_recv) = conn.open_bi().await.unwrap();
+    let mut connect_buf = BytesMut::new();
+    TuicHeader::new(TuicCommandType::Connect).write_to(&mut connect_buf);
+    TuicAddress::Socket(tcp_echo_addr).write_to_buf(&mut connect_buf);
+    connect_buf.put_slice(b"hello-tuic-tcp");
+    bi_send.write_all(&connect_buf).await.unwrap();
+    bi_send.finish().unwrap();
+
+    let echoed = tokio::time::timeout(Duration::from_secs(5), bi_recv.read_to_end(1024))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(echoed, b"hello-tuic-tcp");
+
+    // 3. Native UDP datagram relay.
+    let mut dgram_buf = BytesMut::new();
+    TuicHeader::new(TuicCommandType::Packet).write_to(&mut dgram_buf);
+    dgram_buf.put_u16(1); // assoc_id
+    dgram_buf.put_u16(1); // pkt_id
+    dgram_buf.put_u8(1); // frag_total
+    dgram_buf.put_u8(0); // frag_id
+    dgram_buf.put_u16(14); // size
+    TuicAddress::Socket(udp_echo_addr).write_to_buf(&mut dgram_buf);
+    dgram_buf.put_slice(b"hello-tuic-udp");
+    conn.send_datagram(dgram_buf.freeze()).unwrap();
+
+    let reply = tokio::time::timeout(Duration::from_secs(5), conn.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    let TuicCommand::Packet(pkt) = TuicCommand::parse_bytes(reply).unwrap() else {
+        panic!("expected TUIC Packet datagram response");
+    };
+    assert_eq!(pkt.assoc_id, 1);
+    assert_eq!(pkt.payload.as_ref(), b"hello-tuic-udp");
+    assert_eq!(*pkt.address, TuicAddress::Socket(udp_echo_addr));
+
+    // 4. Send Dissociate and shut down cleanly.
+    let mut dissoc_buf = BytesMut::new();
+    TuicHeader::new(TuicCommandType::Dissociate).write_to(&mut dissoc_buf);
+    dissoc_buf.put_u16(1);
+    conn.send_datagram(dissoc_buf.freeze()).unwrap();
+
+    conn.close(0u32.into(), b"done");
+    endpoint.wait_idle().await;
+    manager.stop().await.unwrap();
+    tcp_echo_task.abort();
+    udp_echo_task.abort();
+}
+
+#[tokio::test]
+async fn trojan_end_to_end_tcp_udp_and_fallback() {
+    let _acl_read = ACL_TEST_LOCK.read().await;
+    let (cert_path, key_path) = repo_cert_paths();
+    let password = "trojan-e2e-password";
+
+    // Local fallback HTTP server.
+    let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fb_addr = fb_listener.local_addr().unwrap();
+    let fb_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = fb_listener.accept().await {
+            let mut req = [0u8; 512];
+            let _ = sock.read(&mut req).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let toml_cfg = format!(
+        r#"
+[trojan]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+fallback_addr = "{fb_addr}"
+
+[[trojan.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "{password}"
+"#
+    );
+    let config: Config = toml::from_str(&toml_cfg).unwrap();
+    let (_tx, rx) = watch::channel(());
+    let manager = ServerManager::new_with_config(Arc::new(config), Some(rx)).unwrap();
+    manager.init().await.unwrap();
+    manager.start().await.unwrap();
+
+    let trojan_addr = bound_addr_for(&manager, "Trojan");
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
+    let (udp_echo_addr, udp_echo_task) = spawn_udp_echo_server().await;
+
+    let connector = tokio_rustls::TlsConnector::from(build_pq_tls_client_config(vec![]));
+    let hash = sha224_hex(password);
+
+    // 1. Trojan CONNECT with post-quantum X25519MLKEM768 verification + TCP echo.
+    let tcp = TcpStream::connect(trojan_addr).await.unwrap();
+    let mut tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name(),
+        rustls::NamedGroup::X25519MLKEM768
+    );
+
+    let mut req = BytesMut::new();
+    req.put_slice(hash.as_bytes());
+    req.put_slice(b"\r\n");
+    req.put_u8(TrojanCommandType::Connect as u8);
+    TrojanAddress::Socket(tcp_echo_addr)
+        .write_to_buf(&mut req)
+        .unwrap();
+    req.put_slice(b"\r\n");
+    req.put_slice(b"hello-trojan-tcp");
+    tls.write_all(&req).await.unwrap();
+    tls.flush().await.unwrap();
+
+    let mut reply = [0u8; 16];
+    tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"hello-trojan-tcp");
+    let _ = tls.shutdown().await;
+
+    // 2. Trojan UDP_ASSOCIATE echo.
+    let tcp = TcpStream::connect(trojan_addr).await.unwrap();
+    let mut tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let mut udp_req = BytesMut::new();
+    udp_req.put_slice(hash.as_bytes());
+    udp_req.put_slice(b"\r\n");
+    udp_req.put_u8(TrojanCommandType::UdpAssociate as u8);
+    TrojanAddress::Socket(udp_echo_addr)
+        .write_to_buf(&mut udp_req)
+        .unwrap();
+    udp_req.put_slice(b"\r\n");
+    // Append first Trojan UDP frame directly as initial_payload
+    TrojanAddress::Socket(udp_echo_addr)
+        .write_to_buf(&mut udp_req)
+        .unwrap();
+    udp_req.put_u16(16);
+    udp_req.put_slice(b"\r\n");
+    udp_req.put_slice(b"hello-trojan-udp");
+    tls.write_all(&udp_req).await.unwrap();
+    tls.flush().await.unwrap();
+
+    let resp_addr =
+        tokio::time::timeout(Duration::from_secs(5), TrojanAddress::read_from(&mut tls))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(resp_addr, TrojanAddress::Socket(udp_echo_addr));
+    let mut hdr = [0u8; 4];
+    tls.read_exact(&mut hdr).await.unwrap();
+    assert_eq!(&hdr[2..4], b"\r\n");
+    let len = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
+    let mut udp_reply = vec![0u8; len];
+    tls.read_exact(&mut udp_reply).await.unwrap();
+    assert_eq!(udp_reply, b"hello-trojan-udp");
+    let _ = tls.shutdown().await;
+
+    // 3. Non-Trojan HTTPS probe falls back transparently to fallback_addr.
+    let tcp = TcpStream::connect(trojan_addr).await.unwrap();
+    let mut tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    tls.flush().await.unwrap();
+    let mut fb_resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut fb_resp))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&fb_resp).contains("200 OK"),
+        "expected fallback response, got: {}",
+        String::from_utf8_lossy(&fb_resp)
+    );
+
+    manager.stop().await.unwrap();
+    fb_task.abort();
+    tcp_echo_task.abort();
+    udp_echo_task.abort();
+}
+
+#[tokio::test]
+async fn outbound_acl_blocks_private_targets_and_hot_reloads() {
+    let _acl_write = ACL_TEST_LOCK.write().await;
+    let _reset = ResetAclOnDrop;
+    let (cert_path, key_path) = repo_cert_paths();
+    let password = "acl-test-password";
+
+    let blocked_toml = format!(
+        r#"
+[trojan]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[trojan.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "{password}"
+
+[security]
+block_private_outbound = true
+"#
+    );
+    let config: Config = toml::from_str(&blocked_toml).unwrap();
+    let (_tx, rx) = watch::channel(());
+    let manager = ServerManager::new_with_config(Arc::new(config), Some(rx)).unwrap();
+    manager.init().await.unwrap();
+    manager.start().await.unwrap();
+
+    let trojan_addr = bound_addr_for(&manager, "Trojan");
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
+    let connector = tokio_rustls::TlsConnector::from(build_pq_tls_client_config(vec![]));
+    let hash = sha224_hex(password);
+
+    // Attempt to reach 127.0.0.1 while block_private_outbound = true -> must fail.
+    let tcp = TcpStream::connect(trojan_addr).await.unwrap();
+    let mut tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let mut req = BytesMut::new();
+    req.put_slice(hash.as_bytes());
+    req.put_slice(b"\r\n");
+    req.put_u8(TrojanCommandType::Connect as u8);
+    req.put_u8(TrojanAddressType::IPv4 as u8);
+    req.put_slice(&[127, 0, 0, 1]);
+    req.put_u16(tcp_echo_addr.port());
+    req.put_slice(b"\r\nblocked-payload");
+    tls.write_all(&req).await.unwrap();
+    tls.flush().await.unwrap();
+
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut reply)).await;
+    assert!(
+        reply.is_empty(),
+        "blocked private outbound must not echo data"
+    );
+    assert!(
+        manager.metrics().snapshot().trojan.tcp_dial_failures >= 1,
+        "blocked outbound should increment tcp_dial_failures"
+    );
+
+    // Hot-reload ACL to permissive (block_private_outbound = false) -> now succeeds.
+    let allowed_toml = blocked_toml.replace(
+        "block_private_outbound = true",
+        "block_private_outbound = false",
+    );
+    let allowed_cfg: Config = toml::from_str(&allowed_toml).unwrap();
+    manager.reload_config(&allowed_cfg).await.unwrap();
+
+    let tcp = TcpStream::connect(trojan_addr).await.unwrap();
+    let mut tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    tls.write_all(&req).await.unwrap();
+    tls.flush().await.unwrap();
+
+    let mut echoed = [0u8; 15];
+    tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echoed, b"blocked-payload");
+
+    manager.stop().await.unwrap();
+    tcp_echo_task.abort();
+}
+
+async fn http_get(addr: SocketAddr, path: &str, bearer: Option<&str>) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let auth_line = bearer
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req =
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth_line}Connection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[tokio::test]
+async fn monitor_prometheus_metrics_and_live_auth_token_reload() {
+    let _acl_read = ACL_TEST_LOCK.read().await;
+    let initial_toml = r#"
+[monitor]
+enabled = true
+listen_addr = "127.0.0.1:0"
+auth_token = "initial-secret-token"
+theme = "midnight"
+"#;
+    let config: Config = toml::from_str(initial_toml).unwrap();
+    let (_tx, rx) = watch::channel(());
+    let manager = ServerManager::new_with_config(Arc::new(config), Some(rx)).unwrap();
+    manager.init().await.unwrap();
+    manager.start().await.unwrap();
+
+    let monitor_addr = bound_addr_for(&manager, "Monitor");
+
+    // Unauthenticated /metrics -> 401
+    let resp = http_get(monitor_addr, "/metrics", None).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 401"),
+        "unexpected response: {resp}"
+    );
+
+    // Authenticated /metrics -> 200 with Prometheus exposition format
+    let resp = http_get(monitor_addr, "/metrics", Some("initial-secret-token")).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "unexpected response: {resp}"
+    );
+    assert!(resp.contains("text/plain; version=0.0.4"));
+    assert!(resp.contains("iway_info{"));
+    assert!(resp.contains("iway_uptime_seconds"));
+    assert!(resp.contains("iway_tuic_bytes_tx_total"));
+    assert!(resp.contains("iway_trojan_bytes_tx_total"));
+
+    // Hot-reload auth_token and theme
+    let rotated_toml = r#"
+[monitor]
+enabled = true
+listen_addr = "127.0.0.1:0"
+auth_token = "rotated-secret-token"
+theme = "nord"
+"#;
+    let rotated_cfg: Config = toml::from_str(rotated_toml).unwrap();
+    manager.reload_config(&rotated_cfg).await.unwrap();
+
+    // Old token must now be rejected; new token must succeed.
+    let old_resp = http_get(monitor_addr, "/metrics", Some("initial-secret-token")).await;
+    assert!(old_resp.starts_with("HTTP/1.1 401"));
+
+    let new_resp = http_get(monitor_addr, "/metrics", Some("rotated-secret-token")).await;
+    assert!(new_resp.starts_with("HTTP/1.1 200"));
+
+    manager.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn tuic_v5_zero_rtt_resumption_and_h3_probe_never_misreport_auth_timeout() {
+    let _acl_read = ACL_TEST_LOCK.read().await;
+    let (cert_path, key_path) = repo_cert_paths();
+    let user_uuid = Uuid::parse_str("e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b").unwrap();
+    let password = "tuic-0rtt-password";
+
+    let toml_cfg = format!(
+        r#"
+[tuic]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[tuic.users]]
+uuid = "{user_uuid}"
+password = "{password}"
+"#
+    );
+    let config: Config = toml::from_str(&toml_cfg).unwrap();
+    let (_tx, rx) = watch::channel(());
+    let manager = ServerManager::new_with_config(Arc::new(config), Some(rx)).unwrap();
+    manager.init().await.unwrap();
+    manager.start().await.unwrap();
+
+    let tuic_addr = bound_addr_for(&manager, "TUIC v5");
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
+
+    // Build a client config with early_data enabled so the 2nd connection uses true 0-RTT.
+    let provider = build_tls_provider();
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TestAcceptAnyCert(provider)))
+        .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+    client_tls.enable_early_data = true;
+
+    let quic_client = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
+
+    // 1. First connection (1-RTT) to acquire a stateless TLS 1.3 resumption ticket.
+    let first_conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        endpoint.connect(tuic_addr, "localhost").unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut token = [0u8; 32];
+    first_conn
+        .export_keying_material(&mut token, user_uuid.as_bytes(), password.as_bytes())
+        .unwrap();
+    let mut auth_buf = BytesMut::with_capacity(50);
+    TuicHeader::new(TuicCommandType::Authenticate).write_to(&mut auth_buf);
+    auth_buf.put_slice(user_uuid.as_bytes());
+    auth_buf.put_slice(&token);
+    let mut auth_uni = first_conn.open_uni().await.unwrap();
+    auth_uni.write_all(&auth_buf).await.unwrap();
+    auth_uni.finish().unwrap();
+    // Wait briefly for server's NewSessionTicket to arrive before closing.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    first_conn.close(0u32.into(), b"ticket acquired");
+
+    // 2. Second connection using true 0-RTT: send Connect in 0-RTT, then Authenticate after handshake.
+    let connecting = endpoint.connect(tuic_addr, "localhost").unwrap();
+    let (conn, zero_rtt_accepted) = connecting
+        .into_0rtt()
+        .expect("second connection should have a cached 0-RTT ticket");
+
+    let (mut bi_send, mut bi_recv) = conn.open_bi().await.unwrap();
+    let mut connect_buf = BytesMut::new();
+    TuicHeader::new(TuicCommandType::Connect).write_to(&mut connect_buf);
+    TuicAddress::Socket(tcp_echo_addr).write_to_buf(&mut connect_buf);
+    connect_buf.put_slice(b"hello-0rtt");
+    bi_send.write_all(&connect_buf).await.unwrap();
+    bi_send.finish().unwrap();
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), zero_rtt_accepted)
+            .await
+            .unwrap(),
+        "0-RTT early data should be accepted by the server"
+    );
+
+    let mut token2 = [0u8; 32];
+    conn.export_keying_material(&mut token2, user_uuid.as_bytes(), password.as_bytes())
+        .unwrap();
+    let mut auth_buf2 = BytesMut::with_capacity(50);
+    TuicHeader::new(TuicCommandType::Authenticate).write_to(&mut auth_buf2);
+    auth_buf2.put_slice(user_uuid.as_bytes());
+    auth_buf2.put_slice(&token2);
+    let mut auth_uni2 = conn.open_uni().await.unwrap();
+    auth_uni2.write_all(&auth_buf2).await.unwrap();
+    auth_uni2.finish().unwrap();
+
+    let echoed = tokio::time::timeout(Duration::from_secs(5), bi_recv.read_to_end(1024))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(echoed, b"hello-0rtt");
+    conn.close(0u32.into(), b"done");
+
+    // 3. Non-TUIC HTTP/3 probe uni stream must close immediately without logging auth timeout.
+    let probe_conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        endpoint.connect(tuic_addr, "localhost").unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut h3_ctrl = probe_conn.open_uni().await.unwrap();
+    h3_ctrl.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+    h3_ctrl.finish().unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), probe_conn.closed())
+        .await
+        .expect("non-TUIC probe should be closed immediately, not wait for auth_timeout");
+
+    endpoint.wait_idle().await;
+    let snap = manager.metrics().snapshot();
+    assert_eq!(
+        snap.tuic.auth_failures, 0,
+        "valid 0-RTT and HTTP/3 probe must not record auth failures or auth timeouts"
+    );
+    assert!(
+        !snap
+            .recent_client_events
+            .iter()
+            .any(|e| e.detail.contains("Authentication timed out")),
+        "must not emit bogus Authentication timed out events"
+    );
+
+    manager.stop().await.unwrap();
+    tcp_echo_task.abort();
+}
+
+#[tokio::test]
+async fn tuic_v5_auth_succeeds_under_global_task_saturation_and_pre_auth_stream_reset() {
+    let _acl_read = ACL_TEST_LOCK.read().await;
+    let (cert_path, key_path) = repo_cert_paths();
+    let user_uuid = Uuid::parse_str("e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b").unwrap();
+    let password = "tuic-stress-password";
+
+    // Tight global task limit (1) and short auth_timeout (2s) so any starvation fails fast.
+    let toml_cfg = format!(
+        r#"
+[tuic]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[tuic.users]]
+uuid = "{user_uuid}"
+password = "{password}"
+
+[runtime]
+max_connection_tasks = 1
+max_tasks_per_connection = 1
+auth_timeout = 2
+"#
+    );
+    let config: Config = toml::from_str(&toml_cfg).unwrap();
+    let (_tx, rx) = watch::channel(());
+    let manager = ServerManager::new_with_config(Arc::new(config), Some(rx)).unwrap();
+    manager.init().await.unwrap();
+    manager.start().await.unwrap();
+
+    let tuic_addr = bound_addr_for(&manager, "TUIC v5");
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
+
+    let client_tls = build_pq_tls_client_config(vec![b"h3".to_vec()]);
+    let quic_client =
+        quinn::crypto::rustls::QuicClientConfig::try_from((*client_tls).clone()).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
+
+    // Connection 1 authenticates and holds the ONLY global connection_tasks slot via an open TCP relay.
+    let conn1 = endpoint
+        .connect(tuic_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let mut token1 = [0u8; 32];
+    conn1
+        .export_keying_material(&mut token1, user_uuid.as_bytes(), password.as_bytes())
+        .unwrap();
+    let mut auth1 = BytesMut::with_capacity(50);
+    TuicHeader::new(TuicCommandType::Authenticate).write_to(&mut auth1);
+    auth1.put_slice(user_uuid.as_bytes());
+    auth1.put_slice(&token1);
+    let mut uni1 = conn1.open_uni().await.unwrap();
+    uni1.write_all(&auth1).await.unwrap();
+    uni1.finish().unwrap();
+
+    let (mut bi1_send, mut bi1_recv) = conn1.open_bi().await.unwrap();
+    let mut connect1 = BytesMut::new();
+    TuicHeader::new(TuicCommandType::Connect).write_to(&mut connect1);
+    TuicAddress::Socket(tcp_echo_addr).write_to_buf(&mut connect1);
+    connect1.put_slice(b"hold");
+    bi1_send.write_all(&connect1).await.unwrap();
+    let mut ack = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(3), bi1_recv.read_exact(&mut ack))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&ack, b"hold");
+
+    // Connection 2 connects while global max_connection_tasks is 100% saturated,
+    // resets a pre-auth uni stream, and THEN sends Authenticate -> must still authenticate cleanly!
+    let conn2 = endpoint
+        .connect(tuic_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let mut aborted_uni = conn2.open_uni().await.unwrap();
+    aborted_uni.reset(0u32.into()).unwrap();
+
+    let mut token2 = [0u8; 32];
+    conn2
+        .export_keying_material(&mut token2, user_uuid.as_bytes(), password.as_bytes())
+        .unwrap();
+    let mut auth2 = BytesMut::with_capacity(50);
+    TuicHeader::new(TuicCommandType::Authenticate).write_to(&mut auth2);
+    auth2.put_slice(user_uuid.as_bytes());
+    auth2.put_slice(&token2);
+    let mut uni2 = conn2.open_uni().await.unwrap();
+    uni2.write_all(&auth2).await.unwrap();
+    uni2.finish().unwrap();
+
+    // Wait past half of auth_timeout while conn1 still holds the sole task slot;
+    // conn2 must have authenticated immediately via auth_probe_slots (auth_successes == 2).
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if manager.metrics().snapshot().tuic.auth_successes >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connection 2 should authenticate even while global task pool is full");
+
+    // Release conn1's slot and verify conn2's TCP relay works cleanly.
+    bi1_send.finish().unwrap();
+    conn1.close(0u32.into(), b"done");
+
+    let (mut bi2_send, mut bi2_recv) = conn2.open_bi().await.unwrap();
+    let mut connect2 = BytesMut::new();
+    TuicHeader::new(TuicCommandType::Connect).write_to(&mut connect2);
+    TuicAddress::Socket(tcp_echo_addr).write_to_buf(&mut connect2);
+    connect2.put_slice(b"conn2-ok");
+    bi2_send.write_all(&connect2).await.unwrap();
+    bi2_send.finish().unwrap();
+
+    let echoed = tokio::time::timeout(Duration::from_secs(3), bi2_recv.read_to_end(1024))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(echoed, b"conn2-ok");
+
+    let snap = manager.metrics().snapshot();
+    assert_eq!(snap.tuic.auth_failures, 0);
+    assert_eq!(snap.tuic.auth_successes, 2);
+
+    conn2.close(0u32.into(), b"done");
+    endpoint.wait_idle().await;
+    manager.stop().await.unwrap();
+    tcp_echo_task.abort();
+}

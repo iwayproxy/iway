@@ -117,6 +117,9 @@ pub struct TuicConfig {
 
     #[serde(default)]
     users: Vec<UserConfig>,
+
+    #[serde(default = "default_tuic_udp_endpoints")]
+    udp_endpoints: usize,
 }
 
 impl Default for TuicConfig {
@@ -127,6 +130,7 @@ impl Default for TuicConfig {
             cert_path: DEFAULT_CERT_PATH.to_string(),
             key_path: DEFAULT_KEY_PATH.to_string(),
             users: vec![],
+            udp_endpoints: 1,
         }
     }
 }
@@ -151,9 +155,11 @@ impl TuicConfig {
     pub fn users(&self) -> &[UserConfig] {
         &self.users
     }
-}
 
-// DNS cache configuration removed.
+    pub fn udp_endpoints(&self) -> usize {
+        self.udp_endpoints
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UdpSessionConfig {
@@ -403,6 +409,12 @@ pub struct SecurityConfig {
 
     #[serde(default = "default_cert_check_interval_secs")]
     cert_check_interval_secs: u64,
+
+    #[serde(default)]
+    block_private_outbound: bool,
+
+    #[serde(default)]
+    blocked_outbound_cidrs: Vec<String>,
 }
 
 impl Default for SecurityConfig {
@@ -414,6 +426,8 @@ impl Default for SecurityConfig {
             ban_duration_secs: DEFAULT_SECURITY_BAN_DURATION_SECS,
             whitelist: Vec::new(),
             cert_check_interval_secs: DEFAULT_CERT_CHECK_INTERVAL_SECS,
+            block_private_outbound: false,
+            blocked_outbound_cidrs: Vec::new(),
         }
     }
 }
@@ -441,6 +455,14 @@ impl SecurityConfig {
 
     pub fn cert_check_interval(&self) -> Duration {
         Duration::from_secs(self.cert_check_interval_secs)
+    }
+
+    pub fn block_private_outbound(&self) -> bool {
+        self.block_private_outbound
+    }
+
+    pub fn blocked_outbound_cidrs(&self) -> &[String] {
+        &self.blocked_outbound_cidrs
     }
 }
 
@@ -491,6 +513,10 @@ fn default_trojan_enabled() -> bool {
 
 fn default_tuic_enabled() -> bool {
     false
+}
+
+fn default_tuic_udp_endpoints() -> usize {
+    1
 }
 
 fn default_max_concurrent_connection_tasks() -> usize {
@@ -634,6 +660,9 @@ impl Config {
             if self.tuic.key_path.trim().is_empty() {
                 anyhow::bail!("[tuic].key_path must not be empty");
             }
+            if self.tuic.udp_endpoints == 0 || self.tuic.udp_endpoints > 64 {
+                anyhow::bail!("[tuic].udp_endpoints must be between 1 and 64");
+            }
             let mut seen_uuids = HashSet::with_capacity(self.tuic.users.len());
             for user in &self.tuic.users {
                 let parsed = uuid::Uuid::parse_str(&user.uuid)
@@ -687,6 +716,11 @@ impl Config {
         for ip in &self.security.whitelist {
             ip.parse::<std::net::IpAddr>()
                 .with_context(|| format!("Invalid IP in [security].whitelist: {ip}"))?;
+        }
+        for cidr in &self.security.blocked_outbound_cidrs {
+            cidr.parse::<crate::net::acl::IpCidr>().with_context(|| {
+                format!("Invalid CIDR in [security].blocked_outbound_cidrs: {cidr}")
+            })?;
         }
 
         if self.udp_session.session_timeout == 0 {
@@ -870,5 +904,48 @@ mod tests {
                 .to_string()
                 .contains("[trojan].fallback_addr")
         );
+    }
+
+    #[test]
+    fn repo_config_template_parses_and_validates() {
+        let template_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml");
+        let config = Config::from_file(&template_path).expect("config.toml should parse cleanly");
+        assert!(config.tuic().enabled());
+        assert_eq!(config.tuic().udp_endpoints(), 1);
+        assert!(config.security().auto_ban_enabled());
+        assert_eq!(
+            config.security().max_failures(),
+            DEFAULT_SECURITY_MAX_FAILURES
+        );
+        assert_eq!(
+            config.security().cert_check_interval(),
+            Duration::from_secs(DEFAULT_CERT_CHECK_INTERVAL_SECS)
+        );
+    }
+
+    #[test]
+    fn validates_tuic_udp_endpoints_bounds() {
+        let mut config = Config::default();
+        config.tuic.enabled = true;
+        config.tuic.udp_endpoints = 0;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[tuic].udp_endpoints")
+        );
+
+        config.tuic.udp_endpoints = 65;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[tuic].udp_endpoints")
+        );
+
+        config.tuic.udp_endpoints = 4;
+        assert!(config.validate().is_ok());
     }
 }

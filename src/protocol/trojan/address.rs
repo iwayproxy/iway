@@ -4,12 +4,12 @@ use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    net::lookup_host,
-};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::net::util::normalize_local_addr;
+use crate::net::{
+    dns::{lookup_cached, lookup_cached_all, resolve_host},
+    util::normalize_local_addr,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -45,13 +45,13 @@ impl Address {
         let addr_type = AddressType::from_u8(addr_type_byte)?;
         let address = match addr_type {
             AddressType::IPv4 => {
-                let mut buf = [0u8; 4];
+                let mut buf = [0u8; 6];
                 reader
                     .read_exact(&mut buf)
                     .await
-                    .context("Failed to read IPv4 address")?;
-                let ip = IpAddr::V4(Ipv4Addr::from(buf));
-                let port = reader.read_u16().await.context("Failed to read port")?;
+                    .context("Failed to read IPv4 address and port")?;
+                let ip = IpAddr::V4(Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]));
+                let port = u16::from_be_bytes([buf[4], buf[5]]);
                 Address::Socket(SocketAddr::new(ip, port))
             }
             AddressType::DomainName => {
@@ -62,23 +62,25 @@ impl Address {
                 if len == 0 {
                     bail!("Domain name must not be empty");
                 }
-                let mut buf = vec![0u8; len as usize];
+                let mut buf = vec![0u8; len as usize + 2];
                 reader
                     .read_exact(&mut buf)
                     .await
-                    .context("Failed to read domain name")?;
+                    .context("Failed to read domain name and port")?;
+                let port = u16::from_be_bytes([buf[len as usize], buf[len as usize + 1]]);
+                buf.truncate(len as usize);
                 let domain = String::from_utf8(buf).context("Invalid domain name encoding")?;
-                let port = reader.read_u16().await.context("Failed to read port")?;
                 Address::Domain(domain, port)
             }
             AddressType::IPv6 => {
-                let mut buf = [0u8; 16];
+                let mut buf = [0u8; 18];
                 reader
                     .read_exact(&mut buf)
                     .await
-                    .context("Failed to read IPv6 address")?;
-                let ip = IpAddr::V6(Ipv6Addr::from(buf));
-                let port = reader.read_u16().await.context("Failed to read port")?;
+                    .context("Failed to read IPv6 address and port")?;
+                let octets: [u8; 16] = buf[..16].try_into().expect("16 bytes");
+                let ip = IpAddr::V6(Ipv6Addr::from(octets));
+                let port = u16::from_be_bytes([buf[16], buf[17]]);
                 Address::Socket(SocketAddr::new(ip, port))
             }
         };
@@ -114,7 +116,26 @@ impl Address {
         Ok(())
     }
 
+    /// Zero-allocation synchronous resolution for IP literals and DNS-cached domains.
+    pub fn resolve_cached(&self) -> Option<SocketAddr> {
+        match self {
+            Address::Socket(addr) => Some(normalize_local_addr(*addr)),
+            Address::Domain(domain, port) => lookup_cached(domain, *port),
+        }
+    }
+
+    /// Synchronous lookup returning all cached `SocketAddr`s for Happy Eyeballs dialing.
+    pub fn resolve_cached_all(&self) -> Option<Vec<SocketAddr>> {
+        match self {
+            Address::Socket(addr) => Some(vec![normalize_local_addr(*addr)]),
+            Address::Domain(domain, port) => lookup_cached_all(domain, *port),
+        }
+    }
+
     pub async fn to_socket_addrs(&self) -> Result<SocketAddr> {
+        if let Some(addr) = self.resolve_cached() {
+            return Ok(addr);
+        }
         self.resolve_socket_addrs()
             .await?
             .into_iter()
@@ -123,12 +144,10 @@ impl Address {
     }
 
     pub async fn resolve_socket_addrs(&self) -> Result<Vec<SocketAddr>> {
-        let addrs = match self {
-            Address::Socket(addr) => vec![*addr],
-            Address::Domain(domain, port) => lookup_host((domain.as_str(), *port)).await?.collect(),
-        };
-
-        Ok(addrs.into_iter().map(normalize_local_addr).collect())
+        match self {
+            Address::Socket(addr) => Ok(vec![normalize_local_addr(*addr)]),
+            Address::Domain(domain, port) => resolve_host(domain, *port).await,
+        }
     }
 }
 
