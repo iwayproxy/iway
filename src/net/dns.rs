@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -8,16 +8,43 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use tokio::sync::watch;
 
-use crate::net::util::normalize_local_addr;
+use crate::net::util::{FxBuildHasher, ShardedCounter, normalize_local_addr};
 
 const DEFAULT_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DEFAULT_DNS_STALE_TTL: Duration = Duration::from_secs(30);
+const DEFAULT_DNS_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+const BACKGROUND_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DNS_CACHE_ENTRIES: usize = 2048;
+const MAX_DNS_NEGATIVE_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DnsCacheStats {
+    pub hits: u64,
+    pub stale_hits: u64,
+    pub misses: u64,
+    pub negative_hits: u64,
+    pub entries: usize,
+    pub negative_entries: usize,
+}
 
 #[derive(Clone)]
 struct CacheEntry {
     /// Pre-normalized IP addresses (local host IPs mapped to loopback).
     ips: Arc<[IpAddr]>,
+    fresh_until: Instant,
+    stale_until: Instant,
+}
+
+#[derive(Clone)]
+struct NegativeEntry {
+    error: Arc<str>,
     expires_at: Instant,
+}
+
+enum CacheLookup<T> {
+    Fresh(T),
+    Stale(T),
+    Miss,
 }
 
 type InFlightOutcome = Option<std::result::Result<Arc<[IpAddr]>, String>>;
@@ -27,10 +54,18 @@ struct InFlightEntry {
 }
 
 struct DnsCache {
-    entries: DashMap<String, CacheEntry>,
-    in_flight: DashMap<String, InFlightEntry>,
+    entries: DashMap<String, CacheEntry, FxBuildHasher>,
+    negative_entries: DashMap<String, NegativeEntry, FxBuildHasher>,
+    in_flight: DashMap<String, InFlightEntry, FxBuildHasher>,
     ttl: Duration,
+    stale_ttl: Duration,
+    negative_ttl: Duration,
     max_entries: usize,
+    max_negative_entries: usize,
+    hits: ShardedCounter,
+    stale_hits: ShardedCounter,
+    misses: ShardedCounter,
+    negative_hits: ShardedCounter,
 }
 
 struct InFlightGuard<'a> {
@@ -57,6 +92,67 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+/// Fast IPv4/IPv6 literal parser that rejects normal domain names on the first byte
+/// without invoking `std::net::IpAddr::from_str`.
+#[inline]
+fn parse_ip_literal_fast(host: &str) -> Option<IpAddr> {
+    let bytes = host.as_bytes();
+    let &first = bytes.first()?;
+    if first.is_ascii_digit() {
+        if let Some(v4) = parse_ipv4_fast(bytes) {
+            return Some(IpAddr::V4(v4));
+        }
+        if bytes.contains(&b':') {
+            return host.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
+        }
+        return None;
+    }
+    if (first == b':' || first.is_ascii_hexdigit()) && bytes.contains(&b':') {
+        return host.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
+    }
+    None
+}
+
+#[inline]
+fn parse_ipv4_fast(bytes: &[u8]) -> Option<Ipv4Addr> {
+    if bytes.len() < 7 || bytes.len() > 15 {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    let mut part = 0usize;
+    let mut val = 0u16;
+    let mut digits = 0u8;
+    for &b in bytes {
+        if b == b'.' {
+            if digits == 0 || part >= 3 {
+                return None;
+            }
+            octets[part] = val as u8;
+            part += 1;
+            val = 0;
+            digits = 0;
+        } else if b.is_ascii_digit() {
+            if digits > 0 && val == 0 {
+                // Reject leading zeros (e.g. "01.2.3.4") to match std::net::Ipv4Addr::from_str.
+                return None;
+            }
+            val = val * 10 + (b - b'0') as u16;
+            if val > 255 {
+                return None;
+            }
+            digits += 1;
+        } else {
+            return None;
+        }
+    }
+    if part != 3 || digits == 0 {
+        return None;
+    }
+    octets[3] = val as u8;
+    Some(Ipv4Addr::from(octets))
+}
+
+#[inline]
 fn normalize_host_key(host: &str) -> Cow<'_, str> {
     if host.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Owned(host.to_ascii_lowercase())
@@ -69,59 +165,268 @@ fn normalize_local_ip(ip: IpAddr) -> IpAddr {
     normalize_local_addr(SocketAddr::new(ip, 0)).ip()
 }
 
+fn normalize_and_dedup_ips(raw_ips: Vec<IpAddr>) -> Arc<[IpAddr]> {
+    let mut normalized = Vec::with_capacity(raw_ips.len());
+    for ip in raw_ips {
+        let ip = normalize_local_ip(ip);
+        if !normalized.contains(&ip) {
+            normalized.push(ip);
+        }
+    }
+    Arc::from(normalized.as_slice())
+}
+
 impl DnsCache {
     fn new(ttl: Duration, max_entries: usize) -> Self {
-        Self {
-            entries: DashMap::new(),
-            in_flight: DashMap::new(),
+        Self::with_options(
             ttl,
+            DEFAULT_DNS_STALE_TTL,
+            DEFAULT_DNS_NEGATIVE_TTL,
+            max_entries,
+            MAX_DNS_NEGATIVE_ENTRIES,
+        )
+    }
+
+    fn with_options(
+        ttl: Duration,
+        stale_ttl: Duration,
+        negative_ttl: Duration,
+        max_entries: usize,
+        max_negative_entries: usize,
+    ) -> Self {
+        Self {
+            entries: DashMap::with_hasher(FxBuildHasher),
+            negative_entries: DashMap::with_hasher(FxBuildHasher),
+            in_flight: DashMap::with_hasher(FxBuildHasher),
+            ttl,
+            stale_ttl,
+            negative_ttl,
             max_entries: max_entries.max(1),
+            max_negative_entries: max_negative_entries.max(1),
+            hits: ShardedCounter::new(),
+            stale_hits: ShardedCounter::new(),
+            misses: ShardedCounter::new(),
+            negative_hits: ShardedCounter::new(),
         }
     }
 
+    fn stats(&self) -> DnsCacheStats {
+        DnsCacheStats {
+            hits: self.hits.load(),
+            stale_hits: self.stale_hits.load(),
+            misses: self.misses.load(),
+            negative_hits: self.negative_hits.load(),
+            entries: self.entries.len(),
+            negative_entries: self.negative_entries.len(),
+        }
+    }
+
+    #[inline]
+    fn lookup_socket_addrs(
+        &self,
+        key: &str,
+        port: u16,
+        now: Instant,
+    ) -> CacheLookup<Vec<SocketAddr>> {
+        let Some(entry) = self.entries.get(key) else {
+            return CacheLookup::Miss;
+        };
+        if now < entry.fresh_until {
+            self.hits.inc();
+            let addrs = entry
+                .ips
+                .iter()
+                .map(|&ip| SocketAddr::new(ip, port))
+                .collect();
+            return CacheLookup::Fresh(addrs);
+        }
+        if now < entry.stale_until {
+            self.stale_hits.inc();
+            let addrs = entry
+                .ips
+                .iter()
+                .map(|&ip| SocketAddr::new(ip, port))
+                .collect();
+            return CacheLookup::Stale(addrs);
+        }
+        drop(entry);
+        self.entries.remove_if(key, |_, e| now >= e.stale_until);
+        CacheLookup::Miss
+    }
+
+    #[inline]
+    fn lookup(&self, key: &str, now: Instant) -> CacheLookup<Arc<[IpAddr]>> {
+        let Some(entry) = self.entries.get(key) else {
+            return CacheLookup::Miss;
+        };
+        if now < entry.fresh_until {
+            self.hits.inc();
+            return CacheLookup::Fresh(Arc::clone(&entry.ips));
+        }
+        if now < entry.stale_until {
+            self.stale_hits.inc();
+            return CacheLookup::Stale(Arc::clone(&entry.ips));
+        }
+        drop(entry);
+        self.entries.remove_if(key, |_, e| now >= e.stale_until);
+        CacheLookup::Miss
+    }
+
+    fn lookup_first_ip(&self, key: &str, now: Instant) -> CacheLookup<IpAddr> {
+        let Some(entry) = self.entries.get(key) else {
+            return CacheLookup::Miss;
+        };
+        if now < entry.fresh_until {
+            if let Some(ip) = entry.ips.first().copied() {
+                self.hits.inc();
+                return CacheLookup::Fresh(ip);
+            }
+            return CacheLookup::Miss;
+        }
+        if now < entry.stale_until {
+            if let Some(ip) = entry.ips.first().copied() {
+                self.stale_hits.inc();
+                return CacheLookup::Stale(ip);
+            }
+            return CacheLookup::Miss;
+        }
+        drop(entry);
+        self.entries.remove_if(key, |_, e| now >= e.stale_until);
+        CacheLookup::Miss
+    }
+
+    #[cfg(test)]
     fn get(&self, key: &str, now: Instant) -> Option<Arc<[IpAddr]>> {
-        let entry = self.entries.get(key)?;
-        if now < entry.expires_at {
-            return Some(Arc::clone(&entry.ips));
+        match self.lookup(key, now) {
+            CacheLookup::Fresh(ips) | CacheLookup::Stale(ips) => Some(ips),
+            CacheLookup::Miss => None,
         }
-        drop(entry);
-        self.entries.remove_if(key, |_, e| now >= e.expires_at);
-        None
     }
 
+    #[cfg(test)]
     fn get_first_ip(&self, key: &str, now: Instant) -> Option<IpAddr> {
-        let entry = self.entries.get(key)?;
+        match self.lookup_first_ip(key, now) {
+            CacheLookup::Fresh(ip) | CacheLookup::Stale(ip) => Some(ip),
+            CacheLookup::Miss => None,
+        }
+    }
+
+    fn get_negative(&self, key: &str, now: Instant) -> Option<Arc<str>> {
+        let entry = self.negative_entries.get(key)?;
         if now < entry.expires_at {
-            return entry.ips.first().copied();
+            self.negative_hits.inc();
+            return Some(Arc::clone(&entry.error));
         }
         drop(entry);
-        self.entries.remove_if(key, |_, e| now >= e.expires_at);
+        self.negative_entries
+            .remove_if(key, |_, e| now >= e.expires_at);
         None
     }
 
     fn insert(&self, key: String, ips: Arc<[IpAddr]>, now: Instant) {
+        self.negative_entries.remove(&key);
         if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
-            self.entries.retain(|_, entry| now < entry.expires_at);
+            self.entries.retain(|_, entry| now < entry.stale_until);
             if self.entries.len() >= self.max_entries
                 && let Some(evict_key) = self
                     .entries
                     .iter()
-                    .min_by_key(|entry| entry.value().expires_at)
+                    .min_by_key(|entry| entry.value().stale_until)
                     .map(|entry| entry.key().clone())
             {
                 self.entries.remove(&evict_key);
             }
         }
+        let fresh_until = now + self.ttl;
+        let stale_until = fresh_until + self.stale_ttl;
         self.entries.insert(
             key,
             CacheEntry {
                 ips,
-                expires_at: now + self.ttl,
+                fresh_until,
+                stale_until,
             },
         );
     }
 
-    /// Resolves `host` through the cache with cancellation-safe singleflight deduplication.
+    fn insert_negative(&self, key: String, error: String, now: Instant) {
+        if self.negative_ttl.is_zero() {
+            return;
+        }
+        // Never shadow an active positive entry with a transient negative error.
+        if let Some(existing) = self.entries.get(&key)
+            && now < existing.stale_until
+        {
+            return;
+        }
+        if self.negative_entries.len() >= self.max_negative_entries
+            && !self.negative_entries.contains_key(&key)
+        {
+            self.negative_entries
+                .retain(|_, entry| now < entry.expires_at);
+            if self.negative_entries.len() >= self.max_negative_entries
+                && let Some(evict_key) = self
+                    .negative_entries
+                    .iter()
+                    .min_by_key(|entry| entry.value().expires_at)
+                    .map(|entry| entry.key().clone())
+            {
+                self.negative_entries.remove(&evict_key);
+            }
+        }
+        self.negative_entries.insert(
+            key,
+            NegativeEntry {
+                error: Arc::from(error),
+                expires_at: now + self.negative_ttl,
+            },
+        );
+    }
+
+    /// Spawns a deduplicated background refresh for a stale entry if none is already in flight.
+    fn try_spawn_refresh<F, Fut>(&'static self, key: String, lookup: F) -> bool
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Vec<IpAddr>>> + Send + 'static,
+    {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let guard = match self.in_flight.entry(key.clone()) {
+            Entry::Occupied(_) => return false,
+            Entry::Vacant(slot) => {
+                let (tx, rx) = watch::channel(None);
+                slot.insert(InFlightEntry { rx });
+                InFlightGuard {
+                    cache: self,
+                    key,
+                    tx,
+                    completed: false,
+                }
+            }
+        };
+        handle.spawn(async move {
+            match tokio::time::timeout(BACKGROUND_REFRESH_TIMEOUT, lookup()).await {
+                Ok(Ok(raw_ips)) => {
+                    let cached = normalize_and_dedup_ips(raw_ips);
+                    if !cached.is_empty() {
+                        self.insert(guard.key.clone(), Arc::clone(&cached), Instant::now());
+                    }
+                    guard.complete(Ok(cached));
+                }
+                Ok(Err(err)) => {
+                    guard.complete(Err(err.to_string()));
+                }
+                Err(_) => {
+                    guard.complete(Err("background DNS refresh timed out".to_string()));
+                }
+            }
+        });
+        true
+    }
+
+    /// Resolves `host` through the cache with stale-while-revalidate, bounded negative caching,
+    /// and cancellation-safe singleflight deduplication.
     async fn resolve_with<F, Fut>(&self, host: &str, port: u16, lookup: F) -> Result<Arc<[IpAddr]>>
     where
         F: Fn() -> Fut,
@@ -131,8 +436,12 @@ impl DnsCache {
 
         loop {
             let now = Instant::now();
-            if let Some(ips) = self.get(key.as_ref(), now) {
-                return Ok(ips);
+            match self.lookup(key.as_ref(), now) {
+                CacheLookup::Fresh(ips) | CacheLookup::Stale(ips) => return Ok(ips),
+                CacheLookup::Miss => {}
+            }
+            if let Some(neg_err) = self.get_negative(key.as_ref(), now) {
+                return Err(anyhow!("Failed to resolve {host}:{port}: {neg_err}"));
             }
 
             let key_owned = key.as_ref().to_owned();
@@ -152,17 +461,11 @@ impl DnsCache {
 
             match leader_or_waiter {
                 Ok(guard) => {
+                    self.misses.inc();
                     let result = lookup().await;
                     match result {
                         Ok(raw_ips) => {
-                            let mut normalized = Vec::with_capacity(raw_ips.len());
-                            for ip in raw_ips {
-                                let ip = normalize_local_ip(ip);
-                                if !normalized.contains(&ip) {
-                                    normalized.push(ip);
-                                }
-                            }
-                            let cached: Arc<[IpAddr]> = Arc::from(normalized.as_slice());
+                            let cached = normalize_and_dedup_ips(raw_ips);
                             if !cached.is_empty() {
                                 self.insert(guard.key.clone(), Arc::clone(&cached), Instant::now());
                             }
@@ -171,6 +474,7 @@ impl DnsCache {
                         }
                         Err(err) => {
                             let msg = err.to_string();
+                            self.insert_negative(guard.key.clone(), msg.clone(), Instant::now());
                             guard.complete(Err(msg));
                             return Err(err);
                         }
@@ -203,35 +507,73 @@ impl DnsCache {
 static GLOBAL_DNS_CACHE: LazyLock<DnsCache> =
     LazyLock::new(|| DnsCache::new(DEFAULT_DNS_CACHE_TTL, MAX_DNS_CACHE_ENTRIES));
 
+fn spawn_global_refresh(host: &str, key: String, port: u16) {
+    let host_owned = host.to_owned();
+    GLOBAL_DNS_CACHE.try_spawn_refresh(key, move || async move {
+        let resolved = tokio::net::lookup_host((host_owned.as_str(), port)).await?;
+        Ok(resolved.map(|addr| addr.ip()).collect())
+    });
+}
+
+/// Returns current global DNS cache hit/miss/entry counters for observability.
+pub fn cache_stats() -> DnsCacheStats {
+    GLOBAL_DNS_CACHE.stats()
+}
+
 /// Zero-allocation synchronous lookup for IP literals and cached hostnames.
-/// Returns the first pre-normalized `SocketAddr` if immediately available.
+/// Returns the first pre-normalized `SocketAddr` if immediately available (serving stale
+/// entries within the SWR window while triggering a background refresh).
+#[inline]
 pub fn lookup_cached(host: &str, port: u16) -> Option<SocketAddr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = parse_ip_literal_fast(host) {
         return Some(normalize_local_addr(SocketAddr::new(ip, port)));
     }
     let key = normalize_host_key(host);
-    GLOBAL_DNS_CACHE
-        .get_first_ip(key.as_ref(), Instant::now())
-        .map(|ip| SocketAddr::new(ip, port))
+    match GLOBAL_DNS_CACHE.lookup_first_ip(key.as_ref(), Instant::now()) {
+        CacheLookup::Fresh(ip) => Some(SocketAddr::new(ip, port)),
+        CacheLookup::Stale(ip) => {
+            spawn_global_refresh(host, key.into_owned(), port);
+            Some(SocketAddr::new(ip, port))
+        }
+        CacheLookup::Miss => None,
+    }
 }
 
 /// Synchronous lookup returning all cached pre-normalized `SocketAddr`s for Happy Eyeballs
 /// dialing without registering a timeout future on cache hits.
+#[inline]
 pub fn lookup_cached_all(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = parse_ip_literal_fast(host) {
         return Some(vec![normalize_local_addr(SocketAddr::new(ip, port))]);
     }
     let key = normalize_host_key(host);
-    GLOBAL_DNS_CACHE
-        .get(key.as_ref(), Instant::now())
-        .map(|ips| ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
+    match GLOBAL_DNS_CACHE.lookup_socket_addrs(key.as_ref(), port, Instant::now()) {
+        CacheLookup::Fresh(addrs) => Some(addrs),
+        CacheLookup::Stale(addrs) => {
+            spawn_global_refresh(host, key.into_owned(), port);
+            Some(addrs)
+        }
+        CacheLookup::Miss => None,
+    }
 }
 
 /// Resolves a hostname and port using a short-TTL bounded in-memory DNS cache
-/// with singleflight deduplication, normalizing local host addresses to loopback.
+/// with stale-while-revalidate, negative caching, and singleflight deduplication,
+/// normalizing local host addresses to loopback.
 pub async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = parse_ip_literal_fast(host) {
         return Ok(vec![normalize_local_addr(SocketAddr::new(ip, port))]);
+    }
+
+    let key = normalize_host_key(host);
+    let now = Instant::now();
+    match GLOBAL_DNS_CACHE.lookup_socket_addrs(key.as_ref(), port, now) {
+        CacheLookup::Fresh(addrs) => return Ok(addrs),
+        CacheLookup::Stale(addrs) => {
+            spawn_global_refresh(host, key.into_owned(), port);
+            return Ok(addrs);
+        }
+        CacheLookup::Miss => {}
     }
 
     let ips = GLOBAL_DNS_CACHE
@@ -291,15 +633,105 @@ mod tests {
         );
         assert_eq!(
             cache.get("c.example", t0 + Duration::from_secs(10)),
-            Some(ip3)
+            Some(Arc::clone(&ip3))
         );
 
-        // After TTL, entries expire and are removed on lookup.
+        // After fresh TTL (30s) but within stale window (30s+30s=60s), lookup returns Stale.
+        assert!(matches!(
+            cache.lookup("c.example", t0 + Duration::from_secs(45)),
+            CacheLookup::Stale(ref ips) if ips == &ip3
+        ));
+
+        // After fresh TTL + stale window (10s insert + 60s = 70s), entries expire completely.
         assert!(
             cache
-                .get("c.example", t0 + Duration::from_secs(41))
+                .get("c.example", t0 + Duration::from_secs(71))
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn negative_cache_deduplicates_repeated_failures_and_expires() {
+        let cache = DnsCache::with_options(
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            Duration::from_millis(80),
+            8,
+            2,
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        for _ in 0..3 {
+            let calls_ref = Arc::clone(&calls);
+            let err = cache
+                .resolve_with("nxdomain.invalid", 443, || {
+                    let calls_ref = Arc::clone(&calls_ref);
+                    async move {
+                        calls_ref.fetch_add(1, Ordering::SeqCst);
+                        Err(anyhow!("no such host"))
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("no such host"));
+        }
+        // Only the first lookup should have hit the resolver; next 2 served from negative cache.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.stats().negative_hits, 2);
+
+        // Once negative TTL elapses, a subsequent lookup retries and succeeds, clearing the negative entry.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ips = cache
+            .resolve_with("nxdomain.invalid", 443, || async {
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))])
+            })
+            .await
+            .unwrap();
+        assert_eq!(ips.as_ref(), &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))]);
+        assert_eq!(cache.stats().negative_entries, 0);
+        assert_eq!(cache.stats().entries, 1);
+    }
+
+    #[tokio::test]
+    async fn background_refresh_updates_stale_entry_without_blocking() {
+        static TEST_CACHE: LazyLock<DnsCache> = LazyLock::new(|| {
+            DnsCache::with_options(
+                Duration::from_millis(10),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                16,
+                16,
+            )
+        });
+        let old_ip: Arc<[IpAddr]> = Arc::from([IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))]);
+        let new_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+        TEST_CACHE.insert(
+            "swr.example".to_string(),
+            Arc::clone(&old_ip),
+            Instant::now(),
+        );
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(matches!(
+            TEST_CACHE.lookup("swr.example", Instant::now()),
+            CacheLookup::Stale(ref ips) if ips == &old_ip
+        ));
+
+        assert!(
+            TEST_CACHE.try_spawn_refresh("swr.example".to_string(), move || async move {
+                Ok(vec![new_ip])
+            })
+        );
+
+        // Wait briefly for the background refresh to populate the fresh entry.
+        for _ in 0..40 {
+            if let CacheLookup::Fresh(ips) = TEST_CACHE.lookup("swr.example", Instant::now()) {
+                assert_eq!(ips.as_ref(), &[new_ip]);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("expected background refresh to update stale DNS entry");
     }
 
     #[tokio::test]
@@ -310,6 +742,14 @@ mod tests {
             lookup_cached("203.0.113.9", 8443),
             Some("203.0.113.9:8443".parse().unwrap())
         );
+        assert_eq!(
+            parse_ip_literal_fast("2001:db8::1"),
+            Some("2001:db8::1".parse().unwrap())
+        );
+        assert_eq!(parse_ip_literal_fast("01.2.3.4"), None);
+        assert_eq!(parse_ip_literal_fast("256.0.0.1"), None);
+        assert_eq!(parse_ip_literal_fast("api.example.com"), None);
+        assert_eq!(parse_ip_literal_fast("1e2.example.com"), None);
     }
 
     #[tokio::test]

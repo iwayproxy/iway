@@ -1,8 +1,46 @@
 use anyhow::{Result, bail};
 use std::collections::VecDeque;
 use std::{net::SocketAddr, time::Duration};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
+
+/// Default TCP listen backlog sized to absorb connection bursts cleanly.
+pub const DEFAULT_TCP_LISTEN_BACKLOG: i32 = 1024;
+
+/// Binds a non-blocking TCP listener with `SO_REUSEADDR`, dual-stack `IPV6_V6ONLY = false`
+/// for unspecified IPv6 addresses (`[::]`), and a tuned listen backlog.
+pub fn bind_tcp_listener(addr: SocketAddr, backlog: i32) -> std::io::Result<TcpListener> {
+    bind_tcp_listener_with_reuse_port(addr, backlog, false)
+}
+
+/// Binds a non-blocking TCP listener with `SO_REUSEADDR`, dual-stack `IPV6_V6ONLY = false`,
+/// a tuned listen backlog, and optional `SO_REUSEPORT` (Unix) for multi-acceptor sharding.
+pub fn bind_tcp_listener_with_reuse_port(
+    addr: SocketAddr,
+    backlog: i32,
+    reuse_port: bool,
+) -> std::io::Result<TcpListener> {
+    let domain = match addr {
+        SocketAddr::V4(_) => socket2::Domain::IPV4,
+        SocketAddr::V6(_) => socket2::Domain::IPV6,
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    if reuse_port {
+        #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+        socket.set_reuse_port(true)?;
+    }
+    if let SocketAddr::V6(v6) = addr
+        && v6.ip().is_unspecified()
+    {
+        let _ = socket.set_only_v6(false);
+    }
+    socket.bind(&socket2::SockAddr::from(addr))?;
+    socket.listen(backlog.max(128))?;
+    socket.set_nonblocking(true)?;
+    let std_listener: std::net::TcpListener = socket.into();
+    TcpListener::from_std(std_listener)
+}
 
 /// RFC 8305 Happy Eyeballs stagger delay between concurrent connection attempts.
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
@@ -219,5 +257,38 @@ mod tests {
 
         assert_eq!(stream.peer_addr().unwrap(), valid_addr);
         assert_eq!(accepted.peer_addr().unwrap(), stream.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn bind_tcp_listener_accepts_loopback_connections() {
+        let listener =
+            bind_tcp_listener("127.0.0.1:0".parse().unwrap(), DEFAULT_TCP_LISTEN_BACKLOG).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (server, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let client_stream = client.await.unwrap();
+        assert_eq!(
+            server.peer_addr().unwrap(),
+            client_stream.local_addr().unwrap()
+        );
+    }
+
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+    #[tokio::test]
+    async fn bind_tcp_listener_with_reuse_port_binds_multiple_sockets_on_same_port() {
+        let first = bind_tcp_listener_with_reuse_port(
+            "127.0.0.1:0".parse().unwrap(),
+            DEFAULT_TCP_LISTEN_BACKLOG,
+            true,
+        )
+        .unwrap();
+        let addr = first.local_addr().unwrap();
+        let second =
+            bind_tcp_listener_with_reuse_port(addr, DEFAULT_TCP_LISTEN_BACKLOG, true).unwrap();
+        assert_eq!(second.local_addr().unwrap(), addr);
     }
 }

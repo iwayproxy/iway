@@ -10,6 +10,7 @@ pub enum ClientEventKind {
     PlaintextProbe,
     TlsFallback,
     RequestTimeout,
+    AclBlocked,
     IpBanned,
 }
 
@@ -21,6 +22,7 @@ impl ClientEventKind {
             ClientEventKind::PlaintextProbe => "Plaintext Probe",
             ClientEventKind::TlsFallback => "TLS Fallback",
             ClientEventKind::RequestTimeout => "Request Timeout",
+            ClientEventKind::AclBlocked => "ACL Blocked",
             ClientEventKind::IpBanned => "IP Banned",
         }
     }
@@ -82,6 +84,7 @@ pub struct SecuritySnapshot {
     pub window_secs: u64,
     pub ban_duration_secs: u64,
     pub banned_rejections: u64,
+    pub acl_blocks: u64,
     pub active_bans: usize,
 }
 

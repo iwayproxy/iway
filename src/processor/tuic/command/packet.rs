@@ -69,6 +69,13 @@ impl PacketProcessor {
         };
 
         if !crate::net::acl::is_outbound_allowed(remote_addr.ip()) {
+            if let Some(metrics) = context.metrics() {
+                metrics.record_acl_block(
+                    "TUIC v5",
+                    connection.remote_address(),
+                    format!("Blocked UDP target {remote_addr}"),
+                );
+            }
             bail!("Blocked TUIC UDP destination {remote_addr} by security ACL policy");
         }
 

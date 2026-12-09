@@ -29,6 +29,7 @@ pub use security::{
 };
 pub use stream::CountingStream;
 
+use crate::net::util::CachePadded;
 use history::HistoryState;
 use process::{CachedProcessHealth, collect_process_health};
 use security::{BanEntry, CertRecord, ClientProfile, SecurityPolicy};
@@ -168,8 +169,8 @@ pub struct TuicMetrics {
     pub tcp_dial_failures: AtomicU64,
     pub active_udp_sessions: Arc<AtomicUsize>,
     pub total_udp_sessions: AtomicU64,
-    pub udp_packets_tx: AtomicU64,
-    pub udp_packets_rx: AtomicU64,
+    pub udp_packets_tx: CachePadded<AtomicU64>,
+    pub udp_packets_rx: CachePadded<AtomicU64>,
     pub bytes_tx: Arc<AtomicU64>,
     pub bytes_rx: Arc<AtomicU64>,
 }
@@ -188,8 +189,8 @@ impl Default for TuicMetrics {
             tcp_dial_failures: AtomicU64::new(0),
             active_udp_sessions: Arc::new(AtomicUsize::new(0)),
             total_udp_sessions: AtomicU64::new(0),
-            udp_packets_tx: AtomicU64::new(0),
-            udp_packets_rx: AtomicU64::new(0),
+            udp_packets_tx: CachePadded::new(AtomicU64::new(0)),
+            udp_packets_rx: CachePadded::new(AtomicU64::new(0)),
             bytes_tx: Arc::new(AtomicU64::new(0)),
             bytes_rx: Arc::new(AtomicU64::new(0)),
         }
@@ -315,6 +316,7 @@ pub struct ServerMetrics {
     failure_windows: DashMap<IpAddr, VecDeque<u64>>,
     banned_ips: DashMap<IpAddr, BanEntry>,
     banned_rejections: AtomicU64,
+    acl_blocks: AtomicU64,
     process_health: RwLock<Option<CachedProcessHealth>>,
     pub(super) incoming_connections: DashMap<u64, Arc<IncomingConnEntry>>,
     pub(super) outgoing_connections: DashMap<u64, Arc<OutgoingConnEntry>>,
@@ -349,6 +351,7 @@ impl ServerMetrics {
             failure_windows: DashMap::new(),
             banned_ips: DashMap::new(),
             banned_rejections: AtomicU64::new(0),
+            acl_blocks: AtomicU64::new(0),
             process_health: RwLock::new(None),
             incoming_connections: DashMap::new(),
             outgoing_connections: DashMap::new(),
@@ -668,6 +671,16 @@ impl ServerMetrics {
         entry.last_event = "Authenticated".to_string();
     }
 
+    pub fn record_acl_block(
+        &self,
+        protocol: &'static str,
+        peer_addr: SocketAddr,
+        detail: impl Into<String>,
+    ) {
+        self.acl_blocks.fetch_add(1, Ordering::Relaxed);
+        self.record_client_event(protocol, ClientEventKind::AclBlocked, peer_addr, detail);
+    }
+
     pub fn record_client_event(
         &self,
         protocol: &'static str,
@@ -699,7 +712,7 @@ impl ServerMetrics {
                 ClientEventKind::PlaintextProbe | ClientEventKind::TlsFallback => {
                     entry.fallbacks = entry.fallbacks.saturating_add(1);
                 }
-                ClientEventKind::IpBanned => {}
+                ClientEventKind::AclBlocked | ClientEventKind::IpBanned => {}
             }
             entry.last_event = if detail.is_empty() {
                 event_type.to_string()
@@ -758,6 +771,7 @@ impl ServerMetrics {
             window_secs: policy.window_secs,
             ban_duration_secs: policy.ban_duration_secs,
             banned_rejections: self.banned_rejections.load(Ordering::Relaxed),
+            acl_blocks: self.acl_blocks.load(Ordering::Relaxed),
             active_bans: banned.len(),
         };
         (security, banned)
@@ -1325,5 +1339,34 @@ mod tests {
         assert_eq!(snap.recent_closed.len(), 1);
         assert!(snap.recent_closed[0].outcome.starts_with("Failed: "));
         assert!(snap.recent_closed[0].outcome.ends_with("..."));
+    }
+
+    #[test]
+    fn acl_blocks_are_metered_and_never_trigger_auto_ban() {
+        let metrics = ServerMetrics::new();
+        let cfg: crate::config::Config = toml::from_str(
+            r#"
+[security]
+auto_ban_enabled = true
+max_failures = 2
+window_secs = 60
+ban_duration_secs = 300
+"#,
+        )
+        .unwrap();
+        metrics.configure_security(cfg.security());
+
+        let peer: SocketAddr = "198.51.100.77:54321".parse().unwrap();
+        for _ in 0..5 {
+            metrics.record_acl_block("TUIC v5", peer, "Blocked TCP target 169.254.169.254:80");
+        }
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.security.acl_blocks, 5);
+        assert!(
+            !metrics.is_ip_banned(peer.ip()),
+            "ACL blocks must be audit-only and never auto-ban legitimate clients"
+        );
+        assert_eq!(snap.recent_client_events[0].event_type, "ACL Blocked");
     }
 }

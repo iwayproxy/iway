@@ -118,6 +118,10 @@ impl RuntimeContext {
         self.incoming.clone()
     }
 
+    pub fn metrics(&self) -> Option<&Arc<ServerMetrics>> {
+        self.metrics.as_ref()
+    }
+
     /// Returns `true` on the first call so authentication outcome events are recorded once.
     pub fn mark_auth_recorded(&self) -> bool {
         !self.auth_recorded.swap(true, Ordering::AcqRel)

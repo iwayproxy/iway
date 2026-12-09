@@ -774,8 +774,8 @@ pub(super) fn render_dashboard_html(s: &MetricsSnapshot, default_theme: &str) ->
     const low = String(st || '').toLowerCase();
     let cls = 'pill-info';
     if (low === 'active' || low === 'relaying' || low === 'closed' || low === 'authenticated') cls = 'pill-ok';
-    else if (low.includes('fail') || low.includes('timeout')) cls = 'pill-err';
-    else if (low.includes('probe') || low.includes('fallback') || low.includes('connect') || low.includes('handshak') || low.includes('auth')) cls = 'pill-warn';
+    else if (low.includes('fail') || low.includes('timeout') || low.includes('ban')) cls = 'pill-err';
+    else if (low.includes('probe') || low.includes('fallback') || low.includes('block') || low.includes('connect') || low.includes('handshak') || low.includes('auth')) cls = 'pill-warn';
     return `<span class="pill ${{cls}}">${{esc(st)}}</span>`;
   }};
 
@@ -1485,8 +1485,9 @@ pub(super) fn render_dashboard_html(s: &MetricsSnapshot, default_theme: &str) ->
     }}
     if (s.security) {{
       const secState = s.security.auto_ban_enabled ? 'On' : 'Off';
-      $('sec-summary').textContent = `${{secState}} · ${{s.security.active_bans}} banned · ${{s.security.banned_rejections}} blocked`;
-      $('sec-pill').classList.toggle('warn', s.security.active_bans > 0);
+      const aclPart = s.security.acl_blocks ? ` · ${{s.security.acl_blocks}} ACL` : '';
+      $('sec-summary').textContent = `${{secState}} · ${{s.security.active_bans}} banned · ${{s.security.banned_rejections}} blocked${{aclPart}}`;
+      $('sec-pill').classList.toggle('warn', s.security.active_bans > 0 || s.security.acl_blocks > 0);
     }}
     const certsHtml = (s.certificates || []).map((cert) => {{
       let cls = '';

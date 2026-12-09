@@ -33,8 +33,10 @@ impl Drop for SecretBytes {
     }
 }
 
+use crate::net::util::FxBuildHasher;
+
 pub struct TuicAuthenticationManager {
-    users: ArcSwap<HashMap<Uuid, Arc<SecretBytes>>>,
+    users: ArcSwap<HashMap<Uuid, Arc<SecretBytes>, FxBuildHasher>>,
 }
 
 impl fmt::Debug for TuicAuthenticationManager {
@@ -50,7 +52,9 @@ impl TuicAuthenticationManager {
     where
         I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
     {
-        let users: HashMap<Uuid, Arc<SecretBytes>> = user_entries.into_iter().collect();
+        let mut users: HashMap<Uuid, Arc<SecretBytes>, FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher);
+        users.extend(user_entries);
         TuicAuthenticationManager {
             users: ArcSwap::from(Arc::new(users)),
         }
@@ -60,10 +64,13 @@ impl TuicAuthenticationManager {
     where
         I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
     {
-        let users: HashMap<Uuid, Arc<SecretBytes>> = user_entries.into_iter().collect();
+        let mut users: HashMap<Uuid, Arc<SecretBytes>, FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher);
+        users.extend(user_entries);
         self.users.store(Arc::new(users));
     }
 
+    #[inline]
     pub fn password(&self, uuid: &Uuid) -> Result<Arc<SecretBytes>> {
         self.users
             .load()

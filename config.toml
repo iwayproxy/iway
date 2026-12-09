@@ -4,6 +4,7 @@ server_addr = "[::]:443"
 cert_path = "server.crt"
 key_path = "server.key"
 # fallback_addr = "127.0.0.1:80"
+# tcp_listeners = 1 # Increase (>1) on Linux for SO_REUSEPORT multi-acceptor TCP sharding
 
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"

@@ -230,9 +230,10 @@ fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
         let _ = iway::server::tls::build_certified_key(certs, key)
             .context("[trojan] failed to build TLS certified key")?;
         summary.push(format!(
-            "Trojan: listen={}, users={}, fallback={}, cert_expires={}",
+            "Trojan: listen={}, users={}, tcp_listeners={}, fallback={}, cert_expires={}",
             config.trojan().server_addr(),
             config.trojan().users().len(),
+            config.trojan().tcp_listeners(),
             config.trojan().fallback_addr().unwrap_or("none"),
             format_cert_expiry_status(expires)
         ));

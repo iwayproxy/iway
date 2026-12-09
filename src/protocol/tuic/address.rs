@@ -16,7 +16,7 @@ use crate::net::{
 
 type Port = u16;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Address {
     Socket(SocketAddr),
     Domain(String, Port),
@@ -100,6 +100,7 @@ impl Address {
     }
 
     /// Synchronously parses a TUIC address from a byte slice, returning `(Address, bytes_consumed)`.
+    #[inline]
     pub fn parse_slice(buf: &[u8]) -> Result<(Self, usize)> {
         let &type_byte = buf
             .first()

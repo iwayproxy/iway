@@ -413,6 +413,20 @@ fn bench_relay_throughput(c: &mut Criterion) {
         });
     });
 
+    group.finish();
+}
+
+fn bench_quic_throughput(c: &mut Criterion) {
+    let mut group = c.benchmark_group("relay_throughput");
+    const TRANSFER_BYTES: usize = 1024 * 1024;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    group.throughput(Throughput::Bytes(TRANSFER_BYTES as u64));
+    group.sample_size(30);
+
     // Real loopback QUIC post-quantum stream throughput (1 MiB per iteration over a live conn).
     let (server_ep, client_ep, client_conn, server_accept_handle) = rt.block_on(async {
         let mut server_tls = build_tls_server_config(load_bench_resolver()).unwrap();
@@ -502,6 +516,7 @@ criterion_group!(
     bench_tuic_packet_codecs,
     bench_auth_and_dns,
     bench_tls13_handshakes,
-    bench_relay_throughput
+    bench_relay_throughput,
+    bench_quic_throughput
 );
 criterion_main!(benches);

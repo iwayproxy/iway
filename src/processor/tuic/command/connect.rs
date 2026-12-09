@@ -201,6 +201,11 @@ impl ConnectProcessor {
                                     .tuic
                                     .tcp_dial_failures
                                     .fetch_add(1, Ordering::Relaxed);
+                                metrics.record_acl_block(
+                                    "TUIC v5",
+                                    connection.remote_address(),
+                                    format!("Blocked TCP target {}", connect.address()),
+                                );
                                 outgoing.mark_failed(error.to_string());
                                 return Err(error).with_context(|| {
                                     format!("Blocked TUIC TCP target {}", connect.address())

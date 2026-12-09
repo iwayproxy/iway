@@ -1,7 +1,5 @@
 use anyhow::Result;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -57,15 +55,13 @@ impl FallbackHandler {
                     }
                 }
                 if let Some(guard) = outgoing {
-                    let dummy_rx = Arc::new(AtomicU64::new(0));
-                    let dummy_tx = Arc::new(AtomicU64::new(0));
-                    let mut counted = CountingStream::new(fallback_stream, dummy_rx, dummy_tx)
-                        .with_connection_counters(
-                            guard.rx_counter(),
-                            guard.tx_counter(),
-                            guard.parent_rx_counter(),
-                            guard.parent_tx_counter(),
-                        );
+                    let mut counted = CountingStream::for_connection(
+                        fallback_stream,
+                        guard.rx_counter(),
+                        guard.tx_counter(),
+                        guard.parent_rx_counter(),
+                        guard.parent_tx_counter(),
+                    );
                     tokio::io::copy_bidirectional(&mut client_stream, &mut counted).await?;
                 } else {
                     tokio::io::copy_bidirectional(&mut client_stream, &mut fallback_stream).await?;

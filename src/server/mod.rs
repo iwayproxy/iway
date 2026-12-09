@@ -214,18 +214,37 @@ impl ServerManager {
     }
 
     pub async fn stop(&self) -> Result<Instant, Error> {
+        // Stop all servers concurrently so total shutdown latency is bounded by one
+        // `shutdown_grace_period` instead of the sum across enabled servers.
+        let mut handles = Vec::with_capacity(self.servers.len());
+        for (name, server) in &self.servers {
+            let name = name.clone();
+            let server = Arc::clone(server);
+            handles.push(tokio::spawn(async move {
+                let mut server = server.lock().await;
+                let res = server
+                    .stop()
+                    .await
+                    .with_context(|| format!("Failed to stop server {name}"));
+                if res.is_ok() {
+                    info!("Server {} stopped successfully", name);
+                }
+                res
+            }));
+        }
+
         let mut first_error = None;
-        for (name, server) in self.servers.iter() {
-            let mut server = server.lock().await;
-            match server
-                .stop()
-                .await
-                .with_context(|| format!("Failed to stop server {name}"))
-            {
-                Ok(_) => info!("Server {} stopped successfully", name),
-                Err(e) => {
+        for handle in handles {
+            match handle.await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
                     if first_error.is_none() {
                         first_error = Some(e);
+                    }
+                }
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(Error::from(e).context("Server stop task panicked"));
                     }
                 }
             }
@@ -348,5 +367,58 @@ mod tests {
                 .expect("an empty configuration should not create a server manager");
 
         assert!(error.to_string().contains("No servers are enabled"));
+    }
+
+    #[tokio::test]
+    async fn stop_runs_servers_concurrently() {
+        struct SlowStopServer {
+            name: &'static str,
+            delay: std::time::Duration,
+            status: ServerStatus,
+        }
+
+        #[async_trait]
+        impl Server for SlowStopServer {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            async fn init(&mut self) -> Result<Instant, Error> {
+                Ok(Instant::now())
+            }
+            async fn start(&mut self) -> Result<Instant, Error> {
+                Ok(Instant::now())
+            }
+            async fn stop(&mut self) -> Result<Instant, Error> {
+                tokio::time::sleep(self.delay).await;
+                Ok(Instant::now())
+            }
+            fn status(&self) -> &ServerStatus {
+                &self.status
+            }
+        }
+
+        let mut servers: HashMap<String, Arc<Mutex<dyn Server>>> = HashMap::new();
+        for name in ["s1", "s2", "s3"] {
+            servers.insert(
+                name.to_string(),
+                Arc::new(Mutex::new(SlowStopServer {
+                    name,
+                    delay: std::time::Duration::from_millis(80),
+                    status: ServerStatus::Running(Instant::now()),
+                })),
+            );
+        }
+        let manager = ServerManager {
+            servers,
+            metrics: Arc::new(ServerMetrics::new()),
+        };
+
+        let started = Instant::now();
+        manager.stop().await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "expected concurrent stop of 3x80ms servers to finish in <200ms, took {elapsed:?}"
+        );
     }
 }

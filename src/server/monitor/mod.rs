@@ -227,11 +227,16 @@ impl Server for MonitorServer {
             let _ = sampler_task.await;
         }
 
-        if let Some(server_task) = self.server_task.take() {
-            match tokio::time::timeout(self.shutdown_grace_period, server_task).await {
-                Ok(join_res) => join_res.context("Monitor server task failed")??,
-                Err(_) => {
-                    debug!("[Monitor] Monitor server shutdown exceeded grace period");
+        if let Some(mut server_task) = self.server_task.take() {
+            tokio::select! {
+                biased;
+                join_res = &mut server_task => {
+                    join_res.context("Monitor server task failed")??;
+                }
+                _ = tokio::time::sleep(self.shutdown_grace_period) => {
+                    server_task.abort();
+                    let _ = server_task.await;
+                    debug!("[Monitor] Aborted monitor server after shutdown grace period");
                 }
             }
         }
@@ -320,6 +325,45 @@ pub(crate) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
     );
     let _ = writeln!(out, "# TYPE iway_banned_ips gauge");
     let _ = writeln!(out, "iway_banned_ips {}", snap.banned_ips.len());
+    let _ = writeln!(out, "# TYPE iway_security_banned_rejections_total counter");
+    let _ = writeln!(
+        out,
+        "iway_security_banned_rejections_total {}",
+        snap.security.banned_rejections
+    );
+    let _ = writeln!(out, "# TYPE iway_security_acl_blocks_total counter");
+    let _ = writeln!(
+        out,
+        "iway_security_acl_blocks_total {}",
+        snap.security.acl_blocks
+    );
+
+    // DNS cache metrics
+    let dns_stats = crate::net::dns::cache_stats();
+    let _ = writeln!(out, "# TYPE iway_dns_cache_hits_total counter");
+    let _ = writeln!(out, "iway_dns_cache_hits_total {}", dns_stats.hits);
+    let _ = writeln!(out, "# TYPE iway_dns_cache_stale_hits_total counter");
+    let _ = writeln!(
+        out,
+        "iway_dns_cache_stale_hits_total {}",
+        dns_stats.stale_hits
+    );
+    let _ = writeln!(out, "# TYPE iway_dns_cache_misses_total counter");
+    let _ = writeln!(out, "iway_dns_cache_misses_total {}", dns_stats.misses);
+    let _ = writeln!(out, "# TYPE iway_dns_cache_negative_hits_total counter");
+    let _ = writeln!(
+        out,
+        "iway_dns_cache_negative_hits_total {}",
+        dns_stats.negative_hits
+    );
+    let _ = writeln!(out, "# TYPE iway_dns_cache_entries gauge");
+    let _ = writeln!(out, "iway_dns_cache_entries {}", dns_stats.entries);
+    let _ = writeln!(out, "# TYPE iway_dns_cache_negative_entries gauge");
+    let _ = writeln!(
+        out,
+        "iway_dns_cache_negative_entries {}",
+        dns_stats.negative_entries
+    );
 
     // TUIC v5 metrics
     let _ = writeln!(out, "# TYPE iway_tuic_active_connections gauge");
@@ -1006,5 +1050,22 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn prometheus_metrics_includes_security_acl_and_dns_cache_series() {
+        let metrics = ServerMetrics::new();
+        let peer: SocketAddr = "198.51.100.12:12345".parse().unwrap();
+        metrics.record_acl_block("Trojan", peer, "Blocked TCP target 10.0.0.1:80");
+
+        let body = render_prometheus_metrics(&metrics);
+        assert!(body.contains("iway_security_banned_rejections_total 0"));
+        assert!(body.contains("iway_security_acl_blocks_total 1"));
+        assert!(body.contains("iway_dns_cache_hits_total "));
+        assert!(body.contains("iway_dns_cache_stale_hits_total "));
+        assert!(body.contains("iway_dns_cache_misses_total "));
+        assert!(body.contains("iway_dns_cache_negative_hits_total "));
+        assert!(body.contains("iway_dns_cache_entries "));
+        assert!(body.contains("iway_dns_cache_negative_entries "));
     }
 }

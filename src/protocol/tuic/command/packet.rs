@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 
 use bytes::{BufMut, Bytes, BytesMut};
+use std::fmt::Display;
 use std::net::SocketAddr;
-use std::{fmt::Display, sync::Arc};
 
 use crate::protocol::tuic::{address::Address, header::Header};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -21,7 +21,7 @@ pub struct Packet {
     pub frag_total: u8,
     pub frag_id: u8,
     pub size: u16,
-    pub address: Arc<Address>,
+    pub address: Address,
     pub payload: Bytes,
 }
 
@@ -39,7 +39,7 @@ impl Packet {
         full_payload: &[u8],
         assoc_id: u16,
         pkt_id: u16,
-        address: &Arc<Address>,
+        address: &Address,
     ) -> Vec<Packet> {
         Self::get_packets_with_max_payload(
             full_payload,
@@ -56,7 +56,7 @@ impl Packet {
         full_payload: &[u8],
         assoc_id: u16,
         pkt_id: u16,
-        address: &Arc<Address>,
+        address: &Address,
         max_datagram_size: Option<usize>,
     ) -> Result<Vec<Packet>> {
         let base_overhead = 10 + encoded_address_len(address);
@@ -91,7 +91,7 @@ impl Packet {
         full_payload: &[u8],
         assoc_id: u16,
         pkt_id: u16,
-        address: &Arc<Address>,
+        address: &Address,
         max_payload: usize,
     ) -> Vec<Packet> {
         let max_payload = max_payload.max(1);
@@ -103,7 +103,7 @@ impl Packet {
                 frag_total: 1,
                 frag_id: 0,
                 size: 0,
-                address: Arc::clone(address),
+                address: address.clone(),
                 payload: Bytes::new(),
             }];
         }
@@ -122,9 +122,9 @@ impl Packet {
                 frag_id: frag_id as u8,
                 size: chunk.len() as u16,
                 address: if 0 < frag_id {
-                    Arc::new(Address::None)
+                    Address::None
                 } else {
-                    Arc::clone(address)
+                    address.clone()
                 },
                 payload: Bytes::copy_from_slice(chunk),
             });
@@ -214,7 +214,9 @@ impl Packet {
     }
 
     /// Zero-copy parser for a TUIC `Packet` already residing in a `Bytes` buffer
-    /// (e.g., an incoming QUIC datagram), slicing the payload without copying.
+    /// (e.g., an incoming QUIC datagram), slicing the payload without copying or
+    /// heap-allocating an `Arc<Address>`.
+    #[inline]
     pub fn parse_bytes(header: Header, bytes: Bytes, offset: usize) -> Result<Self> {
         let slice = bytes
             .get(offset..)
@@ -246,7 +248,7 @@ impl Packet {
             frag_total,
             frag_id,
             size,
-            address: Arc::new(address),
+            address,
             payload,
         })
     }
@@ -276,7 +278,7 @@ impl Packet {
         let frag_id = fixed[5];
         let size = u16::from_be_bytes([fixed[6], fixed[7]]);
         validate_fragment_metadata(frag_total, frag_id, size as usize)?;
-        let address = Arc::new(Address::read_from(r).await?);
+        let address = Address::read_from(r).await?;
 
         let target_len = size as usize;
         let mut payload_buf = BytesMut::with_capacity(target_len);
@@ -318,7 +320,7 @@ impl Packet {
 
     pub fn estimate_size(&self) -> usize {
         let base_size = 10;
-        let addr_size = match &*self.address {
+        let addr_size = match &self.address {
             Address::Socket(socket_addr) => match socket_addr {
                 SocketAddr::V4(_) => 1 + 4 + 2,
                 SocketAddr::V6(_) => 1 + 16 + 2,
@@ -366,7 +368,7 @@ mod tests {
 
     #[test]
     fn empty_payload_produces_single_valid_packet() {
-        let addr = Arc::new(Address::Socket("198.51.100.1:53".parse().unwrap()));
+        let addr = Address::Socket("198.51.100.1:53".parse().unwrap());
         let packets = Packet::get_packets_from(&[], 7, 42, &addr);
         assert_eq!(packets.len(), 1);
         assert_eq!(packets[0].frag_total, 1);
@@ -377,7 +379,7 @@ mod tests {
 
     #[test]
     fn fragments_respect_tight_quic_mtu() {
-        let addr = Arc::new(Address::Socket("[2001:db8::1]:443".parse().unwrap()));
+        let addr = Address::Socket("[2001:db8::1]:443".parse().unwrap());
         let payload = vec![0xAB; 2500];
         let mtu = 900;
         let packets = Packet::get_packets_for_mtu(&payload, 1, 2, &addr, Some(mtu)).unwrap();
@@ -413,9 +415,9 @@ mod tests {
             assert_eq!(pkt.pkt_id, 42);
             assert_eq!(pkt.frag_id as usize, idx);
             if idx == 0 {
-                assert_eq!(*pkt.address, Address::Socket(src));
+                assert_eq!(pkt.address, Address::Socket(src));
             } else {
-                assert_eq!(*pkt.address, Address::None);
+                assert_eq!(pkt.address, Address::None);
             }
             reassembled.extend_from_slice(&pkt.payload);
         }

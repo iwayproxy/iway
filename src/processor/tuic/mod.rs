@@ -293,6 +293,11 @@ impl TuicConnectionProcessor {
                         };
                         if let Some(remote_addr) = fast_addr {
                             if !crate::net::acl::is_outbound_allowed(remote_addr.ip()) {
+                                self.metrics.record_acl_block(
+                                    "TUIC v5",
+                                    connection.remote_address(),
+                                    format!("Blocked UDP target {remote_addr}"),
+                                );
                                 debug!("Blocked TUIC fast-path UDP destination {}", remote_addr);
                                 continue;
                             }

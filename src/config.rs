@@ -57,6 +57,9 @@ pub struct TrojanConfig {
 
     #[serde(default)]
     fallback_addr: Option<String>,
+
+    #[serde(default = "default_trojan_tcp_listeners")]
+    tcp_listeners: usize,
 }
 
 impl Default for TrojanConfig {
@@ -68,6 +71,7 @@ impl Default for TrojanConfig {
             key_path: DEFAULT_KEY_PATH.to_string(),
             users: vec![],
             fallback_addr: None,
+            tcp_listeners: 1,
         }
     }
 }
@@ -98,6 +102,10 @@ impl TrojanConfig {
             .as_deref()
             .map(str::trim)
             .filter(|addr| !addr.is_empty())
+    }
+
+    pub fn tcp_listeners(&self) -> usize {
+        self.tcp_listeners
     }
 }
 
@@ -515,6 +523,10 @@ fn default_tuic_enabled() -> bool {
     false
 }
 
+fn default_trojan_tcp_listeners() -> usize {
+    1
+}
+
 fn default_tuic_udp_endpoints() -> usize {
     1
 }
@@ -641,6 +653,9 @@ impl Config {
             }
             if self.trojan.key_path.trim().is_empty() {
                 anyhow::bail!("[trojan].key_path must not be empty");
+            }
+            if self.trojan.tcp_listeners == 0 || self.trojan.tcp_listeners > 64 {
+                anyhow::bail!("[trojan].tcp_listeners must be between 1 and 64");
             }
             for user in &self.trojan.users {
                 if user.password.is_empty() {
@@ -946,6 +961,32 @@ mod tests {
         );
 
         config.tuic.udp_endpoints = 4;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_trojan_tcp_listeners_bounds() {
+        let mut config = Config::default();
+        config.trojan.enabled = true;
+        config.trojan.tcp_listeners = 0;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[trojan].tcp_listeners")
+        );
+
+        config.trojan.tcp_listeners = 65;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[trojan].tcp_listeners")
+        );
+
+        config.trojan.tcp_listeners = 4;
         assert!(config.validate().is_ok());
     }
 }

@@ -11,10 +11,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::metrics::{IncomingConnEntry, ServerMetrics};
-use crate::net::util::{ProxyUdpSockets, bind_proxy_udp_sockets, unmap_ipv4_mapped};
+use crate::net::util::{PooledUdpBuf, ProxyUdpSockets, bind_proxy_udp_sockets, unmap_ipv4_mapped};
 use crate::protocol::trojan::address::Address;
 
-const MAX_UDP_DATAGRAM_SIZE: usize = u16::MAX as usize;
 const UDP_PROXY_SOCKET_BUF_BYTES: usize = 2 * 1024 * 1024;
 const UDP_FLUSH_BATCH_LIMIT: usize = 64 * 1024;
 
@@ -92,6 +91,7 @@ where
         tokio::spawn(async move {
             let mut payload = Vec::new();
             let mut last_dst: Option<Address> = None;
+            let mut last_resolved: Option<SocketAddr> = None;
             let idle_sleep = tokio::time::sleep(idle_timeout);
             tokio::pin!(idle_sleep);
             loop {
@@ -145,6 +145,11 @@ where
                 };
 
                 if !crate::net::acl::is_outbound_allowed(target.ip()) {
+                    metrics.record_acl_block(
+                        "Trojan",
+                        client_addr,
+                        format!("Blocked UDP target {target}"),
+                    );
                     tracing::debug!("Blocked Trojan UDP destination {} by security ACL", target);
                     continue;
                 }
@@ -153,7 +158,10 @@ where
                     outgoing.set_target(frame.dst.to_string());
                     last_dst = Some(frame.dst);
                 }
-                outgoing.set_resolved_addr(target);
+                if last_resolved != Some(target) {
+                    outgoing.set_resolved_addr(target);
+                    last_resolved = Some(target);
+                }
 
                 if let Some(dual) = udp_dual.as_ref() {
                     let destination = match target {
@@ -273,6 +281,7 @@ where
         let _ = handle.await;
     }
     let _ = send_task.await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), stream_writer.shutdown()).await;
 
     Ok(())
 }
@@ -324,26 +333,36 @@ async fn receive_udp_packets(
     tx: mpsc::Sender<(SocketAddr, Bytes)>,
     cancel: CancellationToken,
 ) {
-    const SLAB_CAPACITY: usize = 128 * 1024;
+    const SLAB_CAPACITY: usize = 64 * 1024;
     const BURST_LIMIT: usize = 32;
-    let mut buf = vec![0u8; MAX_UDP_DATAGRAM_SIZE];
-    let mut slab = BytesMut::with_capacity(SLAB_CAPACITY);
+    let mut slab = BytesMut::new();
 
     loop {
-        let (mut len, mut src) = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            result = socket.recv_from(&mut buf) => match result {
-                Ok(item) => item,
-                Err(error) => {
-                    tracing::error!("Failed to receive UDP response: {}", error);
+            result = socket.readable() => {
+                if let Err(error) = result {
+                    tracing::error!("Failed to poll UDP response readiness: {}", error);
                     break;
                 }
             }
-        };
+        }
 
+        let mut buf = PooledUdpBuf::acquire();
         let mut drained = 0usize;
+        let mut backpressured: Option<(SocketAddr, Bytes)> = None;
+
         loop {
+            let (len, src) = match socket.try_recv_from(&mut buf) {
+                Ok(item) => item,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    tracing::error!("Failed to receive UDP response: {}", error);
+                    return;
+                }
+            };
+
             if slab.capacity() < len {
                 slab.reserve(len.max(SLAB_CAPACITY));
             }
@@ -353,16 +372,7 @@ async fn receive_udp_packets(
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Closed(_)) => return,
                 Err(mpsc::error::TrySendError::Full(item)) => {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return,
-                        result = tx.send(item) => {
-                            if result.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    // Channel was under backpressure; yield back to outer select.
+                    backpressured = Some(item);
                     break;
                 }
             }
@@ -371,15 +381,18 @@ async fn receive_udp_packets(
             if drained >= BURST_LIMIT || cancel.is_cancelled() {
                 break;
             }
-            match socket.try_recv_from(&mut buf) {
-                Ok(next) => {
-                    len = next.0;
-                    src = next.1;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(error) => {
-                    tracing::error!("Failed to receive UDP response: {}", error);
-                    return;
+        }
+        // Return the 64 KiB recv buffer to the shared pool before awaiting backpressure or readiness.
+        drop(buf);
+
+        if let Some(item) = backpressured {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                result = tx.send(item) => {
+                    if result.is_err() {
+                        return;
+                    }
                 }
             }
         }

@@ -246,7 +246,7 @@ password = "{password}"
     };
     assert_eq!(pkt.assoc_id, 1);
     assert_eq!(pkt.payload.as_ref(), b"hello-tuic-udp");
-    assert_eq!(*pkt.address, TuicAddress::Socket(udp_echo_addr));
+    assert_eq!(pkt.address, TuicAddress::Socket(udp_echo_addr));
 
     // 4. Send Dissociate and shut down cleanly.
     let mut dissoc_buf = BytesMut::new();

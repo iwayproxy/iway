@@ -164,24 +164,51 @@ async fn run_accept_loop(
 ) {
     let connection_slots = settings.connection_slots;
     let mut connections = JoinSet::new();
+    let mut pending_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
 
     loop {
+        // Acquire a connection slot before accepting while continuously reaping finished tasks.
+        let permit = match pending_permit.take() {
+            Some(permit) => permit,
+            None => {
+                let acquired = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        info!("TUIC server received shutdown signal");
+                        None
+                    }
+                    Some(result) = connections.join_next(), if !connections.is_empty() => {
+                        if let Err(error) = result {
+                            debug!("TUIC connection task failed: {}", error);
+                        }
+                        continue;
+                    }
+                    permit = Arc::clone(&connection_slots).acquire_owned() => permit.ok(),
+                };
+                match acquired {
+                    Some(permit) => permit,
+                    None => break,
+                }
+            }
+        };
+
         let incoming = tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown_rx) => {
                 info!("TUIC server received shutdown signal");
                 break;
             }
-            incoming = endpoint.accept() => match incoming {
-                Some(incoming) => incoming,
-                None => break,
-            },
             Some(result) = connections.join_next(), if !connections.is_empty() => {
+                pending_permit = Some(permit);
                 if let Err(error) = result {
                     debug!("TUIC connection task failed: {}", error);
                 }
                 continue;
             }
+            incoming = endpoint.accept() => match incoming {
+                Some(incoming) => incoming,
+                None => break,
+            },
         };
 
         if settings
@@ -193,20 +220,9 @@ async fn run_accept_loop(
                 incoming.remote_address()
             );
             incoming.ignore();
+            pending_permit = Some(permit);
             continue;
         }
-
-        let permit = tokio::select! {
-            biased;
-            _ = wait_for_shutdown(&mut shutdown_rx) => {
-                info!("TUIC server received shutdown signal");
-                break;
-            }
-            permit = Arc::clone(&connection_slots).acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => break,
-            },
-        };
 
         let processor = Arc::clone(&processor);
         let metrics = Arc::clone(&settings.metrics);
@@ -419,6 +435,18 @@ impl Server for TuicServer {
         let transport_config = {
             let mut tc = TransportConfig::default();
 
+            let mut mtu_discovery = quinn::MtuDiscoveryConfig::default();
+            mtu_discovery
+                .upper_bound(1452)
+                .minimum_change(16)
+                .interval(Duration::from_secs(300))
+                .black_hole_cooldown(Duration::from_secs(30));
+
+            let mut ack_frequency = quinn::AckFrequencyConfig::default();
+            ack_frequency
+                .ack_eliciting_threshold(9u32.into())
+                .reordering_threshold(2u32.into());
+
             tc.max_concurrent_bidi_streams(1024u32.into())
                 .max_concurrent_uni_streams(1024u32.into())
                 .stream_receive_window(VarInt::from_u32(8 * 1024 * 1024))
@@ -427,6 +455,10 @@ impl Server for TuicServer {
                 .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
                 .datagram_send_buffer_size(2 * 1024 * 1024)
                 .initial_rtt(Duration::from_millis(150))
+                .initial_mtu(1350)
+                .min_mtu(1200)
+                .mtu_discovery_config(Some(mtu_discovery))
+                .ack_frequency_config(Some(ack_frequency))
                 .keep_alive_interval(Some(Duration::from_secs(10)))
                 .congestion_controller_factory(Arc::new(BbrConfig::default()))
                 .max_idle_timeout(Some(
