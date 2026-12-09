@@ -6,10 +6,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::net::{
-    dns::{lookup_cached, lookup_cached_all, resolve_host},
-    util::normalize_local_addr,
-};
+use crate::net::dns::{lookup_cached, lookup_cached_all, resolve_host};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -119,7 +116,7 @@ impl Address {
     /// Zero-allocation synchronous resolution for IP literals and DNS-cached domains.
     pub fn resolve_cached(&self) -> Option<SocketAddr> {
         match self {
-            Address::Socket(addr) => Some(normalize_local_addr(*addr)),
+            Address::Socket(addr) => Some(*addr),
             Address::Domain(domain, port) => lookup_cached(domain, *port),
         }
     }
@@ -127,7 +124,7 @@ impl Address {
     /// Synchronous lookup returning all cached `SocketAddr`s for Happy Eyeballs dialing.
     pub fn resolve_cached_all(&self) -> Option<Vec<SocketAddr>> {
         match self {
-            Address::Socket(addr) => Some(vec![normalize_local_addr(*addr)]),
+            Address::Socket(addr) => Some(vec![*addr]),
             Address::Domain(domain, port) => lookup_cached_all(domain, *port),
         }
     }
@@ -145,7 +142,7 @@ impl Address {
 
     pub async fn resolve_socket_addrs(&self) -> Result<Vec<SocketAddr>> {
         match self {
-            Address::Socket(addr) => Ok(vec![normalize_local_addr(*addr)]),
+            Address::Socket(addr) => Ok(vec![*addr]),
             Address::Domain(domain, port) => resolve_host(domain, *port).await,
         }
     }

@@ -60,11 +60,6 @@ impl TrojanConnectionProcessor {
         }
     }
 
-    pub fn with_fallback_addr(mut self, fallback_addr: SocketAddr) -> Self {
-        self.fallback_addr = Some(fallback_addr);
-        self
-    }
-
     pub fn with_optional_fallback_addr(mut self, fallback_addr: Option<SocketAddr>) -> Self {
         self.fallback_addr = fallback_addr;
         self
@@ -84,18 +79,6 @@ impl TrojanConnectionProcessor {
     pub fn with_metrics(mut self, metrics: Arc<ServerMetrics>) -> Self {
         self.metrics = metrics;
         self
-    }
-
-    pub async fn process_connection_tls<S>(
-        &self,
-        tls_stream: TlsStream<S>,
-        context: Arc<RuntimeContext>,
-    ) -> Result<()>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        self.process_stream(tls_stream, context, CancellationToken::new())
-            .await
     }
 
     pub async fn process_connection_tls_with_shutdown<S>(
@@ -176,9 +159,14 @@ impl TrojanConnectionProcessor {
                     );
                     return FallbackHandler::handle_default_response(stream).await;
                 };
+                let client_addr: Arc<str> = context
+                    .incoming
+                    .as_ref()
+                    .map(|i| Arc::clone(&i.peer_addr))
+                    .unwrap_or_else(|| Arc::from(context.client_addr.to_string()));
                 let outgoing = self.metrics.track_outgoing(
                     "Trojan Fallback",
-                    context.client_addr.to_string(),
+                    client_addr,
                     fallback_addr.to_string(),
                     "Connecting",
                     context.incoming.clone(),
@@ -258,9 +246,14 @@ impl TrojanConnectionProcessor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let client_addr: Arc<str> = context
+            .incoming
+            .as_ref()
+            .map(|i| Arc::clone(&i.peer_addr))
+            .unwrap_or_else(|| Arc::from(context.client_addr.to_string()));
         let outgoing = self.metrics.track_outgoing(
             "Trojan TCP",
-            context.client_addr.to_string(),
+            client_addr,
             request.address.to_string(),
             "Connecting",
             context.incoming.clone(),

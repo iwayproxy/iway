@@ -192,21 +192,6 @@ pub fn build_tls_acceptor_from_resolver(
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-#[allow(dead_code)]
-pub fn build_tls_acceptor_with_resolver(
-    base_cert: Arc<CertifiedKey>,
-) -> Result<(TlsAcceptor, Arc<PeerAwareCertResolver>)> {
-    let resolver = Arc::new(PeerAwareCertResolver::new(base_cert));
-    let acceptor = build_tls_acceptor_from_resolver(Arc::clone(&resolver))?;
-    Ok((acceptor, resolver))
-}
-
-#[allow(dead_code)]
-pub fn build_tls_acceptor(base_cert: Arc<CertifiedKey>) -> Result<TlsAcceptor> {
-    let (acceptor, _) = build_tls_acceptor_with_resolver(base_cert)?;
-    Ok(acceptor)
-}
-
 /// Extracts the X.509 leaf certificate's `notAfter` timestamp (Unix seconds, UTC).
 pub fn parse_cert_not_after_unix(cert: &CertificateDer<'_>) -> Option<u64> {
     let (tag, cert_body, _) = read_der_tlv(cert.as_ref())?;

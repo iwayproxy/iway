@@ -45,6 +45,7 @@ tcp_connect_timeout = 10
 tls_handshake_timeout = 10
 auth_timeout = 10
 shutdown_grace_period = 5
+# io_uring = true # Auto-enabled on Linux 5.10+ (falls back automatically if unavailable or non-Linux)
 
 [monitor]
 enabled = false

@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result, bail};
@@ -165,40 +166,93 @@ impl OutboundAcl {
         if self.is_permissive() {
             return false;
         }
-        if self.block_private && is_private_or_reserved(ip) {
+        if self.block_private
+            && (is_private_or_reserved(ip)
+                || crate::net::util::is_local_addr(&SocketAddr::new(ip, 0)))
+        {
             return true;
         }
-        self.blocked_cidrs.iter().any(|cidr| cidr.contains(ip))
+        if self.blocked_cidrs.iter().any(|cidr| cidr.contains(ip)) {
+            return true;
+        }
+        // If hairpinning would redirect this host IP to loopback, also check the loopback
+        // target against blocked CIDRs so neither host-IP CIDRs nor loopback CIDRs can be bypassed.
+        if !self.blocked_cidrs.is_empty()
+            && crate::net::util::is_local_addr(&SocketAddr::new(ip, 0))
+        {
+            let loopback = match ip.to_canonical() {
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            };
+            if self
+                .blocked_cidrs
+                .iter()
+                .any(|cidr| cidr.contains(loopback))
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
 static GLOBAL_OUTBOUND_ACL: LazyLock<ArcSwap<OutboundAcl>> =
     LazyLock::new(|| ArcSwap::from_pointee(OutboundAcl::default()));
+static ACL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Updates the global outbound ACL policy atomically (lock-free, safe for SIGHUP hot-reload).
 pub fn configure_outbound_acl(block_private: bool, cidrs: &[String]) -> Result<()> {
     let acl = OutboundAcl::from_raw(block_private, cidrs)?;
+    let active = !acl.is_permissive();
     GLOBAL_OUTBOUND_ACL.store(Arc::new(acl));
+    ACL_ACTIVE.store(active, Ordering::Release);
     Ok(())
 }
 
 /// Checks whether an outbound connection to `ip` is permitted by the active ACL policy.
 #[inline]
 pub fn is_outbound_allowed(ip: IpAddr) -> bool {
+    if !ACL_ACTIVE.load(Ordering::Acquire) {
+        return true;
+    }
     let acl = GLOBAL_OUTBOUND_ACL.load();
     !acl.is_blocked(ip)
 }
 
-/// Filters a list of resolved outbound socket addresses through the active ACL policy.
+/// Validates `addr` against the active ACL policy before hairpin-normalizing local host IPs
+/// to loopback. Returns `None` if blocked, or `Some(normalized_addr)` if allowed.
+#[inline]
+pub fn allow_and_normalize(addr: SocketAddr) -> Option<SocketAddr> {
+    if ACL_ACTIVE.load(Ordering::Acquire) {
+        let acl = GLOBAL_OUTBOUND_ACL.load();
+        if acl.is_blocked(addr.ip()) {
+            return None;
+        }
+    }
+    Some(crate::net::util::normalize_local_addr(addr))
+}
+
+/// Filters a list of resolved outbound socket addresses through the active ACL policy,
+/// then hairpin-normalizes allowed local host addresses to loopback.
 /// Returns an error if all resolved addresses are blocked.
 pub fn filter_allowed_addrs(addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
+    if !ACL_ACTIVE.load(Ordering::Acquire) {
+        return Ok(addrs
+            .into_iter()
+            .map(crate::net::util::normalize_local_addr)
+            .collect());
+    }
     let acl = GLOBAL_OUTBOUND_ACL.load();
     if acl.is_permissive() {
-        return Ok(addrs);
+        return Ok(addrs
+            .into_iter()
+            .map(crate::net::util::normalize_local_addr)
+            .collect());
     }
     let allowed: Vec<SocketAddr> = addrs
         .into_iter()
         .filter(|addr| !acl.is_blocked(addr.ip()))
+        .map(crate::net::util::normalize_local_addr)
         .collect();
     if allowed.is_empty() {
         bail!("Outbound destination blocked by security ACL policy");

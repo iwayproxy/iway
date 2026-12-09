@@ -40,7 +40,7 @@ impl Packet {
         assoc_id: u16,
         pkt_id: u16,
         address: &Address,
-    ) -> Vec<Packet> {
+    ) -> Result<Vec<Packet>> {
         Self::get_packets_with_max_payload(
             full_payload,
             assoc_id,
@@ -70,21 +70,7 @@ impl Packet {
             None => MAX_PAYLOAD_PER_PACKET,
         };
 
-        let packets = Self::get_packets_with_max_payload(
-            full_payload,
-            assoc_id,
-            pkt_id,
-            address,
-            max_payload,
-        );
-        if packets.len() > MAX_FRAGMENT_COUNT as usize {
-            anyhow::bail!(
-                "TUIC UDP packet requires {} fragments, exceeding limit of {}",
-                packets.len(),
-                MAX_FRAGMENT_COUNT
-            );
-        }
-        Ok(packets)
+        Self::get_packets_with_max_payload(full_payload, assoc_id, pkt_id, address, max_payload)
     }
 
     fn get_packets_with_max_payload(
@@ -93,10 +79,10 @@ impl Packet {
         pkt_id: u16,
         address: &Address,
         max_payload: usize,
-    ) -> Vec<Packet> {
+    ) -> Result<Vec<Packet>> {
         let max_payload = max_payload.max(1);
         if full_payload.is_empty() {
-            return vec![Packet {
+            return Ok(vec![Packet {
                 header: Header::new(CommandType::Packet),
                 assoc_id,
                 pkt_id,
@@ -105,12 +91,16 @@ impl Packet {
                 size: 0,
                 address: address.clone(),
                 payload: Bytes::new(),
-            }];
+            }]);
         }
 
-        let total_len = full_payload.len();
-        let frag_total = total_len.div_ceil(max_payload);
-        let frag_total_u8 = u8::try_from(frag_total).unwrap_or(u8::MAX);
+        let frag_total = full_payload.len().div_ceil(max_payload);
+        if frag_total > MAX_FRAGMENT_COUNT as usize {
+            anyhow::bail!(
+                "TUIC UDP packet requires {frag_total} fragments, exceeding limit of {MAX_FRAGMENT_COUNT}"
+            );
+        }
+        let frag_total_u8 = frag_total as u8;
 
         let mut packets = Vec::with_capacity(frag_total);
         for (frag_id, chunk) in full_payload.chunks(max_payload).enumerate() {
@@ -121,7 +111,7 @@ impl Packet {
                 frag_total: frag_total_u8,
                 frag_id: frag_id as u8,
                 size: chunk.len() as u16,
-                address: if 0 < frag_id {
+                address: if frag_id > 0 {
                     Address::None
                 } else {
                     address.clone()
@@ -130,7 +120,7 @@ impl Packet {
             });
         }
 
-        packets
+        Ok(packets)
     }
 
     /// Directly encodes a UDP payload addressed by `src` into a reusable `BytesMut` slab
@@ -369,7 +359,7 @@ mod tests {
     #[test]
     fn empty_payload_produces_single_valid_packet() {
         let addr = Address::Socket("198.51.100.1:53".parse().unwrap());
-        let packets = Packet::get_packets_from(&[], 7, 42, &addr);
+        let packets = Packet::get_packets_from(&[], 7, 42, &addr).unwrap();
         assert_eq!(packets.len(), 1);
         assert_eq!(packets[0].frag_total, 1);
         assert_eq!(packets[0].frag_id, 0);

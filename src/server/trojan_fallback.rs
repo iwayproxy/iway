@@ -15,21 +15,63 @@ impl FallbackHandler {
         fallback_addr: SocketAddr,
         connect_timeout: Duration,
     ) -> Result<()> {
-        Self::handle_fallback_tracked(client_stream, &[], fallback_addr, connect_timeout, None)
+        Self::handle_plaintext_fallback_tracked(client_stream, fallback_addr, connect_timeout, None)
             .await
     }
 
-    pub async fn handle_fallback_with_prefix<S>(
-        client_stream: S,
-        prefix: &[u8],
+    /// Zero-copy (`splice(2)` on Linux, `copy_bidirectional` fallback on non-Linux) TCP
+    /// fallback handler for plaintext probes when both client and upstream are raw `TcpStream`s.
+    pub async fn handle_plaintext_fallback_tracked(
+        mut client_stream: TcpStream,
         fallback_addr: SocketAddr,
         connect_timeout: Duration,
-    ) -> Result<()>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
-        Self::handle_fallback_tracked(client_stream, prefix, fallback_addr, connect_timeout, None)
-            .await
+        outgoing: Option<&OutgoingConnGuard>,
+    ) -> Result<()> {
+        match crate::net::tcp::connect_any([fallback_addr], connect_timeout).await {
+            Ok(mut fallback_stream) => {
+                if let Some(guard) = outgoing {
+                    guard.set_resolved_addr(fallback_addr);
+                    guard.set_state("Relaying");
+                }
+                crate::net::io_uring_engine::relay_tcp_zero_copy(
+                    &mut client_stream,
+                    &mut fallback_stream,
+                    |n| {
+                        if let Some(guard) = outgoing {
+                            guard.add_tx(n);
+                        }
+                    },
+                    |n| {
+                        if let Some(guard) = outgoing {
+                            guard.add_rx(n);
+                        }
+                    },
+                )
+                .await?;
+                debug!("[Trojan] Plaintext fallback connection closed");
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(guard) = outgoing {
+                    guard.mark_failed(format!("{error:#}"));
+                }
+                warn!(
+                    "[Trojan] Failed to connect to fallback server {}: {:#}",
+                    fallback_addr, error
+                );
+
+                let _ = client_stream
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\n\
+                          Content-Length: 0\r\n\
+                          Connection: close\r\n\
+                          \r\n",
+                    )
+                    .await;
+                let _ = client_stream.shutdown().await;
+                Err(error.context("Fallback server connection failed"))
+            }
+        }
     }
 
     pub async fn handle_fallback_tracked<S>(

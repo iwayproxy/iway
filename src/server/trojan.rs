@@ -473,7 +473,7 @@ async fn handle_connection(
             if let Some(fallback_addr) = fallback_addr {
                 let outgoing = metrics.track_outgoing(
                     "Trojan Fallback",
-                    peer_addr.to_string(),
+                    Arc::clone(&incoming_guard.entry().peer_addr),
                     fallback_addr.to_string(),
                     "Connecting",
                     Some(incoming_guard.entry()),
@@ -481,9 +481,8 @@ async fn handle_connection(
                 let fallback_res = tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => Ok(()),
-                    res = crate::server::trojan_fallback::FallbackHandler::handle_fallback_tracked(
+                    res = crate::server::trojan_fallback::FallbackHandler::handle_plaintext_fallback_tracked(
                         tcp_stream,
-                        &[],
                         fallback_addr,
                         tcp_connect_timeout,
                         Some(&outgoing),

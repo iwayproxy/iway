@@ -217,6 +217,11 @@ pub struct RuntimeConfig {
 
     #[serde(default = "default_shutdown_grace_period")]
     shutdown_grace_period: u64,
+
+    /// Enable Linux `io_uring` data-plane acceleration when supported by the kernel
+    /// (automatically falls back to `epoll`/`recvmmsg` if unavailable or blocked by seccomp).
+    #[serde(default = "default_io_uring_enabled")]
+    io_uring: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -231,6 +236,7 @@ impl Default for RuntimeConfig {
             tls_handshake_timeout: 10,
             auth_timeout: 10,
             shutdown_grace_period: 5,
+            io_uring: default_io_uring_enabled(),
         }
     }
 }
@@ -270,6 +276,10 @@ impl RuntimeConfig {
 
     pub fn shutdown_grace_period(&self) -> Duration {
         Duration::from_secs(self.shutdown_grace_period)
+    }
+
+    pub fn io_uring(&self) -> bool {
+        self.io_uring
     }
 }
 
@@ -495,108 +505,40 @@ const DEFAULT_SERVER_ADDR: &str = "[::]:443";
 const DEFAULT_CERT_PATH: &str = "server.crt";
 const DEFAULT_KEY_PATH: &str = "server.key";
 
-fn default_server_addr() -> String {
-    String::from(DEFAULT_SERVER_ADDR)
+macro_rules! default_fns {
+    ($($name:ident -> $ty:ty = $val:expr;)*) => {
+        $(fn $name() -> $ty { $val })*
+    };
 }
 
-fn default_cert_path() -> String {
-    String::from(DEFAULT_CERT_PATH)
-}
-
-fn default_key_path() -> String {
-    String::from(DEFAULT_KEY_PATH)
-}
-
-fn default_udp_session_timeout() -> u64 {
-    30
-}
-
-fn default_udp_socket_timeout() -> u64 {
-    10
-}
-
-fn default_trojan_enabled() -> bool {
-    false
-}
-
-fn default_tuic_enabled() -> bool {
-    false
-}
-
-fn default_trojan_tcp_listeners() -> usize {
-    1
-}
-
-fn default_tuic_udp_endpoints() -> usize {
-    1
-}
-
-fn default_max_concurrent_connection_tasks() -> usize {
-    DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS
-}
-
-fn default_max_tasks_per_connection() -> usize {
-    DEFAULT_MAX_TASKS_PER_CONNECTION
-}
-
-fn default_max_concurrent_datagrams_per_connection() -> usize {
-    DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION
-}
-
-fn default_max_tuic_connections() -> usize {
-    DEFAULT_MAX_TUIC_CONNECTIONS
-}
-
-fn default_tcp_connect_timeout() -> u64 {
-    10
-}
-
-fn default_tls_handshake_timeout() -> u64 {
-    10
-}
-
-fn default_auth_timeout() -> u64 {
-    10
-}
-
-fn default_shutdown_grace_period() -> u64 {
-    5
-}
-
-fn default_monitor_listen_addr() -> String {
-    String::from(DEFAULT_MONITOR_LISTEN_ADDR)
-}
-
-fn default_monitor_refresh_interval_ms() -> u64 {
-    DEFAULT_MONITOR_REFRESH_INTERVAL_MS
-}
-
-fn default_monitor_max_clients() -> usize {
-    DEFAULT_MONITOR_MAX_CLIENTS
-}
-
-fn default_monitor_theme() -> String {
-    String::from(DEFAULT_MONITOR_THEME)
-}
-
-fn default_security_auto_ban_enabled() -> bool {
-    true
-}
-
-fn default_security_max_failures() -> u64 {
-    DEFAULT_SECURITY_MAX_FAILURES
-}
-
-fn default_security_window_secs() -> u64 {
-    DEFAULT_SECURITY_WINDOW_SECS
-}
-
-fn default_security_ban_duration_secs() -> u64 {
-    DEFAULT_SECURITY_BAN_DURATION_SECS
-}
-
-fn default_cert_check_interval_secs() -> u64 {
-    DEFAULT_CERT_CHECK_INTERVAL_SECS
+default_fns! {
+    default_server_addr -> String = String::from(DEFAULT_SERVER_ADDR);
+    default_cert_path -> String = String::from(DEFAULT_CERT_PATH);
+    default_key_path -> String = String::from(DEFAULT_KEY_PATH);
+    default_udp_session_timeout -> u64 = 30;
+    default_udp_socket_timeout -> u64 = 10;
+    default_trojan_enabled -> bool = false;
+    default_tuic_enabled -> bool = false;
+    default_trojan_tcp_listeners -> usize = 1;
+    default_tuic_udp_endpoints -> usize = 1;
+    default_max_concurrent_connection_tasks -> usize = DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS;
+    default_max_tasks_per_connection -> usize = DEFAULT_MAX_TASKS_PER_CONNECTION;
+    default_max_concurrent_datagrams_per_connection -> usize = DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION;
+    default_max_tuic_connections -> usize = DEFAULT_MAX_TUIC_CONNECTIONS;
+    default_tcp_connect_timeout -> u64 = 10;
+    default_tls_handshake_timeout -> u64 = 10;
+    default_auth_timeout -> u64 = 10;
+    default_shutdown_grace_period -> u64 = 5;
+    default_io_uring_enabled -> bool = true;
+    default_monitor_listen_addr -> String = String::from(DEFAULT_MONITOR_LISTEN_ADDR);
+    default_monitor_refresh_interval_ms -> u64 = DEFAULT_MONITOR_REFRESH_INTERVAL_MS;
+    default_monitor_max_clients -> usize = DEFAULT_MONITOR_MAX_CLIENTS;
+    default_monitor_theme -> String = String::from(DEFAULT_MONITOR_THEME);
+    default_security_auto_ban_enabled -> bool = true;
+    default_security_max_failures -> u64 = DEFAULT_SECURITY_MAX_FAILURES;
+    default_security_window_secs -> u64 = DEFAULT_SECURITY_WINDOW_SECS;
+    default_security_ban_duration_secs -> u64 = DEFAULT_SECURITY_BAN_DURATION_SECS;
+    default_cert_check_interval_secs -> u64 = DEFAULT_CERT_CHECK_INTERVAL_SECS;
 }
 
 impl Config {

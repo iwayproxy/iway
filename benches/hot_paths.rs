@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use iway::authenticate::trojan::TrojanAuthenticationManager;
 use iway::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
-use iway::metrics::CountingStream;
+use iway::metrics::{CountingStream, ServerMetrics};
 use iway::net::dns::{lookup_cached, resolve_host};
 use iway::processor::trojan::relay_tcp;
 use iway::processor::tuic::session::UdpSession;
@@ -511,10 +511,53 @@ fn bench_quic_throughput(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_connection_lifecycle(c: &mut Criterion) {
+    let mut group = c.benchmark_group("connection_lifecycle");
+    let metrics = Arc::new(ServerMetrics::new());
+    let peer: SocketAddr = "198.51.100.42:54321".parse().unwrap();
+    let target: SocketAddr = "203.0.113.9:443".parse().unwrap();
+
+    group.bench_function("check_and_count_banned_empty", |b| {
+        b.iter(|| black_box(metrics.check_and_count_banned(black_box(peer.ip()))));
+    });
+
+    // Warm up the client entry first to measure steady-state repeat-client accept overhead.
+    metrics.record_client_connection(peer.ip(), "TUIC v5");
+    group.bench_function("record_client_connection_warm", |b| {
+        b.iter(|| metrics.record_client_connection(black_box(peer.ip()), "TUIC v5"));
+    });
+
+    let incoming = metrics.track_incoming("TUIC v5", peer, "Active");
+    let parent_entry = incoming.entry();
+    let parent = Some(Arc::clone(&parent_entry));
+    group.bench_function("track_outgoing_stream_lifecycle", |b| {
+        b.iter(|| {
+            let guard = metrics.track_outgoing(
+                "TUIC TCP",
+                Arc::clone(&parent_entry.peer_addr),
+                "example.com:443",
+                "Connecting",
+                parent.clone(),
+            );
+            guard.set_resolved_addr(target);
+            guard.set_state("Relaying");
+            black_box(guard.id());
+        });
+    });
+    drop(incoming);
+
+    group.bench_function("acl_allow_and_normalize_permissive", |b| {
+        b.iter(|| black_box(iway::net::acl::allow_and_normalize(black_box(target))));
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_tuic_packet_codecs,
     bench_auth_and_dns,
+    bench_connection_lifecycle,
     bench_tls13_handshakes,
     bench_relay_throughput,
     bench_quic_throughput

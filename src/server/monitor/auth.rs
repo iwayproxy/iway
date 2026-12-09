@@ -170,12 +170,14 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
     }
 
     let mut out = Vec::with_capacity(chunks.len() * 3);
-    for chunk in chunks {
+    let last_idx = chunks.len() - 1;
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
         let mut vals = [0u8; 4];
         let mut pad = 0usize;
         for (i, &b) in chunk.iter().enumerate() {
             if b == b'=' {
-                if i < 2 {
+                // RFC 4648 §3.5: padding is only valid in the final 4-byte quantum at indices 2..=3.
+                if chunk_idx != last_idx || i < 2 {
                     return None;
                 }
                 pad += 1;

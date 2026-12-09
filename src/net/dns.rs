@@ -8,7 +8,7 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use tokio::sync::watch;
 
-use crate::net::util::{FxBuildHasher, ShardedCounter, normalize_local_addr};
+use crate::net::util::{FxBuildHasher, ShardedCounter};
 
 const DEFAULT_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_DNS_STALE_TTL: Duration = Duration::from_secs(30);
@@ -161,19 +161,14 @@ fn normalize_host_key(host: &str) -> Cow<'_, str> {
     }
 }
 
-fn normalize_local_ip(ip: IpAddr) -> IpAddr {
-    normalize_local_addr(SocketAddr::new(ip, 0)).ip()
-}
-
-fn normalize_and_dedup_ips(raw_ips: Vec<IpAddr>) -> Arc<[IpAddr]> {
-    let mut normalized = Vec::with_capacity(raw_ips.len());
+fn dedup_ips(raw_ips: Vec<IpAddr>) -> Arc<[IpAddr]> {
+    let mut deduped = Vec::with_capacity(raw_ips.len());
     for ip in raw_ips {
-        let ip = normalize_local_ip(ip);
-        if !normalized.contains(&ip) {
-            normalized.push(ip);
+        if !deduped.contains(&ip) {
+            deduped.push(ip);
         }
     }
-    Arc::from(normalized.as_slice())
+    Arc::from(deduped.as_slice())
 }
 
 impl DnsCache {
@@ -408,7 +403,7 @@ impl DnsCache {
         handle.spawn(async move {
             match tokio::time::timeout(BACKGROUND_REFRESH_TIMEOUT, lookup()).await {
                 Ok(Ok(raw_ips)) => {
-                    let cached = normalize_and_dedup_ips(raw_ips);
+                    let cached = dedup_ips(raw_ips);
                     if !cached.is_empty() {
                         self.insert(guard.key.clone(), Arc::clone(&cached), Instant::now());
                     }
@@ -465,7 +460,7 @@ impl DnsCache {
                     let result = lookup().await;
                     match result {
                         Ok(raw_ips) => {
-                            let cached = normalize_and_dedup_ips(raw_ips);
+                            let cached = dedup_ips(raw_ips);
                             if !cached.is_empty() {
                                 self.insert(guard.key.clone(), Arc::clone(&cached), Instant::now());
                             }
@@ -526,7 +521,7 @@ pub fn cache_stats() -> DnsCacheStats {
 #[inline]
 pub fn lookup_cached(host: &str, port: u16) -> Option<SocketAddr> {
     if let Some(ip) = parse_ip_literal_fast(host) {
-        return Some(normalize_local_addr(SocketAddr::new(ip, port)));
+        return Some(SocketAddr::new(ip, port));
     }
     let key = normalize_host_key(host);
     match GLOBAL_DNS_CACHE.lookup_first_ip(key.as_ref(), Instant::now()) {
@@ -544,7 +539,7 @@ pub fn lookup_cached(host: &str, port: u16) -> Option<SocketAddr> {
 #[inline]
 pub fn lookup_cached_all(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     if let Some(ip) = parse_ip_literal_fast(host) {
-        return Some(vec![normalize_local_addr(SocketAddr::new(ip, port))]);
+        return Some(vec![SocketAddr::new(ip, port)]);
     }
     let key = normalize_host_key(host);
     match GLOBAL_DNS_CACHE.lookup_socket_addrs(key.as_ref(), port, Instant::now()) {
@@ -562,7 +557,7 @@ pub fn lookup_cached_all(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
 /// normalizing local host addresses to loopback.
 pub async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     if let Some(ip) = parse_ip_literal_fast(host) {
-        return Ok(vec![normalize_local_addr(SocketAddr::new(ip, port))]);
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
     let key = normalize_host_key(host);

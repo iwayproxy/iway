@@ -9,10 +9,7 @@ use bytes::BufMut;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::debug;
 
-use crate::net::{
-    dns::{lookup_cached, lookup_cached_all, resolve_host},
-    util::normalize_local_addr,
-};
+use crate::net::dns::{lookup_cached, lookup_cached_all, resolve_host};
 
 type Port = u16;
 
@@ -39,11 +36,15 @@ impl Address {
                 }
             },
             Address::Domain(domain, port) => {
-                let domain_bytes = domain.as_bytes();
-                let len = domain_bytes.len().min(u8::MAX as usize);
+                // Truncate at a valid UTF-8 char boundary <= 255 bytes so encoded frames
+                // always remain valid UTF-8 when decoded.
+                let mut len = domain.len().min(u8::MAX as usize);
+                while len > 0 && !domain.is_char_boundary(len) {
+                    len -= 1;
+                }
                 buf.put_u8(AddressType::Domain as u8);
                 buf.put_u8(len as u8);
-                buf.put_slice(&domain_bytes[..len]);
+                buf.put_slice(&domain.as_bytes()[..len]);
                 buf.put_u16(*port);
             }
             Address::None => buf.put_u8(AddressType::None as u8),
@@ -53,7 +54,7 @@ impl Address {
     /// Zero-allocation synchronous resolution for IP literals and DNS-cached domains.
     pub fn resolve_cached(&self) -> Option<SocketAddr> {
         match self {
-            Address::Socket(addr) => Some(normalize_local_addr(*addr)),
+            Address::Socket(addr) => Some(*addr),
             Address::Domain(domain, port) => lookup_cached(domain, *port),
             Address::None => None,
         }
@@ -62,7 +63,7 @@ impl Address {
     /// Synchronous lookup returning all cached `SocketAddr`s for Happy Eyeballs dialing.
     pub fn resolve_cached_all(&self) -> Option<Vec<SocketAddr>> {
         match self {
-            Address::Socket(addr) => Some(vec![normalize_local_addr(*addr)]),
+            Address::Socket(addr) => Some(vec![*addr]),
             Address::Domain(domain, port) => lookup_cached_all(domain, *port),
             Address::None => None,
         }
@@ -87,13 +88,7 @@ impl Address {
 
     pub async fn resolve_socket_addresses(&self) -> Result<Vec<SocketAddr>> {
         match self {
-            Address::Socket(addr) => {
-                let resolved = normalize_local_addr(*addr);
-                if tracing::enabled!(tracing::Level::DEBUG) && resolved != *addr {
-                    debug!("Using local address for socket: {:?}", resolved);
-                }
-                Ok(vec![resolved])
-            }
+            Address::Socket(addr) => Ok(vec![*addr]),
             Address::Domain(domain, port) => resolve_host(domain, *port).await,
             Address::None => bail!("Cannot resolve an empty address"),
         }

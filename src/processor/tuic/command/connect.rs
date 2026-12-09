@@ -146,9 +146,13 @@ impl ConnectProcessor {
                             }
                         };
 
+                        let client_addr: Arc<str> = incoming
+                            .as_ref()
+                            .map(|i| Arc::clone(&i.peer_addr))
+                            .unwrap_or_else(|| Arc::from(connection.remote_address().to_string()));
                         let outgoing = metrics.track_outgoing(
                             "TUIC TCP",
-                            connection.remote_address().to_string(),
+                            client_addr,
                             connect.address().to_string(),
                             "Connecting",
                             incoming,
@@ -314,28 +318,6 @@ impl ConnectProcessor {
 
         Ok(())
     }
-}
-
-pub async fn copy_with_buf<R, W>(mut reader: R, mut writer: W, buf_size: usize) -> Result<u64>
-where
-    R: AsyncReadExt + Unpin,
-    W: AsyncWriteExt + Unpin,
-{
-    let mut buf = bytes::BytesMut::with_capacity(buf_size);
-    let mut total = 0;
-
-    loop {
-        let n = reader.read_buf(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-
-        writer.write_all(&buf).await?;
-        buf.clear();
-        total += n as u64;
-    }
-
-    Ok(total)
 }
 
 async fn write_all_vectored<W: AsyncWriteExt + Unpin>(

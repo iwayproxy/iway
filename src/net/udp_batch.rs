@@ -1,0 +1,445 @@
+//! Cross-platform batched UDP receive and send primitives.
+//!
+//! - On **Linux**, uses `recvmmsg(2)` and `sendmmsg(2)` via Tokio's `UdpSocket::try_io`
+//!   so up to `UDP_BATCH_SIZE` datagrams are received or sent in a single kernel transition
+//!   while keeping Tokio's epoll readiness tracking exact (works on both glibc and musl).
+//! - On **non-Linux** platforms (macOS, Windows, BSD), falls back seamlessly to
+//!   `PooledUdpBuf` + `try_recv_from` / `try_send_to` with identical semantics.
+
+use std::net::SocketAddr;
+
+use tokio::net::UdpSocket;
+
+/// Maximum number of UDP datagrams processed in a single batched syscall.
+pub const UDP_BATCH_SIZE: usize = 16;
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::UDP_BATCH_SIZE;
+    use parking_lot::Mutex;
+    use std::io;
+    use std::mem::{size_of, zeroed};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::os::fd::AsRawFd;
+    use std::sync::LazyLock;
+    use tokio::io::Interest;
+    use tokio::net::UdpSocket;
+
+    const UDP_SLOT_SIZE: usize = u16::MAX as usize;
+    const MAX_POOLED_BATCHES: usize = 8;
+
+    struct BatchStorage {
+        bufs: Vec<u8>,
+        addrs: Box<[libc::sockaddr_storage; UDP_BATCH_SIZE]>,
+        iovs: Box<[libc::iovec; UDP_BATCH_SIZE]>,
+        msgs: Box<[libc::mmsghdr; UDP_BATCH_SIZE]>,
+    }
+
+    // SAFETY: `BatchStorage` owns all buffers and raw pointers inside `iovs`/`msgs` are
+    // rewritten to point into `bufs`/`addrs` immediately before every `recvmmsg` call.
+    unsafe impl Send for BatchStorage {}
+
+    impl BatchStorage {
+        fn new() -> Self {
+            Self {
+                bufs: vec![0u8; UDP_BATCH_SIZE * UDP_SLOT_SIZE],
+                // SAFETY: POSIX `sockaddr_storage`, `iovec`, and `mmsghdr` are plain-old-data C structs.
+                addrs: Box::new(unsafe { zeroed() }),
+                iovs: Box::new(unsafe { zeroed() }),
+                msgs: Box::new(unsafe { zeroed() }),
+            }
+        }
+    }
+
+    static RECV_BATCH_POOL: LazyLock<Mutex<Vec<BatchStorage>>> =
+        LazyLock::new(|| Mutex::new(Vec::with_capacity(MAX_POOLED_BATCHES)));
+
+    /// Pooled batched UDP receive buffer checked out only while a socket is readable.
+    pub struct UdpRecvBatch {
+        storage: Option<BatchStorage>,
+    }
+
+    impl UdpRecvBatch {
+        #[inline]
+        pub fn acquire() -> Self {
+            let storage = RECV_BATCH_POOL
+                .lock()
+                .pop()
+                .unwrap_or_else(BatchStorage::new);
+            Self {
+                storage: Some(storage),
+            }
+        }
+
+        /// Receives up to `max_packets` (clamped to `1..=UDP_BATCH_SIZE`) in a single
+        /// `recvmmsg(2)` syscall and invokes `on_packet(src, payload)` for each datagram.
+        /// Stops invoking callbacks early if `on_packet` returns `false`.
+        pub fn recv_batch<F>(
+            &mut self,
+            socket: &UdpSocket,
+            max_packets: usize,
+            mut on_packet: F,
+        ) -> io::Result<usize>
+        where
+            F: FnMut(SocketAddr, &[u8]) -> bool,
+        {
+            let count = max_packets.clamp(1, UDP_BATCH_SIZE);
+            let storage = self.storage.as_mut().expect("storage present until drop");
+            let fd = socket.as_raw_fd();
+
+            for i in 0..count {
+                // SAFETY: `i < UDP_BATCH_SIZE`, so `i * UDP_SLOT_SIZE` is within `storage.bufs`.
+                let buf_ptr = unsafe { storage.bufs.as_mut_ptr().add(i * UDP_SLOT_SIZE) };
+                storage.iovs[i] = libc::iovec {
+                    iov_base: buf_ptr.cast(),
+                    iov_len: UDP_SLOT_SIZE,
+                };
+                // Zero-initialize `msghdr` to safely handle private padding fields on musl.
+                let mut hdr: libc::msghdr = unsafe { zeroed() };
+                hdr.msg_name = (&mut storage.addrs[i] as *mut libc::sockaddr_storage).cast();
+                hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                hdr.msg_iov = &mut storage.iovs[i];
+                hdr.msg_iovlen = 1 as _;
+                storage.msgs[i] = libc::mmsghdr {
+                    msg_hdr: hdr,
+                    msg_len: 0,
+                };
+            }
+
+            let received = socket.try_io(Interest::READABLE, || {
+                // SAFETY: `msgs[..count]` points to valid buffers/addrs owned by `storage`
+                // for the duration of the non-blocking `recvmmsg` syscall.
+                let ret = unsafe {
+                    libc::recvmmsg(
+                        fd,
+                        storage.msgs.as_mut_ptr(),
+                        count as libc::c_uint,
+                        libc::MSG_DONTWAIT as _,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ret < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(ret as usize)
+                }
+            })?;
+
+            let mut delivered = 0usize;
+            for i in 0..received {
+                let len = (storage.msgs[i].msg_len as usize).min(UDP_SLOT_SIZE);
+                let namelen = storage.msgs[i].msg_hdr.msg_namelen;
+                let Some(src) = sockaddr_to_socket_addr(&storage.addrs[i], namelen) else {
+                    continue;
+                };
+                let start = i * UDP_SLOT_SIZE;
+                let payload = &storage.bufs[start..start + len];
+                delivered += 1;
+                if !on_packet(src, payload) {
+                    break;
+                }
+            }
+            Ok(delivered)
+        }
+    }
+
+    impl Drop for UdpRecvBatch {
+        fn drop(&mut self) {
+            if let Some(storage) = self.storage.take() {
+                let mut pool = RECV_BATCH_POOL.lock();
+                if pool.len() < MAX_POOLED_BATCHES {
+                    pool.push(storage);
+                }
+            }
+        }
+    }
+
+    /// Sends up to `UDP_BATCH_SIZE` datagrams in a single `sendmmsg(2)` syscall.
+    /// Returns the number of datagrams accepted by the kernel.
+    pub fn try_send_batch(
+        socket: &UdpSocket,
+        packets: &[(SocketAddr, &[u8])],
+    ) -> io::Result<usize> {
+        if packets.is_empty() {
+            return Ok(0);
+        }
+        if packets.len() == 1 {
+            let (dst, payload) = packets[0];
+            socket.try_send_to(payload, dst)?;
+            return Ok(1);
+        }
+
+        let count = packets.len().min(UDP_BATCH_SIZE);
+        let fd = socket.as_raw_fd();
+        let mut addrs: [libc::sockaddr_storage; UDP_BATCH_SIZE] = unsafe { zeroed() };
+        let mut iovs: [libc::iovec; UDP_BATCH_SIZE] = unsafe { zeroed() };
+        let mut msgs: [libc::mmsghdr; UDP_BATCH_SIZE] = unsafe { zeroed() };
+
+        for i in 0..count {
+            let (dst, payload) = packets[i];
+            let namelen = socket_addr_to_sockaddr(dst, &mut addrs[i]);
+            iovs[i] = libc::iovec {
+                iov_base: payload.as_ptr() as *mut libc::c_void,
+                iov_len: payload.len(),
+            };
+            let mut hdr: libc::msghdr = unsafe { zeroed() };
+            hdr.msg_name = (&mut addrs[i] as *mut libc::sockaddr_storage).cast();
+            hdr.msg_namelen = namelen;
+            hdr.msg_iov = &mut iovs[i];
+            hdr.msg_iovlen = 1 as _;
+            msgs[i] = libc::mmsghdr {
+                msg_hdr: hdr,
+                msg_len: 0,
+            };
+        }
+
+        socket.try_io(Interest::WRITABLE, || {
+            // SAFETY: `msgs[..count]` references stack arrays and input `packets` slices
+            // that remain valid for the duration of the non-blocking `sendmmsg` syscall.
+            let ret = unsafe {
+                libc::sendmmsg(
+                    fd,
+                    msgs.as_mut_ptr(),
+                    count as libc::c_uint,
+                    libc::MSG_DONTWAIT as _,
+                )
+            };
+            if ret < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(ret as usize)
+            }
+        })
+    }
+
+    pub(crate) fn socket_addr_to_sockaddr(
+        addr: SocketAddr,
+        storage: &mut libc::sockaddr_storage,
+    ) -> libc::socklen_t {
+        match addr {
+            SocketAddr::V4(v4) => {
+                // SAFETY: `sockaddr_in` fits inside `sockaddr_storage` and is properly aligned.
+                let sin: &mut libc::sockaddr_in =
+                    unsafe { &mut *(storage as *mut libc::sockaddr_storage).cast() };
+                *sin = unsafe { zeroed() };
+                sin.sin_family = libc::AF_INET as libc::sa_family_t;
+                sin.sin_port = v4.port().to_be();
+                sin.sin_addr = libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                };
+                size_of::<libc::sockaddr_in>() as libc::socklen_t
+            }
+            SocketAddr::V6(v6) => {
+                // SAFETY: `sockaddr_in6` fits inside `sockaddr_storage` and is properly aligned.
+                let sin6: &mut libc::sockaddr_in6 =
+                    unsafe { &mut *(storage as *mut libc::sockaddr_storage).cast() };
+                *sin6 = unsafe { zeroed() };
+                sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sin6.sin6_port = v6.port().to_be();
+                sin6.sin6_flowinfo = v6.flowinfo();
+                sin6.sin6_addr = libc::in6_addr {
+                    s6_addr: v6.ip().octets(),
+                };
+                sin6.sin6_scope_id = v6.scope_id();
+                size_of::<libc::sockaddr_in6>() as libc::socklen_t
+            }
+        }
+    }
+
+    pub(crate) fn sockaddr_to_socket_addr(
+        storage: &libc::sockaddr_storage,
+        len: libc::socklen_t,
+    ) -> Option<SocketAddr> {
+        let len = len as usize;
+        match storage.ss_family as libc::c_int {
+            libc::AF_INET if len >= size_of::<libc::sockaddr_in>() => {
+                // SAFETY: Checked family and length match `sockaddr_in`.
+                let sin: &libc::sockaddr_in =
+                    unsafe { &*(storage as *const libc::sockaddr_storage).cast() };
+                let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+                let port = u16::from_be(sin.sin_port);
+                Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+            }
+            libc::AF_INET6 if len >= size_of::<libc::sockaddr_in6>() => {
+                // SAFETY: Checked family and length match `sockaddr_in6`.
+                let sin6: &libc::sockaddr_in6 =
+                    unsafe { &*(storage as *const libc::sockaddr_storage).cast() };
+                let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                let port = u16::from_be(sin6.sin6_port);
+                Some(SocketAddr::V6(SocketAddrV6::new(
+                    ip,
+                    port,
+                    sin6.sin6_flowinfo,
+                    sin6.sin6_scope_id,
+                )))
+            }
+            _ => None,
+        }
+    }
+
+    // Keep `IpAddr` imported only if needed; avoid unused import warnings on Linux.
+    #[allow(dead_code)]
+    fn _ensure_ip_addr(_: IpAddr) {}
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use super::UDP_BATCH_SIZE;
+    use crate::net::util::PooledUdpBuf;
+    use std::io;
+    use std::net::SocketAddr;
+    use tokio::net::UdpSocket;
+
+    /// Cross-platform fallback batch receiver backed by `PooledUdpBuf`.
+    pub struct UdpRecvBatch {
+        buf: PooledUdpBuf,
+    }
+
+    impl UdpRecvBatch {
+        #[inline]
+        pub fn acquire() -> Self {
+            Self {
+                buf: PooledUdpBuf::acquire(),
+            }
+        }
+
+        pub fn recv_batch<F>(
+            &mut self,
+            socket: &UdpSocket,
+            max_packets: usize,
+            mut on_packet: F,
+        ) -> io::Result<usize>
+        where
+            F: FnMut(SocketAddr, &[u8]) -> bool,
+        {
+            let count = max_packets.clamp(1, UDP_BATCH_SIZE);
+            let mut delivered = 0usize;
+            for _ in 0..count {
+                match socket.try_recv_from(&mut self.buf) {
+                    Ok((len, src)) => {
+                        delivered += 1;
+                        if !on_packet(src, &self.buf[..len]) {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if delivered == 0 {
+                            return Err(err);
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        if delivered > 0 {
+                            break;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(delivered)
+        }
+    }
+
+    pub fn try_send_batch(
+        socket: &UdpSocket,
+        packets: &[(SocketAddr, &[u8])],
+    ) -> io::Result<usize> {
+        let mut sent = 0usize;
+        for &(dst, payload) in packets.iter().take(UDP_BATCH_SIZE) {
+            match socket.try_send_to(payload, dst) {
+                Ok(_) => sent += 1,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if sent == 0 {
+                        return Err(err);
+                    }
+                    break;
+                }
+                Err(err) => {
+                    if sent > 0 {
+                        break;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(sent)
+    }
+}
+
+pub use imp::{UdpRecvBatch, try_send_batch};
+
+#[cfg(target_os = "linux")]
+pub(crate) use imp::socket_addr_to_sockaddr;
+
+/// Async helper that sends a batch of datagrams, waiting for socket writability only
+/// if the kernel send buffer is momentarily full.
+pub async fn send_batch(
+    socket: &UdpSocket,
+    packets: &[(SocketAddr, &[u8])],
+) -> std::io::Result<usize> {
+    let mut offset = 0usize;
+    let mut total_bytes = 0usize;
+    while offset < packets.len() {
+        let slice = &packets[offset..];
+        match try_send_batch(socket, slice) {
+            Ok(0) => break,
+            Ok(sent) => {
+                for &(_, payload) in &slice[..sent] {
+                    total_bytes += payload.len();
+                }
+                offset += sent;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                socket.writable().await?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn udp_batch_sends_and_receives_multiple_datagrams() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let recv_addr = receiver.local_addr().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let packets: Vec<(SocketAddr, &[u8])> = vec![
+            (recv_addr, b"pkt-one"),
+            (recv_addr, b"pkt-two"),
+            (recv_addr, b"pkt-three"),
+        ];
+        let sent_bytes = send_batch(&sender, &packets).await.unwrap();
+        assert_eq!(sent_bytes, 7 + 7 + 9);
+
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            timeout(Duration::from_secs(2), receiver.readable())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut batch = UdpRecvBatch::acquire();
+            match batch.recv_batch(&receiver, UDP_BATCH_SIZE, |_src, payload| {
+                got.push(payload.to_vec());
+                true
+            }) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(err) => panic!("unexpected recv_batch error: {err}"),
+            }
+        }
+        assert_eq!(
+            got,
+            vec![
+                b"pkt-one".to_vec(),
+                b"pkt-two".to_vec(),
+                b"pkt-three".to_vec()
+            ]
+        );
+    }
+}

@@ -39,10 +39,14 @@ impl OneShotNotifier {
     }
 
     pub fn notify(&self, v: bool) {
-        if self.tx.borrow().is_some() {
-            return;
-        }
-        let _ = self.tx.send(Some(v));
+        self.tx.send_if_modified(|current| {
+            if current.is_some() {
+                false
+            } else {
+                *current = Some(v);
+                true
+            }
+        });
     }
 
     pub fn is_authenticated(&self) -> bool {

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncRead;
 
 use super::address::{Address, AddressType};
 use crate::authenticate::trojan::TrojanAuthenticationManager;
@@ -237,59 +237,6 @@ impl TrojanRequest {
             request: TrojanRequest { command, address },
             initial_payload,
         })
-    }
-
-    pub async fn read_from<R: AsyncRead + Unpin>(
-        reader: &mut R,
-        auth_manager: &TrojanAuthenticationManager,
-    ) -> Result<Option<Self>> {
-        let mut hash_buf = [0u8; PASSWORD_HASH_LENGTH];
-        match reader.read_exact(&mut hash_buf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Ok(None);
-            }
-            Err(e) => {
-                return Err(e).context("Failed to read password hash");
-            }
-        }
-
-        let mut crlf = [0u8; 2];
-        match reader.read_exact(&mut crlf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e).context("Failed to read CRLF after hash"),
-        }
-
-        if crlf != *CRLF {
-            return Ok(None);
-        }
-
-        if !auth_manager.verify_password_hash_bytes(&hash_buf) {
-            return Ok(None);
-        }
-
-        let cmd_byte = match reader.read_u8().await {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e).context("Failed to read command type"),
-        };
-
-        let command = CommandType::from_u8(cmd_byte)?;
-        let address = Address::read_from(reader).await?;
-
-        let mut end_crlf = [0u8; 2];
-        match reader.read_exact(&mut end_crlf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e).context("Failed to read CRLF after request"),
-        }
-
-        if end_crlf != *CRLF {
-            return Ok(None);
-        }
-
-        Ok(Some(TrojanRequest { command, address }))
     }
 }
 

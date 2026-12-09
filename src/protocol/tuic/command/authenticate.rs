@@ -12,11 +12,20 @@ use crate::protocol::tuic::header::Header;
 const UUID_LEN: usize = 16;
 const TOKEN_LEN: usize = 32;
 
-#[derive(Debug)]
 pub struct Authenticate {
     header: Header,
     uuid: Uuid,
     token: [u8; 32],
+}
+
+impl fmt::Debug for Authenticate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Authenticate")
+            .field("header", &self.header)
+            .field("uuid", &self.uuid)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Drop for Authenticate {
@@ -30,23 +39,18 @@ impl Authenticate {
     where
         R: AsyncRead + Unpin,
     {
-        let mut uuid_buf: [u8; UUID_LEN] = [0; UUID_LEN];
-
-        read.read_exact(&mut uuid_buf)
+        let mut raw = [0u8; UUID_LEN + TOKEN_LEN];
+        read.read_exact(&mut raw)
             .await
-            .context("Failed to read uuid from stream")?;
+            .context("Failed to read Authenticate UUID and token from stream")?;
 
-        let uuid = Uuid::from_bytes(uuid_buf);
-
-        let mut token: [u8; TOKEN_LEN] = [0; TOKEN_LEN];
-
-        read.read_exact(&mut token)
-            .await
-            .context("Failed to read token(password) from stream")?;
+        let uuid_buf: [u8; UUID_LEN] = raw[..UUID_LEN].try_into().expect("16 bytes");
+        let token: [u8; TOKEN_LEN] = raw[UUID_LEN..].try_into().expect("32 bytes");
+        raw.zeroize();
 
         Ok(Self {
             header,
-            uuid,
+            uuid: Uuid::from_bytes(uuid_buf),
             token,
         })
     }

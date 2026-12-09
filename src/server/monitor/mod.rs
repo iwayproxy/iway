@@ -297,6 +297,8 @@ fn escape_prom_label(input: &str) -> String {
 
 pub(crate) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
     let snap = metrics.snapshot();
+    let dns = crate::net::dns::cache_stats();
+    let uring = crate::net::io_uring_engine::stats();
     let mut out = String::with_capacity(2048);
 
     let _ = writeln!(out, "# HELP iway_info iWay build metadata.");
@@ -307,229 +309,197 @@ pub(crate) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
         escape_prom_label(snap.version),
         escape_prom_label(snap.git_commit)
     );
-
     let _ = writeln!(out, "# HELP iway_uptime_seconds Process uptime in seconds.");
     let _ = writeln!(out, "# TYPE iway_uptime_seconds gauge");
     let _ = writeln!(out, "iway_uptime_seconds {}", snap.uptime_secs);
-
     let _ = writeln!(
         out,
         "# HELP iway_worker_threads Configured Tokio worker threads."
     );
     let _ = writeln!(out, "# TYPE iway_worker_threads gauge");
     let _ = writeln!(out, "iway_worker_threads {}", snap.worker_threads);
-
     let _ = writeln!(
         out,
         "# HELP iway_banned_ips Currently active banned IP addresses."
     );
     let _ = writeln!(out, "# TYPE iway_banned_ips gauge");
     let _ = writeln!(out, "iway_banned_ips {}", snap.banned_ips.len());
-    let _ = writeln!(out, "# TYPE iway_security_banned_rejections_total counter");
-    let _ = writeln!(
-        out,
-        "iway_security_banned_rejections_total {}",
-        snap.security.banned_rejections
-    );
-    let _ = writeln!(out, "# TYPE iway_security_acl_blocks_total counter");
-    let _ = writeln!(
-        out,
-        "iway_security_acl_blocks_total {}",
-        snap.security.acl_blocks
-    );
 
-    // DNS cache metrics
-    let dns_stats = crate::net::dns::cache_stats();
-    let _ = writeln!(out, "# TYPE iway_dns_cache_hits_total counter");
-    let _ = writeln!(out, "iway_dns_cache_hits_total {}", dns_stats.hits);
-    let _ = writeln!(out, "# TYPE iway_dns_cache_stale_hits_total counter");
-    let _ = writeln!(
-        out,
-        "iway_dns_cache_stale_hits_total {}",
-        dns_stats.stale_hits
-    );
-    let _ = writeln!(out, "# TYPE iway_dns_cache_misses_total counter");
-    let _ = writeln!(out, "iway_dns_cache_misses_total {}", dns_stats.misses);
-    let _ = writeln!(out, "# TYPE iway_dns_cache_negative_hits_total counter");
-    let _ = writeln!(
-        out,
-        "iway_dns_cache_negative_hits_total {}",
-        dns_stats.negative_hits
-    );
-    let _ = writeln!(out, "# TYPE iway_dns_cache_entries gauge");
-    let _ = writeln!(out, "iway_dns_cache_entries {}", dns_stats.entries);
-    let _ = writeln!(out, "# TYPE iway_dns_cache_negative_entries gauge");
-    let _ = writeln!(
-        out,
-        "iway_dns_cache_negative_entries {}",
-        dns_stats.negative_entries
-    );
-
-    // TUIC v5 metrics
-    let _ = writeln!(out, "# TYPE iway_tuic_active_connections gauge");
-    let _ = writeln!(
-        out,
-        "iway_tuic_active_connections {}",
-        snap.tuic.active_connections
-    );
-    let _ = writeln!(out, "# TYPE iway_tuic_connections_total counter");
-    let _ = writeln!(
-        out,
-        "iway_tuic_connections_total {}",
-        snap.tuic.total_connections
-    );
-    let _ = writeln!(out, "# TYPE iway_tuic_handshake_failures_total counter");
-    let _ = writeln!(
-        out,
-        "iway_tuic_handshake_failures_total {}",
-        snap.tuic.handshake_failures
-    );
-    let _ = writeln!(out, "# TYPE iway_tuic_auth_successes_total counter");
-    let _ = writeln!(
-        out,
-        "iway_tuic_auth_successes_total {}",
-        snap.tuic.auth_successes
-    );
-    let _ = writeln!(out, "# TYPE iway_tuic_auth_failures_total counter");
-    let _ = writeln!(
-        out,
-        "iway_tuic_auth_failures_total {}",
-        snap.tuic.auth_failures
-    );
-    let _ = writeln!(out, "# TYPE iway_tuic_active_tcp_relays gauge");
-    let _ = writeln!(
-        out,
-        "iway_tuic_active_tcp_relays {}",
-        snap.tuic.active_tcp_relays
-    );
-    let _ = writeln!(out, "# TYPE iway_tuic_tcp_relays_total counter");
-    let _ = writeln!(
-        out,
-        "iway_tuic_tcp_relays_total {}",
-        snap.tuic.total_tcp_relays
-    );
-    let _ = writeln!(out, "# TYPE iway_tuic_tcp_dial_failures_total counter");
-    let _ = writeln!(
-        out,
-        "iway_tuic_tcp_dial_failures_total {}",
-        snap.tuic.tcp_dial_failures
-    );
-    let _ = writeln!(out, "# TYPE iway_tuic_active_udp_sessions gauge");
-    let _ = writeln!(
-        out,
-        "iway_tuic_active_udp_sessions {}",
-        snap.tuic.active_udp_sessions
-    );
-    let _ = writeln!(out, "# TYPE iway_tuic_udp_sessions_total counter");
-    let _ = writeln!(
-        out,
-        "iway_tuic_udp_sessions_total {}",
-        snap.tuic.total_udp_sessions
-    );
-    let _ = writeln!(out, "# TYPE iway_tuic_udp_packets_tx_total counter");
-    let _ = writeln!(
-        out,
-        "iway_tuic_udp_packets_tx_total {}",
-        snap.tuic.udp_packets_tx
-    );
-    let _ = writeln!(out, "# TYPE iway_tuic_udp_packets_rx_total counter");
-    let _ = writeln!(
-        out,
-        "iway_tuic_udp_packets_rx_total {}",
-        snap.tuic.udp_packets_rx
-    );
-    let _ = writeln!(out, "# TYPE iway_tuic_bytes_tx_total counter");
-    let _ = writeln!(out, "iway_tuic_bytes_tx_total {}", snap.tuic.bytes_tx);
-    let _ = writeln!(out, "# TYPE iway_tuic_bytes_rx_total counter");
-    let _ = writeln!(out, "iway_tuic_bytes_rx_total {}", snap.tuic.bytes_rx);
-
-    // Trojan metrics
-    let _ = writeln!(out, "# TYPE iway_trojan_active_connections gauge");
-    let _ = writeln!(
-        out,
-        "iway_trojan_active_connections {}",
-        snap.trojan.active_connections
-    );
-    let _ = writeln!(out, "# TYPE iway_trojan_connections_total counter");
-    let _ = writeln!(
-        out,
-        "iway_trojan_connections_total {}",
-        snap.trojan.total_connections
-    );
-    let _ = writeln!(
-        out,
-        "# TYPE iway_trojan_tls_handshake_failures_total counter"
-    );
-    let _ = writeln!(
-        out,
-        "iway_trojan_tls_handshake_failures_total {}",
-        snap.trojan.tls_handshake_failures
-    );
-    let _ = writeln!(out, "# TYPE iway_trojan_auth_successes_total counter");
-    let _ = writeln!(
-        out,
-        "iway_trojan_auth_successes_total {}",
-        snap.trojan.auth_successes
-    );
-    let _ = writeln!(out, "# TYPE iway_trojan_plaintext_fallbacks_total counter");
-    let _ = writeln!(
-        out,
-        "iway_trojan_plaintext_fallbacks_total {}",
-        snap.trojan.plaintext_fallbacks
-    );
-    let _ = writeln!(out, "# TYPE iway_trojan_tls_fallbacks_total counter");
-    let _ = writeln!(
-        out,
-        "iway_trojan_tls_fallbacks_total {}",
-        snap.trojan.tls_fallbacks
-    );
-    let _ = writeln!(out, "# TYPE iway_trojan_active_tcp_relays gauge");
-    let _ = writeln!(
-        out,
-        "iway_trojan_active_tcp_relays {}",
-        snap.trojan.active_tcp_relays
-    );
-    let _ = writeln!(out, "# TYPE iway_trojan_tcp_relays_total counter");
-    let _ = writeln!(
-        out,
-        "iway_trojan_tcp_relays_total {}",
-        snap.trojan.total_tcp_relays
-    );
-    let _ = writeln!(out, "# TYPE iway_trojan_tcp_dial_failures_total counter");
-    let _ = writeln!(
-        out,
-        "iway_trojan_tcp_dial_failures_total {}",
-        snap.trojan.tcp_dial_failures
-    );
-    let _ = writeln!(out, "# TYPE iway_trojan_active_udp_sessions gauge");
-    let _ = writeln!(
-        out,
-        "iway_trojan_active_udp_sessions {}",
-        snap.trojan.active_udp_sessions
-    );
-    let _ = writeln!(out, "# TYPE iway_trojan_udp_sessions_total counter");
-    let _ = writeln!(
-        out,
-        "iway_trojan_udp_sessions_total {}",
-        snap.trojan.total_udp_sessions
-    );
-    let _ = writeln!(out, "# TYPE iway_trojan_bytes_tx_total counter");
-    let _ = writeln!(out, "iway_trojan_bytes_tx_total {}", snap.trojan.bytes_tx);
-    let _ = writeln!(out, "# TYPE iway_trojan_bytes_rx_total counter");
-    let _ = writeln!(out, "iway_trojan_bytes_rx_total {}", snap.trojan.bytes_rx);
-
-    // Process health metrics
-    if let Some(rss) = snap.process.rss_bytes {
-        let _ = writeln!(out, "# TYPE iway_process_rss_bytes gauge");
-        let _ = writeln!(out, "iway_process_rss_bytes {rss}");
+    let series: [(&str, &str, u64); 36] = [
+        (
+            "iway_security_banned_rejections_total",
+            "counter",
+            snap.security.banned_rejections,
+        ),
+        (
+            "iway_security_acl_blocks_total",
+            "counter",
+            snap.security.acl_blocks,
+        ),
+        ("iway_dns_cache_hits_total", "counter", dns.hits),
+        ("iway_dns_cache_stale_hits_total", "counter", dns.stale_hits),
+        ("iway_dns_cache_misses_total", "counter", dns.misses),
+        (
+            "iway_dns_cache_negative_hits_total",
+            "counter",
+            dns.negative_hits,
+        ),
+        ("iway_dns_cache_entries", "gauge", dns.entries as u64),
+        (
+            "iway_dns_cache_negative_entries",
+            "gauge",
+            dns.negative_entries as u64,
+        ),
+        ("iway_io_uring_enabled", "gauge", u64::from(uring.enabled)),
+        ("iway_io_uring_ops_total", "counter", uring.ops_submitted),
+        (
+            "iway_io_uring_splice_bytes_total",
+            "counter",
+            uring.splice_bytes,
+        ),
+        (
+            "iway_tuic_active_connections",
+            "gauge",
+            snap.tuic.active_connections as u64,
+        ),
+        (
+            "iway_tuic_connections_total",
+            "counter",
+            snap.tuic.total_connections,
+        ),
+        (
+            "iway_tuic_handshake_failures_total",
+            "counter",
+            snap.tuic.handshake_failures,
+        ),
+        (
+            "iway_tuic_auth_successes_total",
+            "counter",
+            snap.tuic.auth_successes,
+        ),
+        (
+            "iway_tuic_auth_failures_total",
+            "counter",
+            snap.tuic.auth_failures,
+        ),
+        (
+            "iway_tuic_active_tcp_relays",
+            "gauge",
+            snap.tuic.active_tcp_relays as u64,
+        ),
+        (
+            "iway_tuic_tcp_relays_total",
+            "counter",
+            snap.tuic.total_tcp_relays,
+        ),
+        (
+            "iway_tuic_tcp_dial_failures_total",
+            "counter",
+            snap.tuic.tcp_dial_failures,
+        ),
+        (
+            "iway_tuic_active_udp_sessions",
+            "gauge",
+            snap.tuic.active_udp_sessions as u64,
+        ),
+        (
+            "iway_tuic_udp_sessions_total",
+            "counter",
+            snap.tuic.total_udp_sessions,
+        ),
+        (
+            "iway_tuic_udp_packets_tx_total",
+            "counter",
+            snap.tuic.udp_packets_tx,
+        ),
+        (
+            "iway_tuic_udp_packets_rx_total",
+            "counter",
+            snap.tuic.udp_packets_rx,
+        ),
+        ("iway_tuic_bytes_tx_total", "counter", snap.tuic.bytes_tx),
+        ("iway_tuic_bytes_rx_total", "counter", snap.tuic.bytes_rx),
+        (
+            "iway_trojan_active_connections",
+            "gauge",
+            snap.trojan.active_connections as u64,
+        ),
+        (
+            "iway_trojan_connections_total",
+            "counter",
+            snap.trojan.total_connections,
+        ),
+        (
+            "iway_trojan_tls_handshake_failures_total",
+            "counter",
+            snap.trojan.tls_handshake_failures,
+        ),
+        (
+            "iway_trojan_auth_successes_total",
+            "counter",
+            snap.trojan.auth_successes,
+        ),
+        (
+            "iway_trojan_plaintext_fallbacks_total",
+            "counter",
+            snap.trojan.plaintext_fallbacks,
+        ),
+        (
+            "iway_trojan_tls_fallbacks_total",
+            "counter",
+            snap.trojan.tls_fallbacks,
+        ),
+        (
+            "iway_trojan_active_tcp_relays",
+            "gauge",
+            snap.trojan.active_tcp_relays as u64,
+        ),
+        (
+            "iway_trojan_tcp_relays_total",
+            "counter",
+            snap.trojan.total_tcp_relays,
+        ),
+        (
+            "iway_trojan_tcp_dial_failures_total",
+            "counter",
+            snap.trojan.tcp_dial_failures,
+        ),
+        (
+            "iway_trojan_active_udp_sessions",
+            "gauge",
+            snap.trojan.active_udp_sessions as u64,
+        ),
+        (
+            "iway_trojan_udp_sessions_total",
+            "counter",
+            snap.trojan.total_udp_sessions,
+        ),
+    ];
+    for (name, kind, val) in series {
+        let _ = writeln!(out, "# TYPE {name} {kind}\n{name} {val}");
     }
-    if let Some(fds) = snap.process.open_fds {
-        let _ = writeln!(out, "# TYPE iway_process_open_fds gauge");
-        let _ = writeln!(out, "iway_process_open_fds {fds}");
-    }
-    if let Some(limit) = snap.process.fd_limit {
-        let _ = writeln!(out, "# TYPE iway_process_fd_limit gauge");
-        let _ = writeln!(out, "iway_process_fd_limit {limit}");
+    let _ = writeln!(
+        out,
+        "# TYPE iway_trojan_bytes_tx_total counter\niway_trojan_bytes_tx_total {}",
+        snap.trojan.bytes_tx
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE iway_trojan_bytes_rx_total counter\niway_trojan_bytes_rx_total {}",
+        snap.trojan.bytes_rx
+    );
+
+    for (name, val) in [
+        ("iway_process_rss_bytes", snap.process.rss_bytes),
+        (
+            "iway_process_open_fds",
+            snap.process.open_fds.map(|v| v as u64),
+        ),
+        ("iway_process_fd_limit", snap.process.fd_limit),
+    ] {
+        if let Some(v) = val {
+            let _ = writeln!(out, "# TYPE {name} gauge\n{name} {v}");
+        }
     }
 
     // TLS certificate expiry metrics
@@ -1067,5 +1037,24 @@ mod tests {
         assert!(body.contains("iway_dns_cache_negative_hits_total "));
         assert!(body.contains("iway_dns_cache_entries "));
         assert!(body.contains("iway_dns_cache_negative_entries "));
+        assert!(body.contains("iway_io_uring_enabled "));
+        assert!(body.contains("iway_io_uring_ops_total "));
+        assert!(body.contains("iway_io_uring_splice_bytes_total "));
+    }
+
+    #[test]
+    fn basic_auth_base64_rejects_mid_stream_padding_and_malformed_quanta() {
+        // RFC 4648 §3.5 counterexample: padding `=` in a non-final 4-byte quantum must be rejected.
+        // "QQ==" decodes to "A", so "QQ==OnNlY3JldA==" would wrongly decode to "A:secret" if not rejected.
+        assert!(!auth::verify_authorization_header(
+            "Basic QQ==OnNlY3JldA==",
+            b"secret"
+        ));
+        assert!(!auth::verify_authorization_header("Basic ==AA", b""));
+        assert!(!auth::verify_authorization_header("Basic Q=AA", b""));
+        assert!(auth::verify_authorization_header(
+            "Basic dXNlcjpzZWNyZXQ=",
+            b"secret"
+        ));
     }
 }

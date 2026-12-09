@@ -19,9 +19,8 @@ use tracing::debug;
 
 use crate::config::DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION;
 use crate::metrics::{ActiveGuard, IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
-use crate::net::util::{
-    FxBuildHasher, PooledUdpBuf, ProxyUdpSockets, bind_proxy_udp_sockets, unmap_ipv4_mapped,
-};
+use crate::net::udp_batch::{UDP_BATCH_SIZE, UdpRecvBatch};
+use crate::net::util::{FxBuildHasher, ProxyUdpSockets, bind_proxy_udp_sockets, unmap_ipv4_mapped};
 use crate::protocol::tuic::{
     address::Address,
     command::packet::{MAX_UDP_PACKET_SIZE, Packet},
@@ -30,6 +29,7 @@ use crate::protocol::tuic::{
 const DEFAULT_REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_INCOMPLETE_PACKETS_PER_SESSION: usize = 64;
+#[cfg(test)]
 const UDP_RECEIVE_BUFFER_SIZE: usize = u16::MAX as usize;
 const UDP_PROXY_SOCKET_BUF_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SESSION_TOUCH_INTERVAL_NANOS: u64 = 100_000_000;
@@ -63,6 +63,7 @@ pub struct UdpSessionInner {
     fragments: RwLock<FragmentStore>,
     max_reassembly_bytes: usize,
     reassembly_timeout: Duration,
+    #[cfg(test)]
     socket_timeout: Duration,
     created_at: Instant,
     last_used: AtomicU64,
@@ -169,7 +170,7 @@ impl UdpSession {
     pub fn with_metrics(
         max_reassembly_bytes: usize,
         reassembly_timeout: Duration,
-        socket_timeout: Duration,
+        #[allow(unused_variables)] socket_timeout: Duration,
         metrics: Option<Arc<ServerMetrics>>,
         assoc_id: u16,
         incoming: Option<Arc<IncomingConnEntry>>,
@@ -177,10 +178,10 @@ impl UdpSession {
         let now = Instant::now();
         let session_guard = metrics.as_ref().map(|m| m.tuic.track_udp_session());
         let outgoing = metrics.as_ref().map(|m| {
-            let client_addr = incoming
+            let client_addr: Arc<str> = incoming
                 .as_ref()
-                .map(|i| i.peer_addr.clone())
-                .unwrap_or_else(|| "unknown".to_string());
+                .map(|i| Arc::clone(&i.peer_addr))
+                .unwrap_or_else(|| Arc::from("unknown"));
             m.track_outgoing(
                 "TUIC UDP",
                 client_addr,
@@ -194,6 +195,7 @@ impl UdpSession {
                 fragments: RwLock::new(FragmentStore::default()),
                 max_reassembly_bytes,
                 reassembly_timeout,
+                #[cfg(test)]
                 socket_timeout,
                 created_at: now,
                 last_used: AtomicU64::new(0),
@@ -226,27 +228,6 @@ impl UdpSession {
 
     pub fn close(&self) {
         self.inner.cancel.cancel();
-    }
-
-    pub fn set_last_target(&self, target: impl Into<String>) {
-        if let Some(outgoing) = &self.inner.outgoing {
-            outgoing.set_target(target);
-        }
-    }
-
-    pub fn set_last_target_address(&self, address: &Address) {
-        let Some(outgoing) = &self.inner.outgoing else {
-            return;
-        };
-        if let Address::Socket(sa) = address {
-            let normalized = crate::net::util::normalize_local_addr(*sa);
-            if outgoing.resolved_addr_matches(normalized) {
-                return;
-            }
-            outgoing.set_target(sa.to_string());
-            return;
-        }
-        outgoing.set_target(address.to_string());
     }
 
     pub fn set_last_target_resolved(&self, address: &Address, resolved: SocketAddr) {
@@ -438,6 +419,7 @@ impl UdpSession {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn send_and_recv(
         &self,
         remote_addr: SocketAddr,
@@ -660,10 +642,10 @@ async fn run_udp_recv_loop(
     relay_mode: UdpRelayMode,
     connection: Arc<Connection>,
 ) {
-    const UDP_RECV_BURST_LIMIT: usize = 32;
+    const UDP_RECV_MAX_BATCHES_PER_WAKE: usize = 2;
 
-    // Allocate lazily and check out 64 KiB recv buffers from the shared pool only while
-    // readable so thousands of idle UDP associations hold near-zero buffer RAM.
+    // Allocate lazily and check out batched recv buffers (`recvmmsg` on Linux, pooled 64 KiB
+    // on non-Linux) only while readable so idle UDP associations hold 0 bytes of recv RAM.
     let mut encode_slab = BytesMut::new();
     let mut quic_frames = Vec::new();
     let idle_timeout = session.inner.reassembly_timeout;
@@ -695,56 +677,113 @@ async fn run_udp_recv_loop(
             }
         }
 
-        let mut buf = PooledUdpBuf::acquire();
+        let mut batch = UdpRecvBatch::acquire();
         let mut burst_packets = 0u64;
         let mut burst_bytes = 0u64;
         let mut fatal = false;
+        quic_frames.clear();
 
-        loop {
-            let (len, src) = match socket.try_recv_from(&mut buf) {
-                Ok(item) => item,
+        let max_batches = if relay_mode == UdpRelayMode::Native {
+            UDP_RECV_MAX_BATCHES_PER_WAKE
+        } else {
+            1
+        };
+
+        for _ in 0..max_batches {
+            if session.inner.cancel.is_cancelled() {
+                break;
+            }
+            let recv_res = batch.recv_batch(&socket, UDP_BATCH_SIZE, |src, payload| {
+                burst_packets += 1;
+                burst_bytes += payload.len() as u64;
+                let unmapped_src = unmap_ipv4_mapped(src);
+                let pkt_id = session.inner.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+
+                match relay_mode {
+                    UdpRelayMode::Native => {
+                        let max_datagram_size = Some(connection.max_datagram_size().unwrap_or(1200));
+                        let mut send_error: Option<anyhow::Error> = None;
+                        if let Err(error) = Packet::encode_socket_packets_into(
+                            payload,
+                            assoc_id,
+                            pkt_id,
+                            unmapped_src,
+                            max_datagram_size,
+                            &mut encode_slab,
+                            |encoded| {
+                                if send_error.is_none()
+                                    && let Err(e) = connection.send_datagram(encoded)
+                                {
+                                    send_error = Some(anyhow::anyhow!(
+                                        "Failed to send UDP datagram to client {}: {e}",
+                                        connection.remote_address()
+                                    ));
+                                }
+                            },
+                        ) {
+                            send_error = Some(error);
+                        }
+                        if let Some(error) = send_error {
+                            debug!(
+                                "Failed to forward TUIC UDP response for assoc_id={assoc_id} from {unmapped_src}: {error}"
+                            );
+                            if connection.close_reason().is_some() {
+                                fatal = true;
+                                return false;
+                            }
+                        }
+                    }
+                    UdpRelayMode::Quic => {
+                        if let Err(error) = Packet::encode_socket_packets_into(
+                            payload,
+                            assoc_id,
+                            pkt_id,
+                            unmapped_src,
+                            None,
+                            &mut encode_slab,
+                            |encoded| quic_frames.push(encoded),
+                        ) {
+                            debug!(
+                                "Failed to encode TUIC QUIC UDP response for assoc_id={assoc_id} from {unmapped_src}: {error}"
+                            );
+                        }
+                    }
+                }
+                !session.inner.cancel.is_cancelled()
+            });
+
+            match recv_res {
+                Ok(n) if n < UDP_BATCH_SIZE || fatal => break,
+                Ok(_) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) => {
                     debug!("TUIC UDP socket recv error for assoc_id={assoc_id}: {error}");
                     fatal = true;
                     break;
                 }
-            };
-
-            burst_packets += 1;
-            burst_bytes += len as u64;
-            let unmapped_src = unmap_ipv4_mapped(src);
-            let pkt_id = session.inner.next_pkt_id.fetch_add(1, Ordering::Relaxed);
-
-            if let Err(error) = send_udp_response(
-                &connection,
-                relay_mode,
-                assoc_id,
-                pkt_id,
-                unmapped_src,
-                &buf[..len],
-                &mut encode_slab,
-                &mut quic_frames,
-            )
-            .await
-            {
-                debug!(
-                    "Failed to forward TUIC UDP response for assoc_id={assoc_id} from {unmapped_src}: {error}"
-                );
-                if connection.close_reason().is_some() {
-                    fatal = true;
-                    break;
-                }
-            }
-
-            if relay_mode != UdpRelayMode::Native
-                || burst_packets as usize >= UDP_RECV_BURST_LIMIT
-                || session.inner.cancel.is_cancelled()
-            {
-                break;
             }
         }
-        drop(buf);
+        // Return the pooled batch buffer before any async QUIC stream writes.
+        drop(batch);
+
+        if relay_mode == UdpRelayMode::Quic && !quic_frames.is_empty() {
+            for encoded in quic_frames.drain(..) {
+                let stream_res = async {
+                    let mut stream = connection.open_uni().await?;
+                    stream.write_chunk(encoded).await?;
+                    stream.finish()?;
+                    Ok::<_, anyhow::Error>(())
+                }
+                .await;
+                if let Err(error) = stream_res {
+                    debug!("Failed to write TUIC QUIC UDP stream for assoc_id={assoc_id}: {error}");
+                    if connection.close_reason().is_some() {
+                        fatal = true;
+                        break;
+                    }
+                }
+            }
+        }
 
         if burst_packets > 0 {
             session.touch_if_active(Instant::now(), idle_timeout);
@@ -767,65 +806,6 @@ async fn run_udp_recv_loop(
             break;
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn send_udp_response(
-    connection: &Connection,
-    relay_mode: UdpRelayMode,
-    assoc_id: u16,
-    pkt_id: u16,
-    src: SocketAddr,
-    payload: &[u8],
-    encode_slab: &mut BytesMut,
-    quic_frames: &mut Vec<Bytes>,
-) -> anyhow::Result<()> {
-    match relay_mode {
-        UdpRelayMode::Native => {
-            let max_datagram_size = Some(connection.max_datagram_size().unwrap_or(1200));
-            let mut send_error: Option<anyhow::Error> = None;
-            Packet::encode_socket_packets_into(
-                payload,
-                assoc_id,
-                pkt_id,
-                src,
-                max_datagram_size,
-                encode_slab,
-                |encoded| {
-                    if send_error.is_none()
-                        && let Err(e) = connection.send_datagram(encoded)
-                    {
-                        send_error = Some(anyhow::anyhow!(
-                            "Failed to send UDP datagram to client {}: {e}",
-                            connection.remote_address()
-                        ));
-                    }
-                },
-            )?;
-            if let Some(err) = send_error {
-                return Err(err);
-            }
-        }
-        UdpRelayMode::Quic => {
-            quic_frames.clear();
-            Packet::encode_socket_packets_into(
-                payload,
-                assoc_id,
-                pkt_id,
-                src,
-                None,
-                encode_slab,
-                |encoded| quic_frames.push(encoded),
-            )?;
-            for encoded in quic_frames.drain(..) {
-                let mut stream = connection.open_uni().await?;
-                stream.write_chunk(encoded).await?;
-                stream.finish()?;
-            }
-        }
-    }
-
-    Ok(())
 }
 
 impl FragmentStore {

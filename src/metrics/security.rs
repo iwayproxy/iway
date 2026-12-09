@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use serde::Serialize;
 
@@ -122,45 +123,66 @@ impl Default for SecurityPolicy {
     }
 }
 
+const PROTO_TUIC_BIT: u8 = 1 << 0;
+const PROTO_TROJAN_BIT: u8 = 1 << 1;
+
 pub(super) struct ClientProfile {
-    seen_tuic: bool,
-    seen_trojan: bool,
+    protocols_mask: AtomicU8,
     pub(super) first_seen_secs: u64,
-    pub(super) last_seen_secs: u64,
-    pub(super) total_connections: u64,
-    pub(super) auth_successes: u64,
+    pub(super) last_seen_secs: AtomicU64,
+    pub(super) total_connections: AtomicU64,
+    pub(super) auth_successes: AtomicU64,
     pub(super) auth_failures: u64,
     pub(super) handshake_failures: u64,
     pub(super) fallbacks: u64,
-    pub(super) closed_bytes_tx: u64,
-    pub(super) closed_bytes_rx: u64,
+    pub(super) closed_bytes_tx: AtomicU64,
+    pub(super) closed_bytes_rx: AtomicU64,
     pub(super) last_event: String,
 }
 
 impl ClientProfile {
+    #[inline]
+    fn proto_bit(protocol: &'static str) -> u8 {
+        if protocol == "TUIC v5" {
+            PROTO_TUIC_BIT
+        } else if protocol == "Trojan" {
+            PROTO_TROJAN_BIT
+        } else {
+            0
+        }
+    }
+
     pub(super) fn new(now_secs: u64, protocol: &'static str, last_event: String) -> Self {
         Self {
-            seen_tuic: protocol == "TUIC v5",
-            seen_trojan: protocol == "Trojan",
+            protocols_mask: AtomicU8::new(Self::proto_bit(protocol)),
             first_seen_secs: now_secs,
-            last_seen_secs: now_secs,
-            total_connections: 0,
-            auth_successes: 0,
+            last_seen_secs: AtomicU64::new(now_secs),
+            total_connections: AtomicU64::new(0),
+            auth_successes: AtomicU64::new(0),
             auth_failures: 0,
             handshake_failures: 0,
             fallbacks: 0,
-            closed_bytes_tx: 0,
-            closed_bytes_rx: 0,
+            closed_bytes_tx: AtomicU64::new(0),
+            closed_bytes_rx: AtomicU64::new(0),
             last_event,
         }
     }
 
-    pub(super) fn mark_protocol(&mut self, protocol: &'static str) {
-        if protocol == "TUIC v5" {
-            self.seen_tuic = true;
-        } else if protocol == "Trojan" {
-            self.seen_trojan = true;
+    #[inline]
+    pub(super) fn mark_protocol(&self, protocol: &'static str) {
+        let bit = Self::proto_bit(protocol);
+        if bit != 0 && (self.protocols_mask.load(Ordering::Relaxed) & bit) == 0 {
+            self.protocols_mask.fetch_or(bit, Ordering::Relaxed);
         }
+    }
+
+    #[inline]
+    pub(super) fn touch_connection(&self, now_secs: u64, protocol: &'static str) {
+        self.mark_protocol(protocol);
+        if self.last_seen_secs.load(Ordering::Relaxed) < now_secs {
+            self.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
+        }
+        self.total_connections.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn snapshot(
@@ -170,25 +192,32 @@ impl ClientProfile {
         active_rx: u64,
         ban_expires_secs: Option<u64>,
     ) -> ClientProfileSnapshot {
+        let mask = self.protocols_mask.load(Ordering::Relaxed);
         let mut protocols = Vec::with_capacity(2);
-        if self.seen_tuic {
+        if (mask & PROTO_TUIC_BIT) != 0 {
             protocols.push("TUIC v5");
         }
-        if self.seen_trojan {
+        if (mask & PROTO_TROJAN_BIT) != 0 {
             protocols.push("Trojan");
         }
         ClientProfileSnapshot {
             ip: ip.to_string(),
             protocols,
             first_seen_secs: self.first_seen_secs,
-            last_seen_secs: self.last_seen_secs,
-            total_connections: self.total_connections,
-            auth_successes: self.auth_successes,
+            last_seen_secs: self.last_seen_secs.load(Ordering::Relaxed),
+            total_connections: self.total_connections.load(Ordering::Relaxed),
+            auth_successes: self.auth_successes.load(Ordering::Relaxed),
             auth_failures: self.auth_failures,
             handshake_failures: self.handshake_failures,
             fallbacks: self.fallbacks,
-            bytes_tx: self.closed_bytes_tx.saturating_add(active_tx),
-            bytes_rx: self.closed_bytes_rx.saturating_add(active_rx),
+            bytes_tx: self
+                .closed_bytes_tx
+                .load(Ordering::Relaxed)
+                .saturating_add(active_tx),
+            bytes_rx: self
+                .closed_bytes_rx
+                .load(Ordering::Relaxed)
+                .saturating_add(active_rx),
             is_banned: ban_expires_secs.is_some(),
             ban_expires_secs,
             last_event: self.last_event.clone(),

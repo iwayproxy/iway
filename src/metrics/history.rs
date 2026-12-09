@@ -250,65 +250,58 @@ impl HistoryState {
             .collect()
     }
 
+    fn select_short_or_10s(&self, window_secs: u64) -> (u64, Vec<HistoryPoint>) {
+        if self.rollup_10s.len() < 12 && self.points.len() > self.rollup_10s.len() {
+            (1, self.collect_raw_window(window_secs))
+        } else {
+            (10, self.rollup_10s.collect_window(window_secs, 1))
+        }
+    }
+
+    fn select_1m_grouped(&self, window_secs: u64, allow_group: bool) -> (u64, Vec<HistoryPoint>) {
+        let group = if allow_group && self.rollup_1m.len() > 360 {
+            4
+        } else {
+            1
+        };
+        (
+            60 * group as u64,
+            self.rollup_1m.collect_window(window_secs, group),
+        )
+    }
+
     pub(super) fn select_range(&self, range: HistoryRange) -> HistoryPayload {
         let window_secs = range.window_secs();
         let (bucket_secs, points) = match range {
-            HistoryRange::FiveMin => (1, self.collect_raw_window(window_secs)),
-            HistoryRange::FifteenMin => (1, self.collect_raw_window(window_secs)),
-            HistoryRange::OneHour => {
-                if self.rollup_10s.len() < 12 && self.points.len() > self.rollup_10s.len() {
-                    (1, self.collect_raw_window(window_secs))
-                } else {
-                    (10, self.rollup_10s.collect_window(window_secs, 1))
-                }
+            HistoryRange::FiveMin | HistoryRange::FifteenMin => {
+                (1, self.collect_raw_window(window_secs))
             }
+            HistoryRange::OneHour => self.select_short_or_10s(window_secs),
             HistoryRange::SixHours => {
                 if self.rollup_1m.len() < 12 {
-                    if self.rollup_10s.len() < 12 && self.points.len() > self.rollup_10s.len() {
-                        (1, self.collect_raw_window(window_secs))
-                    } else {
-                        (10, self.rollup_10s.collect_window(window_secs, 1))
-                    }
+                    self.select_short_or_10s(window_secs)
                 } else {
-                    (60, self.rollup_1m.collect_window(window_secs, 1))
+                    self.select_1m_grouped(window_secs, false)
                 }
             }
             HistoryRange::TwentyFourHours => {
                 if self.rollup_1m.len() < 12 {
-                    if self.rollup_10s.len() < 12 && self.points.len() > self.rollup_10s.len() {
-                        (1, self.collect_raw_window(window_secs))
-                    } else {
-                        (10, self.rollup_10s.collect_window(window_secs, 1))
-                    }
+                    self.select_short_or_10s(window_secs)
                 } else {
-                    let group = if self.rollup_1m.len() > 360 { 4 } else { 1 };
-                    (
-                        60 * group as u64,
-                        self.rollup_1m.collect_window(window_secs, group),
-                    )
+                    self.select_1m_grouped(window_secs, true)
                 }
             }
             HistoryRange::SevenDays => {
-                if self.rollup_15m.len() < 12 {
-                    if self.rollup_1m.len() >= 12 {
-                        let group = if self.rollup_1m.len() > 360 { 4 } else { 1 };
-                        (
-                            60 * group as u64,
-                            self.rollup_1m.collect_window(window_secs, group),
-                        )
-                    } else if self.rollup_10s.len() < 12
-                        && self.points.len() > self.rollup_10s.len()
-                    {
-                        (1, self.collect_raw_window(window_secs))
-                    } else {
-                        (10, self.rollup_10s.collect_window(window_secs, 1))
-                    }
-                } else {
+                if self.rollup_15m.len() >= 12 {
                     let group = if self.rollup_15m.len() > 360 { 2 } else { 1 };
                     (
                         900 * group as u64,
                         self.rollup_15m.collect_window(window_secs, group),
                     )
+                } else if self.rollup_1m.len() >= 12 {
+                    self.select_1m_grouped(window_secs, true)
+                } else {
+                    self.select_short_or_10s(window_secs)
                 }
             }
         };

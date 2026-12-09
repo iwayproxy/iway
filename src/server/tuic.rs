@@ -414,6 +414,42 @@ async fn run_accept_loop(
     }
 }
 
+fn build_tuic_transport_config() -> Result<TransportConfig, Error> {
+    let mut tc = TransportConfig::default();
+
+    let mut mtu_discovery = quinn::MtuDiscoveryConfig::default();
+    mtu_discovery
+        .upper_bound(1452)
+        .minimum_change(16)
+        .interval(Duration::from_secs(300))
+        .black_hole_cooldown(Duration::from_secs(30));
+
+    // Keep `initial_mtu` at the RFC 9000 §14.1 safe floor (1200 B UDP payload) so large
+    // post-quantum TLS 1.3 handshake flights never black-hole on constrained-MTU paths
+    // (IPv6 1280, VPN/WireGuard, PPPoE, cellular) before PLPMTUD probes upward to 1452.
+    // Leave `ack_frequency_config` at Quinn's default (`None`) for immediate startup ACKs
+    // and maximum QUIC client compatibility.
+    tc.max_concurrent_bidi_streams(1024u32.into())
+        .max_concurrent_uni_streams(1024u32.into())
+        .stream_receive_window(VarInt::from_u32(8 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(16 * 1024 * 1024))
+        .send_window(16 * 1024 * 1024)
+        .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+        .datagram_send_buffer_size(2 * 1024 * 1024)
+        .initial_rtt(Duration::from_millis(150))
+        .initial_mtu(1200)
+        .min_mtu(1200)
+        .mtu_discovery_config(Some(mtu_discovery))
+        .keep_alive_interval(Some(Duration::from_secs(10)))
+        .congestion_controller_factory(Arc::new(BbrConfig::default()))
+        .max_idle_timeout(Some(
+            Duration::from_secs(30)
+                .try_into()
+                .with_context(|| "Invalid idle timeout")?,
+        ));
+    Ok(tc)
+}
+
 #[async_trait]
 impl Server for TuicServer {
     fn name(&self) -> &'static str {
@@ -432,42 +468,7 @@ impl Server for TuicServer {
 
         let mut config = ServerConfig::with_crypto(Arc::new(quic_server_config));
 
-        let transport_config = {
-            let mut tc = TransportConfig::default();
-
-            let mut mtu_discovery = quinn::MtuDiscoveryConfig::default();
-            mtu_discovery
-                .upper_bound(1452)
-                .minimum_change(16)
-                .interval(Duration::from_secs(300))
-                .black_hole_cooldown(Duration::from_secs(30));
-
-            let mut ack_frequency = quinn::AckFrequencyConfig::default();
-            ack_frequency
-                .ack_eliciting_threshold(9u32.into())
-                .reordering_threshold(2u32.into());
-
-            tc.max_concurrent_bidi_streams(1024u32.into())
-                .max_concurrent_uni_streams(1024u32.into())
-                .stream_receive_window(VarInt::from_u32(8 * 1024 * 1024))
-                .receive_window(VarInt::from_u32(16 * 1024 * 1024))
-                .send_window(16 * 1024 * 1024)
-                .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
-                .datagram_send_buffer_size(2 * 1024 * 1024)
-                .initial_rtt(Duration::from_millis(150))
-                .initial_mtu(1350)
-                .min_mtu(1200)
-                .mtu_discovery_config(Some(mtu_discovery))
-                .ack_frequency_config(Some(ack_frequency))
-                .keep_alive_interval(Some(Duration::from_secs(10)))
-                .congestion_controller_factory(Arc::new(BbrConfig::default()))
-                .max_idle_timeout(Some(
-                    Duration::from_secs(30)
-                        .try_into()
-                        .with_context(|| "Invalid idle timeout")?,
-                ));
-            tc
-        };
+        let transport_config = build_tuic_transport_config()?;
 
         config.transport_config(Arc::new(transport_config));
 
@@ -486,15 +487,19 @@ impl Server for TuicServer {
         };
         let reuse_port = endpoint_count > 1;
 
+        let mut bind_addr = self.socket;
         let mut eps = Vec::with_capacity(endpoint_count);
         for idx in 0..endpoint_count {
             let std_socket = bind_tuned_udp_socket_with_reuse_port(
-                self.socket,
+                bind_addr,
                 QUIC_UDP_SOCKET_BUF_BYTES,
                 reuse_port,
             )
-            .with_context(|| format!("Failed to bind TUIC UDP socket #{idx} on {}", self.socket))?;
+            .with_context(|| format!("Failed to bind TUIC UDP socket #{idx} on {bind_addr}"))?;
             if idx == 0 {
+                if bind_addr.port() == 0 {
+                    bind_addr = std_socket.local_addr().unwrap_or(bind_addr);
+                }
                 let sock_ref = socket2::SockRef::from(&std_socket);
                 if let (Ok(rcv), Ok(snd)) =
                     (sock_ref.recv_buffer_size(), sock_ref.send_buffer_size())
@@ -641,5 +646,32 @@ impl Server for TuicServer {
 
     async fn reload_cert_if_changed(&mut self) -> Result<bool, Error> {
         self.certs.reload_if_changed(&self.metrics)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tuic_transport_config_uses_rfc_safe_initial_mtu_and_default_ack_frequency() {
+        let tc = build_tuic_transport_config().unwrap();
+        let debug_repr = format!("{tc:?}");
+        assert!(
+            debug_repr.contains("initial_mtu: 1200"),
+            "initial_mtu must stay at 1200 to prevent QUIC handshake black-holing: {debug_repr}"
+        );
+        assert!(
+            debug_repr.contains("min_mtu: 1200"),
+            "min_mtu must stay at 1200: {debug_repr}"
+        );
+        assert!(
+            debug_repr.contains("mtu_discovery_config: Some("),
+            "PLPMTUD should remain enabled to probe upward after handshake: {debug_repr}"
+        );
+        assert!(
+            debug_repr.contains("ack_frequency_config: None"),
+            "ack_frequency_config should stay None for immediate startup ACKs: {debug_repr}"
+        );
     }
 }

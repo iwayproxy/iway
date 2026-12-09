@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -53,16 +54,16 @@ pub struct IncomingConnEntry {
     pub id: u64,
     pub protocol: &'static str,
     pub peer_ip: IpAddr,
-    pub peer_addr: String,
+    pub peer_addr: Arc<str>,
     pub started_at: Instant,
-    pub(super) state: RwLock<String>,
+    pub(super) state: RwLock<Cow<'static, str>>,
     pub active_streams: AtomicUsize,
     pub bytes_tx: Arc<AtomicU64>,
     pub bytes_rx: Arc<AtomicU64>,
 }
 
 impl IncomingConnEntry {
-    pub fn set_state(&self, state: impl Into<String>) {
+    pub fn set_state(&self, state: impl Into<Cow<'static, str>>) {
         *self.state.write() = state.into();
     }
 
@@ -82,8 +83,8 @@ impl IncomingConnEntry {
         IncomingConnectionSnapshot {
             id: self.id,
             protocol: self.protocol,
-            peer_addr: self.peer_addr.clone(),
-            state: self.state.read().clone(),
+            peer_addr: self.peer_addr.to_string(),
+            state: self.state.read().to_string(),
             active_streams: self.active_streams.load(Ordering::Relaxed),
             bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
@@ -106,7 +107,7 @@ impl IncomingConnGuard {
         Arc::clone(&self.entry)
     }
 
-    pub fn set_state(&self, state: impl Into<String>) {
+    pub fn set_state(&self, state: impl Into<Cow<'static, str>>) {
         self.entry.set_state(state);
     }
 }
@@ -127,11 +128,11 @@ pub struct OutgoingConnEntry {
     pub id: u64,
     pub incoming_id: Option<u64>,
     pub protocol: &'static str,
-    pub client_addr: String,
+    pub client_addr: Arc<str>,
     pub started_at: Instant,
-    pub(super) target: RwLock<String>,
+    pub(super) target: RwLock<Cow<'static, str>>,
     pub(super) resolved_addr: RwLock<Option<SocketAddr>>,
-    pub(super) state: RwLock<String>,
+    pub(super) state: RwLock<Cow<'static, str>>,
     pub(super) failure_reason: RwLock<Option<String>>,
     pub bytes_tx: Arc<AtomicU64>,
     pub bytes_rx: Arc<AtomicU64>,
@@ -143,10 +144,10 @@ impl OutgoingConnEntry {
             id: self.id,
             incoming_id: self.incoming_id,
             protocol: self.protocol,
-            client_addr: self.client_addr.clone(),
-            target: self.target.read().clone(),
+            client_addr: self.client_addr.to_string(),
+            target: self.target.read().to_string(),
             resolved_addr: self.resolved_addr.read().map(|addr| addr.to_string()),
-            state: self.state.read().clone(),
+            state: self.state.read().to_string(),
             bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
             duration_secs: now.saturating_duration_since(self.started_at).as_secs(),
@@ -165,23 +166,16 @@ impl OutgoingConnGuard {
         self.entry.id
     }
 
-    pub fn set_state(&self, state: impl Into<String>) {
+    pub fn set_state(&self, state: impl Into<Cow<'static, str>>) {
         *self.entry.state.write() = state.into();
     }
 
-    pub fn set_target(&self, target: impl Into<String>) {
+    pub fn set_target(&self, target: impl Into<Cow<'static, str>>) {
         let target = target.into();
-        if self.entry.target.read().as_str() == target {
+        if self.entry.target.read().as_ref() == target.as_ref() {
             return;
         }
         *self.entry.target.write() = target;
-    }
-
-    pub fn set_target_str(&self, target: &str) {
-        if self.entry.target.read().as_str() == target {
-            return;
-        }
-        *self.entry.target.write() = target.to_string();
     }
 
     pub fn resolved_addr_matches(&self, addr: SocketAddr) -> bool {
@@ -197,7 +191,7 @@ impl OutgoingConnGuard {
 
     pub fn mark_failed(&self, reason: impl Into<String>) {
         let msg = truncate_detail(reason.into(), 96);
-        *self.entry.state.write() = "Failed".to_string();
+        *self.entry.state.write() = Cow::Borrowed("Failed");
         *self.entry.failure_reason.write() = Some(msg);
     }
 
@@ -252,8 +246,8 @@ impl Drop for OutgoingConnGuard {
             id: self.entry.id,
             incoming_id: self.entry.incoming_id,
             protocol: self.entry.protocol,
-            client_addr: self.entry.client_addr.clone(),
-            target: self.entry.target.read().clone(),
+            client_addr: self.entry.client_addr.to_string(),
+            target: self.entry.target.read().to_string(),
             resolved_addr: self.entry.resolved_addr.read().map(|addr| addr.to_string()),
             outcome,
             bytes_tx: self.entry.bytes_tx.load(Ordering::Relaxed),

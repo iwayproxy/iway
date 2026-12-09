@@ -715,6 +715,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-uring"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "is-terminal"
 version = "0.4.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -754,6 +765,8 @@ dependencies = [
  "dashmap",
  "hex",
  "if-addrs",
+ "io-uring",
+ "libc",
  "mimalloc",
  "parking_lot",
  "quinn",

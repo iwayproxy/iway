@@ -280,32 +280,40 @@ struct ThreadLocalIps {
     ips: Arc<LocalIpSet>,
 }
 
+struct LocalIpThreadCache {
+    ticks: Cell<u32>,
+    cached: RefCell<Option<ThreadLocalIps>>,
+}
+
 thread_local! {
-    static LOCAL_IP_TICKS: Cell<u32> = const { Cell::new(0) };
-    static LOCAL_IP_TLS: RefCell<Option<ThreadLocalIps>> = const { RefCell::new(None) };
+    static LOCAL_IP_CACHE: LocalIpThreadCache = const {
+        LocalIpThreadCache {
+            ticks: Cell::new(0),
+            cached: RefCell::new(None),
+        }
+    };
 }
 
 #[inline(always)]
 fn with_local_ips<R>(f: impl FnOnce(&LocalIpSet) -> R) -> R {
-    let ticks = LOCAL_IP_TICKS.with(|t| {
-        let next = t.get().wrapping_add(1);
-        t.set(next);
-        next
-    });
-    if (ticks & 0x3FFF) == 0 {
-        LOCAL_IPS.maybe_refresh();
-    }
-    let current_gen = LOCAL_IPS.generation.load(Ordering::Acquire);
-    LOCAL_IP_TLS.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if let Some(cached) = slot.as_ref()
-            && cached.generation == current_gen
+    LOCAL_IP_CACHE.with(|tls| {
+        let next = tls.ticks.get().wrapping_add(1);
+        tls.ticks.set(next);
+        if (next & 0x3FFF) == 0 {
+            LOCAL_IPS.maybe_refresh();
+        }
+        let current_gen = LOCAL_IPS.generation.load(Ordering::Acquire);
         {
-            return f(&cached.ips);
+            let slot = tls.cached.borrow();
+            if let Some(cached) = slot.as_ref()
+                && cached.generation == current_gen
+            {
+                return f(&cached.ips);
+            }
         }
         let fresh = LOCAL_IPS.ips.load_full();
         let result = f(&fresh);
-        *slot = Some(ThreadLocalIps {
+        *tls.cached.borrow_mut() = Some(ThreadLocalIps {
             generation: current_gen,
             ips: fresh,
         });

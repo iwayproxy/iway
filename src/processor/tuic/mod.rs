@@ -15,7 +15,6 @@ use tracing::debug;
 
 use crate::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
 use crate::metrics::{ClientEventKind, ServerMetrics};
-use crate::net::util::normalize_local_addr;
 use crate::processor::tuic::command::CommandUniprocessor;
 use crate::processor::tuic::context::RuntimeContext;
 use crate::processor::tuic::session::UdpRelayMode;
@@ -286,21 +285,22 @@ impl TuicConnectionProcessor {
                     // domain UDP datagrams whose persistent socket is already initialized.
                     if let Some(fast) = parse_fast_datagram_packet(&bytes) {
                         let fast_addr = match fast.target {
-                            FastTarget::Socket(addr) => Some(normalize_local_addr(addr)),
+                            FastTarget::Socket(addr) => Some(addr),
                             FastTarget::Domain(host, port) => {
                                 crate::net::dns::lookup_cached(host, port)
                             }
                         };
-                        if let Some(remote_addr) = fast_addr {
-                            if !crate::net::acl::is_outbound_allowed(remote_addr.ip()) {
+                        if let Some(raw_addr) = fast_addr {
+                            let Some(remote_addr) = crate::net::acl::allow_and_normalize(raw_addr)
+                            else {
                                 self.metrics.record_acl_block(
                                     "TUIC v5",
                                     connection.remote_address(),
-                                    format!("Blocked UDP target {remote_addr}"),
+                                    format!("Blocked UDP target {raw_addr}"),
                                 );
-                                debug!("Blocked TUIC fast-path UDP destination {}", remote_addr);
+                                debug!("Blocked TUIC fast-path UDP destination {}", raw_addr);
                                 continue;
-                            }
+                            };
                             if let Ok(session) = context.get_session(fast.assoc_id) {
                                 session.set_last_target_if_changed(remote_addr, || match fast.target
                                 {
