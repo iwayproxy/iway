@@ -1,3 +1,5 @@
+![iWay — High-Speed Post-Quantum Proxy](assets/iway-icon-1280x640.png)
+
 # iWay
 
 High-performance TUIC v5 (QUIC / UDP / TCP) and Trojan (TLS / TCP / UDP) multi-protocol proxy server for Linux, macOS, and Windows.
