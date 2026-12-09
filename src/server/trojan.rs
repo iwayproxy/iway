@@ -132,13 +132,13 @@ impl Server for TrojanServer {
             .with_context(|| "Failed to build TLS acceptor")?;
 
         let requested_listeners = self.tcp_listeners.max(1);
-        #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+        #[cfg(target_os = "linux")]
         let listener_count = requested_listeners;
-        #[cfg(not(all(unix, not(any(target_os = "solaris", target_os = "illumos")))))]
+        #[cfg(not(target_os = "linux"))]
         let listener_count = {
             if requested_listeners > 1 {
                 tracing::warn!(
-                    "[Trojan] SO_REUSEPORT multi-listener sharding is unsupported on this OS; falling back to 1 listener"
+                    "[Trojan] SO_REUSEPORT multi-listener sharding requires Linux kernel load-balancing; falling back to 1 listener"
                 );
             }
             1

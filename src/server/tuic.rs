@@ -474,13 +474,15 @@ impl Server for TuicServer {
 
         const QUIC_UDP_SOCKET_BUF_BYTES: usize = 8 * 1024 * 1024;
         let requested_endpoints = self.udp_endpoints.max(1);
-        #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+        // Only Linux provides kernel 4-tuple hash load-balancing across SO_REUSEPORT UDP sockets;
+        // on macOS/BSD multiple UDP sockets on the same port can misroute QUIC handshakes.
+        #[cfg(target_os = "linux")]
         let endpoint_count = requested_endpoints;
-        #[cfg(not(all(unix, not(any(target_os = "solaris", target_os = "illumos")))))]
+        #[cfg(not(target_os = "linux"))]
         let endpoint_count = {
             if requested_endpoints > 1 {
                 tracing::warn!(
-                    "[TUIC v5] SO_REUSEPORT multi-endpoint sharding is unsupported on this OS; falling back to 1 endpoint"
+                    "[TUIC v5] SO_REUSEPORT multi-endpoint UDP sharding requires Linux 4-tuple hashing; falling back to 1 endpoint"
                 );
             }
             1

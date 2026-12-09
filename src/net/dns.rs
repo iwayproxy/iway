@@ -322,14 +322,22 @@ impl DnsCache {
         self.negative_entries.remove(&key);
         if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
             self.entries.retain(|_, entry| now < entry.stale_until);
-            if self.entries.len() >= self.max_entries
-                && let Some(evict_key) = self
+            if self.entries.len() >= self.max_entries {
+                // Amortized O(1) batch eviction: remove the soonest-expiring ~5% (at least 1)
+                // so unique-domain churn doesn't pay O(N) full scans on every insert.
+                let evict_target = (self.max_entries / 20).max(1);
+                let mut candidates: Vec<(Instant, String)> = self
                     .entries
                     .iter()
-                    .min_by_key(|entry| entry.value().stale_until)
-                    .map(|entry| entry.key().clone())
-            {
-                self.entries.remove(&evict_key);
+                    .map(|entry| (entry.value().stale_until, entry.key().clone()))
+                    .collect();
+                if candidates.len() > evict_target {
+                    candidates.select_nth_unstable_by_key(evict_target, |(ts, _)| *ts);
+                    candidates.truncate(evict_target);
+                }
+                for (_, evict_key) in candidates {
+                    self.entries.remove(&evict_key);
+                }
             }
         }
         let fresh_until = now + self.ttl;
@@ -359,14 +367,20 @@ impl DnsCache {
         {
             self.negative_entries
                 .retain(|_, entry| now < entry.expires_at);
-            if self.negative_entries.len() >= self.max_negative_entries
-                && let Some(evict_key) = self
+            if self.negative_entries.len() >= self.max_negative_entries {
+                let evict_target = (self.max_negative_entries / 20).max(1);
+                let mut candidates: Vec<(Instant, String)> = self
                     .negative_entries
                     .iter()
-                    .min_by_key(|entry| entry.value().expires_at)
-                    .map(|entry| entry.key().clone())
-            {
-                self.negative_entries.remove(&evict_key);
+                    .map(|entry| (entry.value().expires_at, entry.key().clone()))
+                    .collect();
+                if candidates.len() > evict_target {
+                    candidates.select_nth_unstable_by_key(evict_target, |(ts, _)| *ts);
+                    candidates.truncate(evict_target);
+                }
+                for (_, evict_key) in candidates {
+                    self.negative_entries.remove(&evict_key);
+                }
             }
         }
         self.negative_entries.insert(
@@ -824,5 +838,35 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ips.as_ref(), &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
+    }
+
+    #[test]
+    fn batch_eviction_keeps_cache_bounded_under_churn() {
+        let cache = DnsCache::new(Duration::from_secs(60), 64);
+        let t0 = Instant::now();
+        let ip: Arc<[IpAddr]> = Arc::from([IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))]);
+        for i in 0..300u64 {
+            cache.insert(
+                format!("host-{i}.example"),
+                Arc::clone(&ip),
+                t0 + Duration::from_millis(i),
+            );
+            assert!(
+                cache.entries.len() <= 64,
+                "cache exceeded capacity at i={i}: {}",
+                cache.entries.len()
+            );
+        }
+        // Most recently inserted entries must be retained while oldest entries were evicted.
+        assert!(
+            cache
+                .get("host-299.example", t0 + Duration::from_millis(300))
+                .is_some()
+        );
+        assert!(
+            cache
+                .get("host-0.example", t0 + Duration::from_millis(300))
+                .is_none()
+        );
     }
 }

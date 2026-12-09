@@ -550,6 +550,35 @@ fn bench_connection_lifecycle(c: &mut Criterion) {
         b.iter(|| black_box(iway::net::acl::allow_and_normalize(black_box(target))));
     });
 
+    // Compare lightweight Prometheus scrape vs full dashboard snapshot under 256 active connections.
+    let loaded = Arc::new(ServerMetrics::new());
+    let mut active_in = Vec::with_capacity(256);
+    let mut active_out = Vec::with_capacity(256);
+    for i in 0..256u16 {
+        let p: SocketAddr = format!("198.51.100.{}:{}", (i % 250) + 1, 20000 + i)
+            .parse()
+            .unwrap();
+        loaded.record_client_connection(p.ip(), "TUIC v5");
+        let inc = loaded.track_incoming("TUIC v5", p, "Active");
+        let out = loaded.track_outgoing(
+            "TUIC TCP",
+            Arc::clone(&inc.entry().peer_addr),
+            "example.com:443",
+            "Relaying",
+            Some(inc.entry()),
+        );
+        active_in.push(inc);
+        active_out.push(out);
+    }
+    group.bench_function("prometheus_snapshot_256_conns", |b| {
+        b.iter(|| black_box(loaded.prometheus_snapshot()));
+    });
+    group.bench_function("full_dashboard_snapshot_256_conns", |b| {
+        b.iter(|| black_box(loaded.snapshot()));
+    });
+    drop(active_out);
+    drop(active_in);
+
     group.finish();
 }
 

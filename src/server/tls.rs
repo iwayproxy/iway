@@ -47,6 +47,7 @@ impl TlsCertManager {
             self.cert_path.display().to_string(),
             expires_at,
         );
+        warn_if_cert_expiring(self.protocol, &self.cert_path, expires_at);
         Ok(resolver)
     }
 
@@ -70,6 +71,7 @@ impl TlsCertManager {
             self.cert_path.display().to_string(),
             expires_at,
         );
+        warn_if_cert_expiring(self.protocol, &self.cert_path, expires_at);
         Ok(())
     }
 
@@ -102,6 +104,36 @@ impl TlsCertManager {
         let key = load_key(key_path)?;
         let cert_key = build_certified_key(certs, key)?;
         Ok((cert_key, expires_at))
+    }
+}
+
+const CERT_EXPIRY_WARN_DAYS: u64 = 14;
+
+fn warn_if_cert_expiring(protocol: &str, cert_path: &Path, expires_at: Option<u64>) {
+    let Some(exp) = expires_at else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if exp <= now {
+        tracing::warn!(
+            "[{}] TLS certificate {} has EXPIRED (notAfter={}); renew immediately",
+            protocol,
+            cert_path.display(),
+            exp
+        );
+    } else {
+        let remaining_days = (exp - now) / 86_400;
+        if remaining_days <= CERT_EXPIRY_WARN_DAYS {
+            tracing::warn!(
+                "[{}] TLS certificate {} expires in {} day(s); schedule renewal soon",
+                protocol,
+                cert_path.display(),
+                remaining_days
+            );
+        }
     }
 }
 

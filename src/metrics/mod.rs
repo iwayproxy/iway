@@ -304,6 +304,23 @@ pub struct MetricsSnapshot {
     pub recent_client_events: Vec<ClientEventSnapshot>,
 }
 
+/// Lightweight scalar-only snapshot for Prometheus `/metrics` scrapes that skips
+/// iterating and cloning per-connection / per-client tables.
+#[derive(Debug, Clone)]
+pub struct PrometheusSnapshot {
+    pub version: &'static str,
+    pub git_commit: &'static str,
+    pub uptime_secs: u64,
+    pub worker_threads: usize,
+    pub active_bans: usize,
+    pub banned_rejections: u64,
+    pub acl_blocks: u64,
+    pub trojan: TrojanSnapshot,
+    pub tuic: TuicSnapshot,
+    pub process: ProcessHealthSnapshot,
+    pub certificates: Vec<CertInfoSnapshot>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusPayload {
     pub snapshot: MetricsSnapshot,
@@ -452,12 +469,24 @@ impl ServerMetrics {
         if self.clients.len() < MAX_TRACKED_CLIENTS || self.clients.contains_key(&ip) {
             return;
         }
-        let oldest = self
+        // Amortized O(1) batch eviction: remove the oldest ~5% (at least 1) so sustained
+        // unique-IP churn does not scan all 1,024 entries on every single insert.
+        let evict_target = (MAX_TRACKED_CLIENTS / 20).max(1);
+        let mut candidates: Vec<(u64, IpAddr)> = self
             .clients
             .iter()
-            .min_by_key(|entry| entry.value().last_seen_secs.load(Ordering::Relaxed))
-            .map(|entry| *entry.key());
-        if let Some(evict_ip) = oldest {
+            .map(|entry| {
+                (
+                    entry.value().last_seen_secs.load(Ordering::Relaxed),
+                    *entry.key(),
+                )
+            })
+            .collect();
+        if candidates.len() > evict_target {
+            candidates.select_nth_unstable_by_key(evict_target, |&(ts, _)| ts);
+            candidates.truncate(evict_target);
+        }
+        for (_, evict_ip) in candidates {
             self.clients.remove(&evict_ip);
         }
     }
@@ -1031,6 +1060,36 @@ impl ServerMetrics {
         self.snapshot()
     }
 
+    /// Fast scalar-only snapshot for Prometheus `/metrics` scrapes: avoids locking or
+    /// cloning `incoming_connections`, `outgoing_connections`, `clients`, and event rings.
+    pub fn prometheus_snapshot(&self) -> PrometheusSnapshot {
+        let now = Instant::now();
+        let now_secs = unix_now_secs();
+        if self.active_bans.load(Ordering::Acquire) > 0 {
+            self.banned_ips.retain(|_, entry| {
+                if entry.expires_at_secs > now_secs {
+                    true
+                } else {
+                    self.active_bans.fetch_sub(1, Ordering::AcqRel);
+                    false
+                }
+            });
+        }
+        PrometheusSnapshot {
+            version: crate::VERSION,
+            git_commit: crate::GIT_COMMIT,
+            uptime_secs: now.saturating_duration_since(self.started_at).as_secs(),
+            worker_threads: self.worker_threads.load(Ordering::Relaxed),
+            active_bans: self.active_bans.load(Ordering::Acquire),
+            banned_rejections: self.banned_rejections.load(Ordering::Relaxed),
+            acl_blocks: self.acl_blocks.load(Ordering::Relaxed),
+            trojan: self.trojan.snapshot(),
+            tuic: self.tuic.snapshot(),
+            process: self.process_health_snapshot(now),
+            certificates: self.snapshot_certificates(now_secs),
+        }
+    }
+
     pub fn snapshot(&self) -> MetricsSnapshot {
         let now = Instant::now();
         let now_secs = unix_now_secs();
@@ -1455,5 +1514,44 @@ ban_duration_secs = 300
             "ACL blocks must be audit-only and never auto-ban legitimate clients"
         );
         assert_eq!(snap.recent_client_events[0].event_type, "ACL Blocked");
+    }
+
+    #[test]
+    fn prometheus_snapshot_matches_full_snapshot_and_client_batch_eviction_bounds_size() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut guards = Vec::new();
+        for i in 0..32u16 {
+            let peer: SocketAddr = format!("198.51.100.{}:{}", (i % 250) + 1, 10000 + i)
+                .parse()
+                .unwrap();
+            metrics.record_client_connection(peer.ip(), "TUIC v5");
+            guards.push(metrics.track_incoming("TUIC v5", peer, "Active"));
+        }
+        metrics.ban_ip("203.0.113.77".parse().unwrap(), 300, "test", false);
+        metrics.record_acl_block(
+            "Trojan",
+            "198.51.100.1:1234".parse().unwrap(),
+            "Blocked 10.0.0.1:80",
+        );
+
+        let prom = metrics.prometheus_snapshot();
+        let full = metrics.snapshot();
+        assert_eq!(prom.active_bans, full.banned_ips.len());
+        assert_eq!(prom.banned_rejections, full.security.banned_rejections);
+        assert_eq!(prom.acl_blocks, full.security.acl_blocks);
+        assert_eq!(prom.tuic.active_connections, full.tuic.active_connections);
+        assert_eq!(prom.trojan.bytes_tx, full.trojan.bytes_tx);
+
+        // Exceed MAX_TRACKED_CLIENTS to exercise amortized batch eviction.
+        for i in 0..(MAX_TRACKED_CLIENTS + 128) {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0xC6_33_00_00u32 + i as u32));
+            metrics.record_client_connection(ip, "Trojan");
+        }
+        assert!(
+            metrics.clients.len() <= MAX_TRACKED_CLIENTS,
+            "clients table must stay bounded at MAX_TRACKED_CLIENTS, got {}",
+            metrics.clients.len()
+        );
+        drop(guards);
     }
 }

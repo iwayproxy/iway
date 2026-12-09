@@ -296,7 +296,7 @@ fn escape_prom_label(input: &str) -> String {
 }
 
 pub(crate) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
-    let snap = metrics.snapshot();
+    let snap = metrics.prometheus_snapshot();
     let dns = crate::net::dns::cache_stats();
     let uring = crate::net::io_uring_engine::stats();
     let mut out = String::with_capacity(2048);
@@ -323,19 +323,15 @@ pub(crate) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
         "# HELP iway_banned_ips Currently active banned IP addresses."
     );
     let _ = writeln!(out, "# TYPE iway_banned_ips gauge");
-    let _ = writeln!(out, "iway_banned_ips {}", snap.banned_ips.len());
+    let _ = writeln!(out, "iway_banned_ips {}", snap.active_bans);
 
     let series: [(&str, &str, u64); 36] = [
         (
             "iway_security_banned_rejections_total",
             "counter",
-            snap.security.banned_rejections,
+            snap.banned_rejections,
         ),
-        (
-            "iway_security_acl_blocks_total",
-            "counter",
-            snap.security.acl_blocks,
-        ),
+        ("iway_security_acl_blocks_total", "counter", snap.acl_blocks),
         ("iway_dns_cache_hits_total", "counter", dns.hits),
         ("iway_dns_cache_stale_hits_total", "counter", dns.stale_hits),
         ("iway_dns_cache_misses_total", "counter", dns.misses),

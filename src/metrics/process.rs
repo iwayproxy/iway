@@ -17,26 +17,36 @@ pub(super) struct CachedProcessHealth {
 pub(super) fn collect_process_health() -> ProcessHealthSnapshot {
     #[cfg(target_os = "linux")]
     {
-        let rss_bytes = std::fs::read_to_string("/proc/self/status")
+        // Fast single-line `/proc/self/statm` avoids scanning all of `/proc/self/status`.
+        let rss_bytes = std::fs::read_to_string("/proc/self/statm")
             .ok()
             .and_then(|s| {
-                s.lines().find_map(|line| {
-                    let rest = line.strip_prefix("VmRSS:")?.trim();
-                    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-                    Some(kb.saturating_mul(1024))
-                })
+                let pages: u64 = s.split_whitespace().nth(1)?.parse().ok()?;
+                // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and has no preconditions.
+                let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                if page_size > 0 {
+                    Some(pages.saturating_mul(page_size as u64))
+                } else {
+                    None
+                }
             });
         let open_fds = std::fs::read_dir("/proc/self/fd")
             .ok()
             .map(|iter| iter.count());
-        let fd_limit = std::fs::read_to_string("/proc/self/limits")
-            .ok()
-            .and_then(|s| {
-                s.lines().find_map(|line| {
-                    let rest = line.strip_prefix("Max open files")?.trim();
-                    rest.split_whitespace().next()?.parse::<u64>().ok()
-                })
-            });
+        let fd_limit = {
+            let mut rl = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: Valid pointer to initialized `rlimit` struct.
+            let ret = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) };
+            if ret == 0 && rl.rlim_cur != libc::RLIM_INFINITY {
+                #[allow(clippy::unnecessary_cast)]
+                Some(rl.rlim_cur as u64)
+            } else {
+                None
+            }
+        };
         ProcessHealthSnapshot {
             rss_bytes,
             open_fds,
@@ -46,23 +56,80 @@ pub(super) fn collect_process_health() -> ProcessHealthSnapshot {
 
     #[cfg(target_os = "macos")]
     {
+        // Direct Mach `task_info(MACH_TASK_BASIC_INFO)` + `getrlimit(RLIMIT_NOFILE)` avoids
+        // fork/exec of `ps` on a Tokio async worker thread (~1 µs vs ~5 ms).
+        #[repr(C)]
+        struct MachTaskBasicInfo {
+            virtual_size: u64,
+            resident_size: u64,
+            resident_size_max: u64,
+            user_time: [i32; 2],
+            system_time: [i32; 2],
+            policy: i32,
+            suspend_count: i32,
+        }
+        #[repr(C)]
+        struct Rlimit {
+            rlim_cur: u64,
+            rlim_max: u64,
+        }
+
+        const MACH_TASK_BASIC_INFO: i32 = 20;
+        const RLIMIT_NOFILE: i32 = 8;
+        const RLIM_INFINITY: u64 = 0x7fff_ffff_ffff_ffff;
+
+        unsafe extern "C" {
+            static mach_task_self_: u32;
+            fn task_info(
+                target_task: u32,
+                flavor: i32,
+                task_info_out: *mut i32,
+                task_info_out_cnt: *mut u32,
+            ) -> i32;
+            fn getrlimit(resource: i32, rlp: *mut Rlimit) -> i32;
+        }
+
+        let rss_bytes = {
+            let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
+            let mut count =
+                (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+            // SAFETY: `info` matches XNU `mach_task_basic_info` (48 bytes = 12 `natural_t` words)
+            // and `mach_task_self_` is the current process's Mach task port.
+            let kr = unsafe {
+                task_info(
+                    mach_task_self_,
+                    MACH_TASK_BASIC_INFO,
+                    info.as_mut_ptr().cast::<i32>(),
+                    &mut count,
+                )
+            };
+            if kr == 0 {
+                // SAFETY: `task_info` returned `KERN_SUCCESS (0)` and initialized `info`.
+                Some(unsafe { info.assume_init() }.resident_size)
+            } else {
+                None
+            }
+        };
+
         let open_fds = std::fs::read_dir("/dev/fd").ok().map(|iter| iter.count());
-        let rss_bytes = std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| {
-                let s = String::from_utf8_lossy(&out.stdout);
-                s.trim()
-                    .parse::<u64>()
-                    .ok()
-                    .map(|kb| kb.saturating_mul(1024))
-            });
+        let fd_limit = {
+            let mut rl = Rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: Valid pointer to `Rlimit` matching Darwin `struct rlimit`.
+            let ret = unsafe { getrlimit(RLIMIT_NOFILE, &mut rl) };
+            if ret == 0 && rl.rlim_cur < RLIM_INFINITY {
+                Some(rl.rlim_cur)
+            } else {
+                None
+            }
+        };
+
         ProcessHealthSnapshot {
             rss_bytes,
             open_fds,
-            fd_limit: None,
+            fd_limit,
         }
     }
 
@@ -73,5 +140,31 @@ pub(super) fn collect_process_health() -> ProcessHealthSnapshot {
             open_fds: None,
             fd_limit: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn collects_nonzero_rss_and_open_fds_without_spawning_subprocess() {
+        let health = collect_process_health();
+        assert!(
+            health.rss_bytes.is_some_and(|b| b >= 64 * 1024),
+            "expected realistic RSS bytes, got {:?}",
+            health.rss_bytes
+        );
+        assert!(
+            health.open_fds.is_some_and(|n| n >= 3),
+            "expected at least stdio fds, got {:?}",
+            health.open_fds
+        );
+        assert!(
+            health.fd_limit.is_some_and(|l| l >= 64),
+            "expected realistic fd_limit, got {:?}",
+            health.fd_limit
+        );
     }
 }

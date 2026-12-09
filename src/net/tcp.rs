@@ -36,14 +36,31 @@ pub fn bind_tcp_listener_with_reuse_port(
         let _ = socket.set_only_v6(false);
     }
     socket.bind(&socket2::SockAddr::from(addr))?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // Best-effort TCP Fast Open (queue depth 256) so TFO-capable Trojan clients save 1 RTT.
+        let qlen: libc::c_int = 256;
+        // SAFETY: Valid TCP socket fd and properly sized `c_int` option value.
+        let _ = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_TCP,
+                libc::TCP_FASTOPEN,
+                (&qlen as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
     socket.listen(backlog.max(128))?;
     socket.set_nonblocking(true)?;
     let std_listener: std::net::TcpListener = socket.into();
     TcpListener::from_std(std_listener)
 }
 
-/// RFC 8305 Happy Eyeballs stagger delay between concurrent connection attempts.
-const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+/// RFC 8305 Happy Eyeballs stagger delay between concurrent connection attempts
+/// (150ms balances IPv6 preference with fast IPv4 fallback on black-holed IPv6 links).
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
 
 pub async fn connect(addr: SocketAddr) -> Result<TcpStream> {
     let stream = TcpStream::connect(addr).await?;
