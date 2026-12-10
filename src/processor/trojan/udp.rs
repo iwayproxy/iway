@@ -191,7 +191,38 @@ where
                                 outgoing.add_tx(bytes);
                             }
                             Err(error) => {
-                                tracing::error!("Failed to send UDP batch: {}", error);
+                                if crate::net::util::is_udp_unreachable_io_error(&error)
+                                    && let Some(v4_addr) =
+                                        lookup_v4_fallback(last_dst.as_ref(), target)
+                                {
+                                    let v4_dest = map_for_dual_stack(v4_addr);
+                                    for (dest, _) in &mut send_batch {
+                                        if *dest == destination {
+                                            *dest = v4_dest;
+                                        }
+                                    }
+                                    match send_udp_batch_owned(dual, &send_batch).await {
+                                        Ok(sent) => {
+                                            outgoing.set_resolved_addr(v4_addr);
+                                            last_resolved = Some(v4_addr);
+                                            let bytes = sent as u64;
+                                            metrics
+                                                .trojan
+                                                .bytes_tx
+                                                .fetch_add(bytes, Ordering::Relaxed);
+                                            outgoing.add_tx(bytes);
+                                        }
+                                        Err(fallback_err) => {
+                                            tracing::error!(
+                                                "Failed to send UDP batch (IPv4 fallback {}): {}",
+                                                v4_dest,
+                                                fallback_err
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    tracing::error!("Failed to send UDP batch: {}", error);
+                                }
                             }
                         }
                         continue;
@@ -203,7 +234,30 @@ where
                             outgoing.add_tx(bytes);
                         }
                         Err(error) => {
-                            tracing::error!("Failed to send UDP to {}: {}", destination, error);
+                            if crate::net::util::is_udp_unreachable_io_error(&error)
+                                && let Some(v4_addr) = lookup_v4_fallback(last_dst.as_ref(), target)
+                            {
+                                let v4_dest = map_for_dual_stack(v4_addr);
+                                match dual.send_to(&payload, v4_dest).await {
+                                    Ok(sent) => {
+                                        outgoing.set_resolved_addr(v4_addr);
+                                        last_resolved = Some(v4_addr);
+                                        let bytes = sent as u64;
+                                        metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
+                                        outgoing.add_tx(bytes);
+                                    }
+                                    Err(fallback_err) => {
+                                        tracing::error!(
+                                            "Failed to send UDP to {} (IPv4 fallback {}): {}",
+                                            destination,
+                                            v4_dest,
+                                            fallback_err
+                                        );
+                                    }
+                                }
+                            } else {
+                                tracing::error!("Failed to send UDP to {}: {}", destination, error);
+                            }
                         }
                     }
                     continue;
@@ -222,14 +276,47 @@ where
                             }
                         }
                     }
-                } else if let Some(socket) = udp_v6_sock.as_ref() {
-                    match socket.send_to(&payload, target).await {
-                        Ok(sent) => {
-                            let bytes = sent as u64;
-                            metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
-                            outgoing.add_tx(bytes);
-                        }
-                        Err(error) => {
+                } else {
+                    let unreachable_err = match udp_v6_sock.as_ref() {
+                        Some(socket) => match socket.send_to(&payload, target).await {
+                            Ok(sent) => {
+                                let bytes = sent as u64;
+                                metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
+                                outgoing.add_tx(bytes);
+                                None
+                            }
+                            Err(error) if crate::net::util::is_udp_unreachable_io_error(&error) => {
+                                Some(Some(error))
+                            }
+                            Err(error) => {
+                                tracing::error!("Failed to send UDP to {}: {}", target, error);
+                                None
+                            }
+                        },
+                        None => Some(None),
+                    };
+                    if let Some(orig_err) = unreachable_err {
+                        if let Some(v4_sock) = udp_v4_sock.as_ref()
+                            && let Some(v4_addr) = lookup_v4_fallback(last_dst.as_ref(), target)
+                        {
+                            match v4_sock.send_to(&payload, v4_addr).await {
+                                Ok(sent) => {
+                                    outgoing.set_resolved_addr(v4_addr);
+                                    last_resolved = Some(v4_addr);
+                                    let bytes = sent as u64;
+                                    metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
+                                    outgoing.add_tx(bytes);
+                                }
+                                Err(fallback_err) => {
+                                    tracing::error!(
+                                        "Failed to send UDP to {} (IPv4 fallback {}): {}",
+                                        target,
+                                        v4_addr,
+                                        fallback_err
+                                    );
+                                }
+                            }
+                        } else if let Some(error) = orig_err {
                             tracing::error!("Failed to send UDP to {}: {}", target, error);
                         }
                     }
@@ -428,6 +515,18 @@ async fn receive_udp_packets(
             }
         }
     }
+}
+
+#[inline]
+fn lookup_v4_fallback(dst: Option<&Address>, failed_target: SocketAddr) -> Option<SocketAddr> {
+    if !failed_target.is_ipv6() {
+        return None;
+    }
+    let Address::Domain(host, port) = dst? else {
+        return None;
+    };
+    let v4_raw = crate::net::dns::lookup_cached_v4(host, *port)?;
+    crate::net::acl::allow_and_normalize(v4_raw)
 }
 
 #[inline]

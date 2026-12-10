@@ -291,17 +291,21 @@ impl UdpSession {
         } else {
             match remote_addr {
                 SocketAddr::V4(_) => {
-                    let socket = sockets
-                        .v4
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("IPv4 UDP socket unavailable"))?;
+                    let socket = sockets.v4.as_ref().ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NetworkUnreachable,
+                            "IPv4 UDP socket unavailable",
+                        )
+                    })?;
                     socket.try_send_to(data, remote_addr)
                 }
                 SocketAddr::V6(_) => {
-                    let socket = sockets
-                        .v6
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("IPv6 UDP socket unavailable"))?;
+                    let socket = sockets.v6.as_ref().ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NetworkUnreachable,
+                            "IPv6 UDP socket unavailable",
+                        )
+                    })?;
                     socket.try_send_to(data, remote_addr)
                 }
             }
@@ -400,17 +404,21 @@ impl UdpSession {
 
         let sent = match remote_addr {
             SocketAddr::V4(_) => {
-                let socket = sockets
-                    .v4
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("IPv4 UDP socket unavailable"))?;
+                let socket = sockets.v4.as_ref().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NetworkUnreachable,
+                        "IPv4 UDP socket unavailable",
+                    )
+                })?;
                 socket.send_to(data, remote_addr).await?
             }
             SocketAddr::V6(_) => {
-                let socket = sockets
-                    .v6
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("IPv6 UDP socket unavailable"))?;
+                let socket = sockets.v6.as_ref().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NetworkUnreachable,
+                        "IPv6 UDP socket unavailable",
+                    )
+                })?;
                 socket.send_to(data, remote_addr).await?
             }
         };

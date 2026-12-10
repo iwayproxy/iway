@@ -248,7 +248,28 @@ password = "{password}"
     assert_eq!(pkt.payload.as_ref(), b"hello-tuic-udp");
     assert_eq!(pkt.address, TuicAddress::Socket(udp_echo_addr));
 
-    // 4. Send Dissociate and shut down cleanly.
+    // 4. Failed TCP Connect must send QUIC RESET_STREAM promptly (not a clean 0-byte EOF or hang).
+    let closed_port = {
+        let tmp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tmp.local_addr().unwrap()
+    };
+    let (mut fail_send, mut fail_recv) = conn.open_bi().await.unwrap();
+    let mut fail_buf = BytesMut::new();
+    TuicHeader::new(TuicCommandType::Connect).write_to(&mut fail_buf);
+    TuicAddress::Socket(closed_port).write_to_buf(&mut fail_buf);
+    fail_send.write_all(&fail_buf).await.unwrap();
+    let fail_res = tokio::time::timeout(Duration::from_secs(3), fail_recv.read_to_end(64))
+        .await
+        .expect("failed TUIC TCP Connect must not hang");
+    assert!(
+        matches!(
+            fail_res,
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_)))
+        ),
+        "expected QUIC stream Reset on dial failure, got {fail_res:?}"
+    );
+
+    // 5. Send Dissociate and shut down cleanly.
     let mut dissoc_buf = BytesMut::new();
     TuicHeader::new(TuicCommandType::Dissociate).write_to(&mut dissoc_buf);
     dissoc_buf.put_u16(1);

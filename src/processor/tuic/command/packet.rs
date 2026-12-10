@@ -93,9 +93,32 @@ impl PacketProcessor {
         };
 
         session.set_last_target_resolved(&address, remote_addr);
-        session
-            .send_packet(assoc_id, remote_addr, &payload, relay_mode, connection)
-            .await?;
+        if let Err(err) = session
+            .send_packet(
+                assoc_id,
+                remote_addr,
+                &payload,
+                relay_mode,
+                Arc::clone(&connection),
+            )
+            .await
+        {
+            // On IPv4-only hosts where DNS returned IPv6 first, fall back to a cached IPv4
+            // address for the same domain when the kernel reports IPv6 unreachable.
+            if crate::net::util::is_udp_unreachable_error(&err)
+                && remote_addr.is_ipv6()
+                && let crate::protocol::tuic::address::Address::Domain(host, port) = &address
+                && let Some(v4_raw) = crate::net::dns::lookup_cached_v4(host, *port)
+                && let Some(v4_addr) = crate::net::acl::allow_and_normalize(v4_raw)
+            {
+                session.set_last_target_resolved(&address, v4_addr);
+                session
+                    .send_packet(assoc_id, v4_addr, &payload, relay_mode, connection)
+                    .await?;
+            } else {
+                return Err(err);
+            }
+        }
 
         if tracing::enabled!(tracing::Level::DEBUG) {
             debug!(

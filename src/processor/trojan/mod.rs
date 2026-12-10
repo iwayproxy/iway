@@ -259,38 +259,46 @@ impl TrojanConnectionProcessor {
             context.incoming.clone(),
         );
 
-        let target_addrs = if let Some(cached) = request.address.resolve_cached_all() {
-            cached
-        } else {
-            let resolve_result = tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return Ok(()),
-                res = tokio::time::timeout(
-                    self.connect_timeout,
-                    request.address.resolve_socket_addrs(),
-                ) => res,
+        let dial_deadline = tokio::time::Instant::now() + self.connect_timeout;
+        let (target_addrs, from_dns_cache) =
+            if let Some(cached) = request.address.resolve_cached_all() {
+                (
+                    cached,
+                    matches!(
+                        request.address,
+                        crate::protocol::trojan::address::Address::Domain(..)
+                    ),
+                )
+            } else {
+                let resolve_result = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(()),
+                    res = tokio::time::timeout_at(
+                        dial_deadline,
+                        request.address.resolve_socket_addrs(),
+                    ) => res,
+                };
+                match resolve_result {
+                    Ok(Ok(addrs)) => (addrs, false),
+                    Ok(Err(err)) => {
+                        self.metrics
+                            .trojan
+                            .tcp_dial_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        outgoing.mark_failed(err.to_string());
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        self.metrics
+                            .trojan
+                            .tcp_dial_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        outgoing.mark_failed("DNS resolution timeout");
+                        return Err(anyhow::Error::from(err)
+                            .context("Timed out resolving Trojan target address"));
+                    }
+                }
             };
-            match resolve_result {
-                Ok(Ok(addrs)) => addrs,
-                Ok(Err(err)) => {
-                    self.metrics
-                        .trojan
-                        .tcp_dial_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                    outgoing.mark_failed(err.to_string());
-                    return Err(err);
-                }
-                Err(err) => {
-                    self.metrics
-                        .trojan
-                        .tcp_dial_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                    outgoing.mark_failed("DNS resolution timeout");
-                    return Err(anyhow::Error::from(err)
-                        .context("Timed out resolving Trojan target address"));
-                }
-            }
-        };
 
         let target_addrs = match crate::net::acl::filter_allowed_addrs(target_addrs) {
             Ok(addrs) => addrs,
@@ -309,10 +317,51 @@ impl TrojanConnectionProcessor {
             }
         };
 
+        let first_timeout = dial_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_millis(1));
         let connect_result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return Ok(()),
-            res = net_tcp::connect_any(target_addrs, self.connect_timeout) => res,
+            res = net_tcp::connect_any(target_addrs.clone(), first_timeout) => res,
+        };
+        let connect_result = match connect_result {
+            Ok(s) => Ok(s),
+            Err(first_err) if from_dns_cache => {
+                if let crate::protocol::trojan::address::Address::Domain(host, _) = &request.address
+                {
+                    crate::net::dns::invalidate_host(host);
+                }
+                let left = dial_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left >= Duration::from_millis(200) {
+                    let fresh = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return Ok(()),
+                        res = tokio::time::timeout_at(
+                            dial_deadline,
+                            request.address.resolve_socket_addrs(),
+                        ) => res,
+                    };
+                    if let Ok(Ok(fresh_addrs)) = fresh
+                        && let Ok(allowed) = crate::net::acl::filter_allowed_addrs(fresh_addrs)
+                        && allowed != target_addrs
+                    {
+                        let retry_timeout = dial_deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .max(Duration::from_millis(1));
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => return Ok(()),
+                            res = net_tcp::connect_any(allowed, retry_timeout) => res,
+                        }
+                    } else {
+                        Err(first_err)
+                    }
+                } else {
+                    Err(first_err)
+                }
+            }
+            Err(err) => Err(err),
         };
         let mut server_stream = match connect_result {
             Ok(s) => s,
@@ -389,6 +438,7 @@ struct AdaptiveCopyBuf {
     max_cap: usize,
     pos: usize,
     cap: usize,
+    bytes_copied: u64,
     read_done: bool,
     need_flush: bool,
     shutdown_done: bool,
@@ -402,6 +452,7 @@ impl AdaptiveCopyBuf {
             max_cap,
             pos: 0,
             cap: 0,
+            bytes_copied: 0,
             read_done: false,
             need_flush: false,
             shutdown_done: false,
@@ -443,6 +494,7 @@ impl AdaptiveCopyBuf {
                             }
                             self.pos = 0;
                             self.cap = n;
+                            self.bytes_copied = self.bytes_copied.wrapping_add(n as u64);
                         }
                     }
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -469,6 +521,7 @@ impl AdaptiveCopyBuf {
                     }
                     Poll::Ready(Ok(n)) => {
                         self.pos += n;
+                        self.bytes_copied = self.bytes_copied.wrapping_add(n as u64);
                         self.need_flush = true;
                     }
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -498,16 +551,34 @@ impl AdaptiveCopyBuf {
     }
 }
 
+/// Maximum idle time (with zero bytes transferred) to wait for the second direction to
+/// close once one half has shut down. Active slow downloads reset this timer.
+const TROJAN_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub async fn relay_tcp(
+    left: impl AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    right: impl AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    buf_size: usize,
+) -> anyhow::Result<()> {
+    relay_tcp_with_half_close_timeout(left, right, buf_size, TROJAN_HALF_CLOSE_DRAIN_TIMEOUT).await
+}
+
+async fn relay_tcp_with_half_close_timeout(
     mut left: impl AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     mut right: impl AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     buf_size: usize,
+    half_close_timeout: Duration,
 ) -> anyhow::Result<()> {
     let max_buf = buf_size.clamp(1024, 64 * 1024);
     let mut left_to_right = AdaptiveCopyBuf::new(max_buf);
     let mut right_to_left = AdaptiveCopyBuf::new(max_buf);
+    let mut half_close_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    let mut progress_since_half_close_check = false;
 
     std::future::poll_fn(|cx| {
+        let before = left_to_right
+            .bytes_copied
+            .wrapping_add(right_to_left.bytes_copied);
         if !left_to_right.shutdown_done
             && let std::task::Poll::Ready(Err(err)) =
                 left_to_right.poll_copy(cx, &mut left, &mut right)
@@ -521,10 +592,40 @@ pub async fn relay_tcp(
             return std::task::Poll::Ready(Err(err));
         }
         if left_to_right.shutdown_done && right_to_left.shutdown_done {
-            std::task::Poll::Ready(Ok(()))
-        } else {
-            std::task::Poll::Pending
+            return std::task::Poll::Ready(Ok(()));
         }
+        if left_to_right.shutdown_done || right_to_left.shutdown_done {
+            let after = left_to_right
+                .bytes_copied
+                .wrapping_add(right_to_left.bytes_copied);
+            if let Some(sleep) = half_close_sleep.as_mut() {
+                if after != before {
+                    progress_since_half_close_check = true;
+                }
+                if sleep.as_mut().poll(cx).is_ready() {
+                    if progress_since_half_close_check {
+                        progress_since_half_close_check = false;
+                        sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + half_close_timeout);
+                        // Re-poll immediately so the current task waker is registered
+                        // with the timer wheel for the new deadline.
+                        if sleep.as_mut().poll(cx).is_ready() {
+                            return std::task::Poll::Ready(Ok(()));
+                        }
+                    } else {
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                }
+            } else {
+                let mut sleep = Box::pin(tokio::time::sleep(half_close_timeout));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                half_close_sleep = Some(sleep);
+            }
+        }
+        std::task::Poll::Pending
     })
     .await?;
     Ok(())
@@ -597,5 +698,109 @@ mod tests {
 
         upstream_task.await.unwrap();
         relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn half_close_drain_timeout_reclaims_zombie_stream_promptly() {
+        let (mut client, proxy_left) = tokio::io::duplex(256);
+        let (proxy_right, mut upstream) = tokio::io::duplex(256);
+        let relay = tokio::spawn(relay_tcp_with_half_close_timeout(
+            proxy_left,
+            proxy_right,
+            8 * 1024,
+            Duration::from_millis(80),
+        ));
+
+        // Upstream sends a response and closes, while client never sends FIN.
+        upstream.write_all(b"done").await.unwrap();
+        upstream.shutdown().await.unwrap();
+        let mut buf = [0u8; 4];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"done");
+
+        // Relay must exit after the bounded half-close timeout instead of hanging forever.
+        timeout(Duration::from_secs(1), relay)
+            .await
+            .expect("zombie half-closed relay must terminate within drain timeout")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_slow_download_survives_past_half_close_idle_timeout() {
+        let (mut client, proxy_left) = tokio::io::duplex(256);
+        let (proxy_right, mut upstream) = tokio::io::duplex(256);
+        let relay = tokio::spawn(relay_tcp_with_half_close_timeout(
+            proxy_left,
+            proxy_right,
+            8 * 1024,
+            Duration::from_millis(80),
+        ));
+
+        // Client sends request and half-closes immediately.
+        client.write_all(b"GET /large").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut req = Vec::new();
+        timeout(Duration::from_secs(1), upstream.read_to_end(&mut req))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(req, b"GET /large");
+
+        // Upstream streams 6 chunks spaced 40ms apart (240ms total = 3x idle timeout).
+        let upstream_task = tokio::spawn(async move {
+            for i in 0..6u8 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                upstream.write_all(&[b'a' + i; 16]).await.unwrap();
+            }
+            upstream.shutdown().await.unwrap();
+        });
+
+        let mut got = Vec::new();
+        timeout(Duration::from_secs(2), client.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        let expected: Vec<u8> = (0..6u8).flat_map(|i| [b'a' + i; 16]).collect();
+        assert_eq!(got, expected);
+
+        upstream_task.await.unwrap();
+        relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_download_after_initial_progress_is_still_reclaimed() {
+        let (mut client, proxy_left) = tokio::io::duplex(256);
+        let (proxy_right, mut upstream) = tokio::io::duplex(256);
+        let relay = tokio::spawn(relay_tcp_with_half_close_timeout(
+            proxy_left,
+            proxy_right,
+            8 * 1024,
+            Duration::from_millis(70),
+        ));
+
+        client.write_all(b"GET /stall").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut req = Vec::new();
+        upstream.read_to_end(&mut req).await.unwrap();
+        assert_eq!(req, b"GET /stall");
+
+        // Upstream sends one chunk (arming and resetting the idle timer), then hangs forever.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        upstream.write_all(b"partial").await.unwrap();
+
+        let mut buf = [0u8; 7];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"partial");
+
+        // Relay must still reclaim the stalled half-closed stream after the next idle window.
+        timeout(Duration::from_secs(1), relay)
+            .await
+            .expect("stalled stream after initial progress must be reclaimed")
+            .unwrap()
+            .unwrap();
+        drop(upstream);
     }
 }

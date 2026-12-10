@@ -440,10 +440,10 @@ fn build_tuic_transport_config() -> Result<TransportConfig, Error> {
         .initial_mtu(1200)
         .min_mtu(1200)
         .mtu_discovery_config(Some(mtu_discovery))
-        .keep_alive_interval(Some(Duration::from_secs(10)))
+        .keep_alive_interval(Some(Duration::from_secs(15)))
         .congestion_controller_factory(Arc::new(BbrConfig::default()))
         .max_idle_timeout(Some(
-            Duration::from_secs(30)
+            Duration::from_secs(60)
                 .try_into()
                 .with_context(|| "Invalid idle timeout")?,
         ));

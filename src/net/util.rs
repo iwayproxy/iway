@@ -529,6 +529,29 @@ pub fn bind_proxy_udp_sockets(desired_buf_bytes: usize) -> std::io::Result<Proxy
     Ok(ProxyUdpSockets::Split { v4, v6 })
 }
 
+/// Returns `true` if `err` indicates that a UDP send could not reach the destination's
+/// address family (for example, sending to IPv6 on an IPv4-only host).
+#[inline]
+pub fn is_udp_unreachable_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::AddrNotAvailable
+    )
+}
+
+/// Returns `true` if any error in `err`'s cause chain is a UDP address-family
+/// unreachable I/O error.
+#[inline]
+pub fn is_udp_unreachable_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(is_udp_unreachable_io_error)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,5 +611,17 @@ mod tests {
         let b2 = PooledUdpBuf::acquire();
         assert_eq!(b2.len(), u16::MAX as usize);
         assert_eq!(b2.as_ptr() as usize, ptr1);
+    }
+
+    #[test]
+    fn detects_udp_unreachable_errors_through_anyhow_chain() {
+        let unreachable = std::io::Error::from(std::io::ErrorKind::NetworkUnreachable);
+        assert!(is_udp_unreachable_io_error(&unreachable));
+        let wrapped = anyhow::Error::new(unreachable).context("udp send failed");
+        assert!(is_udp_unreachable_error(&wrapped));
+
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert!(!is_udp_unreachable_io_error(&refused));
+        assert!(!is_udp_unreachable_error(&anyhow::Error::new(refused)));
     }
 }

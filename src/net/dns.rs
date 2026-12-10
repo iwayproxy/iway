@@ -529,6 +529,40 @@ pub fn cache_stats() -> DnsCacheStats {
     GLOBAL_DNS_CACHE.stats()
 }
 
+/// Evicts a hostname from both the positive and negative DNS caches (e.g. after an outbound
+/// TCP dial to cached edge IPs fails) so the next attempt resolves fresh addresses immediately.
+pub fn invalidate_host(host: &str) {
+    if parse_ip_literal_fast(host).is_some() {
+        return;
+    }
+    let key = normalize_host_key(host);
+    GLOBAL_DNS_CACHE.entries.remove(key.as_ref());
+    GLOBAL_DNS_CACHE.negative_entries.remove(key.as_ref());
+}
+
+/// Returns the first cached IPv4 address for `host` (if any), used as an automatic UDP
+/// fallback when a dual-stack host's leading IPv6 address is unreachable.
+///
+/// When the cached entry currently leads with IPv6, IPv4 addresses are promoted to the front
+/// for the remainder of the entry's TTL so subsequent fast-path and batched UDP datagrams
+/// avoid repeatedly hitting unreachable IPv6 routes.
+#[inline]
+pub fn lookup_cached_v4(host: &str, port: u16) -> Option<SocketAddr> {
+    let key = normalize_host_key(host);
+    let mut entry = GLOBAL_DNS_CACHE.entries.get_mut(key.as_ref())?;
+    if Instant::now() >= entry.stale_until {
+        return None;
+    }
+    let v4_ip = entry.ips.iter().copied().find(IpAddr::is_ipv4)?;
+    if entry.ips.first().is_some_and(IpAddr::is_ipv6) {
+        let mut reordered = Vec::with_capacity(entry.ips.len());
+        reordered.extend(entry.ips.iter().copied().filter(IpAddr::is_ipv4));
+        reordered.extend(entry.ips.iter().copied().filter(IpAddr::is_ipv6));
+        entry.ips = Arc::from(reordered.as_slice());
+    }
+    Some(SocketAddr::new(v4_ip, port))
+}
+
 /// Zero-allocation synchronous lookup for IP literals and cached hostnames.
 /// Returns the first pre-normalized `SocketAddr` if immediately available (serving stale
 /// entries within the SWR window while triggering a background refresh).
@@ -868,5 +902,33 @@ mod tests {
                 .get("host-0.example", t0 + Duration::from_millis(300))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn invalidate_host_evicts_cached_and_lookup_v4_finds_ipv4_fallback() {
+        let now = Instant::now();
+        let ips: Arc<[IpAddr]> = Arc::from([
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 55)),
+        ]);
+        GLOBAL_DNS_CACHE.insert("dualstack-test.example".to_string(), ips, now);
+
+        assert_eq!(
+            lookup_cached_v4("dualstack-test.example", 443),
+            Some("198.51.100.55:443".parse().unwrap())
+        );
+        // IPv4 should now be promoted ahead of IPv6 while retaining both addresses.
+        assert_eq!(
+            lookup_cached("dualstack-test.example", 443),
+            Some("198.51.100.55:443".parse().unwrap())
+        );
+        let all = lookup_cached_all("dualstack-test.example", 443).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all[0].is_ipv4());
+        assert!(all[1].is_ipv6());
+
+        invalidate_host("dualstack-test.example");
+        assert!(lookup_cached("dualstack-test.example", 443).is_none());
+        assert!(lookup_cached_v4("dualstack-test.example", 443).is_none());
     }
 }

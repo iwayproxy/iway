@@ -311,8 +311,34 @@ impl TuicConnectionProcessor {
                                     Ok(true) => continue,
                                     Ok(false) => {}
                                     Err(error) => {
-                                        debug!("TUIC fast-path UDP send failed: {}", error);
-                                        continue;
+                                        if crate::net::util::is_udp_unreachable_error(&error)
+                                            && remote_addr.is_ipv6()
+                                            && let FastTarget::Domain(host, port) = fast.target
+                                            && let Some(v4_raw) =
+                                                crate::net::dns::lookup_cached_v4(host, port)
+                                            && let Some(v4_addr) =
+                                                crate::net::acl::allow_and_normalize(v4_raw)
+                                        {
+                                            session.set_last_target_if_changed(v4_addr, || {
+                                                format!("{host}:{port}")
+                                            });
+                                            match session
+                                                .try_send_packet_fast(v4_addr, fast.payload)
+                                            {
+                                                Ok(true) => continue,
+                                                Ok(false) => {}
+                                                Err(fallback_err) => {
+                                                    debug!(
+                                                        "TUIC fast-path UDP IPv4 fallback send failed: {}",
+                                                        fallback_err
+                                                    );
+                                                    continue;
+                                                }
+                                            }
+                                        } else {
+                                            debug!("TUIC fast-path UDP send failed: {}", error);
+                                            continue;
+                                        }
                                     }
                                 }
                             }
