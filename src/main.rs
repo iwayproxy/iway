@@ -9,7 +9,7 @@ use iway::{config, server::ServerManager};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::{cmp::max, env, io::ErrorKind, path::Path, time::Instant};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use chrono::Local;
 use tracing_appender::{
@@ -474,6 +474,7 @@ async fn run_signal_loop(
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
+        use tracing::warn;
 
         let mut sigterm =
             signal(SignalKind::terminate()).context("Failed to install SIGTERM handler")?;

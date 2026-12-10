@@ -147,11 +147,10 @@ pub(super) fn collect_process_health() -> ProcessHealthSnapshot {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn collects_nonzero_rss_and_open_fds_without_spawning_subprocess() {
         let health = collect_process_health();
