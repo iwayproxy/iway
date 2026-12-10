@@ -102,33 +102,48 @@ where
             let idle_sleep = tokio::time::sleep(idle_timeout);
             tokio::pin!(idle_sleep);
             loop {
-                let frame = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    result = read_trojan_udp_frame(&mut stream_reader, &mut payload) => match result {
-                        Ok(frame) => {
-                            activity.touch(idle_timeout);
-                            frame
-                        }
-                        Err(error) => {
-                            tracing::debug!("Failed to read Trojan UDP frame: {}", error);
-                            cancel.cancel();
-                            break;
-                        }
-                    },
-                    _ = &mut idle_sleep => {
-                        match activity.remaining(idle_timeout) {
-                            Some(wait) => {
-                                idle_sleep.as_mut().reset(tokio::time::Instant::now() + wait);
-                                continue;
-                            }
-                            None => {
-                                tracing::debug!("Trojan UDP association timed out after {:?}", idle_timeout);
-                                cancel.cancel();
-                                break;
+                // Pin `read_trojan_udp_frame` outside the idle-timer select loop so waking to
+                // refresh `idle_sleep` never cancels and desynchronizes an in-flight frame read.
+                let frame = {
+                    let read_fut = read_trojan_udp_frame(&mut stream_reader, &mut payload);
+                    tokio::pin!(read_fut);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break None,
+                            result = &mut read_fut => match result {
+                                Ok(frame) => {
+                                    activity.touch(idle_timeout);
+                                    break Some(frame);
+                                }
+                                Err(error) => {
+                                    tracing::debug!("Failed to read Trojan UDP frame: {}", error);
+                                    cancel.cancel();
+                                    break None;
+                                }
+                            },
+                            _ = &mut idle_sleep => {
+                                match activity.remaining(idle_timeout) {
+                                    Some(wait) => {
+                                        idle_sleep
+                                            .as_mut()
+                                            .reset(tokio::time::Instant::now() + wait);
+                                    }
+                                    None => {
+                                        tracing::debug!(
+                                            "Trojan UDP association timed out after {:?}",
+                                            idle_timeout
+                                        );
+                                        cancel.cancel();
+                                        break None;
+                                    }
+                                }
                             }
                         }
                     }
+                };
+                let Some(frame) = frame else {
+                    break;
                 };
 
                 let target = if let Some(cached) = frame.dst.resolve_cached() {
@@ -180,6 +195,7 @@ where
                         send_batch.push((destination, Bytes::copy_from_slice(&payload)));
                         drain_buffered_dual_frames(
                             &mut stream_reader,
+                            destination,
                             &mut send_batch,
                             &metrics,
                             client_addr,
@@ -263,6 +279,7 @@ where
                     continue;
                 }
 
+                let target = unmap_ipv4_mapped(target);
                 if target.is_ipv4() {
                     if let Some(socket) = udp_v4_sock.as_ref() {
                         match socket.send_to(&payload, target).await {
@@ -355,13 +372,27 @@ where
                         }
                         metrics.trojan.bytes_rx.fetch_add(total_rx, Ordering::Relaxed);
                         outgoing.add_rx(total_rx);
-                        if let Err(error) = stream_writer.write_all(&frame_buf).await {
-                            tracing::debug!("Failed to write UDP frame to TLS: {}", error);
-                            break;
-                        }
-                        if let Err(error) = stream_writer.flush().await {
-                            tracing::debug!("Failed to flush UDP frame to TLS: {}", error);
-                            break;
+                        let write_res = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            res = tokio::time::timeout(idle_timeout, async {
+                                stream_writer.write_all(&frame_buf).await?;
+                                stream_writer.flush().await
+                            }) => res,
+                        };
+                        match write_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                tracing::debug!("Failed to write UDP frame to TLS: {}", error);
+                                break;
+                            }
+                            Err(_) => {
+                                tracing::debug!(
+                                    "Timed out writing Trojan UDP response after {:?}",
+                                    idle_timeout
+                                );
+                                break;
+                            }
                         }
                     }
                     None => break,
@@ -460,11 +491,12 @@ async fn receive_udp_packets(
         }
 
         let mut batch = UdpRecvBatch::acquire();
-        let mut backpressured: Option<(SocketAddr, Bytes)> = None;
+        let mut backpressured: std::collections::VecDeque<(SocketAddr, Bytes)> =
+            std::collections::VecDeque::new();
         let mut closed = false;
 
         for _ in 0..MAX_BATCHES_PER_WAKE {
-            if cancel.is_cancelled() || closed || backpressured.is_some() {
+            if cancel.is_cancelled() || closed || !backpressured.is_empty() {
                 break;
             }
             let recv_res = batch.recv_batch(&socket, UDP_BATCH_SIZE, |src, payload| {
@@ -473,6 +505,12 @@ async fn receive_udp_packets(
                 }
                 slab.put_slice(payload);
                 let data = slab.split().freeze();
+                if !backpressured.is_empty() {
+                    // Drain all remaining already-dequeued packets from this `recvmmsg` batch
+                    // so Linux never discards packets 1..received on channel backpressure.
+                    backpressured.push_back((src, data));
+                    return !cancel.is_cancelled();
+                }
                 match tx.try_send((src, data)) {
                     Ok(()) => !cancel.is_cancelled(),
                     Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -480,8 +518,8 @@ async fn receive_udp_packets(
                         false
                     }
                     Err(mpsc::error::TrySendError::Full(item)) => {
-                        backpressured = Some(item);
-                        false
+                        backpressured.push_back(item);
+                        !cancel.is_cancelled()
                     }
                 }
             });
@@ -503,7 +541,7 @@ async fn receive_udp_packets(
             return;
         }
 
-        if let Some(item) = backpressured {
+        while let Some(item) = backpressured.pop_front() {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
@@ -552,10 +590,12 @@ fn has_buffered_frames<R: AsyncRead + Unpin>(
 }
 
 /// Peeks complete Trojan UDP frames already buffered inside `BufReader` whose targets
-/// resolve synchronously (IP literal or DNS cache hit) and appends them to `out` for
-/// single-syscall batched sending (`io_uring` / `sendmmsg`).
+/// resolve synchronously to `expected_destination` and appends them to `out` for
+/// single-syscall batched sending (`io_uring` / `sendmmsg`). Keeping batches uniform per
+/// destination preserves exact IPv6->IPv4 fallback and byte accounting.
 fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
     stream_reader: &mut tokio::io::Chain<Cursor<Vec<u8>>, BufReader<R>>,
+    expected_destination: SocketAddr,
     out: &mut Vec<(SocketAddr, Bytes)>,
     metrics: &ServerMetrics,
     client_addr: SocketAddr,
@@ -572,10 +612,8 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
             // Uncached domain: stop batching so the normal async path resolves it.
             break;
         };
-        let payload_bytes = Bytes::copy_from_slice(payload);
-        std::pin::Pin::new(&mut *buf_reader).consume(consumed);
-
-        let Some(target) = crate::net::acl::allow_and_normalize(target) else {
+        let Some(allowed_target) = crate::net::acl::allow_and_normalize(target) else {
+            std::pin::Pin::new(&mut *buf_reader).consume(consumed);
             metrics.record_acl_block(
                 "Trojan",
                 client_addr,
@@ -583,7 +621,15 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
             );
             continue;
         };
-        out.push((map_for_dual_stack(target), payload_bytes));
+        let mapped = map_for_dual_stack(allowed_target);
+        if mapped != expected_destination {
+            // Leave frames for other destinations unconsumed so they go through the normal
+            // path with their own target tracking and IPv6->IPv4 fallback.
+            break;
+        }
+        let payload_bytes = Bytes::copy_from_slice(payload);
+        std::pin::Pin::new(&mut *buf_reader).consume(consumed);
+        out.push((mapped, payload_bytes));
     }
 }
 
@@ -794,6 +840,97 @@ mod tests {
 
         remote_task.await.unwrap();
         // Once both directions go quiet, the session should still expire cleanly.
+        timeout(Duration::from_secs(2), assoc_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_udp_frame_survives_idle_timer_wakeup_without_desync() {
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote_addr = remote.local_addr().unwrap();
+
+        let remote_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (len1, peer) = timeout(Duration::from_secs(2), remote.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..len1], b"warm");
+            remote.send_to(b"ack1", peer).await.unwrap();
+
+            let (len2, peer2) = timeout(Duration::from_secs(2), remote.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..len2], b"split-payload-ok");
+            remote.send_to(b"ack2", peer2).await.unwrap();
+        });
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let metrics = Arc::new(ServerMetrics::new());
+        let shutdown = CancellationToken::new();
+        let client_addr: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+
+        let assoc_task = tokio::spawn(handle_udp_associate_stream(
+            server,
+            Vec::new(),
+            Duration::from_secs(1),
+            Duration::from_millis(120),
+            shutdown.clone(),
+            metrics,
+            client_addr,
+            None,
+        ));
+
+        // Frame 1 at t=50ms refreshes `activity` so `idle_sleep` at t=120ms will wake and reset.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut frame_buf = BytesMut::new();
+        write_trojan_udp_frame(
+            &mut client,
+            &mut frame_buf,
+            &Address::Socket(remote_addr),
+            b"warm",
+        )
+        .await
+        .unwrap();
+        let mut recv_payload = Vec::new();
+        read_trojan_udp_frame(&mut client, &mut recv_payload)
+            .await
+            .unwrap();
+        assert_eq!(recv_payload, b"ack1");
+
+        // Build Frame 2 and split it right across the t=120ms `idle_sleep` wakeup!
+        frame_buf.clear();
+        encode_trojan_udp_frame(
+            &mut frame_buf,
+            &Address::Socket(remote_addr),
+            b"split-payload-ok",
+        )
+        .unwrap();
+        let split_at = frame_buf.len() - 6;
+        client.write_all(&frame_buf[..split_at]).await.unwrap();
+        client.flush().await.unwrap();
+
+        // Wait past the initial 120ms idle_sleep firing (~t=140ms) while activity is still fresh!
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        client.write_all(&frame_buf[split_at..]).await.unwrap();
+        client.flush().await.unwrap();
+
+        // Frame 2 must arrive intact without stream desynchronization.
+        timeout(
+            Duration::from_secs(2),
+            read_trojan_udp_frame(&mut client, &mut recv_payload),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(recv_payload, b"ack2");
+
+        shutdown.cancel();
+        remote_task.await.unwrap();
         timeout(Duration::from_secs(2), assoc_task)
             .await
             .unwrap()

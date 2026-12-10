@@ -556,16 +556,16 @@ impl AdaptiveCopyBuf {
 const TROJAN_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn relay_tcp(
-    left: impl AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-    right: impl AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    left: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
+    right: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
     buf_size: usize,
 ) -> anyhow::Result<()> {
     relay_tcp_with_half_close_timeout(left, right, buf_size, TROJAN_HALF_CLOSE_DRAIN_TIMEOUT).await
 }
 
 async fn relay_tcp_with_half_close_timeout(
-    mut left: impl AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-    mut right: impl AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    mut left: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
+    mut right: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
     buf_size: usize,
     half_close_timeout: Duration,
 ) -> anyhow::Result<()> {

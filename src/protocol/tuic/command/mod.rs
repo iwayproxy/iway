@@ -70,7 +70,13 @@ impl Command {
         let header = Header::read_from(&mut read)
             .await
             .context("Failed to read header")?;
+        Self::read_body_from(header, read).await
+    }
 
+    pub async fn read_body_from<R>(header: Header, mut read: R) -> Result<Self>
+    where
+        R: AsyncRead + Unpin,
+    {
         match &header.command_type() {
             CommandType::Authenticate => Authenticate::read_from(header, &mut read)
                 .await

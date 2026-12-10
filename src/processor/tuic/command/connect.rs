@@ -106,6 +106,7 @@ impl ConnectProcessor {
                 bail!("Authentication rejected");
             }
             AuthWaitResult::TimedOut => {
+                context.auth_done(false).await;
                 if context.mark_auth_recorded() {
                     self.metrics
                         .tuic
@@ -136,52 +137,14 @@ impl ConnectProcessor {
         let conn_task_slots = context.task_slots();
         let incoming = context.incoming();
         let mut relay_tasks = tokio::task::JoinSet::new();
-        let mut pending_permits: Option<(
-            tokio::sync::OwnedSemaphorePermit,
-            tokio::sync::OwnedSemaphorePermit,
-        )> = None;
         loop {
-            // Acquire both per-connection and global permits before accepting the next stream
-            // while continuously reaping finished relay tasks so saturation never stalls `accept_bi`.
-            let (conn_permit, permit) = match pending_permits.take() {
-                Some(pair) => pair,
-                None => {
-                    let conn_permit = tokio::select! {
-                        biased;
-                        _ = connection.closed() => break,
-                        Some(result) = relay_tasks.join_next(), if !relay_tasks.is_empty() => {
-                            match result {
-                                Ok(Ok(())) => {}
-                                Ok(Err(error)) => debug!("TUIC TCP relay failed: {}", error),
-                                Err(error) => debug!("TUIC TCP relay task failed: {}", error),
-                            }
-                            continue;
-                        }
-                        permit = Arc::clone(&conn_task_slots).acquire_owned() => permit?,
-                    };
-                    let permit = tokio::select! {
-                        biased;
-                        _ = connection.closed() => break,
-                        Some(result) = relay_tasks.join_next(), if !relay_tasks.is_empty() => {
-                            drop(conn_permit);
-                            match result {
-                                Ok(Ok(())) => {}
-                                Ok(Err(error)) => debug!("TUIC TCP relay failed: {}", error),
-                                Err(error) => debug!("TUIC TCP relay task failed: {}", error),
-                            }
-                            continue;
-                        }
-                        permit = Arc::clone(&self.task_slots).acquire_owned() => permit?,
-                    };
-                    (conn_permit, permit)
-                }
-            };
-
+            // Reap finished relays first and accept incoming streams WITHOUT hoarding permits
+            // while idle so idle connections never starve `max_tasks_per_connection` or the
+            // global `connection_tasks` pool.
             let (mut send, mut recv) = tokio::select! {
                 biased;
                 _ = connection.closed() => break,
                 Some(result) = relay_tasks.join_next(), if !relay_tasks.is_empty() => {
-                    pending_permits = Some((conn_permit, permit));
                     match result {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => debug!("TUIC TCP relay failed: {}", error),
@@ -193,6 +156,56 @@ impl ConnectProcessor {
                     Ok(streams) => streams,
                     Err(_) => break,
                 },
+            };
+
+            let permits = loop {
+                let global_permit = tokio::select! {
+                    biased;
+                    _ = connection.closed() => {
+                        reset_quic_stream_pair(&mut send, &mut recv);
+                        break None;
+                    }
+                    Some(result) = relay_tasks.join_next(), if !relay_tasks.is_empty() => {
+                        match result {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => debug!("TUIC TCP relay failed: {}", error),
+                            Err(error) => debug!("TUIC TCP relay task failed: {}", error),
+                        }
+                        continue;
+                    }
+                    permit = Arc::clone(&self.task_slots).acquire_owned() => permit?,
+                };
+                match Arc::clone(&conn_task_slots).try_acquire_owned() {
+                    Ok(conn_permit) => break Some((conn_permit, global_permit)),
+                    Err(_) => {
+                        // Release global permit before awaiting per-connection slot so we never
+                        // hold one semaphore across a blocking wait on another.
+                        drop(global_permit);
+                        tokio::select! {
+                            biased;
+                            _ = connection.closed() => {
+                                reset_quic_stream_pair(&mut send, &mut recv);
+                                break None;
+                            }
+                            Some(result) = relay_tasks.join_next(), if !relay_tasks.is_empty() => {
+                                match result {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(error)) => debug!("TUIC TCP relay failed: {}", error),
+                                    Err(error) => debug!("TUIC TCP relay task failed: {}", error),
+                                }
+                            }
+                            permit = conn_task_slots.acquire() => {
+                                if permit.is_err() {
+                                    reset_quic_stream_pair(&mut send, &mut recv);
+                                    break None;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            let Some((conn_permit, permit)) = permits else {
+                break;
             };
 
             let connection = Arc::clone(&connection);

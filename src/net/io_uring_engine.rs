@@ -14,9 +14,74 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::net::{TcpStream, UdpSocket};
+
+/// Maximum idle time (with zero bytes transferred) to wait for the sibling direction
+/// to close once one half of a raw TCP fallback relay has reached EOF.
+const ZERO_COPY_HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn drain_half_close_idle<F, T>(
+    fut: F,
+    progress: &AtomicBool,
+    idle_timeout: Duration,
+) -> std::result::Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    progress.store(false, Ordering::Relaxed);
+    let sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(sleep);
+
+    loop {
+        tokio::select! {
+            biased;
+            out = &mut fut => return Ok(out),
+            _ = &mut sleep => {
+                if progress.swap(false, Ordering::Relaxed) {
+                    sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                } else {
+                    return Err(());
+                }
+            }
+        }
+    }
+}
+
+async fn relay_bidirectional_half_close<F1, F2>(
+    l2r: F1,
+    l2r_progress: &AtomicBool,
+    r2l: F2,
+    r2l_progress: &AtomicBool,
+    idle_timeout: Duration,
+) -> io::Result<()>
+where
+    F1: std::future::Future<Output = io::Result<()>>,
+    F2: std::future::Future<Output = io::Result<()>>,
+{
+    tokio::pin!(l2r);
+    tokio::pin!(r2l);
+    tokio::select! {
+        res = &mut l2r => {
+            res?;
+            match drain_half_close_idle(r2l, r2l_progress, idle_timeout).await {
+                Ok(r) => r,
+                Err(()) => Ok(()),
+            }
+        }
+        res = &mut r2l => {
+            res?;
+            match drain_half_close_idle(l2r, l2r_progress, idle_timeout).await {
+                Ok(r) => r,
+                Err(()) => Ok(()),
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IoUringStats {
@@ -27,7 +92,7 @@ pub struct IoUringStats {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::IoUringStats;
+    use super::{IoUringStats, ZERO_COPY_HALF_CLOSE_IDLE_TIMEOUT, relay_bidirectional_half_close};
     use crate::net::udp_batch::socket_addr_to_sockaddr;
     use bytes::Bytes;
     use io_uring::{IoUring, Probe, opcode, types};
@@ -37,6 +102,7 @@ mod imp {
     use std::mem::zeroed;
     use std::net::SocketAddr;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::ptr::{NonNull, addr_of_mut};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
     use tokio::io::{AsyncWriteExt, Interest};
@@ -53,59 +119,91 @@ mod imp {
     static IO_URING_OPS: AtomicU64 = AtomicU64::new(0);
     static SPLICE_BYTES: AtomicU64 = AtomicU64::new(0);
     static ENGINE: OnceLock<IoUringHandle> = OnceLock::new();
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Single heap-allocated control block for `IORING_OP_SENDMSG` accessed exclusively via
+    /// raw pointers (`NonNull`) so moving `OwnedSendMsg` across queues/maps never invalidates
+    /// internal pointers under Rust's Stacked Borrows / `Box` aliasing model.
+    struct SendMsgBlock {
+        addr: libc::sockaddr_storage,
+        iov: libc::iovec,
+        msg: libc::msghdr,
+    }
 
     struct OwnedSendMsg {
         _socket: Arc<UdpSocket>,
         _payload: Bytes,
-        _addr: Box<libc::sockaddr_storage>,
-        _iov: Box<libc::iovec>,
-        msg: Box<libc::msghdr>,
+        block: NonNull<SendMsgBlock>,
         fd: RawFd,
         idx: usize,
     }
 
-    // SAFETY: `OwnedSendMsg` owns all pointed-to heap allocations (`_payload`, `_addr`, `_iov`,
-    // `msg`) and holds an `Arc<UdpSocket>` keeping `fd` alive until the CQE returns.
+    // SAFETY: `OwnedSendMsg` owns the heap `SendMsgBlock`, `_payload`, and `Arc<UdpSocket>`
+    // exclusively and transfers them as a unit to the io_uring driver thread.
     unsafe impl Send for OwnedSendMsg {}
+
+    impl Drop for OwnedSendMsg {
+        fn drop(&mut self) {
+            // SAFETY: `self.block` was allocated via `Box::into_raw` in `OwnedSendMsg::new`
+            // and is dropped only after the kernel CQE completes (or submission fails).
+            unsafe {
+                drop(Box::from_raw(self.block.as_ptr()));
+            }
+        }
+    }
 
     impl OwnedSendMsg {
         fn new(socket: Arc<UdpSocket>, dst: SocketAddr, payload: Bytes, idx: usize) -> Self {
             let fd = socket.as_raw_fd();
             let payload_len = payload.len();
-            let mut addr = Box::new(unsafe { zeroed::<libc::sockaddr_storage>() });
-            let namelen = socket_addr_to_sockaddr(dst, &mut addr);
-            let mut iov = Box::new(libc::iovec {
-                iov_base: payload.as_ptr() as *mut libc::c_void,
-                iov_len: payload_len,
-            });
-            let mut msg = Box::new(unsafe { zeroed::<libc::msghdr>() });
-            msg.msg_name = (&mut *addr as *mut libc::sockaddr_storage).cast();
-            msg.msg_namelen = namelen;
-            msg.msg_iov = &mut *iov as *mut libc::iovec;
-            msg.msg_iovlen = 1 as _;
+            let payload_ptr = payload.as_ptr() as *mut libc::c_void;
+            // SAFETY: `sockaddr_storage`, `iovec`, and `msghdr` are POD C structs.
+            let raw = Box::into_raw(Box::new(SendMsgBlock {
+                addr: unsafe { zeroed() },
+                iov: libc::iovec {
+                    iov_base: payload_ptr,
+                    iov_len: payload_len,
+                },
+                msg: unsafe { zeroed() },
+            }));
+            // SAFETY: `raw` is a freshly allocated, uniquely owned `SendMsgBlock`; we derive
+            // all internal pointers from `raw` so moving `NonNull` preserves provenance.
+            unsafe {
+                let addr_ptr = addr_of_mut!((*raw).addr);
+                let iov_ptr = addr_of_mut!((*raw).iov);
+                let msg_ptr = addr_of_mut!((*raw).msg);
+                let namelen = socket_addr_to_sockaddr(dst, &mut *addr_ptr);
+                (*msg_ptr).msg_name = addr_ptr.cast();
+                (*msg_ptr).msg_namelen = namelen;
+                (*msg_ptr).msg_iov = iov_ptr;
+                (*msg_ptr).msg_iovlen = 1 as _;
+            }
             Self {
                 _socket: socket,
                 _payload: payload,
-                _addr: addr,
-                _iov: iov,
-                msg,
+                // SAFETY: `Box::into_raw` always returns a non-null pointer.
+                block: unsafe { NonNull::new_unchecked(raw) },
                 fd,
                 idx,
             }
+        }
+
+        #[inline]
+        fn msg_ptr(&self) -> *const libc::msghdr {
+            // SAFETY: `self.block` remains valid until `OwnedSendMsg` is dropped.
+            unsafe { addr_of_mut!((*self.block.as_ptr()).msg).cast_const() }
         }
     }
 
     struct BatchOutcome {
         bytes_sent: usize,
         failed_indices: Vec<usize>,
-        first_error: Option<i32>,
     }
 
     struct BatchCompletion {
         remaining: AtomicUsize,
         bytes_sent: AtomicUsize,
         failed_indices: Mutex<Vec<usize>>,
-        first_error: Mutex<Option<i32>>,
         tx: Mutex<Option<oneshot::Sender<BatchOutcome>>>,
     }
 
@@ -117,7 +215,6 @@ mod imp {
                     remaining: AtomicUsize::new(count),
                     bytes_sent: AtomicUsize::new(0),
                     failed_indices: Mutex::new(Vec::new()),
-                    first_error: Mutex::new(None),
                     tx: Mutex::new(Some(tx)),
                 }),
                 rx,
@@ -129,10 +226,6 @@ mod imp {
                 self.bytes_sent.fetch_add(res as usize, Ordering::Relaxed);
             } else {
                 self.failed_indices.lock().push(idx);
-                let mut guard = self.first_error.lock();
-                if guard.is_none() {
-                    *guard = Some(-res);
-                }
             }
             if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
                 && let Some(tx) = self.tx.lock().take()
@@ -140,7 +233,6 @@ mod imp {
                 let outcome = BatchOutcome {
                     bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
                     failed_indices: std::mem::take(&mut *self.failed_indices.lock()),
-                    first_error: *self.first_error.lock(),
                 };
                 let _ = tx.send(outcome);
             }
@@ -179,7 +271,6 @@ mod imp {
                 return Ok(BatchOutcome {
                     bytes_sent: 0,
                     failed_indices: Vec::new(),
-                    first_error: None,
                 });
             }
             let (batch, rx) = BatchCompletion::new(packets.len());
@@ -249,10 +340,13 @@ mod imp {
                 }
             }
 
-            // Drain queued operations into the submission queue in one batch.
+            // Drain queued operations into the submission queue, bounded by ring capacity so
+            // CQEs are always reaped promptly and CQ overflow cannot deadlock `submit_and_wait`.
+            let mut has_more_queued = false;
             loop {
-                if ring.submission().is_full() {
-                    let _ = ring.submit();
+                if in_flight.len() >= RING_ENTRIES as usize || ring.submission().is_full() {
+                    has_more_queued = !queue.lock().is_empty();
+                    break;
                 }
                 let next_item = queue.lock().pop_front();
                 let Some(item) = next_item else {
@@ -263,7 +357,7 @@ mod imp {
                 if next_token == WAKE_TOKEN {
                     next_token = 1;
                 }
-                let sqe = opcode::SendMsg::new(types::Fd(item.op.fd), &*item.op.msg as *const _)
+                let sqe = opcode::SendMsg::new(types::Fd(item.op.fd), item.op.msg_ptr())
                     .flags(libc::MSG_DONTWAIT as u32)
                     .build()
                     .user_data(token);
@@ -276,28 +370,43 @@ mod imp {
                         && let Some(failed) = in_flight.remove(&token)
                     {
                         failed.batch.complete_one(-libc::EAGAIN, failed.op.idx);
-                        continue;
+                        has_more_queued = !queue.lock().is_empty();
+                        break;
                     }
                 }
                 IO_URING_OPS.fetch_add(1, Ordering::Relaxed);
             }
 
-            if let Err(err) = ring.submit_and_wait(1)
-                && err.kind() != io::ErrorKind::Interrupted
+            let wait_for = if has_more_queued { 0 } else { 1 };
+            let submit_res = if wait_for == 0 {
+                ring.submit()
+            } else {
+                ring.submit_and_wait(wait_for)
+            };
+
+            // Always reap CQEs even if `submit`/`submit_and_wait` returned EBUSY or EINTR so
+            // a full CQ can drain immediately rather than deadlocking the driver thread.
+            let mut reaped = 0usize;
             {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
+                let cq = ring.completion();
+                for cqe in cq {
+                    reaped += 1;
+                    let token = cqe.user_data();
+                    if token == WAKE_TOKEN {
+                        poll_armed = false;
+                        drain_eventfd(efd);
+                    } else if let Some(pending) = in_flight.remove(&token) {
+                        pending.batch.complete_one(cqe.result(), pending.op.idx);
+                    }
+                }
             }
 
-            let cq = ring.completion();
-            for cqe in cq {
-                let token = cqe.user_data();
-                if token == WAKE_TOKEN {
-                    poll_armed = false;
-                    drain_eventfd(efd);
-                } else if let Some(pending) = in_flight.remove(&token) {
-                    pending.batch.complete_one(cqe.result(), pending.op.idx);
-                }
+            if let Err(err) = submit_res
+                && err.kind() != io::ErrorKind::Interrupted
+                && reaped == 0
+                && !has_more_queued
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
     }
@@ -306,6 +415,10 @@ mod imp {
         if !enabled {
             return false;
         }
+        if IO_URING_ACTIVE.load(Ordering::Acquire) {
+            return true;
+        }
+        let _init_guard = INIT_LOCK.lock();
         if IO_URING_ACTIVE.load(Ordering::Acquire) {
             return true;
         }
@@ -392,13 +505,7 @@ mod imp {
             return match crate::net::udp_batch::send_batch(socket, &retry_slices).await {
                 Ok(retried) => Ok(outcome.bytes_sent + retried),
                 Err(_) if outcome.bytes_sent > 0 => Ok(outcome.bytes_sent),
-                Err(err) => {
-                    if let Some(errno) = outcome.first_error {
-                        Err(io::Error::from_raw_os_error(errno))
-                    } else {
-                        Err(err)
-                    }
-                }
+                Err(err) => Err(err),
             };
         }
         let slices: Vec<(SocketAddr, &[u8])> =
@@ -433,6 +540,7 @@ mod imp {
     async fn splice_one_way<F>(
         reader: &tokio::net::tcp::ReadHalf<'_>,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        progress: &AtomicBool,
         on_bytes: F,
     ) -> io::Result<()>
     where
@@ -447,25 +555,34 @@ mod imp {
             if buffered == 0 && !eof {
                 r_sock.readable().await?;
                 match r_sock.try_io(Interest::READABLE, || {
-                    // SAFETY: Both socket and pipe fds are valid and open.
-                    let n = unsafe {
-                        libc::splice(
-                            r_sock.as_raw_fd(),
-                            std::ptr::null_mut(),
-                            pipe.write_fd.as_raw_fd(),
-                            std::ptr::null_mut(),
-                            SPLICE_CHUNK_BYTES,
-                            libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
-                        )
-                    };
-                    if n < 0 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok(n as usize)
+                    loop {
+                        // SAFETY: Both socket and pipe fds are valid and open.
+                        let n = unsafe {
+                            libc::splice(
+                                r_sock.as_raw_fd(),
+                                std::ptr::null_mut(),
+                                pipe.write_fd.as_raw_fd(),
+                                std::ptr::null_mut(),
+                                SPLICE_CHUNK_BYTES,
+                                libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+                            )
+                        };
+                        if n < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break Err(err);
+                        } else {
+                            break Ok(n as usize);
+                        }
                     }
                 }) {
                     Ok(0) => eof = true,
-                    Ok(n) => buffered += n,
+                    Ok(n) => {
+                        buffered += n;
+                        progress.store(true, Ordering::Relaxed);
+                    }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(err) => return Err(err),
                 }
@@ -475,21 +592,27 @@ mod imp {
                 let w_sock = writer.as_ref();
                 w_sock.writable().await?;
                 match w_sock.try_io(Interest::WRITABLE, || {
-                    // SAFETY: Both pipe and socket fds are valid and open.
-                    let n = unsafe {
-                        libc::splice(
-                            pipe.read_fd.as_raw_fd(),
-                            std::ptr::null_mut(),
-                            w_sock.as_raw_fd(),
-                            std::ptr::null_mut(),
-                            buffered,
-                            libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
-                        )
-                    };
-                    if n < 0 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok(n as usize)
+                    loop {
+                        // SAFETY: Both pipe and socket fds are valid and open.
+                        let n = unsafe {
+                            libc::splice(
+                                pipe.read_fd.as_raw_fd(),
+                                std::ptr::null_mut(),
+                                w_sock.as_raw_fd(),
+                                std::ptr::null_mut(),
+                                buffered,
+                                libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+                            )
+                        };
+                        if n < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break Err(err);
+                        } else {
+                            break Ok(n as usize);
+                        }
                     }
                 }) {
                     Ok(0) => {
@@ -500,6 +623,7 @@ mod imp {
                     }
                     Ok(n) => {
                         buffered -= n;
+                        progress.store(true, Ordering::Relaxed);
                         let delta = n as u64;
                         SPLICE_BYTES.fetch_add(delta, Ordering::Relaxed);
                         on_bytes(delta);
@@ -517,7 +641,7 @@ mod imp {
     }
 
     /// Zero-copy bidirectional Linux kernel `splice(2)` relay between two raw `TcpStream`s
-    /// (preserves half-close semantics while keeping payload bytes entirely in kernel space).
+    /// (preserves half-close semantics with bounded idle drain so zombie peers cannot leak slots).
     pub async fn relay_tcp_zero_copy<FL, FR>(
         left: &mut TcpStream,
         right: &mut TcpStream,
@@ -530,23 +654,28 @@ mod imp {
     {
         let (left_r, mut left_w) = left.split();
         let (right_r, mut right_w) = right.split();
-        // `try_join!` preserves clean half-close (both directions return `Ok(())` on EOF)
-        // while cancelling the sibling immediately if either side hits a transport error.
-        tokio::try_join!(
-            splice_one_way(&left_r, &mut right_w, on_left_to_right),
-            splice_one_way(&right_r, &mut left_w, on_right_to_left),
-        )?;
-        Ok(())
+        let l2r_progress = AtomicBool::new(false);
+        let r2l_progress = AtomicBool::new(false);
+        relay_bidirectional_half_close(
+            splice_one_way(&left_r, &mut right_w, &l2r_progress, on_left_to_right),
+            &l2r_progress,
+            splice_one_way(&right_r, &mut left_w, &r2l_progress, on_right_to_left),
+            &r2l_progress,
+            ZERO_COPY_HALF_CLOSE_IDLE_TIMEOUT,
+        )
+        .await
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    use super::IoUringStats;
+    use super::{IoUringStats, ZERO_COPY_HALF_CLOSE_IDLE_TIMEOUT, relay_bidirectional_half_close};
     use bytes::Bytes;
     use std::io;
     use std::net::SocketAddr;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpStream, UdpSocket};
 
     #[inline]
@@ -573,6 +702,29 @@ mod imp {
         crate::net::udp_batch::send_batch(socket, &slices).await
     }
 
+    async fn copy_one_way<F>(
+        reader: &mut tokio::net::tcp::ReadHalf<'_>,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        progress: &AtomicBool,
+        on_bytes: F,
+    ) -> io::Result<()>
+    where
+        F: Fn(u64),
+    {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                let _ = writer.shutdown().await;
+                return Ok(());
+            }
+            progress.store(true, Ordering::Relaxed);
+            writer.write_all(&buf[..n]).await?;
+            progress.store(true, Ordering::Relaxed);
+            on_bytes(n as u64);
+        }
+    }
+
     pub async fn relay_tcp_zero_copy<FL, FR>(
         left: &mut TcpStream,
         right: &mut TcpStream,
@@ -583,15 +735,18 @@ mod imp {
         FL: Fn(u64),
         FR: Fn(u64),
     {
-        let (l2r, r2l) =
-            tokio::io::copy_bidirectional_with_sizes(left, right, 64 * 1024, 64 * 1024).await?;
-        if l2r > 0 {
-            on_left_to_right(l2r);
-        }
-        if r2l > 0 {
-            on_right_to_left(r2l);
-        }
-        Ok(())
+        let (mut left_r, mut left_w) = left.split();
+        let (mut right_r, mut right_w) = right.split();
+        let l2r_progress = AtomicBool::new(false);
+        let r2l_progress = AtomicBool::new(false);
+        relay_bidirectional_half_close(
+            copy_one_way(&mut left_r, &mut right_w, &l2r_progress, on_left_to_right),
+            &l2r_progress,
+            copy_one_way(&mut right_r, &mut left_w, &r2l_progress, on_right_to_left),
+            &r2l_progress,
+            ZERO_COPY_HALF_CLOSE_IDLE_TIMEOUT,
+        )
+        .await
     }
 }
 

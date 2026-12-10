@@ -33,6 +33,8 @@ struct CacheEntry {
     ips: Arc<[IpAddr]>,
     fresh_until: Instant,
     stale_until: Instant,
+    /// Earliest instant at which a failed stale-while-revalidate refresh may be retried.
+    next_refresh_at: Instant,
 }
 
 #[derive(Clone)]
@@ -242,7 +244,11 @@ impl DnsCache {
                 .iter()
                 .map(|&ip| SocketAddr::new(ip, port))
                 .collect();
-            return CacheLookup::Stale(addrs);
+            return if now >= entry.next_refresh_at {
+                CacheLookup::Stale(addrs)
+            } else {
+                CacheLookup::Fresh(addrs)
+            };
         }
         drop(entry);
         self.entries.remove_if(key, |_, e| now >= e.stale_until);
@@ -260,7 +266,11 @@ impl DnsCache {
         }
         if now < entry.stale_until {
             self.stale_hits.inc();
-            return CacheLookup::Stale(Arc::clone(&entry.ips));
+            return if now >= entry.next_refresh_at {
+                CacheLookup::Stale(Arc::clone(&entry.ips))
+            } else {
+                CacheLookup::Fresh(Arc::clone(&entry.ips))
+            };
         }
         drop(entry);
         self.entries.remove_if(key, |_, e| now >= e.stale_until);
@@ -281,7 +291,11 @@ impl DnsCache {
         if now < entry.stale_until {
             if let Some(ip) = entry.ips.first().copied() {
                 self.stale_hits.inc();
-                return CacheLookup::Stale(ip);
+                return if now >= entry.next_refresh_at {
+                    CacheLookup::Stale(ip)
+                } else {
+                    CacheLookup::Fresh(ip)
+                };
             }
             return CacheLookup::Miss;
         }
@@ -348,8 +362,16 @@ impl DnsCache {
                 ips,
                 fresh_until,
                 stale_until,
+                next_refresh_at: fresh_until,
             },
         );
+    }
+
+    fn backoff_stale_refresh(&self, key: &str, now: Instant) {
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            let backoff = self.negative_ttl.max(Duration::from_millis(50));
+            entry.next_refresh_at = (now + backoff).min(entry.stale_until);
+        }
     }
 
     fn insert_negative(&self, key: String, error: String, now: Instant) {
@@ -420,13 +442,18 @@ impl DnsCache {
                     let cached = dedup_ips(raw_ips);
                     if !cached.is_empty() {
                         self.insert(guard.key.clone(), Arc::clone(&cached), Instant::now());
+                        guard.complete(Ok(cached));
+                    } else {
+                        self.backoff_stale_refresh(&guard.key, Instant::now());
+                        guard.complete(Err("background DNS refresh returned no addresses".into()));
                     }
-                    guard.complete(Ok(cached));
                 }
                 Ok(Err(err)) => {
+                    self.backoff_stale_refresh(&guard.key, Instant::now());
                     guard.complete(Err(err.to_string()));
                 }
                 Err(_) => {
+                    self.backoff_stale_refresh(&guard.key, Instant::now());
                     guard.complete(Err("background DNS refresh timed out".to_string()));
                 }
             }
@@ -475,9 +502,18 @@ impl DnsCache {
                     match result {
                         Ok(raw_ips) => {
                             let cached = dedup_ips(raw_ips);
-                            if !cached.is_empty() {
-                                self.insert(guard.key.clone(), Arc::clone(&cached), Instant::now());
+                            if cached.is_empty() {
+                                let msg =
+                                    format!("DNS lookup returned no addresses for {host}:{port}");
+                                self.insert_negative(
+                                    guard.key.clone(),
+                                    msg.clone(),
+                                    Instant::now(),
+                                );
+                                guard.complete(Err(msg.clone()));
+                                return Err(anyhow!(msg));
                             }
+                            self.insert(guard.key.clone(), Arc::clone(&cached), Instant::now());
                             guard.complete(Ok(Arc::clone(&cached)));
                             return Ok(cached);
                         }
@@ -930,5 +966,38 @@ mod tests {
         invalidate_host("dualstack-test.example");
         assert!(lookup_cached("dualstack-test.example", 443).is_none());
         assert!(lookup_cached_v4("dualstack-test.example", 443).is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_dns_resolution_returns_error_and_failed_swr_backs_off() {
+        let cache = DnsCache::with_options(
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            16,
+            16,
+        );
+        let err = cache
+            .resolve_with("empty.example", 443, || async { Ok(vec![]) })
+            .await;
+        assert!(err.is_err());
+
+        let t0 = Instant::now();
+        cache.insert(
+            "stale-fail.example".into(),
+            Arc::from([IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))]),
+            t0,
+        );
+        let stale_now = t0 + Duration::from_millis(30);
+        assert!(matches!(
+            cache.lookup("stale-fail.example", stale_now),
+            CacheLookup::Stale(_)
+        ));
+        cache.backoff_stale_refresh("stale-fail.example", stale_now);
+        // Immediately after a failed SWR refresh, subsequent hits must not trigger a storm.
+        assert!(matches!(
+            cache.lookup("stale-fail.example", stale_now + Duration::from_millis(50)),
+            CacheLookup::Fresh(_)
+        ));
     }
 }

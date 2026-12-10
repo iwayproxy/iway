@@ -115,8 +115,8 @@ return `<span class="pill ${{cls}}">${{esc(st)}}</span>`;
 }}; const updateTabCounts = (s) => {{ if (!s) return; $('cnt-incoming').textContent = (s.incoming_connections || []).length;
 $('cnt-outgoing').textContent = (s.outgoing_connections || []).length; $('cnt-closed').textContent = (s.recent_closed || []).length;
 $('cnt-clients').textContent = (s.clients || []).length; $('cnt-events').textContent = (s.recent_client_events || []).length; }}; const extractIp = (addr) => {{
-const s = String(addr || '').trim(); if (s.startsWith('[')) {{ const end = s.indexOf(']'); return end > 1 ? s.slice(1, end) : s; }} const lastColon = s.lastIndexOf(':');
-if (lastColon > 0 && s.indexOf(':') === lastColon) return s.slice(0, lastColon); return s; }}; const cmpVal = (a, b) => {{
+const s = String(addr || '').trim(); let ip = s; if (s.startsWith('[')) {{ const end = s.indexOf(']'); ip = end > 1 ? s.slice(1, end) : s; }} else {{ const lastColon = s.lastIndexOf(':');
+if (lastColon > 0 && s.indexOf(':') === lastColon) ip = s.slice(0, lastColon); }} return ip.toLowerCase().startsWith('::ffff:') && ip.includes('.') ? ip.slice(7) : ip; }}; const cmpVal = (a, b) => {{
 if (typeof a === 'number' && typeof b === 'number') return a - b; return String(a ?? '').localeCompare(String(b ?? ''), undefined, {{ numeric: true, sensitivity: 'base' }}); }};
 const sortRows = (rows, tab, getters) => {{ const st = sortState[tab]; if (!st || !getters[st.col]) return rows; const getter = getters[st.col];
 const mult = st.dir === 'asc' ? 1 : -1; return [...rows].sort((a, b) => cmpVal(getter(a), getter(b)) * mult); }}; const renderHead = (cols, tab) => {{
@@ -195,6 +195,7 @@ return `<tr data-row-key="${{esc(key)}}">` +
 {{ col: 'handshake_failures', label: 'HS Fail', num: true }}, {{ col: 'fallbacks', label: 'Fallbacks', num: true }}, {{ col: 'last_event', label: 'Status / Last Event' }},
 {{ col: 'last_seen_secs', label: 'Last Seen', num: true }}, {{ col: null, label: 'Actions' }}, ], 'clients'); const filtered = clients.filter((c) => {{
 if (failuresOnly && !(c.is_banned || c.auth_failures > 0 || c.handshake_failures > 0 || c.fallbacks > 0)) return false; if (!q) return true;
+if (q === 'banned') return Boolean(c.is_banned);
 return `${{c.ip}} ${{(c.protocols || []).join(' ')}} ${{c.last_event}} ${{c.is_banned ? 'banned' : ''}}`.toLowerCase().includes(q);
 }}); const rows = sortRows(filtered, 'clients', {{ ip: (c) => c.ip, protocols: (c) => (c.protocols || []).join(','),
 total_connections: (c) => c.total_connections, bytes: (c) => (c.bytes_tx || 0) + (c.bytes_rx || 0), auth_successes: (c) => c.auth_successes, auth_failures: (c) => c.auth_failures,
@@ -253,7 +254,8 @@ document.body.appendChild(a); a.click(); document.body.removeChild(a); setTimeou
 const rows = lastVisibleRows || []; const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19); if (fmt === 'json') {{
 downloadFile(`iway-${{activeTab}}-${{stamp}}.json`, JSON.stringify(rows, null, 2), 'application/json');
 return; }} if (!rows.length) return; const keys = Object.keys(rows[0]); const csvCell = (v) => {{
-const s = Array.isArray(v) ? v.join(';') : (v === null || v === undefined ? '' : String(v));
+let s = Array.isArray(v) ? v.join(';') : (v === null || v === undefined ? '' : String(v));
+if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
 return /[",\n\r]/.test(s) ? `"${{s.replace(/"/g, '""')}}"` : s;
 }}; const lines = [keys.join(','), ...rows.map((r) => keys.map((k) => csvCell(r[k])).join(','))];
 downloadFile(`iway-${{activeTab}}-${{stamp}}.csv`, lines.join('\n'), 'text/csv;charset=utf-8');
@@ -321,7 +323,7 @@ activeBucketSecs = payload.bucket_secs || 1; history = Array.isArray(payload.poi
 .catch(() => {{}}); }}; document.querySelectorAll('.range-btn').forEach((btn) => {{ btn.addEventListener('click', () => {{ const next = btn.dataset.range;
 if (!VALID_RANGES.has(next)) return; try {{ localStorage.setItem('iway-monitor-range', next); }} catch (_) {{}} loadHistory(next); }}); }}); const renderChart = (cfg) => {{
 const {{ key, svgId, seriesA, seriesB, colorA, colorB, peakId, curAId, curBId, fmtVal, integerScale }} = cfg; const svg = $(svgId); const len = seriesA.length;
-const rawMax = Math.max(0, ...seriesA, ...seriesB); let maxVal = Math.max(1, rawMax); if (integerScale && maxVal > 1 && maxVal % 2 === 1) maxVal += 1;
+let rawMax = 0; for (let i = 0; i < len; i++) {{ if (seriesA[i] > rawMax) rawMax = seriesA[i]; if (seriesB[i] > rawMax) rawMax = seriesB[i]; }} let maxVal = Math.max(1, rawMax); if (integerScale && maxVal > 1 && maxVal % 2 === 1) maxVal += 1;
 $(peakId).textContent = `Peak: ${{fmtVal(rawMax)}}`;
 $(`${{key}}-y-max`).textContent = fmtVal(maxVal);
 $(`${{key}}-y-mid`).textContent = fmtVal(integerScale ? Math.round(maxVal / 2) : maxVal / 2);
@@ -400,7 +402,8 @@ $('proc-fds-pill').classList.toggle('warn', Boolean(fdHigh)); }} if (s.security)
 const aclPart = s.security.acl_blocks ? ` · ${{s.security.acl_blocks}} ACL` : '';
 $('sec-summary').textContent = `${{secState}} · ${{s.security.active_bans}} banned · ${{s.security.banned_rejections}} blocked${{aclPart}}`;
 $('sec-pill').classList.toggle('warn', s.security.active_bans > 0 || s.security.acl_blocks > 0); }} const certsHtml = (s.certificates || []).map((cert) => {{ let cls = '';
-let txt = 'Loaded'; if (cert.days_remaining != null) {{ if (cert.days_remaining <= 0) {{ cls = ' err'; txt = 'Expired'; }}
+let txt = 'Loaded'; if (cert.days_remaining != null) {{ if (cert.days_remaining < 0) {{ cls = ' err'; txt = 'Expired'; }}
+else if (cert.days_remaining === 0) {{ cls = ' err'; txt = '<1d left'; }}
 else if (cert.days_remaining < 3) {{ cls = ' err'; txt = `${{cert.days_remaining}}d left`; }}
 else if (cert.days_remaining < 14) {{ cls = ' warn'; txt = `${{cert.days_remaining}}d left`; }}
 else {{ txt = `${{cert.days_remaining}}d left`; }}
@@ -445,7 +448,9 @@ const n = (last._n || 1) + 1; const txSum = (last._txSum ?? last.tx_bps) + pt.tx
 last.timestamp_secs = pt.timestamp_secs; last.uptime_secs = pt.uptime_secs; last.active_connections = Math.max(last.active_connections, pt.active_connections);
 last.active_relays = Math.max(last.active_relays, pt.active_relays); last.active_udp_sessions = Math.max(last.active_udp_sessions, pt.active_udp_sessions);
 last.tx_bps = Math.round(txSum / n); last.rx_bps = Math.round(rxSum / n); last._n = n; last._txSum = txSum; last._rxSum = rxSum; }} else {{ history.push(pt); }} }} else {{
-history.push(pt); }} const cutoff = pt.uptime_secs - activeWindowSecs; while (history.length > 1 && history[0].uptime_secs < cutoff) {{ history.shift(); }} }};
+history.push(pt); }} const cutoff = pt.uptime_secs - activeWindowSecs; while (history.length > 1 && history[0].uptime_secs < cutoff) {{ history.shift(); }}
+if (history.length > 1000 && activeWindowSecs > 900) {{ loadHistory(activeRange); }}
+if (history.length > 1200) {{ history.splice(0, history.length - 1200); }} }};
 const themeSelect = $('theme-select'); const densityBtn = $('density-btn'); const syncThemeControls = () => {{
 const currentTheme = document.documentElement.getAttribute('data-theme') || 'midnight'; themeSelect.value = currentTheme;
 const isCompact = document.documentElement.getAttribute('data-density') === 'compact'; densityBtn.textContent = isCompact ? 'Comfortable' : 'Compact'; }}; syncThemeControls();

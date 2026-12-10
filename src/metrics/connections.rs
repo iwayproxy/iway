@@ -114,13 +114,15 @@ impl IncomingConnGuard {
 
 impl Drop for IncomingConnGuard {
     fn drop(&mut self) {
+        // Remove from `incoming_connections` BEFORE transferring totals into `closed_bytes_*`
+        // so concurrent `snapshot_clients()` never double-counts the connection's bytes.
+        self.metrics.incoming_connections.remove(&self.entry.id);
         let tx = self.entry.bytes_tx.load(Ordering::Relaxed);
         let rx = self.entry.bytes_rx.load(Ordering::Relaxed);
         if tx > 0 || rx > 0 {
             self.metrics
                 .add_client_closed_bytes(self.entry.peer_ip, self.entry.protocol, tx, rx);
         }
-        self.metrics.incoming_connections.remove(&self.entry.id);
     }
 }
 

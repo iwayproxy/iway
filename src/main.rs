@@ -267,23 +267,23 @@ fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
     Ok(summary)
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let action = match parse_cli_args(env::args().skip(1)) {
         Ok(action) => action,
         Err(err) => {
             eprintln!("Error: {err}");
-            std::process::exit(2);
+            return std::process::ExitCode::from(2);
         }
     };
 
     let config_path = match action {
         CliAction::Version => {
             println!("iway {}", iway::VERSION_WITH_COMMIT);
-            return;
+            return std::process::ExitCode::SUCCESS;
         }
         CliAction::Help => {
             print_help();
-            return;
+            return std::process::ExitCode::SUCCESS;
         }
         CliAction::Check(path) => match check_config_and_certs(&path) {
             Ok(lines) => {
@@ -291,11 +291,11 @@ fn main() {
                 for line in lines {
                     println!("  - {line}");
                 }
-                return;
+                return std::process::ExitCode::SUCCESS;
             }
             Err(err) => {
                 eprintln!("Configuration check failed: {err:#}");
-                std::process::exit(1);
+                return std::process::ExitCode::FAILURE;
             }
         },
         CliAction::Run(path) => path,
@@ -312,7 +312,7 @@ fn main() {
         Ok(config) => Arc::new(config),
         Err(error) => {
             error!("Application error: {}", error);
-            std::process::exit(1);
+            return std::process::ExitCode::FAILURE;
         }
     };
 
@@ -322,7 +322,7 @@ fn main() {
         .unwrap_or_else(|| recommended_worker_threads(1.0));
     if num_threads == 0 {
         error!("Runtime worker_threads must be greater than zero");
-        std::process::exit(1);
+        return std::process::ExitCode::FAILURE;
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(num_threads)
@@ -332,14 +332,16 @@ fn main() {
         Ok(rt) => rt,
         Err(e) => {
             error!("Failed to build tokio runtime: {}", e);
-            std::process::exit(1);
+            return std::process::ExitCode::FAILURE;
         }
     };
 
     if let Err(e) = runtime.block_on(async_main(config, config_path, num_threads)) {
         error!("Application error: {}", e);
-        std::process::exit(1);
+        return std::process::ExitCode::FAILURE;
     }
+
+    std::process::ExitCode::SUCCESS
 }
 
 // #[tokio::main(flavor = "multi_thread", worker_threads = 16)]
@@ -379,17 +381,28 @@ async fn async_main(
     );
 
     // Background TLS certificate watcher: checks file mtimes periodically and hot-reloads on renewal.
-    let cert_check_interval = config.security().cert_check_interval();
+    let (cert_interval_tx, mut cert_interval_rx) =
+        watch::channel(config.security().cert_check_interval());
     let watcher_manager = Arc::clone(&server_manager);
     let mut watcher_shutdown = shutdown_rx;
     let cert_watcher = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(cert_check_interval);
+        let mut current_interval = *cert_interval_rx.borrow();
+        let mut ticker = tokio::time::interval(current_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
         loop {
             tokio::select! {
                 biased;
                 _ = watcher_shutdown.changed() => break,
+                Ok(()) = cert_interval_rx.changed() => {
+                    let updated = *cert_interval_rx.borrow();
+                    if updated != current_interval {
+                        current_interval = updated;
+                        ticker = tokio::time::interval(current_interval);
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        ticker.tick().await;
+                    }
+                }
                 _ = ticker.tick() => {
                     watcher_manager.reload_certificates_if_changed().await;
                 }
@@ -397,7 +410,7 @@ async fn async_main(
         }
     });
 
-    if let Err(error) = run_signal_loop(&server_manager, &config_path).await {
+    if let Err(error) = run_signal_loop(&server_manager, &config_path, &cert_interval_tx).await {
         let _ = shutdown_tx.send(());
         let _ = cert_watcher.await;
         if let Err(stop_error) = server_manager.stop().await {
@@ -453,7 +466,11 @@ fn load_config(path: &Path) -> Result<config::Config> {
     }
 }
 
-async fn run_signal_loop(server_manager: &ServerManager, config_path: &Path) -> Result<()> {
+async fn run_signal_loop(
+    server_manager: &ServerManager,
+    config_path: &Path,
+    cert_interval_tx: &watch::Sender<std::time::Duration>,
+) -> Result<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -482,6 +499,8 @@ async fn run_signal_loop(server_manager: &ServerManager, config_path: &Path) -> 
                             if let Err(err) = server_manager.reload_config(&new_config).await {
                                 warn!("Hot-reload failed (keeping previous configuration): {}", err);
                             } else {
+                                let _ = cert_interval_tx
+                                    .send(new_config.security().cert_check_interval());
                                 info!("Configuration hot-reloaded successfully");
                             }
                         }
@@ -500,7 +519,7 @@ async fn run_signal_loop(server_manager: &ServerManager, config_path: &Path) -> 
 
     #[cfg(windows)]
     {
-        let _ = (server_manager, config_path);
+        let _ = (server_manager, config_path, cert_interval_tx);
         use tokio::signal::windows;
 
         let mut ctrl_c = windows::ctrl_c().context("Failed to install Ctrl+C handler")?;

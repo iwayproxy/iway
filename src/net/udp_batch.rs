@@ -87,41 +87,57 @@ mod imp {
             let storage = self.storage.as_mut().expect("storage present until drop");
             let fd = socket.as_raw_fd();
 
+            let bufs_ptr = storage.bufs.as_mut_ptr();
+            let addrs_ptr = storage.addrs.as_mut_ptr();
+            let iovs_ptr = storage.iovs.as_mut_ptr();
+            let msgs_ptr = storage.msgs.as_mut_ptr();
+
             for i in 0..count {
-                // SAFETY: `i < UDP_BATCH_SIZE`, so `i * UDP_SLOT_SIZE` is within `storage.bufs`.
-                let buf_ptr = unsafe { storage.bufs.as_mut_ptr().add(i * UDP_SLOT_SIZE) };
-                storage.iovs[i] = libc::iovec {
-                    iov_base: buf_ptr.cast(),
-                    iov_len: UDP_SLOT_SIZE,
-                };
-                // Zero-initialize `msghdr` to safely handle private padding fields on musl.
-                let mut hdr: libc::msghdr = unsafe { zeroed() };
-                hdr.msg_name = (&mut storage.addrs[i] as *mut libc::sockaddr_storage).cast();
-                hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                hdr.msg_iov = &mut storage.iovs[i];
-                hdr.msg_iovlen = 1 as _;
-                storage.msgs[i] = libc::mmsghdr {
-                    msg_hdr: hdr,
-                    msg_len: 0,
-                };
+                // SAFETY: `i < count <= UDP_BATCH_SIZE`, so every offset stays within its
+                // respective pre-allocated array with disjoint per-slot pointers.
+                unsafe {
+                    let buf_ptr = bufs_ptr.add(i * UDP_SLOT_SIZE);
+                    let iov_slot = iovs_ptr.add(i);
+                    let addr_slot = addrs_ptr.add(i);
+                    iov_slot.write(libc::iovec {
+                        iov_base: buf_ptr.cast(),
+                        iov_len: UDP_SLOT_SIZE,
+                    });
+                    // Zero-initialize `msghdr` to safely handle private padding fields on musl.
+                    let mut hdr: libc::msghdr = zeroed();
+                    hdr.msg_name = addr_slot.cast();
+                    hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                    hdr.msg_iov = iov_slot;
+                    hdr.msg_iovlen = 1 as _;
+                    msgs_ptr.add(i).write(libc::mmsghdr {
+                        msg_hdr: hdr,
+                        msg_len: 0,
+                    });
+                }
             }
 
             let received = socket.try_io(Interest::READABLE, || {
-                // SAFETY: `msgs[..count]` points to valid buffers/addrs owned by `storage`
-                // for the duration of the non-blocking `recvmmsg` syscall.
-                let ret = unsafe {
-                    libc::recvmmsg(
-                        fd,
-                        storage.msgs.as_mut_ptr(),
-                        count as libc::c_uint,
-                        libc::MSG_DONTWAIT as _,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if ret < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(ret as usize)
+                loop {
+                    // SAFETY: `msgs[..count]` points to valid buffers/addrs owned by `storage`
+                    // for the duration of the non-blocking `recvmmsg` syscall.
+                    let ret = unsafe {
+                        libc::recvmmsg(
+                            fd,
+                            msgs_ptr,
+                            count as libc::c_uint,
+                            libc::MSG_DONTWAIT as _,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ret < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break Err(err);
+                    } else {
+                        break Ok(ret as usize);
+                    }
                 }
             })?;
 
@@ -175,39 +191,48 @@ mod imp {
         let mut iovs: [libc::iovec; UDP_BATCH_SIZE] = unsafe { zeroed() };
         let mut msgs: [libc::mmsghdr; UDP_BATCH_SIZE] = unsafe { zeroed() };
 
-        for i in 0..count {
-            let (dst, payload) = packets[i];
-            let namelen = socket_addr_to_sockaddr(dst, &mut addrs[i]);
-            iovs[i] = libc::iovec {
-                iov_base: payload.as_ptr() as *mut libc::c_void,
-                iov_len: payload.len(),
-            };
-            let mut hdr: libc::msghdr = unsafe { zeroed() };
-            hdr.msg_name = (&mut addrs[i] as *mut libc::sockaddr_storage).cast();
-            hdr.msg_namelen = namelen;
-            hdr.msg_iov = &mut iovs[i];
-            hdr.msg_iovlen = 1 as _;
-            msgs[i] = libc::mmsghdr {
-                msg_hdr: hdr,
-                msg_len: 0,
-            };
+        let addrs_ptr = addrs.as_mut_ptr();
+        let iovs_ptr = iovs.as_mut_ptr();
+        let msgs_ptr = msgs.as_mut_ptr();
+
+        for (i, &(dst, payload)) in packets.iter().enumerate().take(count) {
+            // SAFETY: `i < count <= UDP_BATCH_SIZE`, writing disjoint array slots via raw base pointers.
+            unsafe {
+                let addr_slot = addrs_ptr.add(i);
+                let iov_slot = iovs_ptr.add(i);
+                let namelen = socket_addr_to_sockaddr(dst, &mut *addr_slot);
+                iov_slot.write(libc::iovec {
+                    iov_base: payload.as_ptr() as *mut libc::c_void,
+                    iov_len: payload.len(),
+                });
+                let mut hdr: libc::msghdr = zeroed();
+                hdr.msg_name = addr_slot.cast();
+                hdr.msg_namelen = namelen;
+                hdr.msg_iov = iov_slot;
+                hdr.msg_iovlen = 1 as _;
+                msgs_ptr.add(i).write(libc::mmsghdr {
+                    msg_hdr: hdr,
+                    msg_len: 0,
+                });
+            }
         }
 
         socket.try_io(Interest::WRITABLE, || {
-            // SAFETY: `msgs[..count]` references stack arrays and input `packets` slices
-            // that remain valid for the duration of the non-blocking `sendmmsg` syscall.
-            let ret = unsafe {
-                libc::sendmmsg(
-                    fd,
-                    msgs.as_mut_ptr(),
-                    count as libc::c_uint,
-                    libc::MSG_DONTWAIT as _,
-                )
-            };
-            if ret < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(ret as usize)
+            loop {
+                // SAFETY: `msgs[..count]` references stack arrays and input `packets` slices
+                // that remain valid for the duration of the non-blocking `sendmmsg` syscall.
+                let ret = unsafe {
+                    libc::sendmmsg(fd, msgs_ptr, count as libc::c_uint, libc::MSG_DONTWAIT as _)
+                };
+                if ret < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break Err(err);
+                } else {
+                    break Ok(ret as usize);
+                }
             }
         })
     }

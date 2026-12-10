@@ -45,31 +45,30 @@ impl PacketProcessor {
 
         let assoc_id = packet.assoc_id;
         let pkt_id = packet.pkt_id;
-        let session = context.get_session(assoc_id)?;
 
-        let (address, payload) = if packet.only_one_frag() {
-            (packet.address, packet.payload)
-        } else if let Some(completed_pkt_id) = session.accept(packet)? {
-            let Some((assembled_payload, address)) =
-                session.take_fragmented_packet(completed_pkt_id)
-            else {
-                return Ok(());
-            };
-            let Some(address) = address else {
-                error!(
-                    "No address stored for fragmented packet: associate_id={}, packet_id={}",
-                    assoc_id, completed_pkt_id
-                );
-                bail!("No address stored for fragmented TUIC packet");
-            };
-            (address, assembled_payload)
+        let (session, address, payload) = if packet.only_one_frag() {
+            // For single-fragment packets, resolve DNS and enforce ACL BEFORE creating/touching
+            // a UdpSession so invalid/blocked targets never allocate idle phantom sessions.
+            (None, packet.address, packet.payload)
         } else {
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                debug!(
-                    "associate(ID:{assoc_id}) packet(ID: {pkt_id}) received fragment, waiting for more"
-                );
+            let session = context.get_session(assoc_id)?;
+            if let Some((assembled_payload, address)) = session.accept_and_take(packet)? {
+                let Some(address) = address else {
+                    error!(
+                        "No address stored for fragmented packet: associate_id={}, packet_id={}",
+                        assoc_id, pkt_id
+                    );
+                    bail!("No address stored for fragmented TUIC packet");
+                };
+                (Some(session), address, assembled_payload)
+            } else {
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    debug!(
+                        "associate(ID:{assoc_id}) packet(ID: {pkt_id}) received fragment, waiting for more"
+                    );
+                }
+                return Ok(());
             }
-            return Ok(());
         };
 
         let remote_addr = if let Some(cached) = address.resolve_cached() {
@@ -90,6 +89,11 @@ impl PacketProcessor {
                 );
             }
             bail!("Blocked TUIC UDP destination {remote_addr} by security ACL policy");
+        };
+
+        let session = match session {
+            Some(existing) => existing,
+            None => context.get_session(assoc_id)?,
         };
 
         session.set_last_target_resolved(&address, remote_addr);

@@ -21,6 +21,7 @@ use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig, VarInt};
 use tokio::sync::watch::Receiver;
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 pub struct TuicServer {
@@ -41,6 +42,7 @@ pub struct TuicServer {
     connection_handshake_timeout: Duration,
     auth_timeout: Duration,
     shutdown_grace_period: Duration,
+    shutdown: CancellationToken,
     shutdown_rx: Option<Receiver<()>>,
     metrics: Arc<ServerMetrics>,
     accept_tasks: Vec<JoinHandle<()>>,
@@ -113,6 +115,7 @@ impl TuicServer {
             connection_handshake_timeout: config.runtime().tls_handshake_timeout(),
             auth_timeout: config.runtime().auth_timeout(),
             shutdown_grace_period: config.runtime().shutdown_grace_period(),
+            shutdown: CancellationToken::new(),
             shutdown_rx,
             metrics,
             accept_tasks: Vec::new(),
@@ -153,6 +156,7 @@ struct TuicAcceptSettings {
     connection_handshake_timeout: Duration,
     auth_timeout: Duration,
     shutdown_grace_period: Duration,
+    shutdown: CancellationToken,
     metrics: Arc<ServerMetrics>,
 }
 
@@ -164,42 +168,41 @@ async fn run_accept_loop(
 ) {
     let connection_slots = settings.connection_slots;
     let mut connections = JoinSet::new();
-    let mut pending_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
 
     loop {
-        // Acquire a connection slot before accepting while continuously reaping finished tasks.
-        let permit = match pending_permit.take() {
-            Some(permit) => permit,
-            None => {
-                let acquired = tokio::select! {
-                    biased;
-                    _ = wait_for_shutdown(&mut shutdown_rx) => {
-                        info!("TUIC server received shutdown signal");
-                        None
-                    }
-                    Some(result) = connections.join_next(), if !connections.is_empty() => {
-                        if let Err(error) = result {
-                            debug!("TUIC connection task failed: {}", error);
-                        }
-                        continue;
-                    }
-                    permit = Arc::clone(&connection_slots).acquire_owned() => permit.ok(),
-                };
-                match acquired {
-                    Some(permit) => permit,
-                    None => break,
+        // When saturated, pause accepting without hoarding permits across idle `accept()`
+        // calls so multi-endpoint SO_REUSEPORT shards never starve or black-hole each other.
+        if connection_slots.available_permits() == 0 {
+            let slot_ready = tokio::select! {
+                biased;
+                _ = settings.shutdown.cancelled() => false,
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    info!("TUIC server received shutdown signal");
+                    settings.shutdown.cancel();
+                    false
                 }
+                Some(result) = connections.join_next(), if !connections.is_empty() => {
+                    if let Err(error) = result {
+                        debug!("TUIC connection task failed: {}", error);
+                    }
+                    continue;
+                }
+                permit = connection_slots.acquire() => permit.is_ok(),
+            };
+            if !slot_ready {
+                break;
             }
-        };
+        }
 
         let incoming = tokio::select! {
             biased;
+            _ = settings.shutdown.cancelled() => break,
             _ = wait_for_shutdown(&mut shutdown_rx) => {
                 info!("TUIC server received shutdown signal");
+                settings.shutdown.cancel();
                 break;
             }
             Some(result) = connections.join_next(), if !connections.is_empty() => {
-                pending_permit = Some(permit);
                 if let Err(error) = result {
                     debug!("TUIC connection task failed: {}", error);
                 }
@@ -220,9 +223,16 @@ async fn run_accept_loop(
                 incoming.remote_address()
             );
             incoming.ignore();
-            pending_permit = Some(permit);
             continue;
         }
+        let Ok(permit) = Arc::clone(&connection_slots).try_acquire_owned() else {
+            debug!(
+                "TUIC connection limit reached; refusing connection from {}",
+                incoming.remote_address()
+            );
+            incoming.refuse();
+            continue;
+        };
 
         let processor = Arc::clone(&processor);
         let metrics = Arc::clone(&settings.metrics);
@@ -343,11 +353,15 @@ async fn run_accept_loop(
                 };
                 tokio::select! {
                     biased;
-                    accepted_0rtt = zero_rtt_accepted => {
-                        if !accepted_0rtt
-                            && let Some(error) = hs_conn.close_reason()
+                    _accepted_0rtt = zero_rtt_accepted => {
+                        if let Some(error) = hs_conn.close_reason()
+                            && !hs_context.is_authenticated()
                         {
-                            if !matches!(error, quinn::ConnectionError::LocallyClosed) {
+                            if !matches!(
+                                error,
+                                quinn::ConnectionError::LocallyClosed
+                                    | quinn::ConnectionError::ApplicationClosed(_)
+                            ) {
                                 record_handshake_failure(
                                     &hs_metrics,
                                     peer_addr,
@@ -567,6 +581,7 @@ impl Server for TuicServer {
                         connection_handshake_timeout: self.connection_handshake_timeout,
                         auth_timeout: self.auth_timeout,
                         shutdown_grace_period: self.shutdown_grace_period,
+                        shutdown: self.shutdown.clone(),
                         metrics: Arc::clone(&self.metrics),
                     };
                     self.accept_tasks.push(tokio::spawn(run_accept_loop(
@@ -597,6 +612,7 @@ impl Server for TuicServer {
                 info!("Stopping TUIC server");
                 self.status = ServerStatus::Stopped(Instant::now());
                 self.metrics.set_server_status(self.name, "Stopped");
+                self.shutdown.cancel();
 
                 for ep in &self.eps {
                     ep.close(0u32.into(), b"Server shutdown");
@@ -604,6 +620,7 @@ impl Server for TuicServer {
                 if !self.eps.is_empty() {
                     info!("TUIC endpoint(s) closed");
                 }
+                self.eps.clear();
                 for accept_task in self.accept_tasks.drain(..) {
                     accept_task.await.context("TUIC accept loop task failed")?;
                 }
@@ -618,7 +635,33 @@ impl Server for TuicServer {
         &self.status
     }
 
+    async fn validate_reload(&self, config: &crate::config::Config) -> Result<(), Error> {
+        if !config.tuic().enabled() {
+            bail!("Cannot disable running TUIC server via hot-reload; restart required");
+        }
+        let mut seen = std::collections::HashSet::with_capacity(config.tuic().users().len());
+        for u in config.tuic().users() {
+            let id = uuid::Uuid::parse_str(u.uuid())
+                .with_context(|| format!("Invalid TUIC user UUID: {}", u.uuid()))?;
+            if !seen.insert(id) {
+                bail!("Duplicate TUIC user UUID: {id}");
+            }
+            if u.password().is_empty() {
+                bail!("TUIC user passwords must not be empty");
+            }
+        }
+        TlsCertManager::validate_pair(
+            std::path::Path::new(config.tuic().cert_path()),
+            std::path::Path::new(config.tuic().key_path()),
+        )?;
+        Ok(())
+    }
+
     async fn reload_config(&mut self, config: &crate::config::Config) -> Result<(), Error> {
+        if !config.tuic().enabled() {
+            bail!("Cannot disable running TUIC server via hot-reload; restart required");
+        }
+        let mut seen = std::collections::HashSet::with_capacity(config.tuic().users().len());
         let user_entries = config
             .tuic()
             .users()
@@ -626,6 +669,12 @@ impl Server for TuicServer {
             .map(|u| {
                 let id = uuid::Uuid::parse_str(u.uuid())
                     .with_context(|| format!("Invalid TUIC user UUID: {}", u.uuid()))?;
+                if !seen.insert(id) {
+                    bail!("Duplicate TUIC user UUID: {id}");
+                }
+                if u.password().is_empty() {
+                    bail!("TUIC user passwords must not be empty");
+                }
                 Ok((
                     id,
                     Arc::new(SecretBytes::from_slice(u.password().as_bytes())),

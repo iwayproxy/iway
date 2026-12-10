@@ -37,6 +37,10 @@ pub trait Server: Send + Sync {
 
     fn status(&self) -> &ServerStatus;
 
+    async fn validate_reload(&self, _config: &crate::config::Config) -> Result<(), Error> {
+        Ok(())
+    }
+
     async fn reload_config(&mut self, _config: &crate::config::Config) -> Result<(), Error> {
         Ok(())
     }
@@ -125,6 +129,23 @@ impl ServerManager {
     }
 
     pub async fn reload_config(&self, config: &crate::config::Config) -> Result<(), Error> {
+        // Phase 1: Validate every candidate subsystem (ACL + all running servers) before
+        // mutating any live state so partial failures leave the previous configuration intact.
+        crate::net::acl::OutboundAcl::from_raw(
+            config.security().block_private_outbound(),
+            config.security().blocked_outbound_cidrs(),
+        )
+        .context("Failed to validate outbound ACL")?;
+
+        for (name, server) in &self.servers {
+            let server = server.lock().await;
+            server
+                .validate_reload(config)
+                .await
+                .with_context(|| format!("Failed to validate reload for server {name}"))?;
+        }
+
+        // Phase 2: Commit validated changes atomically across ACL, security policy, and servers.
         crate::net::acl::configure_outbound_acl(
             config.security().block_private_outbound(),
             config.security().blocked_outbound_cidrs(),

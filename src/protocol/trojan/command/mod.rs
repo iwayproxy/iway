@@ -119,6 +119,8 @@ impl TrojanRequest {
             if !initialized_slice(&buf, filled)[..check_len]
                 .iter()
                 .all(u8::is_ascii_hexdigit)
+                || (filled > PASSWORD_HASH_LENGTH
+                    && initialized_slice(&buf, filled)[PASSWORD_HASH_LENGTH] != CRLF[0])
             {
                 return Ok(ReadTrojanRequest::Fallback(
                     initialized_slice(&buf, filled).to_vec(),
@@ -139,6 +141,8 @@ impl TrojanRequest {
                 if !initialized_slice(&buf, filled)[prev_check..next_check]
                     .iter()
                     .all(u8::is_ascii_hexdigit)
+                    || (filled > PASSWORD_HASH_LENGTH
+                        && initialized_slice(&buf, filled)[PASSWORD_HASH_LENGTH] != CRLF[0])
                 {
                     return Ok(ReadTrojanRequest::Fallback(
                         initialized_slice(&buf, filled).to_vec(),
@@ -159,9 +163,7 @@ impl TrojanRequest {
         let mut pos = PASSWORD_HASH_LENGTH + CRLF.len();
 
         if !ensure_stack_bytes(reader, &mut buf, &mut filled, pos + 2).await? {
-            return Ok(ReadTrojanRequest::Fallback(
-                initialized_slice(&buf, filled).to_vec(),
-            ));
+            bail!("Unexpected EOF while reading Trojan command and address type");
         }
 
         let command = CommandType::from_u8(initialized_slice(&buf, filled)[pos])?;
@@ -329,5 +331,41 @@ mod tests {
             ReadTrojanRequest::Fallback(prefix) => assert_eq!(prefix, wire),
             other => panic!("Expected Fallback, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn eof_after_valid_password_hash_errors_instead_of_leaking_hash_to_fallback() {
+        let auth = TrojanAuthenticationManager::new(vec!["secret".to_string()]);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(hash_hex("secret").as_bytes());
+        wire.extend_from_slice(b"\r\n");
+
+        let mut cursor = Cursor::new(wire);
+        let err = TrojanRequest::read_from_with_fallback(&mut cursor, &auth)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Unexpected EOF"));
+    }
+
+    #[tokio::test]
+    async fn fifty_seven_byte_hex_probe_with_bad_byte_56_falls_back_immediately() {
+        let auth = TrojanAuthenticationManager::new(vec!["secret".to_string()]);
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let mut probe = vec![b'a'; PASSWORD_HASH_LENGTH];
+        probe.push(b'X'); // byte 56 != '\r'
+        client.write_all(&probe).await.unwrap();
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TrojanRequest::read_from_with_fallback(&mut server, &auth),
+        )
+        .await
+        .expect("57-byte non-CRLF probe must not stall")
+        .unwrap();
+        match result {
+            ReadTrojanRequest::Fallback(prefix) => assert_eq!(prefix, probe),
+            other => panic!("Expected Fallback, got {other:?}"),
+        }
+        drop(client);
     }
 }

@@ -38,7 +38,9 @@ impl OneShotNotifier {
         self.auth_timeout
     }
 
-    pub fn notify(&self, v: bool) {
+    /// Records the immutable auth decision if unset, returning `true` iff this call
+    /// performed the `None -> Some(v)` transition.
+    pub fn notify(&self, v: bool) -> bool {
         self.tx.send_if_modified(|current| {
             if current.is_some() {
                 false
@@ -46,7 +48,7 @@ impl OneShotNotifier {
                 *current = Some(v);
                 true
             }
-        });
+        })
     }
 
     pub fn is_authenticated(&self) -> bool {

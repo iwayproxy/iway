@@ -131,8 +131,8 @@ impl RuntimeContext {
         Arc::clone(&self.task_slots)
     }
 
-    pub async fn auth_done(&self, result: bool) {
-        self.notifier.notify(result);
+    pub async fn auth_done(&self, result: bool) -> bool {
+        self.notifier.notify(result)
     }
 
     pub async fn wait_for_auth(&self) -> AuthWaitResult {
@@ -167,7 +167,9 @@ impl RuntimeContext {
             None => {}
         }
 
-        if self.udp_sessions.len() >= self.max_sessions {
+        // Reap expired sessions (including uninitialized fragment-only sessions that never
+        // spawned a recv loop) whenever the table grows beyond a small floor or hits its cap.
+        if self.udp_sessions.len() >= self.max_sessions || self.udp_sessions.len() >= 16 {
             self.udp_sessions.retain(|_, session| {
                 if session.is_expired(now, self.reassembly_timeout) {
                     session.close();

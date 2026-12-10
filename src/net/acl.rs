@@ -15,11 +15,13 @@ pub enum IpCidr {
 
 impl IpCidr {
     pub fn contains(&self, ip: IpAddr) -> bool {
-        let canonical = ip.to_canonical();
-        match (*self, canonical) {
-            (IpCidr::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
+        match (*self, ip) {
+            (IpCidr::V4 { network, mask }, _) => match ip.to_canonical() {
+                IpAddr::V4(v4) => (u32::from(v4) & mask) == network,
+                IpAddr::V6(_) => false,
+            },
             (IpCidr::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
-            _ => false,
+            (IpCidr::V6 { .. }, IpAddr::V4(_)) => false,
         }
     }
 }
@@ -122,11 +124,18 @@ fn is_private_or_reserved_v4(v4: Ipv4Addr) -> bool {
         || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
         // "This network" (RFC 1122): 0.0.0.0/8
         || octets[0] == 0
+        // IETF Protocol Assignments (RFC 6890): 192.0.0.0/24
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        // Benchmarking / private VPC ranges (RFC 2544): 198.18.0.0/15
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        // Reserved for future use (RFC 1112): 240.0.0.0/4
+        || (octets[0] & 0xf0) == 240
 }
 
 #[inline]
 fn is_private_or_reserved_v6(v6: Ipv6Addr) -> bool {
-    let seg0 = v6.segments()[0];
+    let segs = v6.segments();
+    let seg0 = segs[0];
     v6.is_loopback()
         || v6.is_unspecified()
         || v6.is_multicast()
@@ -134,6 +143,25 @@ fn is_private_or_reserved_v6(v6: Ipv6Addr) -> bool {
         || (seg0 & 0xfe00) == 0xfc00
         // Link-local unicast: fe80::/10
         || (seg0 & 0xffc0) == 0xfe80
+        // Deprecated site-local unicast (RFC 3879): fec0::/10
+        || (seg0 & 0xffc0) == 0xfec0
+        // NAT64 well-known prefix (RFC 6052): 64:ff9b::/96
+        || segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
+        // NAT64 local-use prefix (RFC 8215): 64:ff9b:1::/48
+        || segs[..3] == [0x0064, 0xff9b, 0x0001]
+        // SIIT IPv4-translated prefix (RFC 2765): ::ffff:0:0:0/96
+        || segs[..6] == [0, 0, 0, 0, 0xffff, 0]
+        // Deprecated IPv4-compatible prefix: ::/96
+        || segs[..6] == [0, 0, 0, 0, 0, 0]
+        // Teredo tunneling (RFC 4380): 2001:0000::/32
+        || (seg0 == 0x2001 && segs[1] == 0x0000)
+        // Discard-only prefix (RFC 6666): 100::/64
+        || segs[..4] == [0x0100, 0, 0, 0]
+        // 6to4 (RFC 3056): 2002::/16 embedding a private/reserved IPv4 address
+        || (seg0 == 0x2002
+            && is_private_or_reserved_v4(Ipv4Addr::from(
+                ((segs[1] as u32) << 16) | (segs[2] as u32),
+            )))
 }
 
 /// Runtime outbound IP access control policy.
@@ -174,6 +202,23 @@ impl OutboundAcl {
         }
         if self.blocked_cidrs.iter().any(|cidr| cidr.contains(ip)) {
             return true;
+        }
+        // On Unix/macOS, connecting to 0.0.0.0 or :: routes to localhost; check loopback
+        // targets against blocked CIDRs so unspecified addresses cannot bypass loopback blocks.
+        if !self.blocked_cidrs.is_empty() && ip.to_canonical().is_unspecified() {
+            let loopbacks: &[IpAddr] = match ip.to_canonical() {
+                IpAddr::V4(_) => &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                IpAddr::V6(_) => &[
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                ],
+            };
+            if loopbacks
+                .iter()
+                .any(|&lo| self.blocked_cidrs.iter().any(|cidr| cidr.contains(lo)))
+            {
+                return true;
+            }
         }
         // If hairpinning would redirect this host IP to loopback, also check the loopback
         // target against blocked CIDRs so neither host-IP CIDRs nor loopback CIDRs can be bypassed.
@@ -236,6 +281,9 @@ pub fn allow_and_normalize(addr: SocketAddr) -> Option<SocketAddr> {
 /// then hairpin-normalizes allowed local host addresses to loopback.
 /// Returns an error if all resolved addresses are blocked.
 pub fn filter_allowed_addrs(addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
+    if addrs.is_empty() {
+        return Ok(addrs);
+    }
     if !ACL_ACTIVE.load(Ordering::Acquire) {
         return Ok(addrs
             .into_iter()
@@ -311,6 +359,16 @@ mod tests {
             "fd00::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "::127.0.0.1",
+            "fec0::1",
+            "2002:a9fe:a9fe::1",
+            "2001:0000::1",
+            "100::1",
+            "198.18.0.1",
+            "240.0.0.1",
         ] {
             assert!(
                 acl.is_blocked(blocked.parse().unwrap()),
@@ -328,5 +386,19 @@ mod tests {
                 "expected {allowed} to be allowed"
             );
         }
+    }
+
+    #[test]
+    fn unspecified_and_broad_v6_cidrs_cannot_be_bypassed() {
+        let loopback_only =
+            OutboundAcl::from_raw(false, &["127.0.0.0/8".into(), "::1/128".into()]).unwrap();
+        assert!(loopback_only.is_blocked("0.0.0.0".parse().unwrap()));
+        assert!(loopback_only.is_blocked("::".parse().unwrap()));
+        assert!(loopback_only.is_blocked("::ffff:0.0.0.0".parse().unwrap()));
+        assert!(!loopback_only.is_blocked("1.1.1.1".parse().unwrap()));
+
+        let block_all_v6: IpCidr = "::/0".parse().unwrap();
+        assert!(block_all_v6.contains("::ffff:1.2.3.4".parse().unwrap()));
+        assert!(!block_all_v6.contains("1.2.3.4".parse().unwrap()));
     }
 }

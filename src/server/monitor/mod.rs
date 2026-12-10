@@ -41,6 +41,7 @@ struct MonitorState {
     auth_token: Arc<ArcSwap<Option<Arc<SecretBytes>>>>,
     auth_rate: Arc<DashMap<IpAddr, AuthRateState>>,
     sse_slots: Arc<Semaphore>,
+    sse_revocation: Arc<ArcSwap<CancellationToken>>,
     default_theme: Arc<ArcSwap<String>>,
 }
 
@@ -57,6 +58,7 @@ pub struct MonitorServer {
     metrics: Arc<ServerMetrics>,
     shutdown_rx: Option<Receiver<()>>,
     shutdown: CancellationToken,
+    sse_revocation: Arc<ArcSwap<CancellationToken>>,
     sampler_task: Option<JoinHandle<()>>,
     server_task: Option<JoinHandle<Result<(), Error>>>,
 }
@@ -80,6 +82,9 @@ impl MonitorServer {
 
         metrics.register_server("Monitor", &listen_addr.to_string(), "Initializing");
 
+        let shutdown = CancellationToken::new();
+        let sse_revocation = Arc::new(ArcSwap::from_pointee(shutdown.child_token()));
+
         Ok(Self {
             name: "Monitor",
             listen_addr,
@@ -92,7 +97,8 @@ impl MonitorServer {
             status: ServerStatus::Initializing(Instant::now()),
             metrics,
             shutdown_rx,
-            shutdown: CancellationToken::new(),
+            shutdown,
+            sse_revocation,
             sampler_task: None,
             server_task: None,
         })
@@ -153,6 +159,7 @@ impl Server for MonitorServer {
             auth_token: Arc::clone(&self.auth_token),
             auth_rate: Arc::new(DashMap::new()),
             sse_slots: Arc::new(Semaphore::new(self.max_clients.max(1))),
+            sse_revocation: Arc::clone(&self.sse_revocation),
             default_theme: Arc::clone(&self.default_theme),
         };
 
@@ -249,12 +256,49 @@ impl Server for MonitorServer {
         &self.status
     }
 
+    async fn validate_reload(&self, config: &crate::config::Config) -> Result<(), Error> {
+        if !config.monitor().enabled() {
+            anyhow::bail!("Cannot disable running Monitor server via hot-reload; restart required");
+        }
+        if let Some(token) = config.monitor().raw_auth_token()
+            && token.trim().is_empty()
+        {
+            anyhow::bail!("[monitor].auth_token must not be empty when set");
+        }
+        if !crate::config::VALID_MONITOR_THEMES.contains(&config.monitor().theme()) {
+            anyhow::bail!(
+                "Invalid [monitor].theme '{}'; expected one of: {}",
+                config.monitor().theme(),
+                crate::config::VALID_MONITOR_THEMES.join(", ")
+            );
+        }
+        Ok(())
+    }
+
     async fn reload_config(&mut self, config: &crate::config::Config) -> Result<(), Error> {
+        self.validate_reload(config).await?;
         let monitor = config.monitor();
         let new_token = monitor
             .auth_token()
             .map(|token| Arc::new(SecretBytes::from_slice(token.as_bytes())));
-        self.auth_token.store(Arc::new(new_token));
+        let prev_token = self.auth_token.swap(Arc::new(new_token));
+        let curr_token = self.auth_token.load();
+        let token_changed = match (
+            prev_token.as_ref().as_deref(),
+            curr_token.as_ref().as_deref(),
+        ) {
+            (Some(a), Some(b)) => a[..] != b[..],
+            (None, None) => false,
+            _ => true,
+        };
+        if token_changed {
+            // Revoke all active SSE streams immediately so clients holding an old or
+            // unauthenticated session must re-authenticate with the updated token.
+            let old_revocation = self
+                .sse_revocation
+                .swap(Arc::new(self.shutdown.child_token()));
+            old_revocation.cancel();
+        }
         self.default_theme
             .store(Arc::new(monitor.theme().to_string()));
         info!(
@@ -653,6 +697,25 @@ async fn api_security_unban(
     )
 }
 
+struct CancelOnToken<S> {
+    inner: S,
+    cancelled: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+}
+
+impl<S: tokio_stream::Stream + Unpin> tokio_stream::Stream for CancelOnToken<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.cancelled.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        std::pin::Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
 async fn api_events(State(state): State<MonitorState>) -> Response {
     let Ok(permit) = Arc::clone(&state.sse_slots).try_acquire_owned() else {
         return (
@@ -662,6 +725,7 @@ async fn api_events(State(state): State<MonitorState>) -> Response {
             .into_response();
     };
 
+    let cancel_token = state.sse_revocation.load_full().as_ref().clone();
     let initial_payload =
         serde_json::to_string(&state.metrics.status_payload()).unwrap_or_else(|_| "{}".to_string());
     let rx = state.tx.subscribe();
@@ -680,7 +744,10 @@ async fn api_events(State(state): State<MonitorState>) -> Response {
         }
     });
 
-    let stream = initial_stream.chain(live_stream);
+    let stream = CancelOnToken {
+        inner: initial_stream.chain(live_stream),
+        cancelled: Box::pin(cancel_token.cancelled_owned()),
+    };
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
@@ -779,6 +846,7 @@ mod tests {
             "198.51.100.99:40002".parse().unwrap(),
             "TLS handshake timed out",
         );
+        let shutdown = CancellationToken::new();
         let (tx, _rx) = broadcast::channel(8);
         let state = MonitorState {
             metrics: Arc::clone(&metrics),
@@ -788,10 +856,10 @@ mod tests {
             )))),
             auth_rate: Arc::new(DashMap::new()),
             sse_slots: Arc::new(Semaphore::new(4)),
+            sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
             default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
         };
 
-        let shutdown = CancellationToken::new();
         let server_shutdown = shutdown.clone();
         let server_task = tokio::spawn(async move {
             axum::serve(listener, build_router(state))
@@ -953,6 +1021,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let metrics = Arc::new(ServerMetrics::new());
+        let shutdown = CancellationToken::new();
         let (tx, _rx) = broadcast::channel(4);
         let state = MonitorState {
             metrics,
@@ -962,10 +1031,10 @@ mod tests {
             )))),
             auth_rate: Arc::new(DashMap::new()),
             sse_slots: Arc::new(Semaphore::new(4)),
+            sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
             default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
         };
 
-        let shutdown = CancellationToken::new();
         let server_shutdown = shutdown.clone();
         let server_task = tokio::spawn(async move {
             axum::serve(
@@ -1052,5 +1121,93 @@ mod tests {
             "Basic dXNlcjpzZWNyZXQ=",
             b"secret"
         ));
+        // RFC 9110 case-insensitive auth schemes.
+        assert!(auth::verify_authorization_header(
+            "bearer secret",
+            b"secret"
+        ));
+        assert!(auth::verify_authorization_header(
+            "basic dXNlcjpzZWNyZXQ=",
+            b"secret"
+        ));
+    }
+
+    #[tokio::test]
+    async fn monitor_allows_reverse_proxy_host_and_blocks_cross_origin_post() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let (tx, _rx) = broadcast::channel(4);
+        let state = MonitorState {
+            metrics: Arc::new(ServerMetrics::new()),
+            tx,
+            auth_token: Arc::new(ArcSwap::from_pointee(None)),
+            auth_rate: Arc::new(DashMap::new()),
+            sse_slots: Arc::new(Semaphore::new(4)),
+            sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
+            default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
+        };
+        let server_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, build_router(state))
+                .with_graceful_shutdown(async move {
+                    server_shutdown.cancelled().await;
+                })
+                .await
+                .unwrap();
+        });
+
+        // Reverse-proxied Host header (e.g., Nginx/Caddy forwarding a domain to 127.0.0.1) must succeed.
+        let mut s1 = TcpStream::connect(addr).await.unwrap();
+        s1.write_all(
+            b"GET /api/status HTTP/1.1\r\nHost: monitor.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut r1 = String::new();
+        tokio::time::timeout(Duration::from_secs(2), s1.read_to_string(&mut r1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r1.starts_with("HTTP/1.1 200"), "expected 200, got {r1}");
+
+        // Same-origin POST behind default reverse proxy (Host rewritten, Sec-Fetch-Site: same-origin) succeeds.
+        let body = r#"{"ip":"198.51.100.1","duration_secs":60}"#;
+        let same_origin_req = format!(
+            "POST /api/security/ban HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://monitor.example.com\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            addr.port(),
+            body.len(),
+            body
+        );
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        s2.write_all(same_origin_req.as_bytes()).await.unwrap();
+        let mut r2 = String::new();
+        tokio::time::timeout(Duration::from_secs(2), s2.read_to_string(&mut r2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r2.starts_with("HTTP/1.1 200"), "expected 200, got {r2}");
+
+        // Cross-origin POST must be rejected.
+        let cross_origin_req = format!(
+            "POST /api/security/ban HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            addr.port(),
+            body.len(),
+            body
+        );
+        let mut s3 = TcpStream::connect(addr).await.unwrap();
+        s3.write_all(cross_origin_req.as_bytes()).await.unwrap();
+        let mut r3 = String::new();
+        tokio::time::timeout(Duration::from_secs(2), s3.read_to_string(&mut r3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r3.starts_with("HTTP/1.1 403"), "expected 403, got {r3}");
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

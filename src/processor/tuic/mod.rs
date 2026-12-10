@@ -18,7 +18,8 @@ use crate::metrics::{ClientEventKind, ServerMetrics};
 use crate::processor::tuic::command::CommandUniprocessor;
 use crate::processor::tuic::context::RuntimeContext;
 use crate::processor::tuic::session::UdpRelayMode;
-use crate::protocol::tuic::command::Command;
+use crate::protocol::tuic::command::{Command, CommandType};
+use crate::protocol::tuic::header::Header;
 
 enum FastTarget<'a> {
     Socket(SocketAddr),
@@ -44,6 +45,9 @@ fn parse_fast_datagram_packet(bytes: &[u8]) -> Option<FastDatagramPacket<'_>> {
     }
     let assoc_id = u16::from_be_bytes([bytes[2], bytes[3]]);
     let size = u16::from_be_bytes([bytes[8], bytes[9]]) as usize;
+    if size > crate::protocol::tuic::command::packet::MAX_UDP_PACKET_SIZE {
+        return None;
+    }
     let addr_slice = &bytes[10..];
     let (target, addr_len) = match *addr_slice.first()? {
         // IPv4
@@ -82,6 +86,9 @@ fn parse_fast_datagram_packet(bytes: &[u8]) -> Option<FastDatagramPacket<'_>> {
 
     let payload_start = 10 + addr_len;
     let payload_end = payload_start.checked_add(size)?;
+    if payload_end != bytes.len() {
+        return None;
+    }
     let payload = bytes.get(payload_start..payload_end)?;
     Some(FastDatagramPacket {
         assoc_id,
@@ -109,11 +116,25 @@ impl TuicConnectionProcessor {
         let command_read_timeout = self.command_read_timeout;
         let mut command_tasks = tokio::task::JoinSet::new();
         loop {
+            while let Some(result) = command_tasks.try_join_next() {
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => debug!("TUIC unidirectional command failed: {}", error),
+                    Err(error) => debug!("TUIC command task failed: {}", error),
+                }
+            }
             tokio::select! {
                 biased;
                 _ = connection.closed() => break,
+                Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
+                    match result {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => debug!("TUIC unidirectional command failed: {}", error),
+                        Err(error) => debug!("TUIC command task failed: {}", error),
+                    }
+                }
                 accepted = connection.accept_uni() => {
-                    let recv_stream = match accepted {
+                    let mut recv_stream = match accepted {
                         Ok(recv_stream) => recv_stream,
                         Err(quinn::ConnectionError::ApplicationClosed(_)
                             | quinn::ConnectionError::ConnectionClosed(_)) => break,
@@ -122,31 +143,64 @@ impl TuicConnectionProcessor {
                             break;
                         }
                     };
-                    // Never allow global or per-connection task saturation to starve an
-                    // unauthenticated connection's Authenticate command. When either pool is
-                    // full before auth completes, bound probing to `auth_probe_slots` (4 slots)
-                    // so unauthenticated floods cannot amplify task fan-out.
-                    let (conn_permit, permit, auth_only) = if context.is_authenticated() {
-                        let conn_permit = tokio::select! {
-                            biased;
-                            _ = connection.closed() => break,
-                            permit = Arc::clone(&conn_task_slots).acquire_owned() => permit?,
+                    // Strictly isolate pre-auth uni-streams to `auth_probe_slots` (4 slots per
+                    // connection) so unauthenticated peers can NEVER exhaust global
+                    // `connection_tasks` or allocate 64 KiB packet buffers before auth succeeds,
+                    // while valid `Authenticate` commands remain immune to global saturation.
+                    let (conn_permit, global_permit, pre_auth) = if context.is_authenticated() {
+                        let permits = loop {
+                            let gp = tokio::select! {
+                                biased;
+                                _ = connection.closed() => break None,
+                                Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
+                                    match result {
+                                        Ok(Ok(_)) => {}
+                                        Ok(Err(error)) => debug!("TUIC unidirectional command failed: {}", error),
+                                        Err(error) => debug!("TUIC command task failed: {}", error),
+                                    }
+                                    continue;
+                                }
+                                permit = Arc::clone(&self.connection_tasks).acquire_owned() => permit?,
+                            };
+                            match Arc::clone(&conn_task_slots).try_acquire_owned() {
+                                Ok(cp) => break Some((cp, gp)),
+                                Err(_) => {
+                                    drop(gp);
+                                    tokio::select! {
+                                        biased;
+                                        _ = connection.closed() => break None,
+                                        Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
+                                            match result {
+                                                Ok(Ok(_)) => {}
+                                                Ok(Err(error)) => debug!("TUIC unidirectional command failed: {}", error),
+                                                Err(error) => debug!("TUIC command task failed: {}", error),
+                                            }
+                                        }
+                                        permit = conn_task_slots.acquire() => {
+                                            if permit.is_err() {
+                                                break None;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         };
-                        let permit = tokio::select! {
-                            biased;
-                            _ = connection.closed() => break,
-                            permit = Arc::clone(&self.connection_tasks).acquire_owned() => permit?,
+                        let Some((cp, gp)) = permits else {
+                            break;
                         };
-                        (conn_permit, Some(permit), false)
-                    } else if let Ok(global_permit) =
-                        Arc::clone(&self.connection_tasks).try_acquire_owned()
-                        && let Ok(conn_permit) = Arc::clone(&conn_task_slots).try_acquire_owned()
-                    {
-                        (conn_permit, Some(global_permit), false)
+                        (cp, Some(gp), false)
                     } else {
                         let probe_permit = tokio::select! {
                             biased;
                             _ = connection.closed() => break,
+                            Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
+                                match result {
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(error)) => debug!("TUIC unidirectional command failed: {}", error),
+                                    Err(error) => debug!("TUIC command task failed: {}", error),
+                                }
+                                continue;
+                            }
                             permit = Arc::clone(&auth_probe_slots).acquire_owned() => permit?,
                         };
                         (probe_permit, None, true)
@@ -155,45 +209,67 @@ impl TuicConnectionProcessor {
                     let command_processor = Arc::clone(&self.command_processor);
                     let connection = Arc::clone(&connection);
                     let metrics = Arc::clone(&self.metrics);
+                    let conn_slots_for_task = Arc::clone(&conn_task_slots);
+                    let global_slots_for_task = Arc::clone(&self.connection_tasks);
                     command_tasks.spawn(async move {
-                        let _conn_permit = conn_permit;
-                        let _permit = permit;
+                        let mut _conn_permit = conn_permit;
+                        let mut _global_permit = global_permit;
+
+                        let header = match tokio::time::timeout(
+                            command_read_timeout,
+                            Header::read_from(&mut recv_stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok(header)) => header,
+                            Ok(Err(error)) => {
+                                handle_pre_auth_read_error(&context, &connection, &metrics, error).await;
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                debug!(
+                                    "Timed out reading unidirectional header after {:?}",
+                                    command_read_timeout
+                                );
+                                return Ok(());
+                            }
+                        };
+
+                        // For non-Authenticate commands arriving before auth completes (e.g., 0-RTT
+                        // early streams), wait for authentication BEFORE reading the command body
+                        // or touching normal task pools so unauthenticated peers cannot trigger
+                        // 64 KiB Packet allocations or exhaust global task permits.
+                        if pre_auth && !matches!(header.command_type(), CommandType::Authenticate) {
+                            let auth = tokio::select! {
+                                biased;
+                                _ = connection.closed() => return Ok(()),
+                                res = context.wait_for_auth() => res,
+                            };
+                            if !auth.is_authenticated() {
+                                return Ok(());
+                            }
+                            // Swap probe permit for regular global + per-connection permits.
+                            let Ok(gp) = global_slots_for_task.try_acquire_owned() else {
+                                debug!("Dropped pre-auth 0-RTT uni command while global task slots are full");
+                                return Ok(());
+                            };
+                            let Ok(cp) = conn_slots_for_task.try_acquire_owned() else {
+                                debug!("Dropped pre-auth 0-RTT uni command while connection task slots are full");
+                                return Ok(());
+                            };
+                            _conn_permit = cp;
+                            _global_permit = Some(gp);
+                        }
+
                         let command = match tokio::time::timeout(
                             command_read_timeout,
-                            Command::read_from(recv_stream),
+                            Command::read_body_from(header, recv_stream),
                         )
                         .await
                         {
                             Ok(Ok(command)) => command,
                             Ok(Err(error)) => {
-                                debug!("Failed to read unidirectional command: {}", error);
-                                let is_transport_abort = error.chain().any(|cause| {
-                                    cause.downcast_ref::<std::io::Error>().is_some()
-                                        || cause.downcast_ref::<quinn::ReadError>().is_some()
-                                });
-                                if !is_transport_abort
-                                    && !context.is_authenticated()
-                                    && connection.close_reason().is_none()
-                                {
-                                    if context.mark_auth_recorded() {
-                                        let detail = match context.handshake_meta() {
-                                            Some(meta) => format!(
-                                                "Invalid pre-auth TUIC stream: {error} [{meta}]"
-                                            ),
-                                            None => {
-                                                format!("Invalid pre-auth TUIC stream: {error}")
-                                            }
-                                        };
-                                        metrics.record_client_event(
-                                            "TUIC v5",
-                                            ClientEventKind::TlsFallback,
-                                            connection.remote_address(),
-                                            detail,
-                                        );
-                                    }
-                                    context.auth_done(false).await;
-                                    connection.close(0u32.into(), b"invalid command");
-                                }
+                                handle_pre_auth_read_error(&context, &connection, &metrics, error).await;
                                 return Ok(());
                             }
                             Err(_) => {
@@ -204,23 +280,10 @@ impl TuicConnectionProcessor {
                                 return Ok(());
                             }
                         };
-                        if auth_only && !matches!(command, Command::Authenticate(_)) {
-                            debug!(
-                                "Dropped pre-auth unidirectional command while task slots are full"
-                            );
-                            return Ok(());
-                        }
                         command_processor
                             .process(context, connection, command, UdpRelayMode::Quic)
                             .await
                     });
-                }
-                Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
-                    match result {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) => debug!("TUIC unidirectional command failed: {}", error),
-                        Err(error) => debug!("TUIC command task failed: {}", error),
-                    }
                 }
             }
         }
@@ -273,9 +336,23 @@ impl TuicConnectionProcessor {
         let mut command_tasks = tokio::task::JoinSet::new();
 
         loop {
+            while let Some(result) = command_tasks.try_join_next() {
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => debug!("TUIC datagram command failed: {}", error),
+                    Err(error) => debug!("TUIC datagram task failed: {}", error),
+                }
+            }
             tokio::select! {
                 biased;
                 _ = connection.closed() => break,
+                Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
+                    match result {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => debug!("TUIC datagram command failed: {}", error),
+                        Err(error) => debug!("TUIC datagram task failed: {}", error),
+                    }
+                }
                 received = connection.read_datagram() => {
                     let bytes = match received {
                         Ok(bytes) => bytes,
@@ -301,44 +378,49 @@ impl TuicConnectionProcessor {
                                 debug!("Blocked TUIC fast-path UDP destination {}", raw_addr);
                                 continue;
                             };
-                            if let Ok(session) = context.get_session(fast.assoc_id) {
-                                session.set_last_target_if_changed(remote_addr, || match fast.target
-                                {
-                                    FastTarget::Socket(addr) => addr.to_string(),
-                                    FastTarget::Domain(host, port) => format!("{host}:{port}"),
-                                });
-                                match session.try_send_packet_fast(remote_addr, fast.payload) {
-                                    Ok(true) => continue,
-                                    Ok(false) => {}
-                                    Err(error) => {
-                                        if crate::net::util::is_udp_unreachable_error(&error)
-                                            && remote_addr.is_ipv6()
-                                            && let FastTarget::Domain(host, port) = fast.target
-                                            && let Some(v4_raw) =
-                                                crate::net::dns::lookup_cached_v4(host, port)
-                                            && let Some(v4_addr) =
-                                                crate::net::acl::allow_and_normalize(v4_raw)
+                            let session = match context.get_session(fast.assoc_id) {
+                                Ok(session) => session,
+                                Err(error) => {
+                                    debug!("Dropped TUIC fast-path UDP datagram: {}", error);
+                                    continue;
+                                }
+                            };
+                            session.set_last_target_if_changed(remote_addr, || match fast.target
+                            {
+                                FastTarget::Socket(addr) => addr.to_string(),
+                                FastTarget::Domain(host, port) => format!("{host}:{port}"),
+                            });
+                            match session.try_send_packet_fast(remote_addr, fast.payload) {
+                                Ok(true) => continue,
+                                Ok(false) => {}
+                                Err(error) => {
+                                    if crate::net::util::is_udp_unreachable_error(&error)
+                                        && remote_addr.is_ipv6()
+                                        && let FastTarget::Domain(host, port) = fast.target
+                                        && let Some(v4_raw) =
+                                            crate::net::dns::lookup_cached_v4(host, port)
+                                        && let Some(v4_addr) =
+                                            crate::net::acl::allow_and_normalize(v4_raw)
+                                    {
+                                        session.set_last_target_if_changed(v4_addr, || {
+                                            format!("{host}:{port}")
+                                        });
+                                        match session
+                                            .try_send_packet_fast(v4_addr, fast.payload)
                                         {
-                                            session.set_last_target_if_changed(v4_addr, || {
-                                                format!("{host}:{port}")
-                                            });
-                                            match session
-                                                .try_send_packet_fast(v4_addr, fast.payload)
-                                            {
-                                                Ok(true) => continue,
-                                                Ok(false) => {}
-                                                Err(fallback_err) => {
-                                                    debug!(
-                                                        "TUIC fast-path UDP IPv4 fallback send failed: {}",
-                                                        fallback_err
-                                                    );
-                                                    continue;
-                                                }
+                                            Ok(true) => continue,
+                                            Ok(false) => {}
+                                            Err(fallback_err) => {
+                                                debug!(
+                                                    "TUIC fast-path UDP IPv4 fallback send failed: {}",
+                                                    fallback_err
+                                                );
+                                                continue;
                                             }
-                                        } else {
-                                            debug!("TUIC fast-path UDP send failed: {}", error);
-                                            continue;
                                         }
+                                    } else {
+                                        debug!("TUIC fast-path UDP send failed: {}", error);
+                                        continue;
                                     }
                                 }
                             }
@@ -365,20 +447,20 @@ impl TuicConnectionProcessor {
                             continue;
                         }
                         Command::Packet(packet) => {
-                            let permit = tokio::select! {
-                                biased;
-                                _ = connection.closed() => break,
-                                permit = Arc::clone(&datagram_slots).acquire_owned() => permit?,
+                            // Never block the datagram receive loop on slow-path task saturation:
+                            // UDP datagrams are unreliable, and blocking here would head-of-line
+                            // stall fast-path UDP, Heartbeat, and Dissociate on this connection.
+                            let Ok(permit) = Arc::clone(&datagram_slots).try_acquire_owned() else {
+                                debug!("Dropped TUIC slow-path UDP datagram (per-connection datagram cap)");
+                                continue;
                             };
-                            let conn_permit = tokio::select! {
-                                biased;
-                                _ = connection.closed() => break,
-                                permit = Arc::clone(&conn_task_slots).acquire_owned() => permit?,
+                            let Ok(conn_permit) = Arc::clone(&conn_task_slots).try_acquire_owned() else {
+                                debug!("Dropped TUIC slow-path UDP datagram (per-connection task cap)");
+                                continue;
                             };
-                            let task_permit = tokio::select! {
-                                biased;
-                                _ = connection.closed() => break,
-                                permit = Arc::clone(&connection_tasks).acquire_owned() => permit?,
+                            let Ok(task_permit) = Arc::clone(&connection_tasks).try_acquire_owned() else {
+                                debug!("Dropped TUIC slow-path UDP datagram (global task cap)");
+                                continue;
                             };
 
                             let context = Arc::clone(&context);
@@ -398,13 +480,6 @@ impl TuicConnectionProcessor {
                                     .await
                             });
                         }
-                    }
-                }
-                Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
-                    match result {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) => debug!("TUIC datagram command failed: {}", error),
-                        Err(error) => debug!("TUIC datagram task failed: {}", error),
                     }
                 }
             }
@@ -464,6 +539,35 @@ impl TuicConnectionProcessor {
     }
 }
 
+async fn handle_pre_auth_read_error(
+    context: &RuntimeContext,
+    connection: &Connection,
+    metrics: &ServerMetrics,
+    error: anyhow::Error,
+) {
+    debug!("Failed to read unidirectional command: {}", error);
+    let is_transport_abort = error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some()
+            || cause.downcast_ref::<quinn::ReadError>().is_some()
+    });
+    if !is_transport_abort && !context.is_authenticated() && connection.close_reason().is_none() {
+        if context.mark_auth_recorded() {
+            let detail = match context.handshake_meta() {
+                Some(meta) => format!("Invalid pre-auth TUIC stream: {error} [{meta}]"),
+                None => format!("Invalid pre-auth TUIC stream: {error}"),
+            };
+            metrics.record_client_event(
+                "TUIC v5",
+                ClientEventKind::TlsFallback,
+                connection.remote_address(),
+                detail,
+            );
+        }
+        context.auth_done(false).await;
+        connection.close(0u32.into(), b"invalid command");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,6 +609,11 @@ mod tests {
         ));
 
         // Multi-fragment packet must return None so full parser + reassembly handles it.
+        let mut padded_frame = domain_frame.clone();
+        padded_frame.extend_from_slice(b"trailing");
+        assert!(parse_fast_datagram_packet(&padded_frame).is_none());
+        assert!(Command::parse_bytes(bytes::Bytes::from(padded_frame)).is_err());
+
         domain_frame[6] = 2; // frag_total = 2
         assert!(parse_fast_datagram_packet(&domain_frame).is_none());
 

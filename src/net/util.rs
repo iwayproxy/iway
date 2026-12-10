@@ -137,8 +137,16 @@ impl Drop for PooledUdpBuf {
 static GLOBAL_UDP_BUF_POOL: LazyLock<Mutex<Vec<Vec<u8>>>> =
     LazyLock::new(|| Mutex::new(Vec::with_capacity(UDP_BUF_POOL_MAX_BUFFERS)));
 
-/// Compact, zero-dependency fast hasher (FxHash-style) for internal fixed/bounded maps
-/// (UUID auth table, bounded DNS cache, per-session UDP fragment map).
+/// Per-process randomized initial state for `FxBuildHasher` to prevent HashDoS on
+/// attacker-controlled keys (such as DNS hostnames).
+static FX_HASH_SEED: LazyLock<u64> = LazyLock::new(|| {
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+});
+
+/// Compact, zero-dependency fast hasher (FxHash-style) with per-process random seeding
+/// for internal fixed/bounded maps (UUID auth table, bounded DNS cache, per-session UDP maps).
 #[derive(Default, Clone, Copy)]
 pub(crate) struct FxBuildHasher;
 
@@ -215,7 +223,9 @@ impl BuildHasher for FxBuildHasher {
 
     #[inline(always)]
     fn build_hasher(&self) -> Self::Hasher {
-        FxHasher { state: 0 }
+        FxHasher {
+            state: *FX_HASH_SEED,
+        }
     }
 }
 
@@ -268,8 +278,9 @@ impl LocalIpCache {
                 .last_refresh_ms
                 .compare_exchange(last_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
+            && let Some(fresh) = try_build_local_ips()
         {
-            self.ips.store(Arc::new(build_local_ips()));
+            self.ips.store(Arc::new(fresh));
             self.generation.fetch_add(1, Ordering::Release);
         }
     }
@@ -299,7 +310,7 @@ fn with_local_ips<R>(f: impl FnOnce(&LocalIpSet) -> R) -> R {
     LOCAL_IP_CACHE.with(|tls| {
         let next = tls.ticks.get().wrapping_add(1);
         tls.ticks.set(next);
-        if (next & 0x3FFF) == 0 {
+        if (next & 0x0F) == 0 || next == 1 {
             LOCAL_IPS.maybe_refresh();
         }
         let current_gen = LOCAL_IPS.generation.load(Ordering::Acquire);
@@ -321,24 +332,23 @@ fn with_local_ips<R>(f: impl FnOnce(&LocalIpSet) -> R) -> R {
     })
 }
 
-fn build_local_ips() -> LocalIpSet {
+fn try_build_local_ips() -> Option<LocalIpSet> {
+    let ifaces = if_addrs::get_if_addrs().ok()?;
     let mut v4 = Vec::with_capacity(8);
     let mut v6 = Vec::with_capacity(8);
 
-    if let Ok(ifaces) = if_addrs::get_if_addrs() {
-        for iface in ifaces {
-            match iface.ip() {
-                IpAddr::V4(addr) => {
-                    let raw = u32::from(addr);
-                    if !v4.contains(&raw) {
-                        v4.push(raw);
-                    }
+    for iface in ifaces {
+        match iface.ip() {
+            IpAddr::V4(addr) => {
+                let raw = u32::from(addr);
+                if !v4.contains(&raw) {
+                    v4.push(raw);
                 }
-                IpAddr::V6(addr) => {
-                    let raw = u128::from(addr);
-                    if !v6.contains(&raw) {
-                        v6.push(raw);
-                    }
+            }
+            IpAddr::V6(addr) => {
+                let raw = u128::from(addr);
+                if !v6.contains(&raw) {
+                    v6.push(raw);
                 }
             }
         }
@@ -353,10 +363,17 @@ fn build_local_ips() -> LocalIpSet {
         v6.push(lo6);
     }
 
-    LocalIpSet {
+    Some(LocalIpSet {
         v4: v4.into_boxed_slice(),
         v6: v6.into_boxed_slice(),
-    }
+    })
+}
+
+fn build_local_ips() -> LocalIpSet {
+    try_build_local_ips().unwrap_or_else(|| LocalIpSet {
+        v4: Box::new([u32::from(Ipv4Addr::LOCALHOST)]),
+        v6: Box::new([u128::from(Ipv6Addr::LOCALHOST)]),
+    })
 }
 
 static LOCAL_IPS: LazyLock<LocalIpCache> = LazyLock::new(LocalIpCache::new);

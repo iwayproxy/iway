@@ -30,9 +30,10 @@ pub(super) fn collect_process_health() -> ProcessHealthSnapshot {
                     None
                 }
             });
+        // Subtract 1 for the directory reader FD opened by `read_dir("/proc/self/fd")`.
         let open_fds = std::fs::read_dir("/proc/self/fd")
             .ok()
-            .map(|iter| iter.count());
+            .map(|iter| iter.count().saturating_sub(1));
         let fd_limit = {
             let mut rl = libc::rlimit {
                 rlim_cur: 0,
@@ -111,7 +112,10 @@ pub(super) fn collect_process_health() -> ProcessHealthSnapshot {
             }
         };
 
-        let open_fds = std::fs::read_dir("/dev/fd").ok().map(|iter| iter.count());
+        // Subtract 1 for the directory reader FD opened by `read_dir("/dev/fd")`.
+        let open_fds = std::fs::read_dir("/dev/fd")
+            .ok()
+            .map(|iter| iter.count().saturating_sub(1));
         let fd_limit = {
             let mut rl = Rlimit {
                 rlim_cur: 0,

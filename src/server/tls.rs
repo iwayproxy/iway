@@ -36,12 +36,13 @@ impl TlsCertManager {
     }
 
     /// Loads the initial certificate and key, creates the `PeerAwareCertResolver`,
-    /// records mtimes, and reports certificate expiry to `metrics`.
+    /// records mtimes (captured before reading to avoid TOCTOU misses), and reports expiry.
     pub fn init(&mut self, metrics: &ServerMetrics) -> Result<Arc<PeerAwareCertResolver>> {
+        let mtimes = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
         let (cert_key, expires_at) = Self::load_certified_key(&self.cert_path, &self.key_path)?;
         let resolver = Arc::new(PeerAwareCertResolver::new(cert_key));
         self.resolver = Some(Arc::clone(&resolver));
-        self.mtimes = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
+        self.mtimes = mtimes;
         metrics.register_certificate(
             self.protocol,
             self.cert_path.display().to_string(),
@@ -49,6 +50,13 @@ impl TlsCertManager {
         );
         warn_if_cert_expiring(self.protocol, &self.cert_path, expires_at);
         Ok(resolver)
+    }
+
+    /// Validates that a candidate certificate/key pair exists, parses cleanly, and matches
+    /// without mutating active resolver state (used for two-phase atomic hot-reloads).
+    pub fn validate_pair(cert_path: &Path, key_path: &Path) -> Result<()> {
+        Self::load_certified_key(cert_path, key_path)?;
+        Ok(())
     }
 
     /// Atomically loads and validates a certificate/key pair from candidate paths before
@@ -59,11 +67,12 @@ impl TlsCertManager {
         key_path: PathBuf,
         metrics: &ServerMetrics,
     ) -> Result<()> {
+        let mtimes = (file_mtime(&cert_path), file_mtime(&key_path));
         let (cert_key, expires_at) = Self::load_certified_key(&cert_path, &key_path)?;
         if let Some(resolver) = &self.resolver {
             resolver.update(cert_key);
         }
-        self.mtimes = (file_mtime(&cert_path), file_mtime(&key_path));
+        self.mtimes = mtimes;
         self.cert_path = cert_path;
         self.key_path = key_path;
         metrics.register_certificate(
@@ -185,7 +194,11 @@ pub fn build_certified_key(
         .load_private_key(key)
         .context("Invalid private key")?;
 
-    Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
+    let cert_key = CertifiedKey::new(certs, signing_key);
+    cert_key
+        .keys_match()
+        .context("TLS certificate and private key do not match")?;
+    Ok(Arc::new(cert_key))
 }
 
 /// Builds a TLS 1.3-only `ServerConfig` backed by the post-quantum `aws-lc-rs` provider
@@ -283,6 +296,9 @@ fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Option<u64> {
     let text = std::str::from_utf8(bytes).ok()?;
     let trimmed = text.strip_suffix('Z')?;
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let (year, rest) = match tag {
         // UTCTime: YYMMDDHHMMSSZ
         0x17 if trimmed.len() == 12 => {
@@ -586,5 +602,34 @@ mod tests {
         let _ = conn.closed().await;
         client_ep.wait_idle().await;
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn rejects_mismatched_cert_and_private_key() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let certs = load_certs(&manifest_dir.join("server.crt")).unwrap();
+        // Valid RFC 8410 Ed25519 PKCS#8 v1 private key unrelated to `server.crt`.
+        let mut ed25519_pkcs8 = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        ed25519_pkcs8.extend_from_slice(&[0x42u8; 32]);
+        let mismatched_key =
+            PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(ed25519_pkcs8));
+        let err = build_certified_key(certs, mismatched_key).unwrap_err();
+        assert!(
+            err.to_string().contains("do not match"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn parse_asn1_time_rejects_non_ascii_utf8_without_panicking() {
+        // 12 UTF-8 bytes before 'Z', with a multi-byte char straddling index 2.
+        assert_eq!(parse_asn1_time(0x17, "0é010100000Z".as_bytes()), None);
+        // 14 UTF-8 bytes before 'Z', with a multi-byte char straddling index 4.
+        assert_eq!(parse_asn1_time(0x18, "202é010100000Z".as_bytes()), None);
+        // Signed ASCII digits must also be rejected.
+        assert_eq!(parse_asn1_time(0x17, b"+50101000000Z"), None);
     }
 }

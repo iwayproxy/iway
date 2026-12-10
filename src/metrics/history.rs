@@ -158,9 +158,9 @@ impl RollupRing {
         self.buckets.len()
     }
 
-    fn collect_window(&self, window_secs: u64, group_size: usize) -> Vec<HistoryPoint> {
+    fn collect_window(&self, window_secs: u64, group_size: usize) -> (u64, Vec<HistoryPoint>) {
         let Some(latest) = self.buckets.back() else {
-            return Vec::new();
+            return (self.bucket_secs, Vec::new());
         };
         let cutoff = latest.uptime_secs.saturating_sub(window_secs);
         let raw: Vec<HistoryPoint> = self
@@ -170,7 +170,7 @@ impl RollupRing {
             .map(RollupBucket::to_point)
             .collect();
         if group_size <= 1 || raw.len() <= 360 {
-            return raw;
+            return (self.bucket_secs, raw);
         }
 
         let mut out = Vec::with_capacity(raw.len().div_ceil(group_size));
@@ -197,12 +197,13 @@ impl RollupRing {
                 rx_bps: (rx_sum / count) as u64,
             });
         }
-        out
+        (self.bucket_secs * group_size as u64, out)
     }
 }
 
 pub(super) struct HistoryState {
     pub(super) points: VecDeque<HistoryPoint>,
+    rollup_1s: RollupRing,
     rollup_10s: RollupRing,
     rollup_1m: RollupRing,
     rollup_15m: RollupRing,
@@ -217,6 +218,7 @@ impl HistoryState {
     pub(super) fn new(now: Instant) -> Self {
         Self {
             points: VecDeque::with_capacity(HISTORY_CAPACITY),
+            rollup_1s: RollupRing::new(1, HISTORY_CAPACITY),
             rollup_10s: RollupRing::new(10, HISTORY_10S_CAPACITY),
             rollup_1m: RollupRing::new(60, HISTORY_1M_CAPACITY),
             rollup_15m: RollupRing::new(900, HISTORY_15M_CAPACITY),
@@ -233,12 +235,16 @@ impl HistoryState {
             self.points.pop_front();
         }
         self.points.push_back(pt);
+        self.rollup_1s.push(pt);
         self.rollup_10s.push(pt);
         self.rollup_1m.push(pt);
         self.rollup_15m.push(pt);
     }
 
     fn collect_raw_window(&self, window_secs: u64) -> Vec<HistoryPoint> {
+        if self.rollup_1s.len() >= 2 {
+            return self.rollup_1s.collect_window(window_secs, 1).1;
+        }
         let Some(latest) = self.points.back() else {
             return Vec::new();
         };
@@ -251,23 +257,16 @@ impl HistoryState {
     }
 
     fn select_short_or_10s(&self, window_secs: u64) -> (u64, Vec<HistoryPoint>) {
-        if self.rollup_10s.len() < 12 && self.points.len() > self.rollup_10s.len() {
+        if self.rollup_10s.len() < 12 && self.rollup_1s.len() > self.rollup_10s.len() {
             (1, self.collect_raw_window(window_secs))
         } else {
-            (10, self.rollup_10s.collect_window(window_secs, 1))
+            self.rollup_10s.collect_window(window_secs, 1)
         }
     }
 
     fn select_1m_grouped(&self, window_secs: u64, allow_group: bool) -> (u64, Vec<HistoryPoint>) {
-        let group = if allow_group && self.rollup_1m.len() > 360 {
-            4
-        } else {
-            1
-        };
-        (
-            60 * group as u64,
-            self.rollup_1m.collect_window(window_secs, group),
-        )
+        let group = if allow_group { 4 } else { 1 };
+        self.rollup_1m.collect_window(window_secs, group)
     }
 
     pub(super) fn select_range(&self, range: HistoryRange) -> HistoryPayload {
@@ -293,11 +292,7 @@ impl HistoryState {
             }
             HistoryRange::SevenDays => {
                 if self.rollup_15m.len() >= 12 {
-                    let group = if self.rollup_15m.len() > 360 { 2 } else { 1 };
-                    (
-                        900 * group as u64,
-                        self.rollup_15m.collect_window(window_secs, group),
-                    )
+                    self.rollup_15m.collect_window(window_secs, 2)
                 } else if self.rollup_1m.len() >= 12 {
                     self.select_1m_grouped(window_secs, true)
                 } else {

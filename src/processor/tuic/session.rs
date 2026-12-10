@@ -77,9 +77,12 @@ pub struct UdpSessionInner {
     _session_guard: Option<ActiveGuard>,
 }
 
+const MAX_TOTAL_FRAGMENTS_PER_SESSION: usize = 512;
+
 struct FragmentStore {
     packets: HashMap<u16, FragmentedPacket, FxBuildHasher>,
     bytes: usize,
+    total_fragments: usize,
     oldest_created_at: Option<Instant>,
 }
 
@@ -88,6 +91,7 @@ impl Default for FragmentStore {
         Self {
             packets: HashMap::with_hasher(FxBuildHasher),
             bytes: 0,
+            total_fragments: 0,
             oldest_created_at: None,
         }
     }
@@ -457,145 +461,204 @@ impl UdpSession {
         })?
     }
 
-    pub fn accept(&self, packet: Packet) -> anyhow::Result<Option<u16>> {
-        packet.validate_fragmentation()?;
-        if packet.frag_total == 1 {
-            anyhow::bail!("Single-fragment packets do not need reassembly");
-        }
-
-        let packet_address = (!matches!(packet.address, Address::None)).then_some(packet.address);
-
-        let now = Instant::now();
+    pub fn expire_fragments(&self, now: Instant) {
         let mut fragments = self.inner.fragments.write();
         if let Some(oldest) = fragments.oldest_created_at
             && now.saturating_duration_since(oldest) >= self.inner.reassembly_timeout
         {
             fragments.expire(now, self.inner.reassembly_timeout);
         }
-        let packet_id = packet.pkt_id;
-        let fragment_index = packet.frag_id as usize;
-        let payload_size = packet.payload.len();
+    }
 
-        if let Some(existing) = fragments.packets.get(&packet_id) {
-            let frag_count = existing.fragment_count as usize;
-            if existing.fragment_count != packet.frag_total {
-                let removed = fragments.packets.remove(&packet_id).expect("entry exists");
-                fragments.bytes -= removed.received_bytes;
-                if fragments.packets.is_empty() {
-                    fragments.oldest_created_at = None;
-                }
-                anyhow::bail!("Inconsistent fragment count for TUIC packet {packet_id}");
-            }
-            let address_missing = existing.address.is_none();
-            let duplicate = existing.received.as_slice(frag_count)[fragment_index].is_some();
-            let received_bytes = existing.received_bytes;
-            let is_complete =
-                existing.received_bitmap.count_ones() as u8 == existing.fragment_count;
+    /// Inserts a fragment and, if this completes the packet, extracts and reassembles it
+    /// atomically under the same write lock so no concurrent packet or expiration sweep can
+    /// race between completion and extraction.
+    pub fn accept_and_take(
+        &self,
+        packet: Packet,
+    ) -> anyhow::Result<Option<(Bytes, Option<Address>)>> {
+        let mut fragments = self.inner.fragments.write();
+        let Some(completed_id) = accept_locked(
+            &mut fragments,
+            packet,
+            self.inner.max_reassembly_bytes,
+            self.inner.reassembly_timeout,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(take_locked(&mut fragments, completed_id))
+    }
 
-            if address_missing && let Some(address) = packet_address {
-                fragments
-                    .packets
-                    .get_mut(&packet_id)
-                    .expect("entry exists")
-                    .address = Some(address);
-            }
-            if duplicate {
-                return Ok(is_complete.then_some(packet_id));
-            }
-
-            if received_bytes.saturating_add(payload_size) > MAX_UDP_PACKET_SIZE {
-                let removed = fragments.packets.remove(&packet_id).expect("entry exists");
-                fragments.bytes -= removed.received_bytes;
-                if fragments.packets.is_empty() {
-                    fragments.oldest_created_at = None;
-                }
-                anyhow::bail!("Reassembled TUIC UDP payload exceeds the maximum size");
-            }
-
-            if fragments.bytes.saturating_add(payload_size) > self.inner.max_reassembly_bytes {
-                let removed = fragments.packets.remove(&packet_id).expect("entry exists");
-                fragments.bytes -= removed.received_bytes;
-                if fragments.packets.is_empty() {
-                    fragments.oldest_created_at = None;
-                }
-                anyhow::bail!("TUIC reassembly byte limit exceeded");
-            }
-
-            let completed = {
-                let fragment = fragments
-                    .packets
-                    .get_mut(&packet_id)
-                    .expect("entry checked above");
-                fragment.received.as_mut_slice(frag_count)[fragment_index] = Some(packet.payload);
-                fragment.received_bitmap |= 1u128 << packet.frag_id;
-                fragment.received_bytes += payload_size;
-                fragment.received_bitmap.count_ones() as u8 == fragment.fragment_count
-            };
-            fragments.bytes += payload_size;
-
-            return Ok(completed.then_some(packet_id));
-        }
-
-        if fragments.packets.len() >= MAX_INCOMPLETE_PACKETS_PER_SESSION {
-            anyhow::bail!("Too many incomplete TUIC packets in one session");
-        }
-        if fragments.bytes.saturating_add(payload_size) > self.inner.max_reassembly_bytes {
-            anyhow::bail!("TUIC reassembly byte limit exceeded");
-        }
-
-        let frag_count = packet.frag_total as usize;
-        let mut received = FragmentSlots::with_count(frag_count);
-        received.as_mut_slice(frag_count)[fragment_index] = Some(packet.payload);
-        let bit = 1u128 << packet.frag_id;
-        fragments.bytes += payload_size;
-        if fragments.oldest_created_at.is_none() {
-            fragments.oldest_created_at = Some(now);
-        }
-        fragments.packets.insert(
-            packet_id,
-            FragmentedPacket {
-                fragment_count: packet.frag_total,
-                received_bitmap: bit,
-                received,
-                received_bytes: payload_size,
-                created_at: now,
-                address: packet_address,
-            },
-        );
-
-        Ok(None)
+    pub fn accept(&self, packet: Packet) -> anyhow::Result<Option<u16>> {
+        let mut fragments = self.inner.fragments.write();
+        accept_locked(
+            &mut fragments,
+            packet,
+            self.inner.max_reassembly_bytes,
+            self.inner.reassembly_timeout,
+        )
     }
 
     pub fn take_fragmented_packet(&self, pkt_id: u16) -> Option<(Bytes, Option<Address>)> {
         let mut fragments = self.inner.fragments.write();
+        take_locked(&mut fragments, pkt_id)
+    }
+}
 
-        if let Some(mut frag_pkt) = fragments.packets.remove(&pkt_id) {
-            fragments.bytes -= frag_pkt.received_bytes;
-            if fragments.packets.is_empty() {
-                fragments.oldest_created_at = None;
-            }
-            let address = frag_pkt.address;
-            let count = frag_pkt.fragment_count as usize;
-            if count == 0 {
-                return None;
-            }
+fn remove_packet_locked(fragments: &mut FragmentStore, packet_id: u16) -> Option<FragmentedPacket> {
+    let removed = fragments.packets.remove(&packet_id)?;
+    fragments.bytes -= removed.received_bytes;
+    fragments.total_fragments = fragments
+        .total_fragments
+        .saturating_sub(removed.received_bitmap.count_ones() as usize);
+    if fragments.packets.is_empty() {
+        fragments.oldest_created_at = None;
+    }
+    Some(removed)
+}
 
-            if count == 1 {
-                let slot = frag_pkt.received.as_mut_slice(1)[0].take();
-                return slot.map(|bytes| (bytes, address));
-            }
+fn accept_locked(
+    fragments: &mut FragmentStore,
+    packet: Packet,
+    max_reassembly_bytes: usize,
+    reassembly_timeout: Duration,
+) -> anyhow::Result<Option<u16>> {
+    packet.validate_fragmentation()?;
+    if packet.frag_total == 1 {
+        anyhow::bail!("Single-fragment packets do not need reassembly");
+    }
+    // Per TUIC v5 spec, only fragment 0 carries the destination address; non-zero fragments
+    // must use `Address::None` and cannot overwrite or hijack the packet destination.
+    if packet.frag_id > 0 && !matches!(packet.address, Address::None) {
+        anyhow::bail!("Non-zero TUIC fragment must not carry a destination address");
+    }
+    let packet_address =
+        (packet.frag_id == 0 && !matches!(packet.address, Address::None)).then_some(packet.address);
 
-            let mut assembled = BytesMut::with_capacity(frag_pkt.received_bytes);
-            for slot in frag_pkt.received.as_mut_slice(count) {
-                if let Some(bytes) = slot.take() {
-                    assembled.extend_from_slice(&bytes);
-                }
-            }
-            Some((assembled.freeze(), address))
-        } else {
-            None
+    let now = Instant::now();
+    if let Some(oldest) = fragments.oldest_created_at
+        && now.saturating_duration_since(oldest) >= reassembly_timeout
+    {
+        fragments.expire(now, reassembly_timeout);
+    }
+    let packet_id = packet.pkt_id;
+    let fragment_index = packet.frag_id as usize;
+    let payload_size = packet.payload.len();
+    // Detach the stored payload from the incoming QUIC/GRO `Bytes` receive buffer so
+    // tiny fragments cannot pin megabytes of underlying receive buffers across the session.
+    let detached_payload = if packet.payload.is_empty() {
+        Bytes::new()
+    } else {
+        Bytes::copy_from_slice(&packet.payload)
+    };
+
+    if let Some(existing) = fragments.packets.get(&packet_id) {
+        let frag_count = existing.fragment_count as usize;
+        if existing.fragment_count != packet.frag_total {
+            remove_packet_locked(fragments, packet_id);
+            anyhow::bail!("Inconsistent fragment count for TUIC packet {packet_id}");
+        }
+        let address_missing = existing.address.is_none();
+        let duplicate = existing.received.as_slice(frag_count)[fragment_index].is_some();
+        let received_bytes = existing.received_bytes;
+        let is_complete = existing.received_bitmap.count_ones() as u8 == existing.fragment_count;
+
+        if address_missing && let Some(address) = packet_address {
+            fragments
+                .packets
+                .get_mut(&packet_id)
+                .expect("entry exists")
+                .address = Some(address);
+        }
+        if duplicate {
+            return Ok(is_complete.then_some(packet_id));
+        }
+
+        if received_bytes.saturating_add(payload_size) > MAX_UDP_PACKET_SIZE {
+            remove_packet_locked(fragments, packet_id);
+            anyhow::bail!("Reassembled TUIC UDP payload exceeds the maximum size");
+        }
+
+        if fragments.bytes.saturating_add(payload_size) > max_reassembly_bytes {
+            remove_packet_locked(fragments, packet_id);
+            anyhow::bail!("TUIC reassembly byte limit exceeded");
+        }
+        if fragments.total_fragments >= MAX_TOTAL_FRAGMENTS_PER_SESSION {
+            remove_packet_locked(fragments, packet_id);
+            anyhow::bail!("TUIC reassembly fragment count limit exceeded");
+        }
+
+        let completed = {
+            let fragment = fragments
+                .packets
+                .get_mut(&packet_id)
+                .expect("entry checked above");
+            fragment.received.as_mut_slice(frag_count)[fragment_index] = Some(detached_payload);
+            fragment.received_bitmap |= 1u128 << packet.frag_id;
+            fragment.received_bytes += payload_size;
+            fragment.received_bitmap.count_ones() as u8 == fragment.fragment_count
+        };
+        fragments.bytes += payload_size;
+        fragments.total_fragments += 1;
+
+        return Ok(completed.then_some(packet_id));
+    }
+
+    if fragments.packets.len() >= MAX_INCOMPLETE_PACKETS_PER_SESSION {
+        anyhow::bail!("Too many incomplete TUIC packets in one session");
+    }
+    if fragments.bytes.saturating_add(payload_size) > max_reassembly_bytes {
+        anyhow::bail!("TUIC reassembly byte limit exceeded");
+    }
+    if fragments.total_fragments >= MAX_TOTAL_FRAGMENTS_PER_SESSION {
+        anyhow::bail!("TUIC reassembly fragment count limit exceeded");
+    }
+
+    let frag_count = packet.frag_total as usize;
+    let mut received = FragmentSlots::with_count(frag_count);
+    received.as_mut_slice(frag_count)[fragment_index] = Some(detached_payload);
+    let bit = 1u128 << packet.frag_id;
+    fragments.bytes += payload_size;
+    fragments.total_fragments += 1;
+    if fragments.oldest_created_at.is_none() {
+        fragments.oldest_created_at = Some(now);
+    }
+    fragments.packets.insert(
+        packet_id,
+        FragmentedPacket {
+            fragment_count: packet.frag_total,
+            received_bitmap: bit,
+            received,
+            received_bytes: payload_size,
+            created_at: now,
+            address: packet_address,
+        },
+    );
+
+    Ok(None)
+}
+
+fn take_locked(fragments: &mut FragmentStore, pkt_id: u16) -> Option<(Bytes, Option<Address>)> {
+    let mut frag_pkt = remove_packet_locked(fragments, pkt_id)?;
+    let address = frag_pkt.address;
+    let count = frag_pkt.fragment_count as usize;
+    if count == 0 {
+        return None;
+    }
+
+    if count == 1 {
+        let slot = frag_pkt.received.as_mut_slice(1)[0].take();
+        return slot.map(|bytes| (bytes, address));
+    }
+
+    let mut assembled = BytesMut::with_capacity(frag_pkt.received_bytes);
+    for slot in frag_pkt.received.as_mut_slice(count) {
+        if let Some(bytes) = slot.take() {
+            assembled.extend_from_slice(&bytes);
         }
     }
+    Some((assembled.freeze(), address))
 }
 
 async fn init_persistent_sockets(
@@ -673,10 +736,9 @@ async fn run_udp_recv_loop(
             }
             _ = &mut idle_sleep => {
                 let now = Instant::now();
+                session.expire_fragments(now);
                 if session.is_expired(now, idle_timeout) {
                     debug!("TUIC UDP association {assoc_id} expired due to inactivity");
-                    session.close();
-                    session.remove_from_registry();
                     break;
                 }
                 let next = tokio::time::Instant::now() + session.remaining_idle(now, idle_timeout);
@@ -761,7 +823,10 @@ async fn run_udp_recv_loop(
             });
 
             match recv_res {
+                #[cfg(not(target_os = "linux"))]
                 Ok(n) if n < UDP_BATCH_SIZE || fatal => break,
+                #[cfg(target_os = "linux")]
+                Ok(_) if fatal => break,
                 Ok(_) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) => {
@@ -776,16 +841,44 @@ async fn run_udp_recv_loop(
 
         if relay_mode == UdpRelayMode::Quic && !quic_frames.is_empty() {
             for encoded in quic_frames.drain(..) {
-                let stream_res = async {
+                if session.inner.cancel.is_cancelled() || connection.close_reason().is_some() {
+                    fatal = true;
+                    break;
+                }
+                let write_fut = async {
                     let mut stream = connection.open_uni().await?;
                     stream.write_chunk(encoded).await?;
                     stream.finish()?;
                     Ok::<_, anyhow::Error>(())
-                }
-                .await;
-                if let Err(error) = stream_res {
-                    debug!("Failed to write TUIC QUIC UDP stream for assoc_id={assoc_id}: {error}");
-                    if connection.close_reason().is_some() {
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    _ = session.inner.cancel.cancelled() => {
+                        fatal = true;
+                        break;
+                    }
+                    _ = connection.closed() => {
+                        fatal = true;
+                        break;
+                    }
+                    res = tokio::time::timeout(idle_timeout, write_fut) => res,
+                };
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        debug!(
+                            "Failed to write TUIC QUIC UDP stream for assoc_id={assoc_id}: {error}"
+                        );
+                        if connection.close_reason().is_some() {
+                            fatal = true;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        debug!(
+                            "Timed out writing TUIC QUIC UDP stream for assoc_id={assoc_id} after {:?}",
+                            idle_timeout
+                        );
                         fatal = true;
                         break;
                     }
@@ -814,15 +907,22 @@ async fn run_udp_recv_loop(
             break;
         }
     }
+
+    // Always clean up and deregister the session on any exit path (idle expiry, socket error,
+    // or QUIC close) so a dead receive loop can never black-hole return traffic indefinitely.
+    session.close();
+    session.remove_from_registry();
 }
 
 impl FragmentStore {
     fn expire(&mut self, now: Instant, timeout: Duration) {
         let mut expired_bytes = 0;
+        let mut expired_fragments = 0;
         let mut oldest: Option<Instant> = None;
         self.packets.retain(|_, packet| {
             if now.duration_since(packet.created_at) >= timeout {
                 expired_bytes += packet.received_bytes;
+                expired_fragments += packet.received_bitmap.count_ones() as usize;
                 false
             } else {
                 oldest = Some(match oldest {
@@ -833,6 +933,7 @@ impl FragmentStore {
             }
         });
         self.bytes -= expired_bytes;
+        self.total_fragments = self.total_fragments.saturating_sub(expired_fragments);
         self.oldest_created_at = oldest;
     }
 }

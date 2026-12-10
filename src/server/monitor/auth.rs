@@ -3,9 +3,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tracing::warn;
 
@@ -27,6 +28,17 @@ pub(super) async fn auth_and_headers(
     next: Next,
 ) -> Response {
     let token_guard = state.auth_token.load();
+
+    if matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    ) && !passes_same_origin_check(request.headers())
+    {
+        let mut resp = (StatusCode::FORBIDDEN, "Cross-origin request rejected").into_response();
+        apply_security_headers(resp.headers_mut());
+        return resp;
+    }
+
     if let Some(expected) = token_guard.as_ref().as_deref() {
         let client_ip = request
             .extensions()
@@ -94,8 +106,32 @@ fn record_auth_failure(
                     .back()
                     .is_some_and(|t| now.saturating_duration_since(*t) < MONITOR_AUTH_WINDOW)
         });
+        // If still at capacity under an IP-flood attack, batch-evict the ~5% oldest unlocked
+        // entries with the fewest failures instead of failing open for new brute-force IPs.
         if auth_rate.len() >= MAX_TRACKED_AUTH_IPS {
-            return;
+            let evict_target = (MAX_TRACKED_AUTH_IPS / 20).max(1);
+            let mut candidates: Vec<(bool, usize, Option<Instant>, IpAddr)> = auth_rate
+                .iter()
+                .map(|e| {
+                    let st = e.value();
+                    let is_locked = st.locked_until.is_some_and(|u| u > now);
+                    (
+                        is_locked,
+                        st.failures.len(),
+                        st.failures.back().copied(),
+                        *e.key(),
+                    )
+                })
+                .collect();
+            if candidates.len() > evict_target {
+                candidates.select_nth_unstable_by_key(evict_target, |(locked, len, last, _)| {
+                    (*locked, *len, *last)
+                });
+                candidates.truncate(evict_target);
+            }
+            for (_, _, _, victim) in candidates {
+                auth_rate.remove(&victim);
+            }
         }
     }
 
@@ -136,13 +172,53 @@ fn apply_security_headers(headers: &mut axum::http::HeaderMap) {
     );
 }
 
+fn passes_same_origin_check(headers: &axum::http::HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let site = site.trim();
+        if site.eq_ignore_ascii_case("cross-site") {
+            return false;
+        }
+        if site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none") {
+            return true;
+        }
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let origin_host = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .unwrap_or(origin)
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let forwarded_match = headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .is_some_and(|fh| origin_host.eq_ignore_ascii_case(fh.trim()));
+        let host_match = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|h| origin_host.eq_ignore_ascii_case(h.trim()));
+        if !forwarded_match && !host_match {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn verify_authorization_header(header_value: &str, expected: &[u8]) -> bool {
-    if let Some(token) = header_value.strip_prefix("Bearer ") {
-        return ct_eq_bytes(token.trim().as_bytes(), expected);
+    let Some((scheme, rest)) = header_value.trim_start().split_once(' ') else {
+        return false;
+    };
+    let rest = rest.trim();
+
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return ct_eq_bytes(rest.as_bytes(), expected);
     }
 
-    if let Some(encoded) = header_value.strip_prefix("Basic ")
-        && let Some(decoded) = decode_base64(encoded.trim().as_bytes())
+    if scheme.eq_ignore_ascii_case("basic")
+        && let Some(decoded) = decode_base64(rest.as_bytes())
         && let Some(colon_pos) = decoded.iter().position(|&b| b == b':')
     {
         let password = &decoded[colon_pos + 1..];
@@ -152,11 +228,11 @@ pub(super) fn verify_authorization_header(header_value: &str, expected: &[u8]) -
     false
 }
 
+/// Constant-time comparison using fixed-length SHA-256 digests so token length is never leaked.
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    bool::from(a.ct_eq(b))
+    let ha = Sha256::digest(a);
+    let hb = Sha256::digest(b);
+    bool::from(ha.ct_eq(&hb))
 }
 
 fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {

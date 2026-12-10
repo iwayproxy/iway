@@ -387,6 +387,13 @@ impl MonitorConfig {
     }
 
     pub fn auth_token(&self) -> Option<&str> {
+        self.auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn raw_auth_token(&self) -> Option<&str> {
         self.auth_token.as_deref()
     }
 

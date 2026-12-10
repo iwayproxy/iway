@@ -271,13 +271,37 @@ impl Server for TrojanServer {
         &self.status
     }
 
+    async fn validate_reload(&self, config: &crate::config::Config) -> Result<(), Error> {
+        if !config.trojan().enabled() {
+            bail!("Cannot disable running Trojan server via hot-reload; restart required");
+        }
+        for user in config.trojan().users() {
+            if user.password().is_empty() {
+                bail!("Trojan user passwords must not be empty");
+            }
+        }
+        TlsCertManager::validate_pair(
+            std::path::Path::new(config.trojan().cert_path()),
+            std::path::Path::new(config.trojan().key_path()),
+        )?;
+        Ok(())
+    }
+
     async fn reload_config(&mut self, config: &crate::config::Config) -> Result<(), Error> {
+        if !config.trojan().enabled() {
+            bail!("Cannot disable running Trojan server via hot-reload; restart required");
+        }
         let passwords: Vec<String> = config
             .trojan()
             .users()
             .iter()
-            .map(|u| u.password().to_string())
-            .collect();
+            .map(|u| {
+                if u.password().is_empty() {
+                    bail!("Trojan user passwords must not be empty");
+                }
+                Ok(u.password().to_string())
+            })
+            .collect::<Result<Vec<_>>>()?;
         let user_count = passwords.len();
         let cert_path = PathBuf::from(config.trojan().cert_path());
         let key_path = PathBuf::from(config.trojan().key_path());
@@ -315,34 +339,30 @@ async fn accept_loop(
     settings: AcceptLoopSettings,
 ) -> Result<(), Error> {
     let mut connections = JoinSet::new();
-    let mut pending_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
     loop {
-        // Acquire a connection slot before accepting so kernel backlog absorbs bursts
-        // and finished connection tasks keep getting reaped even at 100% capacity.
-        let permit = match pending_permit.take() {
-            Some(permit) => permit,
-            None => {
-                let acquired = tokio::select! {
-                    biased;
-                    _ = settings.shutdown.cancelled() => None,
-                    _ = wait_for_shutdown(&mut shutdown_rx) => {
-                        settings.shutdown.cancel();
-                        None
-                    }
-                    Some(result) = connections.join_next(), if !connections.is_empty() => {
-                        if let Err(error) = result {
-                            error!("[Trojan] Connection task failed: {}", error);
-                        }
-                        continue;
-                    }
-                    permit = Arc::clone(&settings.connection_slots).acquire_owned() => permit.ok(),
-                };
-                match acquired {
-                    Some(permit) => permit,
-                    None => break,
+        // When saturated (0 free slots), pause accepting so kernel backlog absorbs bursts
+        // while continuously reaping finished tasks — without hoarding permits across idle
+        // `accept()` calls so multi-listener SO_REUSEPORT shards never starve each other.
+        if settings.connection_slots.available_permits() == 0 {
+            let slot_ready = tokio::select! {
+                biased;
+                _ = settings.shutdown.cancelled() => false,
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    settings.shutdown.cancel();
+                    false
                 }
+                Some(result) = connections.join_next(), if !connections.is_empty() => {
+                    if let Err(error) = result {
+                        error!("[Trojan] Connection task failed: {}", error);
+                    }
+                    continue;
+                }
+                permit = settings.connection_slots.acquire() => permit.is_ok(),
+            };
+            if !slot_ready {
+                break;
             }
-        };
+        }
 
         let accepted = tokio::select! {
             biased;
@@ -352,7 +372,6 @@ async fn accept_loop(
                 None
             }
             Some(result) = connections.join_next(), if !connections.is_empty() => {
-                pending_permit = Some(permit);
                 if let Err(error) = result {
                     error!("[Trojan] Connection task failed: {}", error);
                 }
@@ -367,7 +386,6 @@ async fn accept_loop(
         let (tcp_stream, peer_addr) = match accepted {
             Ok(connection) => connection,
             Err(e) => {
-                pending_permit = Some(permit);
                 error!("[Trojan] Failed to accept connection: {}", e);
                 tokio::select! {
                     biased;
@@ -384,9 +402,16 @@ async fn accept_loop(
         if settings.metrics.check_and_count_banned(peer_addr.ip()) {
             debug!("[Trojan] Rejected connection from banned IP {}", peer_addr);
             drop(tcp_stream);
-            pending_permit = Some(permit);
             continue;
         }
+        let Ok(permit) = Arc::clone(&settings.connection_slots).try_acquire_owned() else {
+            debug!(
+                "[Trojan] Connection limit reached; dropping connection from {}",
+                peer_addr
+            );
+            drop(tcp_stream);
+            continue;
+        };
         crate::net::tcp::configure_tcp_stream(&tcp_stream);
 
         debug!("[Trojan] Accepted connection from {}", peer_addr);

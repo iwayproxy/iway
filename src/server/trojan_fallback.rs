@@ -60,6 +60,7 @@ impl FallbackHandler {
                     fallback_addr, error
                 );
 
+                drain_buffered_input(&mut client_stream).await;
                 let _ = client_stream
                     .write_all(
                         b"HTTP/1.1 502 Bad Gateway\r\n\
@@ -104,9 +105,19 @@ impl FallbackHandler {
                         guard.parent_rx_counter(),
                         guard.parent_tx_counter(),
                     );
-                    tokio::io::copy_bidirectional(&mut client_stream, &mut counted).await?;
+                    crate::processor::trojan::relay_tcp(
+                        &mut client_stream,
+                        &mut counted,
+                        64 * 1024,
+                    )
+                    .await?;
                 } else {
-                    tokio::io::copy_bidirectional(&mut client_stream, &mut fallback_stream).await?;
+                    crate::processor::trojan::relay_tcp(
+                        &mut client_stream,
+                        &mut fallback_stream,
+                        64 * 1024,
+                    )
+                    .await?;
                 }
                 debug!("[Trojan] Fallback connection closed");
                 Ok(())
@@ -120,6 +131,7 @@ impl FallbackHandler {
                     fallback_addr, error
                 );
 
+                drain_buffered_input(&mut client_stream).await;
                 let _ = client_stream
                     .write_all(
                         b"HTTP/1.1 502 Bad Gateway\r\n\
@@ -137,8 +149,9 @@ impl FallbackHandler {
     /// Serves a lightweight built-in HTTP response when no external `fallback_addr` is configured.
     pub async fn handle_default_response<S>(mut client_stream: S) -> Result<()>
     where
-        S: AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin,
     {
+        drain_buffered_input(&mut client_stream).await;
         let _ = client_stream
             .write_all(
                 b"HTTP/1.1 404 Not Found\r\n\
@@ -151,6 +164,31 @@ impl FallbackHandler {
             .await;
         let _ = client_stream.shutdown().await;
         Ok(())
+    }
+}
+
+/// Non-blocking drain of already-buffered client request bytes (up to 8 KiB) before closing
+/// a 404/502 fallback socket so the kernel sends a clean FIN instead of TCP RST.
+async fn drain_buffered_input<S: AsyncRead + Unpin>(stream: &mut S) {
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    let mut scratch = [0u8; 2048];
+    let mut remaining = 8 * 1024;
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        let read = std::future::poll_fn(|cx| {
+            let mut buf = tokio::io::ReadBuf::new(&mut scratch[..to_read]);
+            match Pin::new(&mut *stream).poll_read(cx, &mut buf) {
+                Poll::Ready(Ok(())) => Poll::Ready(buf.filled().len()),
+                Poll::Ready(Err(_)) | Poll::Pending => Poll::Ready(0),
+            }
+        })
+        .await;
+        if read == 0 {
+            break;
+        }
+        remaining -= read;
     }
 }
 

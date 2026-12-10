@@ -229,6 +229,12 @@ impl Packet {
         if payload_end > bytes.len() {
             anyhow::bail!("Truncated TUIC Packet payload");
         }
+        if payload_end != bytes.len() {
+            anyhow::bail!(
+                "Trailing bytes in TUIC Packet datagram ({} unexpected byte(s))",
+                bytes.len() - payload_end
+            );
+        }
         let payload = bytes.slice(payload_start..payload_end);
 
         Ok(Self {
@@ -271,7 +277,9 @@ impl Packet {
         let address = Address::read_from(r).await?;
 
         let target_len = size as usize;
-        let mut payload_buf = BytesMut::with_capacity(target_len);
+        // Cap initial allocation so an unauthenticated/slow peer cannot trigger a 64 KiB
+        // heap allocation with just 17 header bytes; `read_buf` grows incrementally as bytes arrive.
+        let mut payload_buf = BytesMut::with_capacity(target_len.min(4096));
         if target_len > 0 {
             let mut limited = r.take(target_len as u64);
             while payload_buf.len() < target_len {
