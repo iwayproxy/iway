@@ -734,7 +734,7 @@ mod tests {
             proxy_left,
             proxy_right,
             8 * 1024,
-            Duration::from_millis(80),
+            Duration::from_millis(140),
         ));
 
         // Client sends request and half-closes immediately.
@@ -748,9 +748,9 @@ mod tests {
             .unwrap();
         assert_eq!(req, b"GET /large");
 
-        // Upstream streams 6 chunks spaced 40ms apart (240ms total = 3x idle timeout).
+        // Upstream streams 7 chunks spaced 40ms apart (280ms total = 2x idle timeout).
         let upstream_task = tokio::spawn(async move {
-            for i in 0..6u8 {
+            for i in 0..7u8 {
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 upstream.write_all(&[b'a' + i; 16]).await.unwrap();
             }
@@ -762,7 +762,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let expected: Vec<u8> = (0..6u8).flat_map(|i| [b'a' + i; 16]).collect();
+        let expected: Vec<u8> = (0..7u8).flat_map(|i| [b'a' + i; 16]).collect();
         assert_eq!(got, expected);
 
         upstream_task.await.unwrap();

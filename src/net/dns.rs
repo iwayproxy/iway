@@ -773,9 +773,11 @@ mod tests {
 
     #[tokio::test]
     async fn background_refresh_updates_stale_entry_without_blocking() {
+        // Use a TTL comfortably above Windows' 15.6ms timer granularity so a freshly refreshed
+        // entry never expires back to Stale before the polling loop wakes up.
         static TEST_CACHE: LazyLock<DnsCache> = LazyLock::new(|| {
             DnsCache::with_options(
-                Duration::from_millis(10),
+                Duration::from_millis(200),
                 Duration::from_secs(5),
                 Duration::from_secs(5),
                 16,
@@ -790,7 +792,7 @@ mod tests {
             Instant::now(),
         );
 
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(240)).await;
         assert!(matches!(
             TEST_CACHE.lookup("swr.example", Instant::now()),
             CacheLookup::Stale(ref ips) if ips == &old_ip
@@ -802,13 +804,14 @@ mod tests {
             })
         );
 
-        // Wait briefly for the background refresh to populate the fresh entry.
+        // Yield first so the background task can complete immediately before sleeping.
         for _ in 0..40 {
+            tokio::task::yield_now().await;
             if let CacheLookup::Fresh(ips) = TEST_CACHE.lookup("swr.example", Instant::now()) {
                 assert_eq!(ips.as_ref(), &[new_ip]);
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("expected background refresh to update stale DNS entry");
     }

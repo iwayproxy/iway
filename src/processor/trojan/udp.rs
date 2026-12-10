@@ -878,15 +878,16 @@ mod tests {
             server,
             Vec::new(),
             Duration::from_secs(1),
-            Duration::from_millis(120),
+            Duration::from_millis(240),
             shutdown.clone(),
             metrics,
             client_addr,
             None,
         ));
 
-        // Frame 1 at t=50ms refreshes `activity` so `idle_sleep` at t=120ms will wake and reset.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Frame 1 at t=120ms refreshes `activity` (new deadline ~360ms) so the initial
+        // `idle_sleep` firing at t=240ms will wake and reset with ample Windows timer slack.
+        tokio::time::sleep(Duration::from_millis(120)).await;
         let mut frame_buf = BytesMut::new();
         write_trojan_udp_frame(
             &mut client,
@@ -902,7 +903,7 @@ mod tests {
             .unwrap();
         assert_eq!(recv_payload, b"ack1");
 
-        // Build Frame 2 and split it right across the t=120ms `idle_sleep` wakeup!
+        // Build Frame 2 and split it right across the t=240ms `idle_sleep` wakeup!
         frame_buf.clear();
         encode_trojan_udp_frame(
             &mut frame_buf,
@@ -914,8 +915,8 @@ mod tests {
         client.write_all(&frame_buf[..split_at]).await.unwrap();
         client.flush().await.unwrap();
 
-        // Wait past the initial 120ms idle_sleep firing (~t=140ms) while activity is still fresh!
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        // Wait past the initial 240ms idle_sleep firing (~t=280ms) while activity is fresh (~360ms).
+        tokio::time::sleep(Duration::from_millis(160)).await;
         client.write_all(&frame_buf[split_at..]).await.unwrap();
         client.flush().await.unwrap();
 

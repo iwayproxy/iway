@@ -661,16 +661,16 @@ mod tests {
     async fn drain_with_idle_timeout_allows_active_slow_stream_past_single_window() {
         let progress = AtomicBool::new(false);
         let fut = async {
-            // 5 chunks spaced 35ms apart = 175ms total, well past the 70ms idle timeout.
-            for _ in 0..5 {
+            // 6 chunks spaced 35ms apart = 210ms total, well past the 120ms idle timeout.
+            for _ in 0..6 {
                 tokio::time::sleep(Duration::from_millis(35)).await;
                 progress.store(true, Ordering::Relaxed);
             }
-            anyhow::Ok(5u64)
+            anyhow::Ok(6u64)
         };
 
-        let result = drain_with_idle_timeout(fut, &progress, Duration::from_millis(70)).await;
-        assert_eq!(result.unwrap().unwrap(), 5);
+        let result = drain_with_idle_timeout(fut, &progress, Duration::from_millis(120)).await;
+        assert_eq!(result.unwrap().unwrap(), 6);
     }
 
     #[tokio::test]
