@@ -83,8 +83,16 @@ impl rustls::client::danger::ServerCertVerifier for TestAcceptAnyCert {
 fn repo_cert_paths() -> (String, String) {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     (
-        manifest_dir.join("server.crt").display().to_string(),
-        manifest_dir.join("server.key").display().to_string(),
+        manifest_dir
+            .join("server.crt")
+            .display()
+            .to_string()
+            .replace('\\', "/"),
+        manifest_dir
+            .join("server.key")
+            .display()
+            .to_string()
+            .replace('\\', "/"),
     )
 }
 

@@ -607,10 +607,18 @@ mod tests {
     fn check_config_and_certs_validates_repo_template() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let path = temporary_config_path();
+        let cert_path = manifest_dir
+            .join("server.crt")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let key_path = manifest_dir
+            .join("server.key")
+            .display()
+            .to_string()
+            .replace('\\', "/");
         let cfg = format!(
-            "[tuic]\nenabled = true\nserver_addr = \"127.0.0.1:0\"\ncert_path = \"{}\"\nkey_path = \"{}\"\n",
-            manifest_dir.join("server.crt").display(),
-            manifest_dir.join("server.key").display(),
+            "[tuic]\nenabled = true\nserver_addr = \"127.0.0.1:0\"\ncert_path = \"{cert_path}\"\nkey_path = \"{key_path}\"\n",
         );
         fs::write(&path, cfg).unwrap();
 
