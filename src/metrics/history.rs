@@ -17,6 +17,7 @@ pub struct HistoryPoint {
     pub active_udp_sessions: usize,
     pub tx_bps: u64,
     pub rx_bps: u64,
+    pub samples: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +113,8 @@ impl RollupBucket {
     }
 
     fn to_point(&self) -> HistoryPoint {
-        let count = u128::from(self.samples.max(1));
+        let samples = self.samples.max(1);
+        let count = u128::from(samples);
         HistoryPoint {
             timestamp_secs: self.timestamp_secs,
             uptime_secs: self.uptime_secs,
@@ -121,6 +123,7 @@ impl RollupBucket {
             active_udp_sessions: self.max_udp_sessions,
             tx_bps: (self.tx_bps_sum / count) as u64,
             rx_bps: (self.rx_bps_sum / count) as u64,
+            samples,
         }
     }
 }
@@ -163,41 +166,59 @@ impl RollupRing {
             return (self.bucket_secs, Vec::new());
         };
         let cutoff = latest.uptime_secs.saturating_sub(window_secs);
-        let raw: Vec<HistoryPoint> = self
+        let filtered: Vec<&RollupBucket> = self
             .buckets
             .iter()
             .filter(|b| b.uptime_secs >= cutoff)
-            .map(RollupBucket::to_point)
             .collect();
-        if group_size <= 1 || raw.len() <= 360 {
-            return (self.bucket_secs, raw);
+        if group_size <= 1 || filtered.len() <= 360 {
+            return (
+                self.bucket_secs,
+                filtered.into_iter().map(RollupBucket::to_point).collect(),
+            );
         }
 
-        let mut out = Vec::with_capacity(raw.len().div_ceil(group_size));
-        for chunk in raw.chunks(group_size) {
-            let last = chunk[chunk.len() - 1];
-            let count = chunk.len() as u128;
-            let tx_sum: u128 = chunk.iter().map(|p| u128::from(p.tx_bps)).sum();
-            let rx_sum: u128 = chunk.iter().map(|p| u128::from(p.rx_bps)).sum();
+        // Group by aligned bucket index (`bucket_id / group_size`) so bucket boundaries remain
+        // deterministic as the sliding window advances and match the browser's live bucketing.
+        // Weight throughput averages by exact raw sample sums to avoid partial-bucket distortion.
+        let group_u64 = group_size as u64;
+        let grouped_secs = self.bucket_secs.saturating_mul(group_u64);
+        let mut out = Vec::with_capacity(filtered.len().div_ceil(group_size));
+        let mut i = 0;
+        while i < filtered.len() {
+            let group_id = filtered[i].bucket_id / group_u64;
+            let mut last = filtered[i];
+            let mut samples: u64 = 0;
+            let mut tx_sum: u128 = 0;
+            let mut rx_sum: u128 = 0;
+            let mut max_connections = 0usize;
+            let mut max_relays = 0usize;
+            let mut max_udp_sessions = 0usize;
+            while i < filtered.len() && (filtered[i].bucket_id / group_u64) == group_id {
+                let b = filtered[i];
+                last = b;
+                samples = samples.saturating_add(b.samples);
+                tx_sum = tx_sum.saturating_add(b.tx_bps_sum);
+                rx_sum = rx_sum.saturating_add(b.rx_bps_sum);
+                max_connections = max_connections.max(b.max_connections);
+                max_relays = max_relays.max(b.max_relays);
+                max_udp_sessions = max_udp_sessions.max(b.max_udp_sessions);
+                i += 1;
+            }
+            let samples = samples.max(1);
+            let denom = u128::from(samples);
             out.push(HistoryPoint {
                 timestamp_secs: last.timestamp_secs,
                 uptime_secs: last.uptime_secs,
-                active_connections: chunk
-                    .iter()
-                    .map(|p| p.active_connections)
-                    .max()
-                    .unwrap_or(0),
-                active_relays: chunk.iter().map(|p| p.active_relays).max().unwrap_or(0),
-                active_udp_sessions: chunk
-                    .iter()
-                    .map(|p| p.active_udp_sessions)
-                    .max()
-                    .unwrap_or(0),
-                tx_bps: (tx_sum / count) as u64,
-                rx_bps: (rx_sum / count) as u64,
+                active_connections: max_connections,
+                active_relays: max_relays,
+                active_udp_sessions: max_udp_sessions,
+                tx_bps: (tx_sum / denom) as u64,
+                rx_bps: (rx_sum / denom) as u64,
+                samples,
             });
         }
-        (self.bucket_secs * group_size as u64, out)
+        (grouped_secs, out)
     }
 }
 

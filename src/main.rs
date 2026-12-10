@@ -1,3 +1,5 @@
+#![allow(linker_messages)]
+
 use anyhow::{Context, Result, bail};
 
 #[global_allocator]

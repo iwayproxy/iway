@@ -576,6 +576,65 @@ pub fn invalidate_host(host: &str) {
     GLOBAL_DNS_CACHE.negative_entries.remove(key.as_ref());
 }
 
+/// Records which resolved IP won a TCP Happy Eyeballs dial for `host`.
+///
+/// When the cached DNS entry leads with a different IP or address family than `winning_ip`
+/// (e.g. an IPv4-only host where DNS returns `[AAAA, A]`), promotes `winning_ip` and its
+/// address family to the front for the remainder of the entry's TTL while keeping all
+/// resolved addresses intact so Happy Eyeballs can still fail over if needed.
+#[inline]
+pub fn record_tcp_winner(host: &str, winning_ip: IpAddr) {
+    if parse_ip_literal_fast(host).is_some() {
+        return;
+    }
+    let key = normalize_host_key(host);
+    // Shared-read fast path: avoid taking a shard write lock once the winning IP leads.
+    {
+        let Some(entry) = GLOBAL_DNS_CACHE.entries.get(key.as_ref()) else {
+            return;
+        };
+        if entry.ips.len() <= 1 || entry.ips.first() == Some(&winning_ip) {
+            return;
+        }
+        if !entry.ips.contains(&winning_ip)
+            && entry
+                .ips
+                .first()
+                .is_some_and(|first| first.is_ipv4() == winning_ip.is_ipv4())
+        {
+            return;
+        }
+    }
+    let Some(mut entry) = GLOBAL_DNS_CACHE.entries.get_mut(key.as_ref()) else {
+        return;
+    };
+    if entry.ips.len() <= 1 || entry.ips.first() == Some(&winning_ip) {
+        return;
+    }
+    let want_v4 = winning_ip.is_ipv4();
+    let mut reordered = Vec::with_capacity(entry.ips.len());
+    if entry.ips.contains(&winning_ip) {
+        reordered.push(winning_ip);
+    }
+    reordered.extend(
+        entry
+            .ips
+            .iter()
+            .copied()
+            .filter(|ip| *ip != winning_ip && ip.is_ipv4() == want_v4),
+    );
+    reordered.extend(
+        entry
+            .ips
+            .iter()
+            .copied()
+            .filter(|ip| ip.is_ipv4() != want_v4),
+    );
+    if reordered.as_slice() != entry.ips.as_ref() {
+        entry.ips = Arc::from(reordered.as_slice());
+    }
+}
+
 /// Returns the first cached IPv4 address for `host` (if any), used as an automatic UDP
 /// fallback when a dual-stack host's leading IPv6 address is unreachable.
 ///
@@ -969,6 +1028,37 @@ mod tests {
         invalidate_host("dualstack-test.example");
         assert!(lookup_cached("dualstack-test.example", 443).is_none());
         assert!(lookup_cached_v4("dualstack-test.example", 443).is_none());
+    }
+
+    #[test]
+    fn record_tcp_winner_promotes_winning_ip_and_family_without_losing_failover() {
+        let host = "happy-eyeballs-winner.example";
+        let v6_a: IpAddr = "2001:db8::10".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8::11".parse().unwrap();
+        let v4_a: IpAddr = "198.51.100.10".parse().unwrap();
+        let v4_b: IpAddr = "198.51.100.11".parse().unwrap();
+
+        GLOBAL_DNS_CACHE.insert(
+            host.to_string(),
+            Arc::from([v6_a, v6_b, v4_a, v4_b]),
+            Instant::now(),
+        );
+
+        // When IPv4 #2 wins the TCP race, it should lead with IPv4 #1 next, keeping IPv6 intact.
+        record_tcp_winner(host, v4_b);
+        let ordered = lookup_cached_all(host, 443).unwrap();
+        let ips: Vec<IpAddr> = ordered.into_iter().map(|a| a.ip()).collect();
+        assert_eq!(ips, vec![v4_b, v4_a, v6_a, v6_b]);
+
+        // Recording an IP not present in the refreshed list must not inject stale IPs,
+        // while still honoring the winning address family.
+        let uncached_v6: IpAddr = "2001:db8::99".parse().unwrap();
+        record_tcp_winner(host, uncached_v6);
+        let reordered = lookup_cached_all(host, 443).unwrap();
+        let reordered_ips: Vec<IpAddr> = reordered.into_iter().map(|a| a.ip()).collect();
+        assert_eq!(reordered_ips, vec![v6_a, v6_b, v4_b, v4_a]);
+
+        invalidate_host(host);
     }
 
     #[tokio::test]

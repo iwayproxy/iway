@@ -6,6 +6,7 @@ use crate::net::tcp as net_tcp;
 use crate::protocol::trojan::command::{CommandType, ReadTrojanRequest, TrojanRequest};
 use crate::server::trojan_fallback::FallbackHandler;
 use anyhow::{Result, bail};
+use arc_swap::ArcSwap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -41,7 +42,7 @@ impl RuntimeContext {
 
 pub struct TrojanConnectionProcessor {
     auth: Arc<TrojanAuthenticationManager>,
-    fallback_addr: Option<SocketAddr>,
+    fallback_addr: Arc<ArcSwap<Option<SocketAddr>>>,
     connect_timeout: Duration,
     request_timeout: Duration,
     udp_idle_timeout: Duration,
@@ -52,7 +53,7 @@ impl TrojanConnectionProcessor {
     pub fn new(auth: Arc<TrojanAuthenticationManager>) -> Self {
         Self {
             auth,
-            fallback_addr: None,
+            fallback_addr: Arc::new(ArcSwap::from_pointee(None)),
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(10),
             udp_idle_timeout: Duration::from_secs(30),
@@ -60,7 +61,15 @@ impl TrojanConnectionProcessor {
         }
     }
 
-    pub fn with_optional_fallback_addr(mut self, fallback_addr: Option<SocketAddr>) -> Self {
+    pub fn with_optional_fallback_addr(self, fallback_addr: Option<SocketAddr>) -> Self {
+        self.fallback_addr.store(Arc::new(fallback_addr));
+        self
+    }
+
+    pub fn with_shared_fallback_addr(
+        mut self,
+        fallback_addr: Arc<ArcSwap<Option<SocketAddr>>>,
+    ) -> Self {
         self.fallback_addr = fallback_addr;
         self
     }
@@ -152,7 +161,7 @@ impl TrojanConnectionProcessor {
                 if let Some(incoming) = &context.incoming {
                     incoming.set_state("Fallback (TLS)");
                 }
-                let Some(fallback_addr) = self.fallback_addr else {
+                let Some(fallback_addr) = **self.fallback_addr.load() else {
                     tracing::debug!(
                         "[Trojan] Serving default fallback response to {} (no fallback_addr configured)",
                         context.client_addr
@@ -376,6 +385,9 @@ impl TrojanConnectionProcessor {
         };
 
         if let Ok(peer) = server_stream.peer_addr() {
+            if let crate::protocol::trojan::address::Address::Domain(host, _) = &request.address {
+                crate::net::dns::record_tcp_winner(host, peer.ip());
+            }
             outgoing.set_resolved_addr(peer);
         }
         outgoing.set_state("Relaying");

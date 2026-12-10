@@ -47,7 +47,7 @@ tracing-appender = "0.2"
 zeroize = { version = "1.6", features = ["derive"] }
 subtle = "2.5"
 parking_lot = "0.13.0"
-if-addrs = "0.15.0"
+if-addrs = "0.16.0"
 tokio-rustls = { version = "0.26.4", default-features = false, features = [
     "aws_lc_rs",
     "logging",
@@ -70,7 +70,7 @@ io-uring = "0.7"
 libc = "0.2"
 
 [dev-dependencies]
-criterion = { version = "0.5", default-features = false, features = [
+criterion = { version = "0.8.2", default-features = false, features = [
     "async_tokio",
     "cargo_bench_support",
 ] }
@@ -88,5 +88,3 @@ panic = "abort"
 strip = true
 debug = false
 
-[lints.rust]
-unused_crate_dependencies = "allow"

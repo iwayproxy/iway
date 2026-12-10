@@ -98,7 +98,7 @@ pub(super) struct CertRecord {
 
 pub(super) struct BanEntry {
     pub(super) banned_at_secs: u64,
-    pub(super) expires_at_secs: u64,
+    pub(super) expires_at: std::time::Instant,
     pub(super) reason: String,
     pub(super) auto: bool,
 }

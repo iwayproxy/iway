@@ -12,6 +12,7 @@ use crate::server::tls::{TlsCertManager, build_tls_acceptor_from_resolver};
 use super::{Server, ServerStatus, wait_for_shutdown};
 
 use anyhow::{Context, Error, Result, bail};
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch::Receiver;
@@ -30,7 +31,7 @@ pub struct TrojanServer {
     auth: Arc<TrojanAuthenticationManager>,
     status: ServerStatus,
     processor: Arc<TrojanConnectionProcessor>,
-    fallback_addr: Option<SocketAddr>,
+    fallback_addr: Arc<ArcSwap<Option<SocketAddr>>>,
     shutdown_rx: Option<Receiver<()>>,
     max_connection_tasks: usize,
     tcp_connect_timeout: Duration,
@@ -62,14 +63,7 @@ impl TrojanServer {
 
         let auth = Arc::new(TrojanAuthenticationManager::new(passwords));
 
-        let fallback_addr: Option<SocketAddr> = config
-            .trojan()
-            .fallback_addr()
-            .map(|addr| {
-                addr.parse()
-                    .with_context(|| format!("Failed to parse [trojan].fallback_addr: {addr}"))
-            })
-            .transpose()?;
+        let fallback_addr = Arc::new(ArcSwap::from_pointee(parse_fallback_addr(&config)?));
 
         let max_connection_tasks = config.runtime().max_connection_tasks();
         metrics
@@ -80,7 +74,7 @@ impl TrojanServer {
 
         let processor = Arc::new(
             TrojanConnectionProcessor::new(Arc::clone(&auth))
-                .with_optional_fallback_addr(fallback_addr)
+                .with_shared_fallback_addr(Arc::clone(&fallback_addr))
                 .with_timeouts(
                     config.runtime().tcp_connect_timeout(),
                     config.runtime().tls_handshake_timeout(),
@@ -217,7 +211,7 @@ impl Server for TrojanServer {
                 shutdown_rx,
                 AcceptLoopSettings {
                     connection_slots: Arc::clone(&connection_slots),
-                    fallback_addr: self.fallback_addr,
+                    fallback_addr: Arc::clone(&self.fallback_addr),
                     tcp_connect_timeout: self.tcp_connect_timeout,
                     tls_handshake_timeout: self.tls_handshake_timeout,
                     shutdown_grace_period: self.shutdown_grace_period,
@@ -280,6 +274,7 @@ impl Server for TrojanServer {
                 bail!("Trojan user passwords must not be empty");
             }
         }
+        let _ = parse_fallback_addr(config)?;
         TlsCertManager::validate_pair(
             std::path::Path::new(config.trojan().cert_path()),
             std::path::Path::new(config.trojan().key_path()),
@@ -302,16 +297,21 @@ impl Server for TrojanServer {
                 Ok(u.password().to_string())
             })
             .collect::<Result<Vec<_>>>()?;
+        let next_fallback = parse_fallback_addr(config)?;
         let user_count = passwords.len();
         let cert_path = PathBuf::from(config.trojan().cert_path());
         let key_path = PathBuf::from(config.trojan().key_path());
 
-        // Load and validate the new TLS certificate before mutating auth or stored paths.
+        // Load and validate the new TLS certificate before mutating auth, fallback, or stored paths.
         self.certs.reload_from(cert_path, key_path, &self.metrics)?;
         self.auth.update_passwords(passwords);
+        self.fallback_addr.store(Arc::new(next_fallback));
         info!(
-            "[Trojan] Hot-reloaded TLS certificate and {} user(s)",
-            user_count
+            "[Trojan] Hot-reloaded TLS certificate, {} user(s), fallback={}",
+            user_count,
+            next_fallback
+                .map(|addr| addr.to_string())
+                .unwrap_or_else(|| "none".to_string())
         );
         Ok(())
     }
@@ -321,9 +321,20 @@ impl Server for TrojanServer {
     }
 }
 
+fn parse_fallback_addr(config: &crate::config::Config) -> Result<Option<SocketAddr>, Error> {
+    config
+        .trojan()
+        .fallback_addr()
+        .map(|addr| {
+            addr.parse()
+                .with_context(|| format!("Failed to parse [trojan].fallback_addr: {addr}"))
+        })
+        .transpose()
+}
+
 struct AcceptLoopSettings {
     connection_slots: Arc<tokio::sync::Semaphore>,
-    fallback_addr: Option<SocketAddr>,
+    fallback_addr: Arc<ArcSwap<Option<SocketAddr>>>,
     tcp_connect_timeout: Duration,
     tls_handshake_timeout: Duration,
     shutdown_grace_period: Duration,
@@ -417,6 +428,7 @@ async fn accept_loop(
         debug!("[Trojan] Accepted connection from {}", peer_addr);
         let acceptor = tls_acceptor.clone();
         let proc = Arc::clone(&processor);
+        let fallback_addr = **settings.fallback_addr.load();
         let conn_shutdown = settings.shutdown.child_token();
         let metrics = Arc::clone(&settings.metrics);
         connections.spawn(async move {
@@ -426,7 +438,7 @@ async fn accept_loop(
                 peer_addr,
                 acceptor,
                 proc,
-                settings.fallback_addr,
+                fallback_addr,
                 settings.tcp_connect_timeout,
                 settings.tls_handshake_timeout,
                 conn_shutdown,
@@ -688,7 +700,7 @@ mod tests {
             None,
             AcceptLoopSettings {
                 connection_slots: Arc::new(tokio::sync::Semaphore::new(1)),
-                fallback_addr: Some(fallback_addr),
+                fallback_addr: Arc::new(ArcSwap::from_pointee(Some(fallback_addr))),
                 tcp_connect_timeout: Duration::from_secs(1),
                 tls_handshake_timeout: Duration::from_secs(1),
                 shutdown_grace_period: Duration::from_secs(1),
@@ -730,6 +742,7 @@ enabled = true
 server_addr = "127.0.0.1:0"
 cert_path = "server.crt"
 key_path = "server.key"
+fallback_addr = "127.0.0.1:8080"
 
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
@@ -749,6 +762,7 @@ enabled = true
 server_addr = "127.0.0.1:0"
 cert_path = "/nonexistent/cert.pem"
 key_path = "/nonexistent/key.pem"
+fallback_addr = "127.0.0.1:9090"
 
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
@@ -762,11 +776,95 @@ password = "new-password"
         let original_hash = hex::encode(hasher.finalize());
         assert!(server.auth.verify_password_hash(&original_hash));
         assert_eq!(
+            **server.fallback_addr.load(),
+            Some("127.0.0.1:8080".parse().unwrap())
+        );
+        assert_eq!(
             server.certs.paths(),
             (
                 std::path::Path::new("server.crt"),
                 std::path::Path::new("server.key")
             )
         );
+    }
+
+    #[tokio::test]
+    async fn reload_config_hot_reloads_fallback_addr_and_rejects_invalid_fallback() {
+        let initial_toml = r#"
+[trojan]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "server.crt"
+key_path = "server.key"
+fallback_addr = "127.0.0.1:8080"
+
+[[trojan.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "initial-password"
+"#;
+        let initial_cfg: crate::config::Config = toml::from_str(initial_toml).unwrap();
+        let mut server = TrojanServer::new_with_config(
+            Arc::new(initial_cfg),
+            None,
+            Arc::new(ServerMetrics::new()),
+        )
+        .unwrap();
+        server.init().await.unwrap();
+
+        let bad_fallback_toml = r#"
+[trojan]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "server.crt"
+key_path = "server.key"
+fallback_addr = "not-a-socket-addr"
+
+[[trojan.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "initial-password"
+"#;
+        let bad_fallback_cfg: crate::config::Config = toml::from_str(bad_fallback_toml).unwrap();
+        assert!(server.validate_reload(&bad_fallback_cfg).await.is_err());
+        assert!(server.reload_config(&bad_fallback_cfg).await.is_err());
+        assert_eq!(
+            **server.fallback_addr.load(),
+            Some("127.0.0.1:8080".parse().unwrap())
+        );
+
+        let updated_toml = r#"
+[trojan]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "server.crt"
+key_path = "server.key"
+fallback_addr = "127.0.0.1:8443"
+
+[[trojan.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "updated-password"
+"#;
+        let updated_cfg: crate::config::Config = toml::from_str(updated_toml).unwrap();
+        server.validate_reload(&updated_cfg).await.unwrap();
+        server.reload_config(&updated_cfg).await.unwrap();
+        assert_eq!(
+            **server.fallback_addr.load(),
+            Some("127.0.0.1:8443".parse().unwrap())
+        );
+
+        // Clearing fallback_addr removes external forwarding cleanly.
+        let cleared_toml = r#"
+[trojan]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "server.crt"
+key_path = "server.key"
+
+[[trojan.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "updated-password"
+"#;
+        let cleared_cfg: crate::config::Config = toml::from_str(cleared_toml).unwrap();
+        server.reload_config(&cleared_cfg).await.unwrap();
+        assert_eq!(**server.fallback_addr.load(), None);
     }
 }

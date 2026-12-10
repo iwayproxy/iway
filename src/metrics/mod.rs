@@ -336,7 +336,7 @@ pub struct ServerMetrics {
     servers: RwLock<BTreeMap<String, ServerStateInfo>>,
     certificates: RwLock<BTreeMap<String, CertRecord>>,
     security_policy: RwLock<SecurityPolicy>,
-    failure_windows: DashMap<IpAddr, VecDeque<u64>, FxBuildHasher>,
+    failure_windows: DashMap<IpAddr, VecDeque<Instant>, FxBuildHasher>,
     banned_ips: DashMap<IpAddr, BanEntry, FxBuildHasher>,
     active_bans: AtomicUsize,
     banned_rejections: AtomicU64,
@@ -561,16 +561,16 @@ impl ServerMetrics {
             return false;
         }
         let ip = ip.to_canonical();
-        let now_secs = unix_now_secs();
+        let now = Instant::now();
         if let Some(entry) = self.banned_ips.get(&ip) {
-            if entry.expires_at_secs > now_secs {
+            if entry.expires_at > now {
                 return true;
             }
             drop(entry);
             // Atomic conditional removal prevents deleting a concurrently inserted fresh ban.
             if self
                 .banned_ips
-                .remove_if(&ip, |_, e| e.expires_at_secs <= now_secs)
+                .remove_if(&ip, |_, e| e.expires_at <= now)
                 .is_some()
             {
                 self.active_bans.fetch_sub(1, Ordering::AcqRel);
@@ -591,14 +591,17 @@ impl ServerMetrics {
 
     pub fn ban_ip(&self, ip: IpAddr, duration_secs: u64, reason: impl Into<String>, auto: bool) {
         let ip = ip.to_canonical();
+        let now = Instant::now();
         let now_secs = unix_now_secs();
         let duration_secs = duration_secs.max(1);
         let reason = truncate_detail(reason.into(), 140);
-        let expires_at_secs = now_secs.saturating_add(duration_secs);
+        let expires_at = now
+            .checked_add(Duration::from_secs(duration_secs))
+            .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86_400));
 
         if self.banned_ips.len() >= MAX_TRACKED_CLIENTS && !self.banned_ips.contains_key(&ip) {
             self.banned_ips.retain(|_, entry| {
-                if entry.expires_at_secs > now_secs {
+                if entry.expires_at > now {
                     true
                 } else {
                     self.active_bans.fetch_sub(1, Ordering::AcqRel);
@@ -612,12 +615,12 @@ impl ServerMetrics {
                     self.banned_ips
                         .iter()
                         .filter(|entry| entry.value().auto)
-                        .min_by_key(|entry| entry.value().expires_at_secs)
+                        .min_by_key(|entry| entry.value().expires_at)
                         .map(|entry| *entry.key())
                 } else {
                     self.banned_ips
                         .iter()
-                        .min_by_key(|entry| entry.value().expires_at_secs)
+                        .min_by_key(|entry| entry.value().expires_at)
                         .map(|entry| *entry.key())
                 };
                 if let Some(soonest) = victim {
@@ -635,7 +638,7 @@ impl ServerMetrics {
 
         let new_entry = BanEntry {
             banned_at_secs: now_secs,
-            expires_at_secs,
+            expires_at,
             reason: reason.clone(),
             auto,
         };
@@ -698,7 +701,7 @@ impl ServerMetrics {
         removed
     }
 
-    fn maybe_trigger_auto_ban(&self, ip: IpAddr, now_secs: u64, protocol: &'static str) {
+    fn maybe_trigger_auto_ban(&self, ip: IpAddr, now: Instant, protocol: &'static str) {
         let ip = ip.to_canonical();
         if ip.is_loopback() {
             return;
@@ -717,6 +720,7 @@ impl ServerMetrics {
             return;
         }
 
+        let window_dur = Duration::from_secs(window_secs);
         // Prevent unbounded tracking table under DDoS from spoofed/random IPs without failing
         // open: prune expired windows first, then batch-evict the oldest ~5% lowest-count entries.
         if self.failure_windows.len() >= MAX_TRACKED_CLIENTS
@@ -724,20 +728,14 @@ impl ServerMetrics {
         {
             self.failure_windows.retain(|_, q| {
                 q.back()
-                    .is_some_and(|&ts| now_secs.saturating_sub(ts) <= window_secs)
+                    .is_some_and(|&ts| now.saturating_duration_since(ts) <= window_dur)
             });
             if self.failure_windows.len() >= MAX_TRACKED_CLIENTS {
                 let evict_target = (MAX_TRACKED_CLIENTS / 20).max(1);
-                let mut candidates: Vec<(usize, u64, IpAddr)> = self
+                let mut candidates: Vec<(usize, Option<Instant>, IpAddr)> = self
                     .failure_windows
                     .iter()
-                    .map(|e| {
-                        (
-                            e.value().len(),
-                            e.value().back().copied().unwrap_or(0),
-                            *e.key(),
-                        )
-                    })
+                    .map(|e| (e.value().len(), e.value().back().copied(), *e.key()))
                     .collect();
                 if candidates.len() > evict_target {
                     candidates
@@ -750,18 +748,20 @@ impl ServerMetrics {
             }
         }
 
-        let cutoff = now_secs.saturating_sub(window_secs);
         let cap = (max_failures as usize).max(1);
         let failure_count = {
             let mut window = self.failure_windows.entry(ip).or_default();
-            while window.front().is_some_and(|&ts| ts < cutoff) {
+            while window
+                .front()
+                .is_some_and(|&ts| now.saturating_duration_since(ts) > window_dur)
+            {
                 window.pop_front();
             }
             if window.len() < cap {
-                window.push_back(now_secs);
+                window.push_back(now);
             } else {
                 window.pop_front();
-                window.push_back(now_secs);
+                window.push_back(now);
             }
             window.len() as u64
         };
@@ -838,8 +838,9 @@ impl ServerMetrics {
         peer_addr: SocketAddr,
         detail: impl Into<String>,
     ) {
+        let now = Instant::now();
         let now_secs = unix_now_secs();
-        let uptime_secs = self.started_at.elapsed().as_secs();
+        let uptime_secs = now.saturating_duration_since(self.started_at).as_secs();
         let detail = truncate_detail(detail.into(), 140);
         let event_type = kind.as_str();
         let ip = peer_addr.ip().to_canonical();
@@ -892,13 +893,17 @@ impl ServerMetrics {
         // Only repeated authentication failures (invalid password/token/UUID) trigger auto-ban;
         // transient network errors (handshake timeouts/resets, request timeouts) must never ban users.
         if kind == ClientEventKind::AuthFailed {
-            self.maybe_trigger_auto_ban(ip, now_secs, protocol);
+            self.maybe_trigger_auto_ban(ip, now, protocol);
         }
     }
 
-    fn snapshot_security(&self, now_secs: u64) -> (SecuritySnapshot, Vec<BannedIpSnapshot>) {
+    fn snapshot_security(
+        &self,
+        now: Instant,
+        now_secs: u64,
+    ) -> (SecuritySnapshot, Vec<BannedIpSnapshot>) {
         self.banned_ips.retain(|_, entry| {
-            if entry.expires_at_secs > now_secs {
+            if entry.expires_at > now {
                 true
             } else {
                 self.active_bans.fetch_sub(1, Ordering::AcqRel);
@@ -908,14 +913,17 @@ impl ServerMetrics {
         let mut banned: Vec<BannedIpSnapshot> = self
             .banned_ips
             .iter()
-            .filter(|entry| entry.expires_at_secs > now_secs)
-            .map(|entry| BannedIpSnapshot {
-                ip: entry.key().to_string(),
-                banned_at_secs: entry.banned_at_secs,
-                expires_at_secs: entry.expires_at_secs,
-                remaining_secs: entry.expires_at_secs.saturating_sub(now_secs),
-                reason: entry.reason.clone(),
-                auto: entry.auto,
+            .filter(|entry| entry.expires_at > now)
+            .map(|entry| {
+                let remaining_secs = entry.expires_at.saturating_duration_since(now).as_secs();
+                BannedIpSnapshot {
+                    ip: entry.key().to_string(),
+                    banned_at_secs: entry.banned_at_secs,
+                    expires_at_secs: now_secs.saturating_add(remaining_secs),
+                    remaining_secs,
+                    reason: entry.reason.clone(),
+                    auto: entry.auto,
+                }
             })
             .collect();
         banned.sort_unstable_by_key(|b| std::cmp::Reverse(b.banned_at_secs));
@@ -972,6 +980,7 @@ impl ServerMetrics {
 
     fn snapshot_clients(
         &self,
+        now: Instant,
         now_secs: u64,
     ) -> (Vec<ClientProfileSnapshot>, Vec<ClientEventSnapshot>) {
         let mut active_bytes_by_ip: HashMap<IpAddr, (u64, u64)> = HashMap::new();
@@ -990,11 +999,15 @@ impl ServerMetrics {
             .map(|entry| {
                 let ip = *entry.key();
                 let (active_tx, active_rx) = active_bytes_by_ip.get(&ip).copied().unwrap_or((0, 0));
-                let ban_expires_secs = self
-                    .banned_ips
-                    .get(&ip)
-                    .filter(|b| b.expires_at_secs > now_secs)
-                    .map(|b| b.expires_at_secs);
+                let ban_expires_secs =
+                    self.banned_ips
+                        .get(&ip)
+                        .filter(|b| b.expires_at > now)
+                        .map(|b| {
+                            now_secs.saturating_add(
+                                b.expires_at.saturating_duration_since(now).as_secs(),
+                            )
+                        });
                 entry
                     .value()
                     .snapshot(ip, active_tx, active_rx, ban_expires_secs)
@@ -1111,6 +1124,7 @@ impl ServerMetrics {
             active_udp_sessions: total_active_udp_sessions,
             tx_bps,
             rx_bps,
+            samples: 1,
         });
         (tx_bps, rx_bps)
     }
@@ -1129,7 +1143,7 @@ impl ServerMetrics {
         let now_secs = unix_now_secs();
         if self.active_bans.load(Ordering::Acquire) > 0 {
             self.banned_ips.retain(|_, entry| {
-                if entry.expires_at_secs > now_secs {
+                if entry.expires_at > now {
                     true
                 } else {
                     self.active_bans.fetch_sub(1, Ordering::AcqRel);
@@ -1164,10 +1178,10 @@ impl ServerMetrics {
         let servers = self.servers.read().values().cloned().collect();
         let process = self.process_health_snapshot(now);
         let certificates = self.snapshot_certificates(now_secs);
-        let (security, banned_ips) = self.snapshot_security(now_secs);
+        let (security, banned_ips) = self.snapshot_security(now, now_secs);
         let (incoming_connections, outgoing_connections, recent_closed) =
             self.snapshot_connections(now);
-        let (clients, recent_client_events) = self.snapshot_clients(now_secs);
+        let (clients, recent_client_events) = self.snapshot_clients(now, now_secs);
         MetricsSnapshot {
             version: crate::VERSION,
             git_commit: crate::GIT_COMMIT,
@@ -1262,6 +1276,7 @@ mod tests {
                     active_udp_sessions: (i % 5) as usize,
                     tx_bps: 1_000 + (i % 500),
                     rx_bps: 2_000 + (i % 700),
+                    samples: 1,
                 });
             }
         }
@@ -1653,5 +1668,110 @@ whitelist = ["203.0.113.88"]
         let expired = certs.iter().find(|c| c.protocol == "Trojan").unwrap();
         assert_eq!(soon.days_remaining, Some(0));
         assert_eq!(expired.days_remaining, Some(-1));
+    }
+
+    #[test]
+    fn monotonic_ban_expiry_and_failure_window_slide_accurately() {
+        let metrics = ServerMetrics::new();
+        let ip: IpAddr = "203.0.113.99".parse().unwrap();
+        {
+            let mut policy = metrics.security_policy.write();
+            policy.auto_ban_enabled = true;
+            policy.max_failures = 3;
+            policy.window_secs = 10;
+            policy.ban_duration_secs = 60;
+        }
+
+        // Two failures at t0, then a third failure after the 10s monotonic window expires
+        // must evict the stale failures and NOT trigger a ban.
+        let t0 = Instant::now();
+        metrics.maybe_trigger_auto_ban(ip, t0, "TUIC v5");
+        metrics.maybe_trigger_auto_ban(ip, t0 + Duration::from_secs(1), "TUIC v5");
+        metrics.maybe_trigger_auto_ban(ip, t0 + Duration::from_secs(15), "TUIC v5");
+        assert!(!metrics.is_ip_banned(ip));
+
+        // Two more failures within 10s of the third (3 total in window) must trigger the ban.
+        metrics.maybe_trigger_auto_ban(ip, t0 + Duration::from_secs(16), "TUIC v5");
+        metrics.maybe_trigger_auto_ban(ip, t0 + Duration::from_secs(17), "TUIC v5");
+        assert!(metrics.is_ip_banned(ip));
+        assert_eq!(metrics.active_bans.load(Ordering::Acquire), 1);
+
+        // Simulate an expired monotonic deadline and verify `is_ip_banned` reaps it and decrements active_bans.
+        if let Some(mut entry) = metrics.banned_ips.get_mut(&ip) {
+            entry.expires_at = metrics.started_at;
+        }
+        assert!(!metrics.is_ip_banned(ip));
+        assert_eq!(metrics.active_bans.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rollup_grouping_aligns_buckets_and_weights_partial_buckets_by_samples() {
+        let metrics = ServerMetrics::new();
+        {
+            let mut h = metrics.history.write();
+            let base_ts = 1_700_000_000u64;
+            // Populate 364 1-minute buckets (`bucket_id` 0..364) with 10 samples each at tx=100,
+            // then add a single partial-minute bucket (`bucket_id` 364) with 1 sample at tx=1_100
+            // and 1 sample in `bucket_id` 365 at tx=100. Wait: buckets 364..368 share aligned 4m
+            // group `364 / 4 = 91`. Put 10 samples at tx=100 in bucket 364 and 1 sample at tx=1_200
+            // in bucket 365 so exact sample-weighted average is (10*100 + 1*1200) / 11 = 200,
+            // whereas naive unweighted average of buckets would be (100 + 1200) / 2 = 650.
+            for minute in 0..364u64 {
+                for s in 0..10u64 {
+                    let uptime_secs = minute * 60 + s;
+                    h.record_point(HistoryPoint {
+                        timestamp_secs: base_ts + uptime_secs,
+                        uptime_secs,
+                        active_connections: 1,
+                        active_relays: 1,
+                        active_udp_sessions: 0,
+                        tx_bps: 100,
+                        rx_bps: 50,
+                        samples: 1,
+                    });
+                }
+            }
+            for s in 0..10u64 {
+                let uptime_secs = 364 * 60 + s;
+                h.record_point(HistoryPoint {
+                    timestamp_secs: base_ts + uptime_secs,
+                    uptime_secs,
+                    active_connections: 2,
+                    active_relays: 2,
+                    active_udp_sessions: 0,
+                    tx_bps: 100,
+                    rx_bps: 50,
+                    samples: 1,
+                });
+            }
+            let last_uptime = 365 * 60;
+            h.record_point(HistoryPoint {
+                timestamp_secs: base_ts + last_uptime,
+                uptime_secs: last_uptime,
+                active_connections: 3,
+                active_relays: 4,
+                active_udp_sessions: 1,
+                tx_bps: 1_200,
+                rx_bps: 50,
+                samples: 1,
+            });
+        }
+
+        let r24h = metrics.history_payload(HistoryRange::TwentyFourHours);
+        assert_eq!(r24h.bucket_secs, 240);
+        // Bucket 364 and 365 both belong to aligned group 91 (`364 / 4 == 365 / 4 == 91`),
+        // so the last point combines 10 + 1 = 11 samples with exact weighted tx_bps = 200.
+        let last = r24h.points.last().unwrap();
+        assert_eq!(last.uptime_secs / r24h.bucket_secs, 91);
+        assert_eq!(last.samples, 11);
+        assert_eq!(last.tx_bps, 200);
+        assert_eq!(last.active_connections, 3);
+        assert_eq!(last.active_relays, 4);
+        // Every grouped bucket must have strictly increasing aligned bucket indices.
+        for pair in r24h.points.windows(2) {
+            assert!(
+                pair[0].uptime_secs / r24h.bucket_secs < pair[1].uptime_secs / r24h.bucket_secs
+            );
+        }
     }
 }

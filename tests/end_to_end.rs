@@ -1,3 +1,5 @@
+#![allow(linker_messages)]
+
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;

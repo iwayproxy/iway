@@ -16,7 +16,6 @@ use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use tokio::net::TcpListener;
@@ -31,7 +30,7 @@ use crate::authenticate::tuic::SecretBytes;
 use crate::metrics::{HistoryRange, ServerMetrics};
 
 use super::{Server, ServerStatus, wait_for_shutdown};
-use auth::{AuthRateState, auth_and_headers};
+use auth::{AuthRateLimiter, auth_and_headers};
 use dashboard::render_dashboard_html;
 
 #[derive(Clone)]
@@ -39,7 +38,7 @@ struct MonitorState {
     metrics: Arc<ServerMetrics>,
     tx: broadcast::Sender<String>,
     auth_token: Arc<ArcSwap<Option<Arc<SecretBytes>>>>,
-    auth_rate: Arc<DashMap<IpAddr, AuthRateState>>,
+    auth_rate: Arc<AuthRateLimiter>,
     sse_slots: Arc<Semaphore>,
     sse_revocation: Arc<ArcSwap<CancellationToken>>,
     default_theme: Arc<ArcSwap<String>>,
@@ -157,7 +156,7 @@ impl Server for MonitorServer {
             metrics: Arc::clone(&self.metrics),
             tx: tx.clone(),
             auth_token: Arc::clone(&self.auth_token),
-            auth_rate: Arc::new(DashMap::new()),
+            auth_rate: Arc::new(AuthRateLimiter::new()),
             sse_slots: Arc::new(Semaphore::new(self.max_clients.max(1))),
             sse_revocation: Arc::clone(&self.sse_revocation),
             default_theme: Arc::clone(&self.default_theme),
@@ -854,7 +853,7 @@ mod tests {
             auth_token: Arc::new(ArcSwap::from_pointee(Some(Arc::new(
                 SecretBytes::from_slice(b"secret123"),
             )))),
-            auth_rate: Arc::new(DashMap::new()),
+            auth_rate: Arc::new(AuthRateLimiter::new()),
             sse_slots: Arc::new(Semaphore::new(4)),
             sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
             default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
@@ -1029,7 +1028,7 @@ mod tests {
             auth_token: Arc::new(ArcSwap::from_pointee(Some(Arc::new(
                 SecretBytes::from_slice(b"real-secret"),
             )))),
-            auth_rate: Arc::new(DashMap::new()),
+            auth_rate: Arc::new(AuthRateLimiter::new()),
             sse_slots: Arc::new(Semaphore::new(4)),
             sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
             default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
@@ -1142,7 +1141,7 @@ mod tests {
             metrics: Arc::new(ServerMetrics::new()),
             tx,
             auth_token: Arc::new(ArcSwap::from_pointee(None)),
-            auth_rate: Arc::new(DashMap::new()),
+            auth_rate: Arc::new(AuthRateLimiter::new()),
             sse_slots: Arc::new(Semaphore::new(4)),
             sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
             default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),

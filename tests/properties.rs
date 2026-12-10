@@ -1,6 +1,8 @@
 //! Deterministic, zero-dependency property-based regression tests covering every historical
 //! bug fix and every formal invariant counterexample discovered in iWay.
 
+#![allow(linker_messages)]
+
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;

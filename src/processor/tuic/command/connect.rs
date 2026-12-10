@@ -371,6 +371,9 @@ impl ConnectProcessor {
                 };
 
                 if let Ok(peer) = tcp_stream.peer_addr() {
+                    if let TuicAddress::Domain(host, _) = connect.address() {
+                        crate::net::dns::record_tcp_winner(host, peer.ip());
+                    }
                     outgoing.set_resolved_addr(peer);
                 }
                 outgoing.set_state("Relaying");

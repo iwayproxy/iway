@@ -6,6 +6,8 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use dashmap::DashMap;
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tracing::warn;
@@ -16,10 +18,109 @@ pub(super) const MONITOR_AUTH_MAX_FAILURES: usize = 10;
 const MONITOR_AUTH_WINDOW: Duration = Duration::from_secs(300);
 const MONITOR_AUTH_LOCKOUT: Duration = Duration::from_secs(300);
 const MAX_TRACKED_AUTH_IPS: usize = 1024;
+const AUTH_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 
-pub(super) struct AuthRateState {
+struct AuthRateState {
     failures: VecDeque<Instant>,
     locked_until: Option<Instant>,
+}
+
+pub(super) struct AuthRateLimiter {
+    entries: DashMap<IpAddr, AuthRateState>,
+    last_prune: Mutex<Option<Instant>>,
+}
+
+impl AuthRateLimiter {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: DashMap::new(),
+            last_prune: Mutex::new(None),
+        }
+    }
+
+    fn locked_retry_after(&self, ip: IpAddr, now: Instant) -> Option<u64> {
+        let entry = self.entries.get(&ip)?;
+        let until = entry.locked_until?;
+        (until > now).then(|| until.saturating_duration_since(now).as_secs().max(1))
+    }
+
+    fn clear(&self, ip: IpAddr) {
+        self.entries.remove(&ip);
+    }
+
+    fn record_failure(&self, ip: IpAddr, now: Instant) {
+        if self.entries.len() >= MAX_TRACKED_AUTH_IPS && !self.entries.contains_key(&ip) {
+            // Throttle full-table expired-entry sweeps to at most once per 5s so sustained
+            // unique-IP auth floods never trigger O(N) scans on every single request.
+            let should_prune = {
+                let mut last = self.last_prune.lock();
+                if last.is_none_or(|t| now.saturating_duration_since(t) >= AUTH_PRUNE_INTERVAL) {
+                    *last = Some(now);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_prune {
+                self.entries.retain(|_, st| {
+                    st.locked_until.is_some_and(|u| u > now)
+                        || st.failures.back().is_some_and(|t| {
+                            now.saturating_duration_since(*t) < MONITOR_AUTH_WINDOW
+                        })
+                });
+            }
+            // If still at capacity under an IP-flood attack, batch-evict the ~5% oldest unlocked
+            // entries with the fewest failures instead of failing open for new brute-force IPs.
+            if self.entries.len() >= MAX_TRACKED_AUTH_IPS {
+                let evict_target = (MAX_TRACKED_AUTH_IPS / 20).max(1);
+                let mut candidates: Vec<(bool, usize, Option<Instant>, IpAddr)> = self
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        let st = e.value();
+                        let is_locked = st.locked_until.is_some_and(|u| u > now);
+                        (
+                            is_locked,
+                            st.failures.len(),
+                            st.failures.back().copied(),
+                            *e.key(),
+                        )
+                    })
+                    .collect();
+                if candidates.len() > evict_target {
+                    candidates
+                        .select_nth_unstable_by_key(evict_target, |(locked, len, last, _)| {
+                            (*locked, *len, *last)
+                        });
+                    candidates.truncate(evict_target);
+                }
+                for (_, _, _, victim) in candidates {
+                    self.entries.remove(&victim);
+                }
+            }
+        }
+
+        let mut entry = self.entries.entry(ip).or_insert_with(|| AuthRateState {
+            failures: VecDeque::new(),
+            locked_until: None,
+        });
+        while entry
+            .failures
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= MONITOR_AUTH_WINDOW)
+        {
+            entry.failures.pop_front();
+        }
+        entry.failures.push_back(now);
+        if entry.failures.len() >= MONITOR_AUTH_MAX_FAILURES {
+            entry.locked_until = Some(now + MONITOR_AUTH_LOCKOUT);
+            warn!(
+                "[Monitor] Rate-limiting monitor auth from {} after {} failed attempts",
+                ip,
+                entry.failures.len()
+            );
+        }
+    }
 }
 
 pub(super) async fn auth_and_headers(
@@ -47,11 +148,8 @@ pub(super) async fn auth_and_headers(
         let now = Instant::now();
 
         if let Some(ip) = client_ip
-            && let Some(entry) = state.auth_rate.get(&ip)
-            && let Some(until) = entry.locked_until
-            && until > now
+            && let Some(retry_after) = state.auth_rate.locked_retry_after(ip, now)
         {
-            let retry_after = until.saturating_duration_since(now).as_secs().max(1);
             let mut resp = (
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many failed authentication attempts",
@@ -72,7 +170,7 @@ pub(super) async fn auth_and_headers(
 
         if !authorized {
             if let Some(ip) = client_ip {
-                record_auth_failure(&state.auth_rate, ip, now);
+                state.auth_rate.record_failure(ip, now);
             }
             let mut resp = (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
             resp.headers_mut().insert(
@@ -84,77 +182,13 @@ pub(super) async fn auth_and_headers(
         }
 
         if let Some(ip) = client_ip {
-            state.auth_rate.remove(&ip);
+            state.auth_rate.clear(ip);
         }
     }
 
     let mut response = next.run(request).await;
     apply_security_headers(response.headers_mut());
     response
-}
-
-fn record_auth_failure(
-    auth_rate: &dashmap::DashMap<IpAddr, AuthRateState>,
-    ip: IpAddr,
-    now: Instant,
-) {
-    if auth_rate.len() >= MAX_TRACKED_AUTH_IPS && !auth_rate.contains_key(&ip) {
-        auth_rate.retain(|_, st| {
-            st.locked_until.is_some_and(|u| u > now)
-                || st
-                    .failures
-                    .back()
-                    .is_some_and(|t| now.saturating_duration_since(*t) < MONITOR_AUTH_WINDOW)
-        });
-        // If still at capacity under an IP-flood attack, batch-evict the ~5% oldest unlocked
-        // entries with the fewest failures instead of failing open for new brute-force IPs.
-        if auth_rate.len() >= MAX_TRACKED_AUTH_IPS {
-            let evict_target = (MAX_TRACKED_AUTH_IPS / 20).max(1);
-            let mut candidates: Vec<(bool, usize, Option<Instant>, IpAddr)> = auth_rate
-                .iter()
-                .map(|e| {
-                    let st = e.value();
-                    let is_locked = st.locked_until.is_some_and(|u| u > now);
-                    (
-                        is_locked,
-                        st.failures.len(),
-                        st.failures.back().copied(),
-                        *e.key(),
-                    )
-                })
-                .collect();
-            if candidates.len() > evict_target {
-                candidates.select_nth_unstable_by_key(evict_target, |(locked, len, last, _)| {
-                    (*locked, *len, *last)
-                });
-                candidates.truncate(evict_target);
-            }
-            for (_, _, _, victim) in candidates {
-                auth_rate.remove(&victim);
-            }
-        }
-    }
-
-    let mut entry = auth_rate.entry(ip).or_insert_with(|| AuthRateState {
-        failures: VecDeque::new(),
-        locked_until: None,
-    });
-    while entry
-        .failures
-        .front()
-        .is_some_and(|t| now.saturating_duration_since(*t) >= MONITOR_AUTH_WINDOW)
-    {
-        entry.failures.pop_front();
-    }
-    entry.failures.push_back(now);
-    if entry.failures.len() >= MONITOR_AUTH_MAX_FAILURES {
-        entry.locked_until = Some(now + MONITOR_AUTH_LOCKOUT);
-        warn!(
-            "[Monitor] Rate-limiting monitor auth from {} after {} failed attempts",
-            ip,
-            entry.failures.len()
-        );
-    }
 }
 
 fn apply_security_headers(headers: &mut axum::http::HeaderMap) {
@@ -283,4 +317,53 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
     }
 
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn auth_rate_limiter_bounds_table_preserves_locks_and_throttles_prunes() {
+        let limiter = AuthRateLimiter::new();
+        let t0 = Instant::now();
+        let locked_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+        for _ in 0..MONITOR_AUTH_MAX_FAILURES {
+            limiter.record_failure(locked_ip, t0);
+        }
+        assert!(limiter.locked_retry_after(locked_ip, t0).is_some());
+
+        // Flood with unique IPs within 1s: table stays bounded, locked IP is preserved,
+        // and prune timestamp only advances once per AUTH_PRUNE_INTERVAL.
+        for i in 0..(MAX_TRACKED_AUTH_IPS + 200) {
+            let ip = IpAddr::V4(Ipv4Addr::from(0xC6_33_00_00u32 + i as u32));
+            limiter.record_failure(ip, t0 + Duration::from_millis(100));
+            assert!(limiter.entries.len() <= MAX_TRACKED_AUTH_IPS);
+        }
+        assert!(
+            limiter
+                .locked_retry_after(locked_ip, t0 + Duration::from_secs(1))
+                .is_some(),
+            "locked attacker IP must survive batch eviction of 1-failure noise IPs"
+        );
+        let first_prune = *limiter.last_prune.lock();
+        assert_eq!(first_prune, Some(t0 + Duration::from_millis(100)));
+
+        // Top back up to MAX_TRACKED_AUTH_IPS at t0 + 100ms, then advance past both
+        // MONITOR_AUTH_WINDOW and AUTH_PRUNE_INTERVAL so the next overflow sweeps all stale IPs.
+        let mut next_ip = 0xC6_33_80_00u32;
+        while limiter.entries.len() < MAX_TRACKED_AUTH_IPS {
+            limiter.record_failure(
+                IpAddr::V4(Ipv4Addr::from(next_ip)),
+                t0 + Duration::from_millis(100),
+            );
+            next_ip += 1;
+        }
+        let t_later = t0 + MONITOR_AUTH_WINDOW + AUTH_PRUNE_INTERVAL + Duration::from_secs(1);
+        let fresh_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250));
+        limiter.record_failure(fresh_ip, t_later);
+        assert_eq!(limiter.entries.len(), 1);
+        assert_eq!(*limiter.last_prune.lock(), Some(t_later));
+    }
 }

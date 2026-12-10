@@ -224,8 +224,9 @@ pub async fn connect_any(
     }
 }
 
-/// Disable Nagle's algorithm and enable TCP keepalive so dead NAT/firewall
-/// sessions are detected and reclaimed promptly.
+/// Disable Nagle's algorithm, enable TCP keepalive, and (on Linux) configure
+/// `TCP_USER_TIMEOUT` so dead NAT/cellular sessions with unacknowledged outbound data
+/// abort within 60 seconds instead of stalling for ~15 minutes (`tcp_retries2`).
 pub fn configure_tcp_stream(stream: &TcpStream) {
     // Best-effort configuration; ignore errors
     let _ = stream.set_nodelay(true);
@@ -243,6 +244,25 @@ pub fn configure_tcp_stream(stream: &TcpStream) {
     ))]
     let keepalive = keepalive.with_retries(4);
     let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // Abort connections whose transmitted data stays unacknowledged for 60s
+        // (aligns with keepalive 15s * 4 probes; SO_KEEPALIVE alone does not fire
+        // while unacked data sits in the send buffer).
+        let user_timeout_ms: libc::c_uint = 60_000;
+        // SAFETY: Valid TCP socket fd and properly sized `c_uint` option value.
+        let _ = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&user_timeout_ms as *const libc::c_uint).cast(),
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            )
+        };
+    }
 }
 
 #[cfg(test)]
