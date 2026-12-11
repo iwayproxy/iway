@@ -1,5 +1,6 @@
 use crate::metrics::{ClientEventKind, ServerMetrics};
 use crate::net::tcp as net_tcp;
+use crate::net::util::ShardedCounter;
 use anyhow::{Context as AnyhowContext, Result, bail};
 use bytes::{Buf, Bytes, BytesMut};
 use quinn::{Connection, RecvStream, SendStream};
@@ -484,6 +485,8 @@ impl ConnectProcessor {
     }
 }
 
+const QUIC_READ_CHUNK_BATCH: usize = 128;
+
 async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     chunks: &mut [Bytes],
@@ -495,18 +498,43 @@ async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
             idx += 1;
             continue;
         }
-        let mut slices = [IoSlice::new(&[]); 16];
+        // Single-chunk fast path avoids IoSlice array setup on interactive/small reads.
+        if idx + 1 == chunks.len() {
+            let written = writer.write(&chunks[idx]).await?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            total += written;
+            if written >= chunks[idx].len() {
+                chunks[idx] = Bytes::new();
+                idx += 1;
+            } else {
+                chunks[idx].advance(written);
+            }
+            continue;
+        }
+        let mut slices = [IoSlice::new(&[]); QUIC_READ_CHUNK_BATCH];
         let mut count = 0;
         for chunk in &chunks[idx..] {
             if !chunk.is_empty() {
                 slices[count] = IoSlice::new(chunk);
                 count += 1;
+                if count == QUIC_READ_CHUNK_BATCH {
+                    break;
+                }
             }
         }
         if count == 0 {
             break;
         }
-        let written = writer.write_vectored(&slices[..count]).await?;
+        let written = if count == 1 {
+            writer.write(&slices[0]).await?
+        } else {
+            writer.write_vectored(&slices[..count]).await?
+        };
         if written == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
@@ -530,18 +558,22 @@ async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
     Ok(total)
 }
 
-const COUNTER_FLUSH_THRESHOLD: u64 = 64 * 1024;
+const COUNTER_FLUSH_THRESHOLD: u64 = 256 * 1024;
 const INTERACTIVE_CHUNK_THRESHOLD: u64 = 8 * 1024;
 
 struct BatchedCounters {
-    global: Arc<AtomicU64>,
+    global: Arc<ShardedCounter>,
     conn: Arc<AtomicU64>,
     parent: Option<Arc<AtomicU64>>,
     pending: u64,
 }
 
 impl BatchedCounters {
-    fn new(global: Arc<AtomicU64>, conn: Arc<AtomicU64>, parent: Option<Arc<AtomicU64>>) -> Self {
+    fn new(
+        global: Arc<ShardedCounter>,
+        conn: Arc<AtomicU64>,
+        parent: Option<Arc<AtomicU64>>,
+    ) -> Self {
         Self {
             global,
             conn,
@@ -565,7 +597,7 @@ impl BatchedCounters {
             return;
         }
         self.pending = 0;
-        self.global.fetch_add(pending, Ordering::Relaxed);
+        self.global.add(pending);
         self.conn.fetch_add(pending, Ordering::Relaxed);
         if let Some(parent) = &self.parent {
             parent.fetch_add(pending, Ordering::Relaxed);
@@ -582,12 +614,12 @@ impl Drop for BatchedCounters {
 async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
     quic_recv: &mut RecvStream,
     tcp_write: &mut W,
-    global_counter: Arc<AtomicU64>,
+    global_counter: Arc<ShardedCounter>,
     conn_counter: Arc<AtomicU64>,
     parent_counter: Option<Arc<AtomicU64>>,
     progress: &AtomicBool,
 ) -> Result<u64> {
-    let mut chunks = [const { Bytes::new() }; 16];
+    let mut chunks = [const { Bytes::new() }; QUIC_READ_CHUNK_BATCH];
     let mut counters = BatchedCounters::new(global_counter, conn_counter, parent_counter);
     let mut total = 0u64;
 
@@ -598,7 +630,6 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
         if n == 0 {
             continue;
         }
-        progress.store(true, Ordering::Relaxed);
         let written = write_all_vectored(tcp_write, &mut chunks[..n]).await?;
         if written > 0 {
             progress.store(true, Ordering::Relaxed);
@@ -615,15 +646,15 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
 async fn copy_tcp_to_quic_counted<R: AsyncReadExt + Unpin>(
     tcp_read: &mut R,
     quic_send: &mut SendStream,
-    global_counter: Arc<AtomicU64>,
+    global_counter: Arc<ShardedCounter>,
     conn_counter: Arc<AtomicU64>,
     parent_counter: Option<Arc<AtomicU64>>,
     progress: &AtomicBool,
 ) -> Result<u64> {
-    const INITIAL_SLAB_CAPACITY: usize = 16 * 1024;
-    const MAX_SLAB_CAPACITY: usize = 256 * 1024;
-    const MIN_READ_CAPACITY: usize = 16 * 1024;
-    const MAX_READ_CAPACITY: usize = 64 * 1024;
+    const INITIAL_SLAB_CAPACITY: usize = 256 * 1024;
+    const MAX_SLAB_CAPACITY: usize = 1024 * 1024;
+    const MIN_READ_CAPACITY: usize = 64 * 1024;
+    const MAX_READ_CAPACITY: usize = 256 * 1024;
 
     let mut slab_capacity = INITIAL_SLAB_CAPACITY;
     let mut min_read_capacity = MIN_READ_CAPACITY;
@@ -639,7 +670,6 @@ async fn copy_tcp_to_quic_counted<R: AsyncReadExt + Unpin>(
         if n == 0 {
             break;
         }
-        progress.store(true, Ordering::Relaxed);
         if n >= min_read_capacity {
             slab_capacity = (slab_capacity * 2).min(MAX_SLAB_CAPACITY);
             min_read_capacity = (min_read_capacity * 2).min(MAX_READ_CAPACITY);

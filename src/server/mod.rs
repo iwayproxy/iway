@@ -16,6 +16,9 @@ pub mod tls;
 mod trojan;
 pub mod trojan_fallback;
 mod tuic;
+pub use tuic::{
+    build_tuic_endpoint_config, build_tuic_transport_config, wrap_fast_quic_udp_socket,
+};
 
 pub(super) async fn wait_for_shutdown(shutdown_rx: &mut Option<Receiver<()>>) {
     if let Some(rx) = shutdown_rx {
@@ -64,6 +67,7 @@ impl ServerManager {
         let metrics = Arc::new(ServerMetrics::new());
         metrics.configure_security(config.security());
         crate::net::io_uring_engine::init(config.runtime().io_uring());
+        crate::net::ktls::init();
         crate::net::acl::configure_outbound_acl(
             config.security().block_private_outbound(),
             config.security().blocked_outbound_cidrs(),

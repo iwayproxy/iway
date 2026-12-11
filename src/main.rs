@@ -18,17 +18,22 @@ use tracing_appender::{
     non_blocking::WorkerGuard,
     rolling::{self, Rotation},
 };
-use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::{Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-fn parse_env_log_level(default_level: LevelFilter) -> LevelFilter {
-    let Ok(raw) = env::var("RUST_LOG") else {
-        return default_level;
+fn parse_log_filter(raw: Option<&str>, default_level: LevelFilter) -> Targets {
+    let Some(spec) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Targets::new().with_default(default_level);
     };
+    spec.parse::<Targets>()
+        .unwrap_or_else(|_| Targets::new().with_default(default_level))
+}
 
-    raw.trim().parse::<LevelFilter>().unwrap_or(default_level)
+fn parse_env_log_filter(default_level: LevelFilter) -> Targets {
+    let raw = env::var("RUST_LOG").ok();
+    parse_log_filter(raw.as_deref(), default_level)
 }
 
 fn init_logger() -> Option<WorkerGuard> {
@@ -47,8 +52,8 @@ fn init_logger() -> Option<WorkerGuard> {
     } else {
         LevelFilter::INFO
     };
-    let console_level = parse_env_log_level(default_console_level);
-    let file_level = parse_env_log_level(LevelFilter::INFO);
+    let console_filter = parse_env_log_filter(default_console_level);
+    let file_filter = parse_env_log_filter(LevelFilter::INFO);
 
     // Ensure log directory exists. Allow overriding with IWAY_LOG_DIR, otherwise prefer
     // a `logs` folder next to the executable, falling back cleanly if read-only.
@@ -82,7 +87,7 @@ fn init_logger() -> Option<WorkerGuard> {
                 .with_line_number(true)
                 .with_thread_names(true)
                 .with_timer(LocalTime)
-                .with_filter(file_level);
+                .with_filter(file_filter);
             (Some(layer), Some(guard))
         }
         Err(e) => {
@@ -99,7 +104,7 @@ fn init_logger() -> Option<WorkerGuard> {
         .with_line_number(true)
         .pretty()
         .with_timer(LocalTime)
-        .with_filter(console_level);
+        .with_filter(console_filter);
 
     tracing_subscriber::registry()
         .with(console_layer)
@@ -627,5 +632,26 @@ mod tests {
         let summary = check_config_and_certs(&path).unwrap();
         assert!(summary.iter().any(|line| line.starts_with("TUIC v5:")));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn log_filter_supports_bare_levels_and_per_target_directives() {
+        let default_filter = parse_log_filter(None, LevelFilter::INFO);
+        assert_eq!(default_filter.default_level(), Some(LevelFilter::INFO));
+
+        let bare = parse_log_filter(Some("debug"), LevelFilter::INFO);
+        assert_eq!(bare.default_level(), Some(LevelFilter::DEBUG));
+
+        let compound = parse_log_filter(Some("warn,iway=debug,quinn=error"), LevelFilter::INFO);
+        assert_eq!(compound.default_level(), Some(LevelFilter::WARN));
+        assert!(compound.would_enable("iway::server", &tracing::Level::DEBUG));
+        assert!(!compound.would_enable("quinn::connection", &tracing::Level::WARN));
+        assert!(compound.would_enable("quinn::connection", &tracing::Level::ERROR));
+
+        // Empty or malformed directives gracefully fall back to the default level.
+        let empty = parse_log_filter(Some("   "), LevelFilter::INFO);
+        assert_eq!(empty.default_level(), Some(LevelFilter::INFO));
+        let invalid = parse_log_filter(Some("not=a=valid=level"), LevelFilter::WARN);
+        assert_eq!(invalid.default_level(), Some(LevelFilter::WARN));
     }
 }

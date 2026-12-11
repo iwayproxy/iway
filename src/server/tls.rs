@@ -14,13 +14,25 @@ use tokio_rustls::TlsAcceptor;
 use crate::metrics::ServerMetrics;
 use crate::server::resolver::PeerAwareCertResolver;
 
-/// Manages TLS certificate/key paths, modification-time tracking, atomic hot-reloading,
+/// Snapshot of file metadata used to detect certificate/key renewals reliably across
+/// atomic renames, symlink rotations (Certbot/ACME/Kubernetes), and 1s-mtime filesystems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+/// Manages TLS certificate/key paths, file identity tracking, atomic hot-reloading,
 /// and certificate expiry reporting for protocol servers.
 pub struct TlsCertManager {
     protocol: &'static str,
     cert_path: PathBuf,
     key_path: PathBuf,
-    mtimes: (Option<SystemTime>, Option<SystemTime>),
+    identities: (Option<FileIdentity>, Option<FileIdentity>),
     resolver: Option<Arc<PeerAwareCertResolver>>,
 }
 
@@ -30,19 +42,22 @@ impl TlsCertManager {
             protocol,
             cert_path,
             key_path,
-            mtimes: (None, None),
+            identities: (None, None),
             resolver: None,
         }
     }
 
     /// Loads the initial certificate and key, creates the `PeerAwareCertResolver`,
-    /// records mtimes (captured before reading to avoid TOCTOU misses), and reports expiry.
+    /// records file identities (captured before reading to avoid TOCTOU misses), and reports expiry.
     pub fn init(&mut self, metrics: &ServerMetrics) -> Result<Arc<PeerAwareCertResolver>> {
-        let mtimes = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
+        let identities = (
+            file_identity(&self.cert_path),
+            file_identity(&self.key_path),
+        );
         let (cert_key, expires_at) = Self::load_certified_key(&self.cert_path, &self.key_path)?;
         let resolver = Arc::new(PeerAwareCertResolver::new(cert_key));
         self.resolver = Some(Arc::clone(&resolver));
-        self.mtimes = mtimes;
+        self.identities = identities;
         metrics.register_certificate(
             self.protocol,
             self.cert_path.display().to_string(),
@@ -60,19 +75,19 @@ impl TlsCertManager {
     }
 
     /// Atomically loads and validates a certificate/key pair from candidate paths before
-    /// updating the active resolver, stored paths, mtimes, and metrics.
+    /// updating the active resolver, stored paths, identities, and metrics.
     pub fn reload_from(
         &mut self,
         cert_path: PathBuf,
         key_path: PathBuf,
         metrics: &ServerMetrics,
     ) -> Result<()> {
-        let mtimes = (file_mtime(&cert_path), file_mtime(&key_path));
+        let identities = (file_identity(&cert_path), file_identity(&key_path));
         let (cert_key, expires_at) = Self::load_certified_key(&cert_path, &key_path)?;
         if let Some(resolver) = &self.resolver {
             resolver.update(cert_key);
         }
-        self.mtimes = mtimes;
+        self.identities = identities;
         self.cert_path = cert_path;
         self.key_path = key_path;
         metrics.register_certificate(
@@ -84,13 +99,17 @@ impl TlsCertManager {
         Ok(())
     }
 
-    /// Reloads the certificate/key from disk only if either file's mtime changed.
+    /// Reloads the certificate/key from disk when either file's identity (mtime, size, or Unix dev/ino)
+    /// changed — catching symlink swaps (Certbot/ACME) and same-second atomic replacements.
     pub fn reload_if_changed(&mut self, metrics: &ServerMetrics) -> Result<bool> {
         if self.resolver.is_none() {
             return Ok(false);
         }
-        let current = (file_mtime(&self.cert_path), file_mtime(&self.key_path));
-        if current == self.mtimes || current.0.is_none() || current.1.is_none() {
+        let current = (
+            file_identity(&self.cert_path),
+            file_identity(&self.key_path),
+        );
+        if current == self.identities || current.0.is_none() || current.1.is_none() {
             return Ok(false);
         }
         let cert_path = self.cert_path.clone();
@@ -166,15 +185,39 @@ pub fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
         .with_context(|| format!("Failed to read private key file: {}", path.display()))
 }
 
+pub fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    Some(FileIdentity {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+    })
+}
+
 pub fn file_mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok()?.modified().ok()
+    file_identity(path).and_then(|id| id.modified)
 }
 
 /// Builds the TLS 1.3 crypto provider backed by `aws-lc-rs` with hybrid post-quantum
 /// key exchange groups (`X25519MLKEM768`, `SECP256R1MLKEM768`) preferred ahead of
-/// classical ECDHE fallbacks, while retaining the full mandatory TLS 1.3 AEAD suite set.
+/// classical ECDHE fallbacks, and hardware-optimal `TLS13_AES_128_GCM_SHA256` (10 rounds)
+/// prioritized ahead of `TLS13_AES_256_GCM_SHA384` (14 rounds) while retaining the full
+/// mandatory TLS 1.3 AEAD suite set.
 pub fn build_tls_provider() -> Arc<crypto::CryptoProvider> {
     let mut provider = crypto::aws_lc_rs::default_provider();
+    provider.cipher_suites = vec![
+        crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
     provider.kx_groups = vec![
         crypto::aws_lc_rs::kx_group::X25519MLKEM768,
         crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
@@ -212,6 +255,10 @@ pub fn build_tls_server_config(resolver: Arc<PeerAwareCertResolver>) -> Result<S
         .with_cert_resolver(resolver as Arc<dyn rustls::server::ResolvesServerCert>);
     config.ticketer = crypto::aws_lc_rs::Ticketer::new()
         .context("Failed to initialize stateless TLS session ticketer")?;
+    #[cfg(target_os = "linux")]
+    {
+        config.enable_secret_extraction = true;
+    }
     Ok(config)
 }
 
@@ -631,5 +678,55 @@ mod tests {
         assert_eq!(parse_asn1_time(0x18, "202é010100000Z".as_bytes()), None);
         // Signed ASCII digits must also be rejected.
         assert_eq!(parse_asn1_time(0x17, b"+50101000000Z"), None);
+    }
+
+    #[test]
+    fn cert_manager_detects_atomic_replacement_even_with_same_mtime() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cert_bytes = std::fs::read(manifest_dir.join("server.crt")).unwrap();
+        let key_bytes = std::fs::read(manifest_dir.join("server.key")).unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "iway-tls-reload-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, &cert_bytes).unwrap();
+        std::fs::write(&key_path, &key_bytes).unwrap();
+
+        let metrics = ServerMetrics::new();
+        let mut mgr = TlsCertManager::new("TUIC v5", cert_path.clone(), key_path.clone());
+        let _resolver = mgr.init(&metrics).unwrap();
+        // Unchanged files must not trigger reload.
+        assert!(!mgr.reload_if_changed(&metrics).unwrap());
+
+        // Append a trailing newline so length changes (and on Unix, atomic rename also changes inode)
+        // even if the filesystem has coarse mtime granularity.
+        let mut updated_cert = cert_bytes.clone();
+        updated_cert.push(b'\n');
+        #[cfg(unix)]
+        {
+            let tmp_cert = dir.join("cert.pem.new");
+            std::fs::write(&tmp_cert, &updated_cert).unwrap();
+            std::fs::rename(&tmp_cert, &cert_path).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&cert_path, &updated_cert).unwrap();
+        }
+
+        assert!(
+            mgr.reload_if_changed(&metrics).unwrap(),
+            "atomic cert replacement must be detected by FileIdentity"
+        );
+        assert!(!mgr.reload_if_changed(&metrics).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -17,7 +17,7 @@ const BACKGROUND_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DNS_CACHE_ENTRIES: usize = 2048;
 const MAX_DNS_NEGATIVE_ENTRIES: usize = 512;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct DnsCacheStats {
     pub hits: u64,
     pub stale_hits: u64,

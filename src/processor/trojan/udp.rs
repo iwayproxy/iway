@@ -16,8 +16,8 @@ use crate::net::udp_batch::{UDP_BATCH_SIZE, UdpRecvBatch};
 use crate::net::util::{ProxyUdpSockets, bind_proxy_udp_sockets, unmap_ipv4_mapped};
 use crate::protocol::trojan::address::{Address, AddressType};
 
-const UDP_PROXY_SOCKET_BUF_BYTES: usize = 2 * 1024 * 1024;
-const UDP_FLUSH_BATCH_LIMIT: usize = 64 * 1024;
+const UDP_PROXY_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+const UDP_FLUSH_BATCH_LIMIT: usize = 128 * 1024;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_udp_associate_stream<S>(
@@ -48,7 +48,7 @@ where
 
     let (raw_reader, mut stream_writer) = split(stream);
     let mut stream_reader =
-        Cursor::new(initial_payload).chain(BufReader::with_capacity(16 * 1024, raw_reader));
+        Cursor::new(initial_payload).chain(BufReader::with_capacity(64 * 1024, raw_reader));
     let (udp_resp_tx, mut udp_resp_rx) = mpsc::channel::<(SocketAddr, Bytes)>(1024);
     let cancel = shutdown.child_token();
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
@@ -200,9 +200,14 @@ where
                             &metrics,
                             client_addr,
                         );
+                        let batch_pkts = send_batch.len() as u64;
                         match send_udp_batch_owned(dual, &send_batch).await {
                             Ok(sent) => {
                                 let bytes = sent as u64;
+                                metrics
+                                    .trojan
+                                    .udp_packets_tx
+                                    .fetch_add(batch_pkts, Ordering::Relaxed);
                                 metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
                                 outgoing.add_tx(bytes);
                             }
@@ -222,6 +227,10 @@ where
                                             outgoing.set_resolved_addr(v4_addr);
                                             last_resolved = Some(v4_addr);
                                             let bytes = sent as u64;
+                                            metrics
+                                                .trojan
+                                                .udp_packets_tx
+                                                .fetch_add(batch_pkts, Ordering::Relaxed);
                                             metrics
                                                 .trojan
                                                 .bytes_tx
@@ -246,6 +255,10 @@ where
                     match dual.send_to(&payload, destination).await {
                         Ok(sent) => {
                             let bytes = sent as u64;
+                            metrics
+                                .trojan
+                                .udp_packets_tx
+                                .fetch_add(1, Ordering::Relaxed);
                             metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
                             outgoing.add_tx(bytes);
                         }
@@ -259,6 +272,10 @@ where
                                         outgoing.set_resolved_addr(v4_addr);
                                         last_resolved = Some(v4_addr);
                                         let bytes = sent as u64;
+                                        metrics
+                                            .trojan
+                                            .udp_packets_tx
+                                            .fetch_add(1, Ordering::Relaxed);
                                         metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
                                         outgoing.add_tx(bytes);
                                     }
@@ -285,6 +302,10 @@ where
                         match socket.send_to(&payload, target).await {
                             Ok(sent) => {
                                 let bytes = sent as u64;
+                                metrics
+                                    .trojan
+                                    .udp_packets_tx
+                                    .fetch_add(1, Ordering::Relaxed);
                                 metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
                                 outgoing.add_tx(bytes);
                             }
@@ -298,6 +319,10 @@ where
                         Some(socket) => match socket.send_to(&payload, target).await {
                             Ok(sent) => {
                                 let bytes = sent as u64;
+                                metrics
+                                    .trojan
+                                    .udp_packets_tx
+                                    .fetch_add(1, Ordering::Relaxed);
                                 metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
                                 outgoing.add_tx(bytes);
                                 None
@@ -321,6 +346,10 @@ where
                                     outgoing.set_resolved_addr(v4_addr);
                                     last_resolved = Some(v4_addr);
                                     let bytes = sent as u64;
+                                    metrics
+                                        .trojan
+                                        .udp_packets_tx
+                                        .fetch_add(1, Ordering::Relaxed);
                                     metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
                                     outgoing.add_tx(bytes);
                                 }
@@ -355,6 +384,7 @@ where
                         activity.touch(idle_timeout);
                         frame_buf.clear();
                         let mut total_rx = payload.len() as u64;
+                        let mut rx_packets = 1u64;
                         let addr = Address::Socket(unmap_ipv4_mapped(src));
                         if encode_trojan_udp_frame(&mut frame_buf, &addr, payload.as_ref()).is_err() {
                             continue;
@@ -365,11 +395,16 @@ where
                                     let next_addr = Address::Socket(unmap_ipv4_mapped(next_src));
                                     if encode_trojan_udp_frame(&mut frame_buf, &next_addr, next_payload.as_ref()).is_ok() {
                                         total_rx += next_payload.len() as u64;
+                                        rx_packets += 1;
                                     }
                                 }
                                 Err(_) => break,
                             }
                         }
+                        metrics
+                            .trojan
+                            .udp_packets_rx
+                            .fetch_add(rx_packets, Ordering::Relaxed);
                         metrics.trojan.bytes_rx.fetch_add(total_rx, Ordering::Relaxed);
                         outgoing.add_rx(total_rx);
                         let write_res = tokio::select! {

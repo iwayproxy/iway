@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 
 /// Maximum number of UDP datagrams processed in a single batched syscall.
-pub const UDP_BATCH_SIZE: usize = 16;
+pub const UDP_BATCH_SIZE: usize = 64;
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -26,7 +26,7 @@ mod imp {
     use tokio::net::UdpSocket;
 
     const UDP_SLOT_SIZE: usize = u16::MAX as usize;
-    const MAX_POOLED_BATCHES: usize = 8;
+    const MAX_POOLED_BATCHES: usize = 4;
 
     struct BatchStorage {
         bufs: Vec<u8>,

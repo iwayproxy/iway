@@ -6,7 +6,9 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-const COUNTER_FLUSH_THRESHOLD: u64 = 64 * 1024;
+use crate::net::util::ShardedCounter;
+
+const COUNTER_FLUSH_THRESHOLD: u64 = 256 * 1024;
 const INTERACTIVE_CHUNK_THRESHOLD: u64 = 8 * 1024;
 
 /// Zero-allocation `AsyncRead`/`AsyncWrite` wrapper that batches atomic byte counter
@@ -17,6 +19,8 @@ pub struct CountingStream<S> {
     inner: S,
     read_bytes: Option<Arc<AtomicU64>>,
     write_bytes: Option<Arc<AtomicU64>>,
+    sharded_read: Option<Arc<ShardedCounter>>,
+    sharded_write: Option<Arc<ShardedCounter>>,
     extra_read: Option<Arc<AtomicU64>>,
     extra_write: Option<Arc<AtomicU64>>,
     parent_read: Option<Arc<AtomicU64>>,
@@ -31,6 +35,30 @@ impl<S> CountingStream<S> {
             inner,
             read_bytes: Some(read_bytes),
             write_bytes: Some(write_bytes),
+            sharded_read: None,
+            sharded_write: None,
+            extra_read: None,
+            extra_write: None,
+            parent_read: None,
+            parent_write: None,
+            pending_read: 0,
+            pending_write: 0,
+        }
+    }
+
+    /// Creates a `CountingStream` backed by cache-line-sharded global counters to avoid
+    /// cross-core MESI contention under multi-gigabit concurrent traffic.
+    pub fn with_sharded(
+        inner: S,
+        read_bytes: Arc<ShardedCounter>,
+        write_bytes: Arc<ShardedCounter>,
+    ) -> Self {
+        Self {
+            inner,
+            read_bytes: None,
+            write_bytes: None,
+            sharded_read: Some(read_bytes),
+            sharded_write: Some(write_bytes),
             extra_read: None,
             extra_write: None,
             parent_read: None,
@@ -53,6 +81,8 @@ impl<S> CountingStream<S> {
             inner,
             read_bytes: None,
             write_bytes: None,
+            sharded_read: None,
+            sharded_write: None,
             extra_read: Some(read_bytes),
             extra_write: Some(write_bytes),
             parent_read,
@@ -102,6 +132,9 @@ impl<S> CountingStream<S> {
         if let Some(c) = &self.read_bytes {
             c.fetch_add(delta, Ordering::Relaxed);
         }
+        if let Some(c) = &self.sharded_read {
+            c.add(delta);
+        }
         if let Some(c) = &self.extra_read {
             c.fetch_add(delta, Ordering::Relaxed);
         }
@@ -119,6 +152,9 @@ impl<S> CountingStream<S> {
         self.pending_write = 0;
         if let Some(c) = &self.write_bytes {
             c.fetch_add(delta, Ordering::Relaxed);
+        }
+        if let Some(c) = &self.sharded_write {
+            c.add(delta);
         }
         if let Some(c) = &self.extra_write {
             c.fetch_add(delta, Ordering::Relaxed);

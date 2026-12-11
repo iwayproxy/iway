@@ -1,7 +1,9 @@
 mod udp;
 
 use crate::authenticate::trojan::TrojanAuthenticationManager;
-use crate::metrics::{ClientEventKind, CountingStream, IncomingConnEntry, ServerMetrics};
+use crate::metrics::{
+    ClientEventKind, CountingStream, IncomingConnEntry, OutgoingConnGuard, ServerMetrics,
+};
 use crate::net::tcp as net_tcp;
 use crate::protocol::trojan::command::{CommandType, ReadTrojanRequest, TrojanRequest};
 use crate::server::trojan_fallback::FallbackHandler;
@@ -11,7 +13,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
@@ -102,6 +105,56 @@ impl TrojanConnectionProcessor {
         self.process_stream(tls_stream, context, shutdown).await
     }
 
+    /// Processes a Trojan connection whose TLS 1.3 layer has been offloaded to Linux kTLS
+    /// (`SOL_TLS` TX+RX), forwarding TCP `CONNECT` payloads via zero-copy kernel `splice(2)`.
+    pub async fn process_connection_ktls_with_shutdown(
+        &self,
+        tcp_stream: TcpStream,
+        initial_plaintext: Vec<u8>,
+        context: Arc<RuntimeContext>,
+        shutdown: CancellationToken,
+    ) -> Result<()> {
+        let mut prefixed = PrefixedStream::new(initial_plaintext, tcp_stream);
+        let Some((trojan_request, mut initial_payload)) = self
+            .read_request_or_fallback(&mut prefixed, &context, &shutdown)
+            .await?
+        else {
+            return Ok(());
+        };
+
+        match trojan_request.command {
+            CommandType::Connect => {
+                let (remaining_prefix, client_tcp) = prefixed.into_parts();
+                if !remaining_prefix.is_empty() {
+                    initial_payload.extend_from_slice(&remaining_prefix);
+                }
+                self.handle_connect_ktls(
+                    client_tcp,
+                    trojan_request,
+                    initial_payload,
+                    context,
+                    shutdown,
+                )
+                .await?;
+            }
+            CommandType::UdpAssociate => {
+                udp::handle_udp_associate_stream(
+                    prefixed,
+                    initial_payload,
+                    self.connect_timeout,
+                    self.udp_idle_timeout,
+                    shutdown,
+                    Arc::clone(&self.metrics),
+                    context.client_addr,
+                    context.incoming.clone(),
+                )
+                .await?;
+            }
+        }
+
+        Ok(())
+    }
+
     pub async fn process_stream<S>(
         &self,
         mut stream: S,
@@ -111,16 +164,61 @@ impl TrojanConnectionProcessor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let Some((trojan_request, initial_payload)) = self
+            .read_request_or_fallback(&mut stream, &context, &shutdown)
+            .await?
+        else {
+            return Ok(());
+        };
+
+        match trojan_request.command {
+            CommandType::Connect => {
+                self.handle_connect_stream(
+                    stream,
+                    trojan_request,
+                    initial_payload,
+                    context,
+                    shutdown,
+                )
+                .await?;
+            }
+            CommandType::UdpAssociate => {
+                udp::handle_udp_associate_stream(
+                    stream,
+                    initial_payload,
+                    self.connect_timeout,
+                    self.udp_idle_timeout,
+                    shutdown,
+                    Arc::clone(&self.metrics),
+                    context.client_addr,
+                    context.incoming.clone(),
+                )
+                .await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn read_request_or_fallback<S>(
+        &self,
+        stream: &mut S,
+        context: &Arc<RuntimeContext>,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<(TrojanRequest, Vec<u8>)>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let read_result = tokio::select! {
             biased;
-            _ = shutdown.cancelled() => return Ok(()),
+            _ = shutdown.cancelled() => return Ok(None),
             res = tokio::time::timeout(
                 self.request_timeout,
-                TrojanRequest::read_from_with_fallback(&mut stream, &self.auth),
+                TrojanRequest::read_from_with_fallback(&mut *stream, &self.auth),
             ) => res,
         };
 
-        let (trojan_request, initial_payload) = match read_result {
+        match read_result {
             Err(_) => {
                 self.metrics.record_client_event(
                     "Trojan",
@@ -133,7 +231,7 @@ impl TrojanConnectionProcessor {
                     self.request_timeout
                 );
             }
-            Ok(Ok(ReadTrojanRequest::Eof)) => return Ok(()),
+            Ok(Ok(ReadTrojanRequest::Eof)) => Ok(None),
             Ok(Ok(ReadTrojanRequest::Fallback(prefix))) => {
                 self.metrics
                     .trojan
@@ -166,7 +264,8 @@ impl TrojanConnectionProcessor {
                         "[Trojan] Serving default fallback response to {} (no fallback_addr configured)",
                         context.client_addr
                     );
-                    return FallbackHandler::handle_default_response(stream).await;
+                    FallbackHandler::handle_default_response(stream).await?;
+                    return Ok(None);
                 };
                 let client_addr: Arc<str> = context
                     .incoming
@@ -185,17 +284,17 @@ impl TrojanConnectionProcessor {
                     context.client_addr,
                     fallback_addr
                 );
-                return tokio::select! {
+                tokio::select! {
                     biased;
-                    _ = shutdown.cancelled() => Ok(()),
+                    _ = shutdown.cancelled() => Ok(None),
                     res = FallbackHandler::handle_fallback_tracked(
                         stream,
                         &prefix,
                         fallback_addr,
                         self.connect_timeout,
                         Some(&outgoing),
-                    ) => res,
-                };
+                    ) => res.map(|()| None),
+                }
             }
             Ok(Ok(ReadTrojanRequest::Request {
                 request,
@@ -210,64 +309,19 @@ impl TrojanConnectionProcessor {
                 if let Some(incoming) = &context.incoming {
                     incoming.set_state("Active");
                 }
-                (request, initial_payload)
+                Ok(Some((request, initial_payload)))
             }
-            Ok(Err(error)) => return Err(error),
-        };
-
-        match trojan_request.command {
-            CommandType::Connect => {
-                self.handle_connect_stream(
-                    stream,
-                    trojan_request,
-                    initial_payload,
-                    context,
-                    shutdown,
-                )
-                .await?;
-            }
-            CommandType::UdpAssociate => {
-                udp::handle_udp_associate_stream(
-                    stream,
-                    initial_payload,
-                    self.connect_timeout,
-                    self.udp_idle_timeout,
-                    shutdown,
-                    Arc::clone(&self.metrics),
-                    context.client_addr,
-                    context.incoming.clone(),
-                )
-                .await?;
-            }
+            Ok(Err(error)) => Err(error),
         }
-
-        Ok(())
     }
 
-    async fn handle_connect_stream<S>(
+    async fn dial_connect_target(
         &self,
-        stream: S,
-        request: TrojanRequest,
-        initial_payload: Vec<u8>,
-        context: Arc<RuntimeContext>,
-        shutdown: CancellationToken,
-    ) -> Result<()>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        let client_addr: Arc<str> = context
-            .incoming
-            .as_ref()
-            .map(|i| Arc::clone(&i.peer_addr))
-            .unwrap_or_else(|| Arc::from(context.client_addr.to_string()));
-        let outgoing = self.metrics.track_outgoing(
-            "Trojan TCP",
-            client_addr,
-            request.address.to_string(),
-            "Connecting",
-            context.incoming.clone(),
-        );
-
+        request: &TrojanRequest,
+        context: &Arc<RuntimeContext>,
+        outgoing: &OutgoingConnGuard,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<TcpStream>> {
         let dial_deadline = tokio::time::Instant::now() + self.connect_timeout;
         let (target_addrs, from_dns_cache) =
             if let Some(cached) = request.address.resolve_cached_all() {
@@ -281,7 +335,7 @@ impl TrojanConnectionProcessor {
             } else {
                 let resolve_result = tokio::select! {
                     biased;
-                    _ = shutdown.cancelled() => return Ok(()),
+                    _ = shutdown.cancelled() => return Ok(None),
                     res = tokio::time::timeout_at(
                         dial_deadline,
                         request.address.resolve_socket_addrs(),
@@ -331,7 +385,7 @@ impl TrojanConnectionProcessor {
             .max(Duration::from_millis(1));
         let connect_result = tokio::select! {
             biased;
-            _ = shutdown.cancelled() => return Ok(()),
+            _ = shutdown.cancelled() => return Ok(None),
             res = net_tcp::connect_any(target_addrs.clone(), first_timeout) => res,
         };
         let connect_result = match connect_result {
@@ -345,7 +399,7 @@ impl TrojanConnectionProcessor {
                 if left >= Duration::from_millis(200) {
                     let fresh = tokio::select! {
                         biased;
-                        _ = shutdown.cancelled() => return Ok(()),
+                        _ = shutdown.cancelled() => return Ok(None),
                         res = tokio::time::timeout_at(
                             dial_deadline,
                             request.address.resolve_socket_addrs(),
@@ -360,7 +414,7 @@ impl TrojanConnectionProcessor {
                             .max(Duration::from_millis(1));
                         tokio::select! {
                             biased;
-                            _ = shutdown.cancelled() => return Ok(()),
+                            _ = shutdown.cancelled() => return Ok(None),
                             res = net_tcp::connect_any(allowed, retry_timeout) => res,
                         }
                     } else {
@@ -372,7 +426,7 @@ impl TrojanConnectionProcessor {
             }
             Err(err) => Err(err),
         };
-        let mut server_stream = match connect_result {
+        let server_stream = match connect_result {
             Ok(s) => s,
             Err(err) => {
                 self.metrics
@@ -391,19 +445,109 @@ impl TrojanConnectionProcessor {
             outgoing.set_resolved_addr(peer);
         }
         outgoing.set_state("Relaying");
+        Ok(Some(server_stream))
+    }
+
+    async fn handle_connect_ktls(
+        &self,
+        mut client_stream: TcpStream,
+        request: TrojanRequest,
+        initial_payload: Vec<u8>,
+        context: Arc<RuntimeContext>,
+        shutdown: CancellationToken,
+    ) -> Result<()> {
+        let client_addr: Arc<str> = context
+            .incoming
+            .as_ref()
+            .map(|i| Arc::clone(&i.peer_addr))
+            .unwrap_or_else(|| Arc::from(context.client_addr.to_string()));
+        let outgoing = self.metrics.track_outgoing(
+            "Trojan TCP",
+            client_addr,
+            request.address.to_string(),
+            "Connecting",
+            context.incoming.clone(),
+        );
+
+        let Some(mut server_stream) = self
+            .dial_connect_target(&request, &context, &outgoing, &shutdown)
+            .await?
+        else {
+            return Ok(());
+        };
 
         let _relay_guard = self.metrics.trojan.track_tcp_relay();
         if !initial_payload.is_empty() {
             server_stream.write_all(&initial_payload).await?;
             let initial_len = initial_payload.len() as u64;
-            self.metrics
-                .trojan
-                .bytes_tx
-                .fetch_add(initial_len, Ordering::Relaxed);
+            self.metrics.trojan.bytes_tx.add(initial_len);
             outgoing.add_tx(initial_len);
         }
 
-        let counted_upstream = CountingStream::new(
+        let tx_global = Arc::clone(&self.metrics.trojan.bytes_tx);
+        let rx_global = Arc::clone(&self.metrics.trojan.bytes_rx);
+        let res = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => Ok(()),
+            res = crate::net::io_uring_engine::relay_tcp_zero_copy(
+                &mut client_stream,
+                &mut server_stream,
+                |n| {
+                    tx_global.add(n);
+                    outgoing.add_tx(n);
+                },
+                |n| {
+                    rx_global.add(n);
+                    outgoing.add_rx(n);
+                },
+            ) => res.map_err(anyhow::Error::from),
+        };
+        if let Err(err) = &res {
+            outgoing.mark_failed(err.to_string());
+        }
+        res
+    }
+
+    async fn handle_connect_stream<S>(
+        &self,
+        stream: S,
+        request: TrojanRequest,
+        initial_payload: Vec<u8>,
+        context: Arc<RuntimeContext>,
+        shutdown: CancellationToken,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let client_addr: Arc<str> = context
+            .incoming
+            .as_ref()
+            .map(|i| Arc::clone(&i.peer_addr))
+            .unwrap_or_else(|| Arc::from(context.client_addr.to_string()));
+        let outgoing = self.metrics.track_outgoing(
+            "Trojan TCP",
+            client_addr,
+            request.address.to_string(),
+            "Connecting",
+            context.incoming.clone(),
+        );
+
+        let Some(mut server_stream) = self
+            .dial_connect_target(&request, &context, &outgoing, &shutdown)
+            .await?
+        else {
+            return Ok(());
+        };
+
+        let _relay_guard = self.metrics.trojan.track_tcp_relay();
+        if !initial_payload.is_empty() {
+            server_stream.write_all(&initial_payload).await?;
+            let initial_len = initial_payload.len() as u64;
+            self.metrics.trojan.bytes_tx.add(initial_len);
+            outgoing.add_tx(initial_len);
+        }
+
+        let counted_upstream = CountingStream::with_sharded(
             server_stream,
             Arc::clone(&self.metrics.trojan.bytes_rx),
             Arc::clone(&self.metrics.trojan.bytes_tx),
@@ -418,12 +562,90 @@ impl TrojanConnectionProcessor {
         let res = tokio::select! {
             biased;
             _ = shutdown.cancelled() => Ok(()),
-            res = relay_tcp(stream, counted_upstream, 64 * 1024) => res,
+            res = relay_tcp(stream, counted_upstream, 256 * 1024) => res,
         };
         if let Err(err) = &res {
             outgoing.mark_failed(err.to_string());
         }
         res
+    }
+}
+
+struct PrefixedStream<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+
+    fn into_parts(self) -> (Vec<u8>, S) {
+        let remaining = if self.pos < self.prefix.len() {
+            self.prefix[self.pos..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (remaining, self.inner)
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let avail = &self.prefix[self.pos..];
+            let n = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..n]);
+            self.pos += n;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
     }
 }
 
@@ -445,6 +667,47 @@ fn summarize_probe_prefix(prefix: &[u8]) -> String {
     }
 }
 
+const RELAY_BUF_POOL_MAX_PER_THREAD: usize = 8;
+const RELAY_BUF_POOL_MAX_CAP: usize = 256 * 1024;
+const TLS_RECORD_MAX_PLAINTEXT: usize = 16 * 1024;
+
+thread_local! {
+    static RELAY_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn acquire_relay_buf(min_cap: usize) -> Vec<u8> {
+    RELAY_BUF_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some(idx) = pool.iter().position(|b| b.capacity() >= min_cap) {
+            let mut buf = pool.swap_remove(idx);
+            buf.clear();
+            return buf;
+        }
+        if let Some(mut buf) = pool.pop() {
+            buf.clear();
+            buf.reserve(min_cap);
+            return buf;
+        }
+        Vec::with_capacity(min_cap)
+    })
+}
+
+#[inline]
+fn release_relay_buf(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > RELAY_BUF_POOL_MAX_CAP {
+        return;
+    }
+    buf.clear();
+    let _ = RELAY_BUF_POOL.try_with(|pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < RELAY_BUF_POOL_MAX_PER_THREAD
+        {
+            pool.push(buf);
+        }
+    });
+}
+
 struct AdaptiveCopyBuf {
     buf: Vec<u8>,
     max_cap: usize,
@@ -452,20 +715,30 @@ struct AdaptiveCopyBuf {
     cap: usize,
     bytes_copied: u64,
     read_done: bool,
+    pending_read_err: Option<std::io::Error>,
     need_flush: bool,
     shutdown_done: bool,
+}
+
+impl Drop for AdaptiveCopyBuf {
+    fn drop(&mut self) {
+        release_relay_buf(std::mem::take(&mut self.buf));
+    }
 }
 
 impl AdaptiveCopyBuf {
     fn new(max_cap: usize) -> Self {
         Self {
-            // Allocate lazily on first read so unidirectional/idle directions use 0 bytes.
+            // Acquire lazily on first read so unidirectional/idle directions hold 0 bytes,
+            // then borrow a full `max_cap` uninitialized buffer directly from the thread-local
+            // pool so bulk flows never pay mid-stream reallocations.
             buf: Vec::new(),
             max_cap,
             pos: 0,
             cap: 0,
             bytes_copied: 0,
             read_done: false,
+            pending_read_err: None,
             need_flush: false,
             shutdown_done: false,
         }
@@ -486,39 +759,65 @@ impl AdaptiveCopyBuf {
 
         loop {
             if self.pos == self.cap && !self.read_done {
-                self.buf.clear();
-                if self.buf.capacity() == 0 {
-                    // Uninitialized allocation: touches only bytes actually read (no zero-fill,
-                    // no mid-stream reallocation or ring-buffer misalignment on bulk flows).
-                    self.buf = Vec::with_capacity(self.max_cap);
+                if let Some(err) = self.pending_read_err.take() {
+                    return Poll::Ready(Err(err));
                 }
-                let mut read_buf = tokio::io::ReadBuf::uninit(self.buf.spare_capacity_mut());
-                match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-                    Poll::Ready(Ok(())) => {
-                        let n = read_buf.filled().len();
-                        if n == 0 {
-                            self.read_done = true;
-                        } else {
-                            // SAFETY: `ReadBuf::filled().len()` bytes at the start of
-                            // `spare_capacity_mut()` were initialized by `poll_read`.
-                            unsafe {
-                                self.buf.set_len(n);
-                            }
-                            self.pos = 0;
-                            self.cap = n;
-                            self.bytes_copied = self.bytes_copied.wrapping_add(n as u64);
-                        }
+                self.buf.clear();
+                self.pos = 0;
+                self.cap = 0;
+                if self.buf.capacity() < self.max_cap {
+                    if self.buf.capacity() == 0 {
+                        self.buf = acquire_relay_buf(self.max_cap);
+                    } else {
+                        self.buf.reserve(self.max_cap - self.buf.len());
                     }
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                    Poll::Pending => {
-                        if self.need_flush {
-                            match Pin::new(&mut *writer).poll_flush(cx) {
-                                Poll::Ready(Ok(())) => self.need_flush = false,
-                                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                                Poll::Pending => return Poll::Pending,
+                }
+                // Coalesce immediately-ready small/TLS-record reads (<= 16 KiB, such as multiple
+                // decrypted TLS 1.3 records sitting in rustls) into a single larger write, while
+                // skipping speculative extra `poll_read` calls when a full >16 KiB chunk arrived.
+                while self.cap < self.max_cap {
+                    let remaining = self.max_cap - self.cap;
+                    let spare = &mut self.buf.spare_capacity_mut()[..remaining];
+                    let mut read_buf = tokio::io::ReadBuf::uninit(spare);
+                    match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+                        Poll::Ready(Ok(())) => {
+                            let n = read_buf.filled().len();
+                            if n == 0 {
+                                self.read_done = true;
+                                break;
+                            }
+                            // SAFETY: `poll_read` initialized the first `n` bytes of `spare`,
+                            // immediately following `self.buf[..self.cap]`.
+                            unsafe {
+                                self.buf.set_len(self.cap + n);
+                            }
+                            self.cap += n;
+                            self.bytes_copied = self.bytes_copied.wrapping_add(n as u64);
+                            if n > TLS_RECORD_MAX_PLAINTEXT {
+                                break;
                             }
                         }
-                        return Poll::Pending;
+                        Poll::Ready(Err(err)) => {
+                            if self.cap == 0 {
+                                return Poll::Ready(Err(err));
+                            }
+                            // Deliver already-read bytes to the writer before surfacing the read error.
+                            self.pending_read_err = Some(err);
+                            break;
+                        }
+                        Poll::Pending => {
+                            if self.cap == 0 {
+                                if self.need_flush {
+                                    match Pin::new(&mut *writer).poll_flush(cx) {
+                                        Poll::Ready(Ok(())) => self.need_flush = false,
+                                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                                        Poll::Pending => return Poll::Pending,
+                                    }
+                                }
+                                return Poll::Pending;
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -552,7 +851,7 @@ impl AdaptiveCopyBuf {
                 match Pin::new(&mut *writer).poll_shutdown(cx) {
                     Poll::Ready(Ok(())) => {
                         self.shutdown_done = true;
-                        self.buf = Vec::new();
+                        release_relay_buf(std::mem::take(&mut self.buf));
                         return Poll::Ready(Ok(()));
                     }
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -581,7 +880,7 @@ async fn relay_tcp_with_half_close_timeout(
     buf_size: usize,
     half_close_timeout: Duration,
 ) -> anyhow::Result<()> {
-    let max_buf = buf_size.clamp(1024, 64 * 1024);
+    let max_buf = buf_size.clamp(1024, 256 * 1024);
     let mut left_to_right = AdaptiveCopyBuf::new(max_buf);
     let mut right_to_left = AdaptiveCopyBuf::new(max_buf);
     let mut half_close_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
@@ -814,5 +1113,87 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(upstream);
+    }
+
+    #[tokio::test]
+    async fn ktls_processor_preserves_large_pipelined_plaintext_and_relays_zero_copy() {
+        use sha2::{Digest, Sha224};
+
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+
+        let pipelined_body: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let streamed_tail: Vec<u8> = (0..4096).map(|i| ((i * 3) % 251) as u8).collect();
+        let mut expected_upload = Vec::with_capacity(pipelined_body.len() + streamed_tail.len());
+        expected_upload.extend_from_slice(&pipelined_body);
+        expected_upload.extend_from_slice(&streamed_tail);
+        let expected_download: Vec<u8> = (0..8192).map(|i| ((i * 5) % 251) as u8).collect();
+
+        let expected_upload_clone = expected_upload.clone();
+        let expected_download_clone = expected_download.clone();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            sock.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, expected_upload_clone);
+            sock.write_all(&expected_download_clone).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let auth = Arc::new(TrojanAuthenticationManager::new(vec![
+            "ktls-secret".to_string(),
+        ]));
+        let metrics = Arc::new(ServerMetrics::new());
+        let processor = TrojanConnectionProcessor::new(auth).with_metrics(Arc::clone(&metrics));
+
+        let mut hasher = Sha224::new();
+        hasher.update(b"ktls-secret");
+        let hash = hex::encode(hasher.finalize());
+        let mut initial_plaintext = Vec::new();
+        initial_plaintext.extend_from_slice(hash.as_bytes());
+        initial_plaintext.extend_from_slice(b"\r\n");
+        initial_plaintext.push(0x01); // CONNECT
+        initial_plaintext.push(0x01); // IPv4
+        match upstream_addr.ip() {
+            std::net::IpAddr::V4(v4) => initial_plaintext.extend_from_slice(&v4.octets()),
+            _ => unreachable!(),
+        }
+        initial_plaintext.extend_from_slice(&upstream_addr.port().to_be_bytes());
+        initial_plaintext.extend_from_slice(b"\r\n");
+        // Pipeline >512 bytes directly behind the Trojan header to prove zero reordering/loss.
+        initial_plaintext.extend_from_slice(&pipelined_body);
+
+        let client_task = tokio::spawn(async move {
+            let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+            client.write_all(&streamed_tail).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            resp
+        });
+
+        let (server_tcp, peer_addr) = proxy_listener.accept().await.unwrap();
+        let ctx = Arc::new(RuntimeContext::new(peer_addr));
+        processor
+            .process_connection_ktls_with_shutdown(
+                server_tcp,
+                initial_plaintext,
+                ctx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let got_download = client_task.await.unwrap();
+        upstream_task.await.unwrap();
+        assert_eq!(got_download, expected_download);
+        assert_eq!(metrics.trojan.bytes_tx.load(), expected_upload.len() as u64);
+        assert_eq!(
+            metrics.trojan.bytes_rx.load(),
+            expected_download.len() as u64
+        );
     }
 }

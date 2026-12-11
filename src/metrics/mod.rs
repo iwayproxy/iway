@@ -30,7 +30,7 @@ pub use security::{
 };
 pub use stream::CountingStream;
 
-use crate::net::util::{CachePadded, FxBuildHasher};
+use crate::net::util::{FxBuildHasher, ShardedCounter};
 use history::HistoryState;
 use process::{CachedProcessHealth, collect_process_health};
 use security::{BanEntry, CertRecord, ClientProfile, SecurityPolicy};
@@ -101,8 +101,10 @@ pub struct TrojanMetrics {
     pub tcp_dial_failures: AtomicU64,
     pub active_udp_sessions: Arc<AtomicUsize>,
     pub total_udp_sessions: AtomicU64,
-    pub bytes_tx: Arc<AtomicU64>,
-    pub bytes_rx: Arc<AtomicU64>,
+    pub udp_packets_tx: ShardedCounter,
+    pub udp_packets_rx: ShardedCounter,
+    pub bytes_tx: Arc<ShardedCounter>,
+    pub bytes_rx: Arc<ShardedCounter>,
 }
 
 impl Default for TrojanMetrics {
@@ -120,8 +122,10 @@ impl Default for TrojanMetrics {
             tcp_dial_failures: AtomicU64::new(0),
             active_udp_sessions: Arc::new(AtomicUsize::new(0)),
             total_udp_sessions: AtomicU64::new(0),
-            bytes_tx: Arc::new(AtomicU64::new(0)),
-            bytes_rx: Arc::new(AtomicU64::new(0)),
+            udp_packets_tx: ShardedCounter::new(),
+            udp_packets_rx: ShardedCounter::new(),
+            bytes_tx: Arc::new(ShardedCounter::new()),
+            bytes_rx: Arc::new(ShardedCounter::new()),
         }
     }
 }
@@ -156,8 +160,10 @@ impl TrojanMetrics {
             tcp_dial_failures: self.tcp_dial_failures.load(Ordering::Relaxed),
             active_udp_sessions: self.active_udp_sessions.load(Ordering::Relaxed),
             total_udp_sessions: self.total_udp_sessions.load(Ordering::Relaxed),
-            bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
-            bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
+            udp_packets_tx: self.udp_packets_tx.load(),
+            udp_packets_rx: self.udp_packets_rx.load(),
+            bytes_tx: self.bytes_tx.load(),
+            bytes_rx: self.bytes_rx.load(),
         }
     }
 }
@@ -174,10 +180,10 @@ pub struct TuicMetrics {
     pub tcp_dial_failures: AtomicU64,
     pub active_udp_sessions: Arc<AtomicUsize>,
     pub total_udp_sessions: AtomicU64,
-    pub udp_packets_tx: CachePadded<AtomicU64>,
-    pub udp_packets_rx: CachePadded<AtomicU64>,
-    pub bytes_tx: Arc<AtomicU64>,
-    pub bytes_rx: Arc<AtomicU64>,
+    pub udp_packets_tx: ShardedCounter,
+    pub udp_packets_rx: ShardedCounter,
+    pub bytes_tx: Arc<ShardedCounter>,
+    pub bytes_rx: Arc<ShardedCounter>,
 }
 
 impl Default for TuicMetrics {
@@ -194,10 +200,10 @@ impl Default for TuicMetrics {
             tcp_dial_failures: AtomicU64::new(0),
             active_udp_sessions: Arc::new(AtomicUsize::new(0)),
             total_udp_sessions: AtomicU64::new(0),
-            udp_packets_tx: CachePadded::new(AtomicU64::new(0)),
-            udp_packets_rx: CachePadded::new(AtomicU64::new(0)),
-            bytes_tx: Arc::new(AtomicU64::new(0)),
-            bytes_rx: Arc::new(AtomicU64::new(0)),
+            udp_packets_tx: ShardedCounter::new(),
+            udp_packets_rx: ShardedCounter::new(),
+            bytes_tx: Arc::new(ShardedCounter::new()),
+            bytes_rx: Arc::new(ShardedCounter::new()),
         }
     }
 }
@@ -231,10 +237,10 @@ impl TuicMetrics {
             tcp_dial_failures: self.tcp_dial_failures.load(Ordering::Relaxed),
             active_udp_sessions: self.active_udp_sessions.load(Ordering::Relaxed),
             total_udp_sessions: self.total_udp_sessions.load(Ordering::Relaxed),
-            udp_packets_tx: self.udp_packets_tx.load(Ordering::Relaxed),
-            udp_packets_rx: self.udp_packets_rx.load(Ordering::Relaxed),
-            bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
-            bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
+            udp_packets_tx: self.udp_packets_tx.load(),
+            udp_packets_rx: self.udp_packets_rx.load(),
+            bytes_tx: self.bytes_tx.load(),
+            bytes_rx: self.bytes_rx.load(),
         }
     }
 }
@@ -253,6 +259,8 @@ pub struct TrojanSnapshot {
     pub tcp_dial_failures: u64,
     pub active_udp_sessions: usize,
     pub total_udp_sessions: u64,
+    pub udp_packets_tx: u64,
+    pub udp_packets_rx: u64,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
 }
@@ -285,6 +293,7 @@ pub struct MetricsSnapshot {
     pub worker_threads: usize,
     pub servers: Vec<ServerStateInfo>,
     pub process: ProcessHealthSnapshot,
+    pub dns: crate::net::dns::DnsCacheStats,
     pub certificates: Vec<CertInfoSnapshot>,
     pub security: SecuritySnapshot,
     pub banned_ips: Vec<BannedIpSnapshot>,
@@ -312,6 +321,9 @@ pub struct PrometheusSnapshot {
     pub git_commit: &'static str,
     pub uptime_secs: u64,
     pub worker_threads: usize,
+    pub servers: Vec<ServerStateInfo>,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
     pub active_bans: usize,
     pub banned_rejections: u64,
     pub acl_blocks: u64,
@@ -1082,13 +1094,13 @@ impl ServerMetrics {
         let total_tx = self
             .trojan
             .bytes_tx
-            .load(Ordering::Relaxed)
-            .saturating_add(self.tuic.bytes_tx.load(Ordering::Relaxed));
+            .load()
+            .saturating_add(self.tuic.bytes_tx.load());
         let total_rx = self
             .trojan
             .bytes_rx
-            .load(Ordering::Relaxed)
-            .saturating_add(self.tuic.bytes_rx.load(Ordering::Relaxed));
+            .load()
+            .saturating_add(self.tuic.bytes_rx.load());
         let total_active_connections = self.trojan.active_connections.load(Ordering::Relaxed)
             + self.tuic.active_connections.load(Ordering::Relaxed);
         let total_active_relays = self.trojan.active_tcp_relays.load(Ordering::Relaxed)
@@ -1151,11 +1163,19 @@ impl ServerMetrics {
                 }
             });
         }
+        let (tx_bps, rx_bps) = {
+            let history = self.history.read();
+            (history.last_tx_bps, history.last_rx_bps)
+        };
+        let servers = self.servers.read().values().cloned().collect();
         PrometheusSnapshot {
             version: crate::VERSION,
             git_commit: crate::GIT_COMMIT,
             uptime_secs: now.saturating_duration_since(self.started_at).as_secs(),
             worker_threads: self.worker_threads.load(Ordering::Relaxed),
+            servers,
+            tx_bps,
+            rx_bps,
             active_bans: self.active_bans.load(Ordering::Acquire),
             banned_rejections: self.banned_rejections.load(Ordering::Relaxed),
             acl_blocks: self.acl_blocks.load(Ordering::Relaxed),
@@ -1190,6 +1210,7 @@ impl ServerMetrics {
             worker_threads: self.worker_threads.load(Ordering::Relaxed),
             servers,
             process,
+            dns: crate::net::dns::cache_stats(),
             certificates,
             security,
             banned_ips,

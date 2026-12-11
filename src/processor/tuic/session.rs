@@ -31,7 +31,7 @@ const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_INCOMPLETE_PACKETS_PER_SESSION: usize = 64;
 #[cfg(test)]
 const UDP_RECEIVE_BUFFER_SIZE: usize = u16::MAX as usize;
-const UDP_PROXY_SOCKET_BUF_BYTES: usize = 2 * 1024 * 1024;
+const UDP_PROXY_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SESSION_TOUCH_INTERVAL_NANOS: u64 = 100_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -514,6 +514,8 @@ fn remove_packet_locked(fragments: &mut FragmentStore, packet_id: u16) -> Option
         .saturating_sub(removed.received_bitmap.count_ones() as usize);
     if fragments.packets.is_empty() {
         fragments.oldest_created_at = None;
+    } else if fragments.oldest_created_at == Some(removed.created_at) {
+        fragments.oldest_created_at = fragments.packets.values().map(|p| p.created_at).min();
     }
     Some(removed)
 }
@@ -713,7 +715,7 @@ async fn run_udp_recv_loop(
     relay_mode: UdpRelayMode,
     connection: Arc<Connection>,
 ) {
-    const UDP_RECV_MAX_BATCHES_PER_WAKE: usize = 2;
+    const UDP_RECV_MAX_BATCHES_PER_WAKE: usize = 4;
 
     // Allocate lazily and check out batched recv buffers (`recvmmsg` on Linux, pooled 64 KiB
     // on non-Linux) only while readable so idle UDP associations hold 0 bytes of recv RAM.
@@ -758,6 +760,8 @@ async fn run_udp_recv_loop(
         } else {
             1
         };
+        let native_max_datagram_size = (relay_mode == UdpRelayMode::Native)
+            .then(|| connection.max_datagram_size().unwrap_or(1200));
 
         for _ in 0..max_batches {
             if session.inner.cancel.is_cancelled() {
@@ -771,14 +775,13 @@ async fn run_udp_recv_loop(
 
                 match relay_mode {
                     UdpRelayMode::Native => {
-                        let max_datagram_size = Some(connection.max_datagram_size().unwrap_or(1200));
                         let mut send_error: Option<anyhow::Error> = None;
                         if let Err(error) = Packet::encode_socket_packets_into(
                             payload,
                             assoc_id,
                             pkt_id,
                             unmapped_src,
-                            max_datagram_size,
+                            native_max_datagram_size,
                             &mut encode_slab,
                             |encoded| {
                                 if send_error.is_none()
@@ -920,7 +923,7 @@ impl FragmentStore {
         let mut expired_fragments = 0;
         let mut oldest: Option<Instant> = None;
         self.packets.retain(|_, packet| {
-            if now.duration_since(packet.created_at) >= timeout {
+            if now.saturating_duration_since(packet.created_at) >= timeout {
                 expired_bytes += packet.received_bytes;
                 expired_fragments += packet.received_bitmap.count_ones() as usize;
                 false

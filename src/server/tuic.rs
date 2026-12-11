@@ -1,7 +1,12 @@
+use std::fmt;
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use crate::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
@@ -16,9 +21,12 @@ use super::{Server, ServerStatus, wait_for_shutdown};
 
 use anyhow::{Context, Error, Result, bail};
 use async_trait::async_trait;
-use quinn::congestion::BbrConfig;
+use quinn::congestion::CubicConfig;
 use quinn::crypto::rustls::QuicServerConfig;
-use quinn::{Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig, VarInt};
+use quinn::{
+    AckFrequencyConfig, AsyncUdpSocket, Endpoint, EndpointConfig, ServerConfig, TokioRuntime,
+    TransportConfig, UdpPoller, VarInt,
+};
 use tokio::sync::watch::Receiver;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -60,19 +68,7 @@ impl TuicServer {
             .parse()
             .with_context(|| "Failed to parse TUIC server address")?;
 
-        let user_entries = config
-            .tuic()
-            .users()
-            .iter()
-            .map(|u| {
-                let id = uuid::Uuid::parse_str(u.uuid())
-                    .with_context(|| format!("Invalid TUIC user UUID: {}", u.uuid()))?;
-                Ok((
-                    id,
-                    Arc::new(SecretBytes::from_slice(u.password().as_bytes())),
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let user_entries = parse_tuic_users(&config)?;
 
         let max_connections = config.runtime().max_tuic_connections();
         metrics
@@ -428,34 +424,186 @@ async fn run_accept_loop(
     }
 }
 
-fn build_tuic_transport_config() -> Result<TransportConfig, Error> {
+/// High-throughput `quinn::AsyncUdpSocket` wrapper around `quinn_udp::UdpSocketState` that
+/// skips per-transmit `Arc` clones, `writable()` future allocations, and Tokio reactor readiness
+/// checks on the 99.99% non-blocking UDP send fast path, falling back to Tokio's multi-waiter
+/// `writable()` notification only when the OS actually returns `WouldBlock`.
+#[derive(Debug)]
+struct FastQuicUdpSocket {
+    io: tokio::net::UdpSocket,
+    inner: quinn_udp::UdpSocketState,
+    send_blocked: AtomicBool,
+}
+
+type WritableFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync + 'static>>;
+
+struct FastUdpPoller {
+    socket: Arc<FastQuicUdpSocket>,
+    waiter: Option<WritableFuture>,
+}
+
+impl fmt::Debug for FastUdpPoller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FastUdpPoller")
+            .field("waiting", &self.waiter.is_some())
+            .finish()
+    }
+}
+
+impl UdpPoller for FastUdpPoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.waiter.is_none() && !this.socket.send_blocked.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(()));
+        }
+        let socket = &this.socket;
+        let fut = this.waiter.get_or_insert_with(|| {
+            let sock = Arc::clone(socket);
+            Box::pin(async move { sock.io.writable().await })
+        });
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(res) => {
+                this.waiter = None;
+                this.socket.send_blocked.store(false, Ordering::Release);
+                Poll::Ready(res)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncUdpSocket for FastQuicUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(FastUdpPoller {
+            socket: self,
+            waiter: None,
+        })
+    }
+
+    fn try_send(&self, transmit: &quinn_udp::Transmit) -> io::Result<()> {
+        match self.inner.send((&self.io).into(), transmit) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                // Clear Tokio's cached write readiness so `writable().await` waits for the next
+                // OS readiness edge instead of busy-spinning.
+                let _ = self.io.try_io(tokio::io::Interest::WRITABLE, || {
+                    Err::<(), _>(io::Error::from(io::ErrorKind::WouldBlock))
+                });
+                self.send_blocked.store(true, Ordering::Release);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut TaskContext<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [quinn_udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            match self.io.try_io(tokio::io::Interest::READABLE, || {
+                self.inner.recv((&self.io).into(), bufs, meta)
+            }) {
+                Ok(n) => return Poll::Ready(Ok(n)),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    std::task::ready!(self.io.poll_recv_ready(cx))?;
+                }
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.io.local_addr()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_gso_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.gro_segments()
+    }
+}
+
+/// Wraps a non-blocking `std::net::UdpSocket` into a zero-overhead `quinn::AsyncUdpSocket`
+/// backed by `quinn-udp` (`sendmsg_x`/`recvmsg_x` on Apple, `UDP_SEGMENT` GSO + `UDP_GRO` +
+/// `recvmmsg` on Linux).
+pub fn wrap_fast_quic_udp_socket(sock: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    let inner = quinn_udp::UdpSocketState::new((&sock).into())?;
+    let io = tokio::net::UdpSocket::from_std(sock)?;
+    Ok(Arc::new(FastQuicUdpSocket {
+        io,
+        inner,
+        send_blocked: AtomicBool::new(false),
+    }))
+}
+
+/// Maximum UDP payload size advertised in QUIC `max_udp_payload_size` transport parameter
+/// and used as the PLPMTUD upper bound (9000 B jumbo Ethernet minus IPv6+UDP headers).
+pub const TUIC_MAX_UDP_PAYLOAD_SIZE: u16 = 8952;
+
+pub fn build_tuic_endpoint_config() -> Result<EndpointConfig, Error> {
+    let mut ec = EndpointConfig::default();
+    ec.max_udp_payload_size(TUIC_MAX_UDP_PAYLOAD_SIZE)
+        .map_err(|err| anyhow::anyhow!("Invalid TUIC max_udp_payload_size: {err}"))?;
+    Ok(ec)
+}
+
+pub fn build_tuic_transport_config() -> Result<TransportConfig, Error> {
     let mut tc = TransportConfig::default();
 
     let mut mtu_discovery = quinn::MtuDiscoveryConfig::default();
+    // Safe on all paths: RFC 8899 PLPMTUD probes upward with isolated PING packets from the
+    // 1200 B initial floor, converging to ~1452 B on standard Internet paths while unlocking
+    // up to ~8952 B jumbo frames on cloud VPCs (AWS/GCP/Azure), LANs, and loopback (~6x fewer
+    // QUIC packets, AEAD tags, and UDP syscalls per megabyte).
     mtu_discovery
-        .upper_bound(1452)
-        .minimum_change(16)
-        .interval(Duration::from_secs(300))
+        .upper_bound(TUIC_MAX_UDP_PAYLOAD_SIZE)
+        .minimum_change(64)
+        .interval(Duration::from_secs(60))
         .black_hole_cooldown(Duration::from_secs(30));
+
+    let mut ack_freq = AckFrequencyConfig::default();
+    // Cut bulk-transfer ACK packet rate by ~5.5x (1 ACK per 11 packets instead of 1 per 2) while
+    // keeping `max_ack_delay = 1 ms` so stream tails, startup, and interactive traffic never wait.
+    // Peers without the QUIC ACK frequency extension cleanly ignore these frames.
+    ack_freq
+        .ack_eliciting_threshold(VarInt::from_u32(10))
+        .max_ack_delay(Some(Duration::from_millis(1)))
+        .reordering_threshold(VarInt::from_u32(4));
+
+    let mut cubic = CubicConfig::default();
+    // RFC 8312 CUBIC with a 512 KiB initial congestion window avoids Quinn's experimental BBR
+    // startup `ProbeRtt` stall (200 ms window collapse on the first ACK) and unwired BBR pacing
+    // rate, reaching high-BDP line speed within ~1–2 RTTs.
+    cubic.initial_window(512 * 1024);
 
     // Keep `initial_mtu` at the RFC 9000 §14.1 safe floor (1200 B UDP payload) so large
     // post-quantum TLS 1.3 handshake flights never black-hole on constrained-MTU paths
-    // (IPv6 1280, VPN/WireGuard, PPPoE, cellular) before PLPMTUD probes upward to 1452.
-    // Leave `ack_frequency_config` at Quinn's default (`None`) for immediate startup ACKs
-    // and maximum QUIC client compatibility.
+    // (IPv6 1280, VPN/WireGuard, PPPoE, cellular) before PLPMTUD probes upward.
     tc.max_concurrent_bidi_streams(1024u32.into())
         .max_concurrent_uni_streams(1024u32.into())
-        .stream_receive_window(VarInt::from_u32(8 * 1024 * 1024))
-        .receive_window(VarInt::from_u32(16 * 1024 * 1024))
-        .send_window(16 * 1024 * 1024)
-        .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
-        .datagram_send_buffer_size(2 * 1024 * 1024)
-        .initial_rtt(Duration::from_millis(150))
+        .stream_receive_window(VarInt::from_u32(32 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(64 * 1024 * 1024))
+        .send_window(64 * 1024 * 1024)
+        .send_fairness(false)
+        .packet_threshold(5)
+        .ack_frequency_config(Some(ack_freq))
+        .datagram_receive_buffer_size(Some(4 * 1024 * 1024))
+        .datagram_send_buffer_size(4 * 1024 * 1024)
+        .initial_rtt(Duration::from_millis(100))
         .initial_mtu(1200)
         .min_mtu(1200)
         .mtu_discovery_config(Some(mtu_discovery))
         .keep_alive_interval(Some(Duration::from_secs(15)))
-        .congestion_controller_factory(Arc::new(BbrConfig::default()))
+        .congestion_controller_factory(Arc::new(cubic))
         .max_idle_timeout(Some(
             Duration::from_secs(60)
                 .try_into()
@@ -486,7 +634,7 @@ impl Server for TuicServer {
 
         config.transport_config(Arc::new(transport_config));
 
-        const QUIC_UDP_SOCKET_BUF_BYTES: usize = 8 * 1024 * 1024;
+        const QUIC_UDP_SOCKET_BUF_BYTES: usize = 16 * 1024 * 1024;
         let requested_endpoints = self.udp_endpoints.max(1);
         // Only Linux provides kernel 4-tuple hash load-balancing across SO_REUSEPORT UDP sockets;
         // on macOS/BSD multiple UDP sockets on the same port can misroute QUIC handshakes.
@@ -528,10 +676,10 @@ impl Server for TuicServer {
                     );
                 }
             }
-            let ep = Endpoint::new(
-                EndpointConfig::default(),
+            let ep = Endpoint::new_with_abstract_socket(
+                build_tuic_endpoint_config()?,
                 Some(config.clone()),
-                std_socket,
+                wrap_fast_quic_udp_socket(std_socket)?,
                 Arc::new(TokioRuntime),
             )?;
             eps.push(ep);
@@ -639,17 +787,7 @@ impl Server for TuicServer {
         if !config.tuic().enabled() {
             bail!("Cannot disable running TUIC server via hot-reload; restart required");
         }
-        let mut seen = std::collections::HashSet::with_capacity(config.tuic().users().len());
-        for u in config.tuic().users() {
-            let id = uuid::Uuid::parse_str(u.uuid())
-                .with_context(|| format!("Invalid TUIC user UUID: {}", u.uuid()))?;
-            if !seen.insert(id) {
-                bail!("Duplicate TUIC user UUID: {id}");
-            }
-            if u.password().is_empty() {
-                bail!("TUIC user passwords must not be empty");
-            }
-        }
+        let _ = parse_tuic_users(config)?;
         TlsCertManager::validate_pair(
             std::path::Path::new(config.tuic().cert_path()),
             std::path::Path::new(config.tuic().key_path()),
@@ -661,26 +799,7 @@ impl Server for TuicServer {
         if !config.tuic().enabled() {
             bail!("Cannot disable running TUIC server via hot-reload; restart required");
         }
-        let mut seen = std::collections::HashSet::with_capacity(config.tuic().users().len());
-        let user_entries = config
-            .tuic()
-            .users()
-            .iter()
-            .map(|u| {
-                let id = uuid::Uuid::parse_str(u.uuid())
-                    .with_context(|| format!("Invalid TUIC user UUID: {}", u.uuid()))?;
-                if !seen.insert(id) {
-                    bail!("Duplicate TUIC user UUID: {id}");
-                }
-                if u.password().is_empty() {
-                    bail!("TUIC user passwords must not be empty");
-                }
-                Ok((
-                    id,
-                    Arc::new(SecretBytes::from_slice(u.password().as_bytes())),
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let user_entries = parse_tuic_users(config)?;
         let user_count = user_entries.len();
         let cert_path = PathBuf::from(config.tuic().cert_path());
         let key_path = PathBuf::from(config.tuic().key_path());
@@ -700,12 +819,37 @@ impl Server for TuicServer {
     }
 }
 
+fn parse_tuic_users(
+    config: &crate::config::Config,
+) -> Result<Vec<(uuid::Uuid, Arc<SecretBytes>)>, Error> {
+    let mut seen = std::collections::HashSet::with_capacity(config.tuic().users().len());
+    config
+        .tuic()
+        .users()
+        .iter()
+        .map(|u| {
+            let id = uuid::Uuid::parse_str(u.uuid())
+                .with_context(|| format!("Invalid TUIC user UUID: {}", u.uuid()))?;
+            if !seen.insert(id) {
+                bail!("Duplicate TUIC user UUID: {id}");
+            }
+            if u.password().is_empty() {
+                bail!("TUIC user passwords must not be empty");
+            }
+            Ok((
+                id,
+                Arc::new(SecretBytes::from_slice(u.password().as_bytes())),
+            ))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn tuic_transport_config_uses_rfc_safe_initial_mtu_and_default_ack_frequency() {
+    fn tuic_transport_config_uses_rfc_safe_initial_mtu_and_tuned_ack_frequency() {
         let tc = build_tuic_transport_config().unwrap();
         let debug_repr = format!("{tc:?}");
         assert!(
@@ -721,8 +865,12 @@ mod tests {
             "PLPMTUD should remain enabled to probe upward after handshake: {debug_repr}"
         );
         assert!(
-            debug_repr.contains("ack_frequency_config: None"),
-            "ack_frequency_config should stay None for immediate startup ACKs: {debug_repr}"
+            debug_repr.contains("ack_frequency_config: Some("),
+            "low-delay ACK decimation should be enabled for high-throughput QUIC: {debug_repr}"
+        );
+        assert!(
+            debug_repr.contains("send_fairness: false"),
+            "send_fairness should be disabled so multi-stream writes pack full GSO bursts: {debug_repr}"
         );
     }
 }

@@ -48,9 +48,17 @@ thread_local! {
 }
 
 /// Cache-line-sharded monotonic counter that eliminates cross-core MESI cache-line bouncing
-/// on hot increment paths (e.g., DNS cache hits) while aggregating exact totals on read.
-pub(crate) struct ShardedCounter {
+/// on hot increment paths (e.g., DNS cache hits, global TX/RX byte and packet counters)
+/// while aggregating exact totals on read.
+#[derive(Debug)]
+pub struct ShardedCounter {
     shards: [CachePadded<AtomicU64>; COUNTER_SHARDS],
+}
+
+impl Default for ShardedCounter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ShardedCounter {
@@ -71,8 +79,19 @@ impl ShardedCounter {
 
     #[inline(always)]
     pub fn inc(&self) {
+        self.add(1);
+    }
+
+    #[inline(always)]
+    pub fn add(&self, delta: u64) {
         let idx = THREAD_COUNTER_SHARD.with(|&i| i);
-        self.shards[idx].fetch_add(1, Ordering::Relaxed);
+        self.shards[idx].fetch_add(delta, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn fetch_add(&self, delta: u64, _order: Ordering) -> u64 {
+        let idx = THREAD_COUNTER_SHARD.with(|&i| i);
+        self.shards[idx].fetch_add(delta, Ordering::Relaxed)
     }
 
     #[inline]
@@ -429,14 +448,47 @@ pub fn unmap_ipv4_mapped(addr: SocketAddr) -> SocketAddr {
 }
 
 /// Best-effort tuning of UDP socket kernel send/receive buffers with graceful fallback
-/// when OS limits (`net.core.rmem_max` / `net.core.wmem_max`) are lower than requested.
+/// when OS limits (`net.core.rmem_max` / `net.core.wmem_max` or macOS `maxsockbuf`) are
+/// lower than requested. On Linux, attempts `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` first so
+/// `CAP_NET_ADMIN` deployments bypass the default 208 KiB `rmem_max` ceiling.
 pub fn tune_udp_socket_buffers(socket: &socket2::Socket, desired_bytes: usize) {
-    const FALLBACK_SIZES: [usize; 4] = [
+    const FALLBACK_SIZES: [usize; 7] = [
+        16 * 1024 * 1024,
         8 * 1024 * 1024,
         4 * 1024 * 1024,
         2 * 1024 * 1024,
         1024 * 1024,
+        512 * 1024,
+        256 * 1024,
     ];
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let force_bytes = desired_bytes.min(libc::c_int::MAX as usize) as libc::c_int;
+        // SAFETY: Valid UDP socket fd and properly sized `c_int` buffer size option.
+        let rcv_forced = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUFFORCE,
+                (&force_bytes as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0
+        };
+        let snd_forced = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUFFORCE,
+                (&force_bytes as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0
+        };
+        if rcv_forced && snd_forced {
+            return;
+        }
+    }
 
     for size in std::iter::once(desired_bytes)
         .chain(FALLBACK_SIZES.into_iter().filter(|&s| s < desired_bytes))

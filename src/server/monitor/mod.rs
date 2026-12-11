@@ -19,7 +19,10 @@ use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch::Receiver};
+use tokio::sync::{
+    OwnedSemaphorePermit, Semaphore, broadcast,
+    watch::{self, Receiver},
+};
 use tokio::task::JoinHandle;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
@@ -50,6 +53,7 @@ pub struct MonitorServer {
     auth_token: Arc<ArcSwap<Option<Arc<SecretBytes>>>>,
     default_theme: Arc<ArcSwap<String>>,
     refresh_interval: Duration,
+    refresh_interval_tx: watch::Sender<Duration>,
     max_clients: usize,
     shutdown_grace_period: Duration,
     listener: Option<TcpListener>,
@@ -83,13 +87,16 @@ impl MonitorServer {
 
         let shutdown = CancellationToken::new();
         let sse_revocation = Arc::new(ArcSwap::from_pointee(shutdown.child_token()));
+        let refresh_interval = monitor.refresh_interval();
+        let (refresh_interval_tx, _) = watch::channel(refresh_interval);
 
         Ok(Self {
             name: "Monitor",
             listen_addr,
             auth_token,
             default_theme: Arc::new(ArcSwap::from_pointee(monitor.theme().to_string())),
-            refresh_interval: monitor.refresh_interval(),
+            refresh_interval,
+            refresh_interval_tx,
             max_clients: monitor.max_clients(),
             shutdown_grace_period: config.runtime().shutdown_grace_period(),
             listener: None,
@@ -167,9 +174,11 @@ impl Server for MonitorServer {
 
         let sampler_metrics = Arc::clone(&self.metrics);
         let sampler_shutdown = self.shutdown.clone();
-        let refresh_interval = self.refresh_interval;
+        let mut refresh_interval_rx = self.refresh_interval_tx.subscribe();
+        let initial_interval = *refresh_interval_rx.borrow();
         self.sampler_task = Some(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(refresh_interval);
+            let mut current_interval = initial_interval;
+            let mut ticker = tokio::time::interval(current_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
 
@@ -177,6 +186,15 @@ impl Server for MonitorServer {
                 tokio::select! {
                     biased;
                     _ = sampler_shutdown.cancelled() => break,
+                    Ok(()) = refresh_interval_rx.changed() => {
+                        let updated = *refresh_interval_rx.borrow();
+                        if updated != current_interval {
+                            current_interval = updated;
+                            ticker = tokio::time::interval(current_interval);
+                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            ticker.tick().await;
+                        }
+                    }
                     _ = ticker.tick() => {
                         if tx.receiver_count() > 0 {
                             let snapshot = sampler_metrics.sample();
@@ -264,6 +282,9 @@ impl Server for MonitorServer {
         {
             anyhow::bail!("[monitor].auth_token must not be empty when set");
         }
+        if config.monitor().refresh_interval() < Duration::from_millis(100) {
+            anyhow::bail!("[monitor].refresh_interval_ms must be at least 100");
+        }
         if !crate::config::VALID_MONITOR_THEMES.contains(&config.monitor().theme()) {
             anyhow::bail!(
                 "Invalid [monitor].theme '{}'; expected one of: {}",
@@ -300,9 +321,15 @@ impl Server for MonitorServer {
         }
         self.default_theme
             .store(Arc::new(monitor.theme().to_string()));
+        let next_interval = monitor.refresh_interval();
+        if next_interval != self.refresh_interval {
+            self.refresh_interval = next_interval;
+            let _ = self.refresh_interval_tx.send(next_interval);
+        }
         info!(
-            "[Monitor] Hot-reloaded auth token and theme ({})",
-            monitor.theme()
+            "[Monitor] Hot-reloaded auth token, theme ({}), and refresh_interval ({:?})",
+            monitor.theme(),
+            self.refresh_interval
         );
         Ok(())
     }
@@ -342,7 +369,8 @@ pub(crate) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
     let snap = metrics.prometheus_snapshot();
     let dns = crate::net::dns::cache_stats();
     let uring = crate::net::io_uring_engine::stats();
-    let mut out = String::with_capacity(2048);
+    let ktls = crate::net::ktls::stats();
+    let mut out = String::with_capacity(4096);
 
     let _ = writeln!(out, "# HELP iway_info iWay build metadata.");
     let _ = writeln!(out, "# TYPE iway_info gauge");
@@ -368,176 +396,326 @@ pub(crate) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
     let _ = writeln!(out, "# TYPE iway_banned_ips gauge");
     let _ = writeln!(out, "iway_banned_ips {}", snap.active_bans);
 
-    let series: [(&str, &str, u64); 36] = [
+    let series: [(&str, &str, &str, u64); 46] = [
+        (
+            "iway_tx_bytes_per_second",
+            "gauge",
+            "Rolling outbound throughput across all protocols in bytes per second.",
+            snap.tx_bps,
+        ),
+        (
+            "iway_rx_bytes_per_second",
+            "gauge",
+            "Rolling inbound throughput across all protocols in bytes per second.",
+            snap.rx_bps,
+        ),
         (
             "iway_security_banned_rejections_total",
             "counter",
+            "Connections rejected because the peer IP was banned.",
             snap.banned_rejections,
         ),
-        ("iway_security_acl_blocks_total", "counter", snap.acl_blocks),
-        ("iway_dns_cache_hits_total", "counter", dns.hits),
-        ("iway_dns_cache_stale_hits_total", "counter", dns.stale_hits),
-        ("iway_dns_cache_misses_total", "counter", dns.misses),
+        (
+            "iway_security_acl_blocks_total",
+            "counter",
+            "Outbound proxy targets blocked by the security ACL policy.",
+            snap.acl_blocks,
+        ),
+        (
+            "iway_dns_cache_hits_total",
+            "counter",
+            "Fresh positive DNS cache hits.",
+            dns.hits,
+        ),
+        (
+            "iway_dns_cache_stale_hits_total",
+            "counter",
+            "Stale-while-revalidate DNS cache hits.",
+            dns.stale_hits,
+        ),
+        (
+            "iway_dns_cache_misses_total",
+            "counter",
+            "DNS cache misses requiring upstream resolution.",
+            dns.misses,
+        ),
         (
             "iway_dns_cache_negative_hits_total",
             "counter",
+            "Negative DNS cache hits deduplicating repeated failures.",
             dns.negative_hits,
         ),
-        ("iway_dns_cache_entries", "gauge", dns.entries as u64),
+        (
+            "iway_dns_cache_entries",
+            "gauge",
+            "Current positive entries stored in the DNS cache.",
+            dns.entries as u64,
+        ),
         (
             "iway_dns_cache_negative_entries",
             "gauge",
+            "Current negative entries stored in the DNS cache.",
             dns.negative_entries as u64,
         ),
-        ("iway_io_uring_enabled", "gauge", u64::from(uring.enabled)),
-        ("iway_io_uring_ops_total", "counter", uring.ops_submitted),
+        (
+            "iway_io_uring_enabled",
+            "gauge",
+            "Whether the Linux io_uring acceleration engine is active (1 or 0).",
+            u64::from(uring.enabled),
+        ),
+        (
+            "iway_io_uring_ops_total",
+            "counter",
+            "Total operations submitted to io_uring.",
+            uring.ops_submitted,
+        ),
         (
             "iway_io_uring_splice_bytes_total",
             "counter",
+            "Total bytes transferred via zero-copy splice.",
             uring.splice_bytes,
+        ),
+        (
+            "iway_ktls_enabled",
+            "gauge",
+            "Whether Linux kernel TLS 1.3 (kTLS) offload is active (1 or 0).",
+            u64::from(ktls.enabled),
+        ),
+        (
+            "iway_ktls_offloaded_connections_total",
+            "counter",
+            "Total Trojan TLS 1.3 connections offloaded to Linux kTLS.",
+            ktls.offloaded_connections,
         ),
         (
             "iway_tuic_active_connections",
             "gauge",
+            "Currently active TUIC v5 QUIC connections.",
             snap.tuic.active_connections as u64,
+        ),
+        (
+            "iway_tuic_max_connections",
+            "gauge",
+            "Configured maximum concurrent TUIC v5 connections.",
+            snap.tuic.max_connections as u64,
         ),
         (
             "iway_tuic_connections_total",
             "counter",
+            "Total accepted TUIC v5 connections.",
             snap.tuic.total_connections,
         ),
         (
             "iway_tuic_handshake_failures_total",
             "counter",
+            "Total failed or timed-out TUIC v5 QUIC handshakes.",
             snap.tuic.handshake_failures,
         ),
         (
             "iway_tuic_auth_successes_total",
             "counter",
+            "Total successful TUIC v5 client authentications.",
             snap.tuic.auth_successes,
         ),
         (
             "iway_tuic_auth_failures_total",
             "counter",
+            "Total failed TUIC v5 client authentications.",
             snap.tuic.auth_failures,
         ),
         (
             "iway_tuic_active_tcp_relays",
             "gauge",
+            "Currently active TUIC v5 TCP relays.",
             snap.tuic.active_tcp_relays as u64,
         ),
         (
             "iway_tuic_tcp_relays_total",
             "counter",
+            "Total TUIC v5 TCP relays opened.",
             snap.tuic.total_tcp_relays,
         ),
         (
             "iway_tuic_tcp_dial_failures_total",
             "counter",
+            "Total failed outbound TUIC v5 TCP dials.",
             snap.tuic.tcp_dial_failures,
         ),
         (
             "iway_tuic_active_udp_sessions",
             "gauge",
+            "Currently active TUIC v5 UDP associations.",
             snap.tuic.active_udp_sessions as u64,
         ),
         (
             "iway_tuic_udp_sessions_total",
             "counter",
+            "Total TUIC v5 UDP associations created.",
             snap.tuic.total_udp_sessions,
         ),
         (
             "iway_tuic_udp_packets_tx_total",
             "counter",
+            "Total outbound UDP datagrams relayed by TUIC v5.",
             snap.tuic.udp_packets_tx,
         ),
         (
             "iway_tuic_udp_packets_rx_total",
             "counter",
+            "Total inbound UDP datagrams relayed by TUIC v5.",
             snap.tuic.udp_packets_rx,
         ),
-        ("iway_tuic_bytes_tx_total", "counter", snap.tuic.bytes_tx),
-        ("iway_tuic_bytes_rx_total", "counter", snap.tuic.bytes_rx),
+        (
+            "iway_tuic_bytes_tx_total",
+            "counter",
+            "Total outbound bytes relayed by TUIC v5.",
+            snap.tuic.bytes_tx,
+        ),
+        (
+            "iway_tuic_bytes_rx_total",
+            "counter",
+            "Total inbound bytes relayed by TUIC v5.",
+            snap.tuic.bytes_rx,
+        ),
         (
             "iway_trojan_active_connections",
             "gauge",
+            "Currently active Trojan TLS connections.",
             snap.trojan.active_connections as u64,
+        ),
+        (
+            "iway_trojan_max_connections",
+            "gauge",
+            "Configured maximum concurrent Trojan connections.",
+            snap.trojan.max_connections as u64,
         ),
         (
             "iway_trojan_connections_total",
             "counter",
+            "Total accepted Trojan connections.",
             snap.trojan.total_connections,
         ),
         (
             "iway_trojan_tls_handshake_failures_total",
             "counter",
+            "Total failed or timed-out Trojan TLS handshakes.",
             snap.trojan.tls_handshake_failures,
         ),
         (
             "iway_trojan_auth_successes_total",
             "counter",
+            "Total authenticated Trojan requests.",
             snap.trojan.auth_successes,
         ),
         (
             "iway_trojan_plaintext_fallbacks_total",
             "counter",
+            "Total non-TLS probes forwarded to Trojan plaintext fallback.",
             snap.trojan.plaintext_fallbacks,
         ),
         (
             "iway_trojan_tls_fallbacks_total",
             "counter",
+            "Total unauthenticated TLS probes forwarded to Trojan fallback.",
             snap.trojan.tls_fallbacks,
         ),
         (
             "iway_trojan_active_tcp_relays",
             "gauge",
+            "Currently active Trojan TCP relays.",
             snap.trojan.active_tcp_relays as u64,
         ),
         (
             "iway_trojan_tcp_relays_total",
             "counter",
+            "Total Trojan TCP relays opened.",
             snap.trojan.total_tcp_relays,
         ),
         (
             "iway_trojan_tcp_dial_failures_total",
             "counter",
+            "Total failed outbound Trojan TCP dials.",
             snap.trojan.tcp_dial_failures,
         ),
         (
             "iway_trojan_active_udp_sessions",
             "gauge",
+            "Currently active Trojan UDP associations.",
             snap.trojan.active_udp_sessions as u64,
         ),
         (
             "iway_trojan_udp_sessions_total",
             "counter",
+            "Total Trojan UDP associations created.",
             snap.trojan.total_udp_sessions,
         ),
+        (
+            "iway_trojan_udp_packets_tx_total",
+            "counter",
+            "Total outbound UDP datagrams relayed by Trojan.",
+            snap.trojan.udp_packets_tx,
+        ),
+        (
+            "iway_trojan_udp_packets_rx_total",
+            "counter",
+            "Total inbound UDP datagrams relayed by Trojan.",
+            snap.trojan.udp_packets_rx,
+        ),
+        (
+            "iway_trojan_bytes_tx_total",
+            "counter",
+            "Total outbound bytes relayed by Trojan.",
+            snap.trojan.bytes_tx,
+        ),
+        (
+            "iway_trojan_bytes_rx_total",
+            "counter",
+            "Total inbound bytes relayed by Trojan.",
+            snap.trojan.bytes_rx,
+        ),
     ];
-    for (name, kind, val) in series {
-        let _ = writeln!(out, "# TYPE {name} {kind}\n{name} {val}");
+    for (name, kind, help, val) in series {
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {val}"
+        );
     }
-    let _ = writeln!(
-        out,
-        "# TYPE iway_trojan_bytes_tx_total counter\niway_trojan_bytes_tx_total {}",
-        snap.trojan.bytes_tx
-    );
-    let _ = writeln!(
-        out,
-        "# TYPE iway_trojan_bytes_rx_total counter\niway_trojan_bytes_rx_total {}",
-        snap.trojan.bytes_rx
-    );
 
-    for (name, val) in [
-        ("iway_process_rss_bytes", snap.process.rss_bytes),
+    if !snap.servers.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP iway_server_up Whether each configured iWay server subsystem is currently Running (1 or 0)."
+        );
+        let _ = writeln!(out, "# TYPE iway_server_up gauge");
+        for srv in &snap.servers {
+            let up = u64::from(srv.status == "Running");
+            let _ = writeln!(
+                out,
+                "iway_server_up{{server=\"{}\"}} {up}",
+                escape_prom_label(&srv.name)
+            );
+        }
+    }
+
+    for (name, help, val) in [
+        (
+            "iway_process_rss_bytes",
+            "Resident set size of the iWay process in bytes.",
+            snap.process.rss_bytes,
+        ),
         (
             "iway_process_open_fds",
+            "Currently open file descriptors held by the iWay process.",
             snap.process.open_fds.map(|v| v as u64),
         ),
-        ("iway_process_fd_limit", snap.process.fd_limit),
+        (
+            "iway_process_fd_limit",
+            "Soft RLIMIT_NOFILE file descriptor limit for the iWay process.",
+            snap.process.fd_limit,
+        ),
     ] {
         if let Some(v) = val {
-            let _ = writeln!(out, "# TYPE {name} gauge\n{name} {v}");
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}");
         }
     }
 
@@ -548,6 +726,10 @@ pub(crate) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
         .filter_map(|c| c.expires_at_secs.map(|ts| (&c.protocol, ts)))
         .collect();
     if !certs_with_expiry.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP iway_tls_cert_expiry_timestamp_seconds Leaf TLS certificate expiration time as Unix epoch seconds."
+        );
         let _ = writeln!(out, "# TYPE iway_tls_cert_expiry_timestamp_seconds gauge");
         for (protocol, ts) in certs_with_expiry {
             let _ = writeln!(
@@ -1208,5 +1390,62 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn monitor_hot_reloads_refresh_interval_and_exports_full_prometheus_metrics() {
+        let initial_cfg: crate::config::Config = toml::from_str(
+            r#"
+[monitor]
+enabled = true
+listen_addr = "127.0.0.1:0"
+refresh_interval_ms = 2000
+theme = "midnight"
+"#,
+        )
+        .unwrap();
+        let metrics = Arc::new(ServerMetrics::new());
+        metrics.register_server("TUIC v5", "[::]:443", "Running");
+        metrics.register_server("Trojan", "[::]:8443", "Stopped");
+        metrics
+            .trojan
+            .udp_packets_tx
+            .fetch_add(7, std::sync::atomic::Ordering::Relaxed);
+        metrics
+            .trojan
+            .udp_packets_rx
+            .fetch_add(11, std::sync::atomic::Ordering::Relaxed);
+        metrics
+            .tuic
+            .max_connections
+            .store(512, std::sync::atomic::Ordering::Relaxed);
+
+        let mut server =
+            MonitorServer::new_with_config(Arc::new(initial_cfg), None, Arc::clone(&metrics))
+                .unwrap();
+        let rx = server.refresh_interval_tx.subscribe();
+        assert_eq!(*rx.borrow(), Duration::from_millis(2000));
+
+        let updated_cfg: crate::config::Config = toml::from_str(
+            r#"
+[monitor]
+enabled = true
+listen_addr = "127.0.0.1:0"
+refresh_interval_ms = 500
+theme = "nord"
+"#,
+        )
+        .unwrap();
+        server.reload_config(&updated_cfg).await.unwrap();
+        assert_eq!(server.refresh_interval, Duration::from_millis(500));
+        assert_eq!(*rx.borrow(), Duration::from_millis(500));
+
+        let prom = render_prometheus_metrics(&metrics);
+        assert!(prom.contains("# HELP iway_tx_bytes_per_second "));
+        assert!(prom.contains("iway_tuic_max_connections 512"));
+        assert!(prom.contains("iway_trojan_udp_packets_tx_total 7"));
+        assert!(prom.contains("iway_trojan_udp_packets_rx_total 11"));
+        assert!(prom.contains("iway_server_up{server=\"TUIC v5\"} 1"));
+        assert!(prom.contains("iway_server_up{server=\"Trojan\"} 0"));
     }
 }

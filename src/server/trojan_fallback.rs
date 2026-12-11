@@ -108,14 +108,14 @@ impl FallbackHandler {
                     crate::processor::trojan::relay_tcp(
                         &mut client_stream,
                         &mut counted,
-                        64 * 1024,
+                        256 * 1024,
                     )
                     .await?;
                 } else {
                     crate::processor::trojan::relay_tcp(
                         &mut client_stream,
                         &mut fallback_stream,
-                        64 * 1024,
+                        256 * 1024,
                     )
                     .await?;
                 }

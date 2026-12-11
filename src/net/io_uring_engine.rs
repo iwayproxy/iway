@@ -105,15 +105,15 @@ mod imp {
     use std::ptr::{NonNull, addr_of_mut};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
-    use tokio::io::{AsyncWriteExt, Interest};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
     use tokio::net::{TcpStream, UdpSocket};
     use tokio::sync::oneshot;
     use tracing::info;
 
-    const RING_ENTRIES: u32 = 256;
+    const RING_ENTRIES: u32 = 1024;
     const WAKE_TOKEN: u64 = 0;
-    const SPLICE_CHUNK_BYTES: usize = 256 * 1024;
-    const PIPE_BUF_BYTES: libc::c_int = 256 * 1024;
+    const SPLICE_CHUNK_BYTES: usize = 512 * 1024;
+    const PIPE_BUF_BYTES: libc::c_int = 512 * 1024;
 
     static IO_URING_ACTIVE: AtomicBool = AtomicBool::new(false);
     static IO_URING_OPS: AtomicU64 = AtomicU64::new(0);
@@ -537,8 +537,72 @@ mod imp {
         }
     }
 
+    fn is_splice_unsupported(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+        )
+    }
+
+    async fn copy_one_way_fallback<F>(
+        reader: &mut tokio::net::tcp::ReadHalf<'_>,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        progress: &AtomicBool,
+        on_bytes: F,
+    ) -> io::Result<()>
+    where
+        F: Fn(u64),
+    {
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                let _ = writer.shutdown().await;
+                return Ok(());
+            }
+            progress.store(true, Ordering::Relaxed);
+            writer.write_all(&buf[..n]).await?;
+            progress.store(true, Ordering::Relaxed);
+            on_bytes(n as u64);
+        }
+    }
+
+    async fn drain_pipe_to_writer<F>(
+        pipe_read_fd: RawFd,
+        mut buffered: usize,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        progress: &AtomicBool,
+        on_bytes: &F,
+    ) -> io::Result<()>
+    where
+        F: Fn(u64),
+    {
+        let mut buf = vec![0u8; buffered.min(256 * 1024)];
+        while buffered > 0 {
+            let want = buffered.min(buf.len());
+            // SAFETY: `pipe_read_fd` is a valid open non-blocking pipe fd holding `buffered` bytes.
+            let n = unsafe { libc::read(pipe_read_fd, buf.as_mut_ptr().cast(), want) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                break;
+            }
+            let n = n as usize;
+            writer.write_all(&buf[..n]).await?;
+            buffered -= n;
+            progress.store(true, Ordering::Relaxed);
+            on_bytes(n as u64);
+        }
+        Ok(())
+    }
+
     async fn splice_one_way<F>(
-        reader: &tokio::net::tcp::ReadHalf<'_>,
+        reader: &mut tokio::net::tcp::ReadHalf<'_>,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
         progress: &AtomicBool,
         on_bytes: F,
@@ -547,12 +611,12 @@ mod imp {
         F: Fn(u64),
     {
         let pipe = KernelPipe::new()?;
-        let r_sock = reader.as_ref();
         let mut buffered: usize = 0;
         let mut eof = false;
 
         loop {
             if buffered == 0 && !eof {
+                let r_sock = reader.as_ref();
                 r_sock.readable().await?;
                 match r_sock.try_io(Interest::READABLE, || {
                     loop {
@@ -584,6 +648,10 @@ mod imp {
                         progress.store(true, Ordering::Relaxed);
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(err) if is_splice_unsupported(&err) => {
+                        drop(pipe);
+                        return copy_one_way_fallback(reader, writer, progress, on_bytes).await;
+                    }
                     Err(err) => return Err(err),
                 }
             }
@@ -629,6 +697,22 @@ mod imp {
                         on_bytes(delta);
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(err) if is_splice_unsupported(&err) => {
+                        drain_pipe_to_writer(
+                            pipe.read_fd.as_raw_fd(),
+                            buffered,
+                            writer,
+                            progress,
+                            &on_bytes,
+                        )
+                        .await?;
+                        drop(pipe);
+                        if eof {
+                            let _ = writer.shutdown().await;
+                            return Ok(());
+                        }
+                        return copy_one_way_fallback(reader, writer, progress, on_bytes).await;
+                    }
                     Err(err) => return Err(err),
                 }
             }
@@ -652,14 +736,14 @@ mod imp {
         FL: Fn(u64),
         FR: Fn(u64),
     {
-        let (left_r, mut left_w) = left.split();
-        let (right_r, mut right_w) = right.split();
+        let (mut left_r, mut left_w) = left.split();
+        let (mut right_r, mut right_w) = right.split();
         let l2r_progress = AtomicBool::new(false);
         let r2l_progress = AtomicBool::new(false);
         relay_bidirectional_half_close(
-            splice_one_way(&left_r, &mut right_w, &l2r_progress, on_left_to_right),
+            splice_one_way(&mut left_r, &mut right_w, &l2r_progress, on_left_to_right),
             &l2r_progress,
-            splice_one_way(&right_r, &mut left_w, &r2l_progress, on_right_to_left),
+            splice_one_way(&mut right_r, &mut left_w, &r2l_progress, on_right_to_left),
             &r2l_progress,
             ZERO_COPY_HALF_CLOSE_IDLE_TIMEOUT,
         )
@@ -711,7 +795,7 @@ mod imp {
     where
         F: Fn(u64),
     {
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 256 * 1024];
         loop {
             let n = reader.read(&mut buf).await?;
             if n == 0 {

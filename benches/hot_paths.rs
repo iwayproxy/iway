@@ -19,6 +19,7 @@ use iway::authenticate::trojan::TrojanAuthenticationManager;
 use iway::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
 use iway::metrics::{CountingStream, ServerMetrics};
 use iway::net::dns::{lookup_cached, resolve_host};
+use iway::net::util::bind_tuned_udp_socket;
 use iway::processor::trojan::relay_tcp;
 use iway::processor::tuic::session::UdpSession;
 use iway::protocol::trojan::address::AddressType as TrojanAddressType;
@@ -32,6 +33,9 @@ use iway::server::resolver::PeerAwareCertResolver;
 use iway::server::tls::{
     TLS_PROTOCOL_VERSIONS, build_certified_key, build_tls_provider, build_tls_server_config,
     load_certs, load_key,
+};
+use iway::server::{
+    build_tuic_endpoint_config, build_tuic_transport_config, wrap_fast_quic_udp_socket,
 };
 
 fn bench_tuic_packet_codecs(c: &mut Criterion) {
@@ -416,6 +420,190 @@ fn bench_relay_throughput(c: &mut Criterion) {
         });
     });
 
+    // Real end-to-end TLS 1.3 (X25519MLKEM768 + AES-128-GCM) Trojan TCP relay over loopback (4 MiB).
+    const TLS_TRANSFER_BYTES: usize = 4 * 1024 * 1024;
+    let tls_payload = Arc::new(vec![0x3Cu8; TLS_TRANSFER_BYTES]);
+    let server_tls_cfg = Arc::new(build_tls_server_config(load_bench_resolver()).unwrap());
+    let tls_acceptor = tokio_rustls::TlsAcceptor::from(server_tls_cfg);
+    let client_provider = build_tls_provider();
+    let client_tls_cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::clone(&client_provider))
+            .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(BenchAcceptAnyCert(client_provider)))
+            .with_no_client_auth(),
+    );
+    let tls_connector = tokio_rustls::TlsConnector::from(client_tls_cfg);
+    group.throughput(Throughput::Bytes(TLS_TRANSFER_BYTES as u64));
+    group.bench_function("trojan_tls13_tcp_relay_4mib", |b| {
+        b.to_async(&rt).iter(|| {
+            let payload = Arc::clone(&tls_payload);
+            let acceptor = tls_acceptor.clone();
+            let connector = tls_connector.clone();
+            async move {
+                let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let proxy_addr = proxy_listener.local_addr().unwrap();
+                let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let upstream_addr = upstream_listener.local_addr().unwrap();
+
+                let upstream_task = tokio::spawn(async move {
+                    let (mut sock, _) = upstream_listener.accept().await.unwrap();
+                    let _ = sock.set_nodelay(true);
+                    let mut buf = vec![0u8; 256 * 1024];
+                    let mut total = 0usize;
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                    }
+                    total
+                });
+
+                let proxy_task = tokio::spawn(async move {
+                    let (client_tcp, _) = proxy_listener.accept().await.unwrap();
+                    let _ = client_tcp.set_nodelay(true);
+                    let mut tls_stream = acceptor.accept(client_tcp).await.unwrap();
+                    tls_stream.get_mut().1.set_buffer_limit(Some(512 * 1024));
+                    let upstream_tcp = tokio::net::TcpStream::connect(upstream_addr).await.unwrap();
+                    let _ = upstream_tcp.set_nodelay(true);
+                    let rx_counter = Arc::new(iway::net::util::ShardedCounter::new());
+                    let tx_counter = Arc::new(iway::net::util::ShardedCounter::new());
+                    let counted = CountingStream::with_sharded(
+                        upstream_tcp,
+                        Arc::clone(&rx_counter),
+                        Arc::clone(&tx_counter),
+                    );
+                    relay_tcp(tls_stream, counted, 256 * 1024).await.unwrap();
+                    tx_counter.load()
+                });
+
+                let client_tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+                let _ = client_tcp.set_nodelay(true);
+                let mut client_tls = connector
+                    .connect(ServerName::try_from("localhost").unwrap(), client_tcp)
+                    .await
+                    .unwrap();
+                client_tls.write_all(&payload).await.unwrap();
+                client_tls.shutdown().await.unwrap();
+
+                let received = upstream_task.await.unwrap();
+                let counted_tx = proxy_task.await.unwrap();
+                assert_eq!(received, TLS_TRANSFER_BYTES);
+                black_box(counted_tx)
+            }
+        });
+    });
+
+    let rt_multi = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    const MULTI_CONNS: usize = 4;
+    group.throughput(Throughput::Bytes((TLS_TRANSFER_BYTES * MULTI_CONNS) as u64));
+    group.bench_function("trojan_tls13_4conns_16mib", |b| {
+        b.to_async(&rt_multi).iter(|| {
+            let payload = Arc::clone(&tls_payload);
+            let acceptor = tls_acceptor.clone();
+            let connector = tls_connector.clone();
+            async move {
+                let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let proxy_addr = proxy_listener.local_addr().unwrap();
+                let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let upstream_addr = upstream_listener.local_addr().unwrap();
+
+                let rx_counter = Arc::new(iway::net::util::ShardedCounter::new());
+                let tx_counter = Arc::new(iway::net::util::ShardedCounter::new());
+
+                let mut upstream_handles = Vec::with_capacity(MULTI_CONNS);
+                let mut proxy_handles = Vec::with_capacity(MULTI_CONNS);
+                let mut client_handles = Vec::with_capacity(MULTI_CONNS);
+
+                let upstream_accept = tokio::spawn(async move {
+                    let mut handles = Vec::with_capacity(MULTI_CONNS);
+                    for _ in 0..MULTI_CONNS {
+                        let (mut sock, _) = upstream_listener.accept().await.unwrap();
+                        let _ = sock.set_nodelay(true);
+                        handles.push(tokio::spawn(async move {
+                            let mut buf = vec![0u8; 256 * 1024];
+                            let mut total = 0usize;
+                            loop {
+                                let n = sock.read(&mut buf).await.unwrap();
+                                if n == 0 {
+                                    break;
+                                }
+                                total += n;
+                            }
+                            total
+                        }));
+                    }
+                    handles
+                });
+
+                let proxy_accept = tokio::spawn({
+                    let rx_counter = Arc::clone(&rx_counter);
+                    let tx_counter = Arc::clone(&tx_counter);
+                    async move {
+                        let mut handles = Vec::with_capacity(MULTI_CONNS);
+                        for _ in 0..MULTI_CONNS {
+                            let (client_tcp, _) = proxy_listener.accept().await.unwrap();
+                            let _ = client_tcp.set_nodelay(true);
+                            let acc = acceptor.clone();
+                            let rx = Arc::clone(&rx_counter);
+                            let tx = Arc::clone(&tx_counter);
+                            handles.push(tokio::spawn(async move {
+                                let mut tls_stream = acc.accept(client_tcp).await.unwrap();
+                                tls_stream.get_mut().1.set_buffer_limit(Some(512 * 1024));
+                                let upstream_tcp =
+                                    tokio::net::TcpStream::connect(upstream_addr).await.unwrap();
+                                let _ = upstream_tcp.set_nodelay(true);
+                                let counted = CountingStream::with_sharded(upstream_tcp, rx, tx);
+                                relay_tcp(tls_stream, counted, 256 * 1024).await.unwrap();
+                            }));
+                        }
+                        handles
+                    }
+                });
+
+                for _ in 0..MULTI_CONNS {
+                    let payload = Arc::clone(&payload);
+                    let connector = connector.clone();
+                    client_handles.push(tokio::spawn(async move {
+                        let client_tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+                        let _ = client_tcp.set_nodelay(true);
+                        let mut client_tls = connector
+                            .connect(ServerName::try_from("localhost").unwrap(), client_tcp)
+                            .await
+                            .unwrap();
+                        client_tls.write_all(&payload).await.unwrap();
+                        client_tls.shutdown().await.unwrap();
+                        client_tls
+                    }));
+                }
+
+                let mut live_clients = Vec::with_capacity(MULTI_CONNS);
+                for h in client_handles {
+                    live_clients.push(h.await.unwrap());
+                }
+                proxy_handles.extend(proxy_accept.await.unwrap());
+                for h in proxy_handles {
+                    h.await.unwrap();
+                }
+                upstream_handles.extend(upstream_accept.await.unwrap());
+                let mut total_received = 0usize;
+                for h in upstream_handles {
+                    total_received += h.await.unwrap();
+                }
+                drop(live_clients);
+                assert_eq!(total_received, TLS_TRANSFER_BYTES * MULTI_CONNS);
+                black_box(tx_counter.load())
+            }
+        });
+    });
+
     group.finish();
 }
 
@@ -423,38 +611,49 @@ fn bench_quic_throughput(c: &mut Criterion) {
     let mut group = c.benchmark_group("relay_throughput");
     const TRANSFER_BYTES: usize = 1024 * 1024;
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(4)
         .enable_all()
         .build()
         .unwrap();
     group.throughput(Throughput::Bytes(TRANSFER_BYTES as u64));
     group.sample_size(30);
 
-    // Real loopback QUIC post-quantum stream throughput (1 MiB per iteration over a live conn).
-    let (server_ep, client_ep, client_conn, server_accept_handle) = rt.block_on(async {
+    // Real loopback QUIC post-quantum stream throughput using iWay's production
+    // `build_tuic_transport_config()` (jumbo PLPMTUD + 64 MiB BDP windows + BBR) and
+    // 16 MiB tuned UDP sockets.
+    let (server_ep, client_ep, client_conns, server_accept_handle) = rt.block_on(async {
         let mut server_tls = build_tls_server_config(load_bench_resolver()).unwrap();
         server_tls.alpn_protocols = vec![b"h3".to_vec()];
         let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
-        let mut tc = quinn::TransportConfig::default();
-        tc.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024))
-            .receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024))
-            .send_window(16 * 1024 * 1024)
-            .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-        server_cfg.transport_config(Arc::new(tc));
+        server_cfg.transport_config(Arc::new(build_tuic_transport_config().unwrap()));
 
-        let server_ep =
-            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_sock =
+            bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap(), 16 * 1024 * 1024).unwrap();
+        let server_ep = quinn::Endpoint::new_with_abstract_socket(
+            build_tuic_endpoint_config().unwrap(),
+            Some(server_cfg),
+            wrap_fast_quic_udp_socket(server_sock).unwrap(),
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
         let server_addr = server_ep.local_addr().unwrap();
 
         let accept_handle = tokio::spawn({
             let server_ep = server_ep.clone();
             async move {
-                let incoming = server_ep.accept().await.unwrap();
-                let conn = incoming.await.unwrap();
-                while let Ok(mut recv) = conn.accept_uni().await {
-                    let mut chunks = [const { Bytes::new() }; 16];
-                    while let Ok(Some(_)) = recv.read_chunks(&mut chunks).await {}
+                while let Some(incoming) = server_ep.accept().await {
+                    tokio::spawn(async move {
+                        let Ok(conn) = incoming.await else {
+                            return;
+                        };
+                        while let Ok(mut recv) = conn.accept_uni().await {
+                            tokio::spawn(async move {
+                                let mut chunks = [const { Bytes::new() }; 128];
+                                while let Ok(Some(_)) = recv.read_chunks(&mut chunks).await {}
+                            });
+                        }
+                    });
                 }
             }
         });
@@ -470,27 +669,45 @@ fn bench_quic_throughput(c: &mut Criterion) {
         client_tls.alpn_protocols = vec![b"h3".to_vec()];
         let quic_client = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_client));
-        let mut ctc = quinn::TransportConfig::default();
-        ctc.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024))
-            .receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024))
-            .send_window(16 * 1024 * 1024);
-        client_cfg.transport_config(Arc::new(ctc));
+        client_cfg.transport_config(Arc::new(build_tuic_transport_config().unwrap()));
 
-        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client_sock =
+            bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap(), 16 * 1024 * 1024).unwrap();
+        let mut client_ep = quinn::Endpoint::new_with_abstract_socket(
+            build_tuic_endpoint_config().unwrap(),
+            None,
+            wrap_fast_quic_udp_socket(client_sock).unwrap(),
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
         client_ep.set_default_client_config(client_cfg);
-        let conn = client_ep
-            .connect(server_addr, "localhost")
-            .unwrap()
-            .await
-            .unwrap();
-        (server_ep, client_ep, conn, accept_handle)
+        let mut conns = Vec::with_capacity(4);
+        let warmup_chunk = Bytes::from(vec![0x55u8; 64 * 1024]);
+        for _ in 0..4 {
+            let conn = client_ep
+                .connect(server_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap();
+            // Prime PLPMTUD + CUBIC window once before measurement.
+            for _ in 0..4 {
+                let mut s = conn.open_uni().await.unwrap();
+                for _ in 0..8 {
+                    s.write_chunk(warmup_chunk.clone()).await.unwrap();
+                }
+                s.finish().unwrap();
+                let _ = s.stopped().await;
+            }
+            conns.push(conn);
+        }
+        (server_ep, client_ep, conns, accept_handle)
     });
 
     let chunk_bytes = Bytes::from(vec![0x77u8; 64 * 1024]);
     group.measurement_time(Duration::from_secs(5));
     group.bench_function("quic_pq_uni_stream_1mib", |b| {
         b.to_async(&rt).iter(|| {
-            let conn = client_conn.clone();
+            let conn = client_conns[0].clone();
             let chunk = chunk_bytes.clone();
             async move {
                 let mut send = conn.open_uni().await.unwrap();
@@ -503,8 +720,63 @@ fn bench_quic_throughput(c: &mut Criterion) {
         });
     });
 
+    const QUIC_STREAMS: usize = 4;
+    group.throughput(Throughput::Bytes((TRANSFER_BYTES * QUIC_STREAMS) as u64));
+    group.bench_function("quic_pq_4streams_4mib", |b| {
+        b.to_async(&rt).iter(|| {
+            let conn = client_conns[0].clone();
+            let chunk = chunk_bytes.clone();
+            async move {
+                let mut handles = Vec::with_capacity(QUIC_STREAMS);
+                for _ in 0..QUIC_STREAMS {
+                    let conn = conn.clone();
+                    let chunk = chunk.clone();
+                    handles.push(tokio::spawn(async move {
+                        let mut send = conn.open_uni().await.unwrap();
+                        for _ in 0..(TRANSFER_BYTES / (64 * 1024)) {
+                            send.write_chunk(chunk.clone()).await.unwrap();
+                        }
+                        send.finish().unwrap();
+                        let _ = send.stopped().await;
+                    }));
+                }
+                for h in handles {
+                    h.await.unwrap();
+                }
+            }
+        });
+    });
+
+    const MULTI_CONN_BYTES: usize = 4 * 1024 * 1024;
+    group.throughput(Throughput::Bytes((MULTI_CONN_BYTES * 4) as u64));
+    group.bench_function("quic_pq_4conns_16mib", |b| {
+        b.to_async(&rt).iter(|| {
+            let conns = client_conns.clone();
+            let chunk = chunk_bytes.clone();
+            async move {
+                let mut handles = Vec::with_capacity(conns.len());
+                for conn in conns {
+                    let chunk = chunk.clone();
+                    handles.push(tokio::spawn(async move {
+                        let mut send = conn.open_uni().await.unwrap();
+                        for _ in 0..(MULTI_CONN_BYTES / (64 * 1024)) {
+                            send.write_chunk(chunk.clone()).await.unwrap();
+                        }
+                        send.finish().unwrap();
+                        let _ = send.stopped().await;
+                    }));
+                }
+                for h in handles {
+                    h.await.unwrap();
+                }
+            }
+        });
+    });
+
     rt.block_on(async {
-        client_conn.close(0u32.into(), b"bench done");
+        for conn in &client_conns {
+            conn.close(0u32.into(), b"bench done");
+        }
         client_ep.wait_idle().await;
         server_ep.close(0u32.into(), b"bench done");
         server_ep.wait_idle().await;
