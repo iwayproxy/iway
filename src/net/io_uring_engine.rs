@@ -659,6 +659,13 @@ mod imp {
             while buffered > 0 {
                 let w_sock = writer.as_ref();
                 w_sock.writable().await?;
+                // Pass `SPLICE_F_MORE` when more than a single 16 KiB TLS record sits in the
+                // pipe so Linux kTLS (`tls_sw_sendpage`) coalesces pipe pages into full 16 KiB
+                // TLS records instead of flushing 4 KiB records per page.
+                let mut splice_flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
+                if buffered > 16 * 1024 {
+                    splice_flags |= libc::SPLICE_F_MORE;
+                }
                 match w_sock.try_io(Interest::WRITABLE, || {
                     loop {
                         // SAFETY: Both pipe and socket fds are valid and open.
@@ -669,7 +676,7 @@ mod imp {
                                 w_sock.as_raw_fd(),
                                 std::ptr::null_mut(),
                                 buffered,
-                                libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+                                splice_flags,
                             )
                         };
                         if n < 0 {

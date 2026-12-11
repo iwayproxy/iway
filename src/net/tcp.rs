@@ -248,6 +248,19 @@ pub fn configure_tcp_stream(stream: &TcpStream) {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
+        // Best-effort Linux TCP BBR congestion control on servers where `tcp_bbr` is available
+        // (avoids CUBIC loss collapse on high-RTT/lossy WANs; silently falls back if unavailable).
+        const BBR_NAME: &[u8] = b"bbr";
+        // SAFETY: Valid TCP socket fd and `TCP_CONGESTION` option string.
+        let _ = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_TCP,
+                libc::TCP_CONGESTION,
+                BBR_NAME.as_ptr().cast(),
+                BBR_NAME.len() as libc::socklen_t,
+            )
+        };
         // Abort connections whose transmitted data stays unacknowledged for 60s
         // (aligns with keepalive 15s * 4 probes; SO_KEEPALIVE alone does not fire
         // while unacked data sits in the send buffer).

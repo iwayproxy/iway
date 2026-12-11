@@ -222,6 +222,14 @@ pub struct RuntimeConfig {
     /// (automatically falls back to `epoll`/`recvmmsg` if unavailable or blocked by seccomp).
     #[serde(default = "default_io_uring_enabled")]
     io_uring: bool,
+
+    /// Enable Linux Kernel TLS 1.3 (`kTLS`) offload for Trojan TCP relays.
+    ///
+    /// Defaults to `false` because software kTLS (`tls_sw` without hardware NIC TLS offload)
+    /// is slower than userspace `aws-lc-rs` AVX2/VAES/AES-NI/NEON assembly on most VPS/cloud VMs.
+    /// Enable on bare-metal Linux hosts with hardware kTLS NIC offload (e.g. ConnectX-6 DX+).
+    #[serde(default = "default_ktls_enabled")]
+    ktls: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -237,6 +245,7 @@ impl Default for RuntimeConfig {
             auth_timeout: 10,
             shutdown_grace_period: 5,
             io_uring: default_io_uring_enabled(),
+            ktls: default_ktls_enabled(),
         }
     }
 }
@@ -280,6 +289,10 @@ impl RuntimeConfig {
 
     pub fn io_uring(&self) -> bool {
         self.io_uring
+    }
+
+    pub fn ktls(&self) -> bool {
+        self.ktls
     }
 }
 
@@ -537,6 +550,7 @@ default_fns! {
     default_auth_timeout -> u64 = 10;
     default_shutdown_grace_period -> u64 = 5;
     default_io_uring_enabled -> bool = true;
+    default_ktls_enabled -> bool = false;
     default_monitor_listen_addr -> String = String::from(DEFAULT_MONITOR_LISTEN_ADDR);
     default_monitor_refresh_interval_ms -> u64 = DEFAULT_MONITOR_REFRESH_INTERVAL_MS;
     default_monitor_max_clients -> usize = DEFAULT_MONITOR_MAX_CLIENTS;

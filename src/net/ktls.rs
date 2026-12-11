@@ -334,19 +334,24 @@ mod imp {
 
     static PROBED: OnceLock<bool> = OnceLock::new();
 
-    pub(super) fn init() -> bool {
-        *PROBED.get_or_init(|| {
-            let ok = probe_kernel_ktls();
-            KTLS_AVAILABLE.store(ok, std::sync::atomic::Ordering::Release);
-            if ok {
-                info!(
-                    "[kTLS] Linux kernel TLS 1.3 offload active (SOL_TLS TX+RX + zero-copy splice)"
-                );
-            } else {
-                info!("[kTLS] Linux kernel TLS module unavailable; using userspace rustls TLS 1.3");
-            }
-            ok
-        })
+    pub(super) fn init(enabled: bool) -> bool {
+        if !enabled {
+            KTLS_AVAILABLE.store(false, std::sync::atomic::Ordering::Release);
+            info!("[kTLS] Disabled by configuration (ktls=false); using userspace rustls TLS 1.3");
+            return false;
+        }
+        let ok = *PROBED.get_or_init(probe_kernel_ktls);
+        KTLS_AVAILABLE.store(ok, std::sync::atomic::Ordering::Release);
+        if ok {
+            info!(
+                "[kTLS] Enabled: Linux kernel TLS 1.3 offload active (SOL_TLS TX+RX + zero-copy splice)"
+            );
+        } else {
+            info!(
+                "[kTLS] Enabled in config (ktls=true), but Linux kernel TLS module is unavailable; falling back to userspace rustls TLS 1.3"
+            );
+        }
+        ok
     }
 
     fn probe_cipher_on_listener(
@@ -482,15 +487,24 @@ mod imp {
     }
 }
 
-/// Probes Linux kernel TLS 1.3 offload support once at startup.
+/// Probes Linux kernel TLS 1.3 offload support once at startup when `enabled` is true.
 /// Returns `true` when `SOL_TLS` TX+RX offload is active.
-pub fn init() -> bool {
+pub fn init(enabled: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
-        imp::init()
+        imp::init(enabled)
     }
     #[cfg(not(target_os = "linux"))]
     {
+        if enabled {
+            tracing::info!(
+                "[kTLS] Requested in config (ktls=true), but Linux kTLS is unsupported on this OS; using userspace rustls TLS 1.3"
+            );
+        } else {
+            tracing::info!(
+                "[kTLS] Disabled by configuration (ktls=false); using userspace rustls TLS 1.3"
+            );
+        }
         false
     }
 }

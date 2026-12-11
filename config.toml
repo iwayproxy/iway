@@ -46,6 +46,7 @@ tls_handshake_timeout = 10
 auth_timeout = 10
 shutdown_grace_period = 5
 # io_uring = true # Auto-enabled on Linux 5.10+ (falls back automatically if unavailable or non-Linux)
+# ktls = false # Opt-in Linux kTLS 1.3 offload (recommended only for NICs with hardware kTLS; software kTLS is slower than userspace aws-lc-rs)
 
 [monitor]
 enabled = false

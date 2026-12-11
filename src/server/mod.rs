@@ -67,7 +67,7 @@ impl ServerManager {
         let metrics = Arc::new(ServerMetrics::new());
         metrics.configure_security(config.security());
         crate::net::io_uring_engine::init(config.runtime().io_uring());
-        crate::net::ktls::init();
+        crate::net::ktls::init(config.runtime().ktls());
         crate::net::acl::configure_outbound_acl(
             config.security().block_private_outbound(),
             config.security().blocked_outbound_cidrs(),

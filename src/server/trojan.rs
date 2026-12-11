@@ -214,9 +214,14 @@ impl Server for TrojanServer {
             .context("Trojan TLS config not initialized; call init() first")?;
 
         info!(
-            "[Trojan] Starting server on {} ({} TCP listener(s))",
+            "[Trojan] Starting server on {} ({} TCP listener(s), ktls={})",
             self.socket_addr,
-            self.listeners.len()
+            self.listeners.len(),
+            if crate::net::ktls::is_available() {
+                "enabled"
+            } else {
+                "disabled"
+            }
         );
 
         let connection_slots = Arc::new(tokio::sync::Semaphore::new(self.max_connection_tasks));
@@ -671,9 +676,9 @@ async fn handle_connection(
 
     match tls_result {
         Ok(Ok(mut tls_stream)) => {
-            // Raise rustls's internal ciphertext buffer from the 64 KiB default to 512 KiB
-            // so bulk downloads encrypt and flush multi-record flights in fewer TCP writes.
-            tls_stream.get_mut().1.set_buffer_limit(Some(512 * 1024));
+            // Raise rustls's internal ciphertext buffer from the 64 KiB default to 1 MiB so
+            // bulk downloads encrypt and flush up to 64 x 16 KiB records in one `writev(2)`.
+            tls_stream.get_mut().1.set_buffer_limit(Some(1024 * 1024));
             {
                 let conn = tls_stream.get_ref().1;
                 let kx = conn
