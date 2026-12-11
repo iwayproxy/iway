@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
 use crate::metrics::{ClientEventKind, ServerMetrics};
+use crate::net::quic_cc::TuicBbrConfig;
 use crate::net::util::bind_tuned_udp_socket_with_reuse_port;
 use crate::processor::tuic::TuicConnectionProcessor;
 use crate::processor::tuic::context::RuntimeContext;
@@ -21,11 +22,10 @@ use super::{Server, ServerStatus, wait_for_shutdown};
 
 use anyhow::{Context, Error, Result, bail};
 use async_trait::async_trait;
-use quinn::congestion::CubicConfig;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{
-    AckFrequencyConfig, AsyncUdpSocket, Endpoint, EndpointConfig, ServerConfig, TokioRuntime,
-    TransportConfig, UdpPoller, VarInt,
+    AsyncUdpSocket, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig,
+    UdpPoller, VarInt,
 };
 use tokio::sync::watch::Receiver;
 use tokio::task::{JoinHandle, JoinSet};
@@ -560,42 +560,33 @@ pub fn build_tuic_transport_config() -> Result<TransportConfig, Error> {
     let mut tc = TransportConfig::default();
 
     let mut mtu_discovery = quinn::MtuDiscoveryConfig::default();
-    // Safe on all paths: RFC 8899 PLPMTUD probes upward with isolated PING packets from the
-    // 1200 B initial floor, converging to ~1452 B on standard Internet paths while unlocking
-    // up to ~8952 B jumbo frames on cloud VPCs (AWS/GCP/Azure), LANs, and loopback (~6x fewer
-    // QUIC packets, AEAD tags, and UDP syscalls per megabyte).
+    // Safe on all paths: RFC 8899 PLPMTUD probes upward once after handshake from the 1200 B
+    // floor (converging to ~1452 B on standard Internet paths or up to 8952 B on jumbo VPCs/LANs).
+    // Keep the RFC 8899 10-minute re-probe interval so standard 1500 B Internet paths are never
+    // bombarded with oversized probes every minute (which can trigger ISP UDP policing).
     mtu_discovery
         .upper_bound(TUIC_MAX_UDP_PAYLOAD_SIZE)
         .minimum_change(64)
-        .interval(Duration::from_secs(60))
-        .black_hole_cooldown(Duration::from_secs(30));
+        .interval(Duration::from_secs(600))
+        .black_hole_cooldown(Duration::from_secs(60));
 
-    let mut ack_freq = AckFrequencyConfig::default();
-    // Cut bulk-transfer ACK packet rate by ~5.5x (1 ACK per 11 packets instead of 1 per 2) while
-    // keeping `max_ack_delay = 1 ms` so stream tails, startup, and interactive traffic never wait.
-    // Peers without the QUIC ACK frequency extension cleanly ignore these frames.
-    ack_freq
-        .ack_eliciting_threshold(VarInt::from_u32(10))
-        .max_ack_delay(Some(Duration::from_millis(1)))
-        .reordering_threshold(VarInt::from_u32(4));
-
-    let mut cubic = CubicConfig::default();
-    // RFC 8312 CUBIC with a 512 KiB initial congestion window avoids Quinn's experimental BBR
-    // startup `ProbeRtt` stall (200 ms window collapse on the first ACK) and unwired BBR pacing
-    // rate, reaching high-BDP line speed within ~1–2 RTTs.
-    cubic.initial_window(512 * 1024);
+    let mut bbr = TuicBbrConfig::default();
+    // Loss-tolerant BBRv2-style congestion control with a 256 KiB initial window:
+    // avoids CUBIC's gradual collapse under random WAN packet loss (0.2-2%) and fixes Quinn's
+    // experimental BBR startup ProbeRtt stall, keeping WAN speed flat and high over long flows.
+    bbr.initial_window(256 * 1024);
 
     // Keep `initial_mtu` at the RFC 9000 §14.1 safe floor (1200 B UDP payload) so large
-    // post-quantum TLS 1.3 handshake flights never black-hole on constrained-MTU paths
-    // (IPv6 1280, VPN/WireGuard, PPPoE, cellular) before PLPMTUD probes upward.
+    // post-quantum TLS 1.3 handshake flights never black-hole on constrained-MTU paths.
+    // Leave `ack_frequency_config` at `None` (RFC default) so clients with a 25 ms `min_ack_delay`
+    // never stall waiting for batched ACKs or delay loss recovery on WAN paths.
     tc.max_concurrent_bidi_streams(1024u32.into())
         .max_concurrent_uni_streams(1024u32.into())
-        .stream_receive_window(VarInt::from_u32(32 * 1024 * 1024))
-        .receive_window(VarInt::from_u32(64 * 1024 * 1024))
-        .send_window(64 * 1024 * 1024)
+        .stream_receive_window(VarInt::from_u32(16 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(32 * 1024 * 1024))
+        .send_window(32 * 1024 * 1024)
         .send_fairness(false)
         .packet_threshold(5)
-        .ack_frequency_config(Some(ack_freq))
         .datagram_receive_buffer_size(Some(4 * 1024 * 1024))
         .datagram_send_buffer_size(4 * 1024 * 1024)
         .initial_rtt(Duration::from_millis(100))
@@ -603,7 +594,7 @@ pub fn build_tuic_transport_config() -> Result<TransportConfig, Error> {
         .min_mtu(1200)
         .mtu_discovery_config(Some(mtu_discovery))
         .keep_alive_interval(Some(Duration::from_secs(15)))
-        .congestion_controller_factory(Arc::new(cubic))
+        .congestion_controller_factory(Arc::new(bbr))
         .max_idle_timeout(Some(
             Duration::from_secs(60)
                 .try_into()
@@ -849,7 +840,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tuic_transport_config_uses_rfc_safe_initial_mtu_and_tuned_ack_frequency() {
+    fn tuic_transport_config_uses_rfc_safe_initial_mtu_and_default_ack_frequency() {
         let tc = build_tuic_transport_config().unwrap();
         let debug_repr = format!("{tc:?}");
         assert!(
@@ -865,8 +856,8 @@ mod tests {
             "PLPMTUD should remain enabled to probe upward after handshake: {debug_repr}"
         );
         assert!(
-            debug_repr.contains("ack_frequency_config: Some("),
-            "low-delay ACK decimation should be enabled for high-throughput QUIC: {debug_repr}"
+            debug_repr.contains("ack_frequency_config: None"),
+            "ack_frequency_config should stay None so WAN clients never stall on min_ack_delay: {debug_repr}"
         );
         assert!(
             debug_repr.contains("send_fairness: false"),
