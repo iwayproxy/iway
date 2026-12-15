@@ -219,35 +219,31 @@ impl DnsCache {
     }
 
     #[inline]
-    fn lookup_socket_addrs(
+    fn lookup_with<T>(
         &self,
         key: &str,
-        port: u16,
         now: Instant,
-    ) -> CacheLookup<Vec<SocketAddr>> {
+        map_ips: impl FnOnce(&Arc<[IpAddr]>) -> Option<T>,
+    ) -> CacheLookup<T> {
         let Some(entry) = self.entries.get(key) else {
             return CacheLookup::Miss;
         };
         if now < entry.fresh_until {
+            let Some(val) = map_ips(&entry.ips) else {
+                return CacheLookup::Miss;
+            };
             self.hits.inc();
-            let addrs = entry
-                .ips
-                .iter()
-                .map(|&ip| SocketAddr::new(ip, port))
-                .collect();
-            return CacheLookup::Fresh(addrs);
+            return CacheLookup::Fresh(val);
         }
         if now < entry.stale_until {
+            let Some(val) = map_ips(&entry.ips) else {
+                return CacheLookup::Miss;
+            };
             self.stale_hits.inc();
-            let addrs = entry
-                .ips
-                .iter()
-                .map(|&ip| SocketAddr::new(ip, port))
-                .collect();
             return if now >= entry.next_refresh_at {
-                CacheLookup::Stale(addrs)
+                CacheLookup::Stale(val)
             } else {
-                CacheLookup::Fresh(addrs)
+                CacheLookup::Fresh(val)
             };
         }
         drop(entry);
@@ -256,52 +252,24 @@ impl DnsCache {
     }
 
     #[inline]
+    fn lookup_socket_addrs(
+        &self,
+        key: &str,
+        port: u16,
+        now: Instant,
+    ) -> CacheLookup<Vec<SocketAddr>> {
+        self.lookup_with(key, now, |ips| {
+            Some(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
+        })
+    }
+
+    #[inline]
     fn lookup(&self, key: &str, now: Instant) -> CacheLookup<Arc<[IpAddr]>> {
-        let Some(entry) = self.entries.get(key) else {
-            return CacheLookup::Miss;
-        };
-        if now < entry.fresh_until {
-            self.hits.inc();
-            return CacheLookup::Fresh(Arc::clone(&entry.ips));
-        }
-        if now < entry.stale_until {
-            self.stale_hits.inc();
-            return if now >= entry.next_refresh_at {
-                CacheLookup::Stale(Arc::clone(&entry.ips))
-            } else {
-                CacheLookup::Fresh(Arc::clone(&entry.ips))
-            };
-        }
-        drop(entry);
-        self.entries.remove_if(key, |_, e| now >= e.stale_until);
-        CacheLookup::Miss
+        self.lookup_with(key, now, |ips| Some(Arc::clone(ips)))
     }
 
     fn lookup_first_ip(&self, key: &str, now: Instant) -> CacheLookup<IpAddr> {
-        let Some(entry) = self.entries.get(key) else {
-            return CacheLookup::Miss;
-        };
-        if now < entry.fresh_until {
-            if let Some(ip) = entry.ips.first().copied() {
-                self.hits.inc();
-                return CacheLookup::Fresh(ip);
-            }
-            return CacheLookup::Miss;
-        }
-        if now < entry.stale_until {
-            if let Some(ip) = entry.ips.first().copied() {
-                self.stale_hits.inc();
-                return if now >= entry.next_refresh_at {
-                    CacheLookup::Stale(ip)
-                } else {
-                    CacheLookup::Fresh(ip)
-                };
-            }
-            return CacheLookup::Miss;
-        }
-        drop(entry);
-        self.entries.remove_if(key, |_, e| now >= e.stale_until);
-        CacheLookup::Miss
+        self.lookup_with(key, now, |ips| ips.first().copied())
     }
 
     #[cfg(test)]
@@ -339,19 +307,9 @@ impl DnsCache {
             if self.entries.len() >= self.max_entries {
                 // Amortized O(1) batch eviction: remove the soonest-expiring ~5% (at least 1)
                 // so unique-domain churn doesn't pay O(N) full scans on every insert.
-                let evict_target = (self.max_entries / 20).max(1);
-                let mut candidates: Vec<(Instant, String)> = self
-                    .entries
-                    .iter()
-                    .map(|entry| (entry.value().stale_until, entry.key().clone()))
-                    .collect();
-                if candidates.len() > evict_target {
-                    candidates.select_nth_unstable_by_key(evict_target, |(ts, _)| *ts);
-                    candidates.truncate(evict_target);
-                }
-                for (_, evict_key) in candidates {
-                    self.entries.remove(&evict_key);
-                }
+                crate::net::util::evict_batch_by_key(&self.entries, self.max_entries, |entry| {
+                    entry.stale_until
+                });
             }
         }
         let fresh_until = now + self.ttl;
@@ -390,19 +348,11 @@ impl DnsCache {
             self.negative_entries
                 .retain(|_, entry| now < entry.expires_at);
             if self.negative_entries.len() >= self.max_negative_entries {
-                let evict_target = (self.max_negative_entries / 20).max(1);
-                let mut candidates: Vec<(Instant, String)> = self
-                    .negative_entries
-                    .iter()
-                    .map(|entry| (entry.value().expires_at, entry.key().clone()))
-                    .collect();
-                if candidates.len() > evict_target {
-                    candidates.select_nth_unstable_by_key(evict_target, |(ts, _)| *ts);
-                    candidates.truncate(evict_target);
-                }
-                for (_, evict_key) in candidates {
-                    self.negative_entries.remove(&evict_key);
-                }
+                crate::net::util::evict_batch_by_key(
+                    &self.negative_entries,
+                    self.max_negative_entries,
+                    |entry| entry.expires_at,
+                );
             }
         }
         self.negative_entries.insert(

@@ -1,6 +1,9 @@
-use crate::metrics::{ClientEventKind, ServerMetrics};
-use crate::net::tcp as net_tcp;
+use crate::metrics::{ClientEventKind, IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
+use crate::net::relay::{DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT, drain_with_idle_timeout};
 use crate::net::util::ShardedCounter;
+use crate::processor::outbound::{
+    OutboundTarget, TcpDialContext, dial_outbound_tcp, outgoing_client_addr,
+};
 use anyhow::{Context as AnyhowContext, Result, bail};
 use bytes::{Buf, Bytes, BytesMut};
 use quinn::{Connection, RecvStream, SendStream};
@@ -8,16 +11,18 @@ use std::io::IoSlice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tracing::debug;
 
-use crate::processor::tuic::context::RuntimeContext;
+use crate::processor::tuic::context::{
+    RuntimeContext, acquire_connection_permits, log_join_result,
+};
 use crate::processor::tuic::notifier::AuthWaitResult;
-use crate::protocol::tuic::address::Address as TuicAddress;
 use crate::protocol::tuic::command::Command;
 
 /// Maximum idle time (with zero bytes transferred) to wait for the upstream server's
 /// response after the client half-closes. Active slow downloads reset this timer.
-const UPSTREAM_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const UPSTREAM_HALF_CLOSE_DRAIN_TIMEOUT: Duration = DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT;
 /// Maximum idle time (with zero bytes transferred) to wait for the client's FIN after
 /// the upstream server has already closed.
 const CLIENT_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -25,37 +30,6 @@ const CLIENT_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 fn reset_quic_stream_pair(send: &mut SendStream, recv: &mut RecvStream) {
     let _ = send.reset(0u32.into());
     let _ = recv.stop(0u32.into());
-}
-
-/// Polls `fut` until completion or until `idle_timeout` elapses with no forward progress
-/// reported via `progress`. Returns `Ok(output)` if `fut` completed, or `Err(())` if it
-/// stalled for an entire idle window without moving any bytes.
-async fn drain_with_idle_timeout<F, T>(
-    fut: F,
-    progress: &AtomicBool,
-    idle_timeout: Duration,
-) -> std::result::Result<T, ()>
-where
-    F: std::future::Future<Output = T>,
-{
-    tokio::pin!(fut);
-    progress.store(false, Ordering::Relaxed);
-    let sleep = tokio::time::sleep(idle_timeout);
-    tokio::pin!(sleep);
-
-    loop {
-        tokio::select! {
-            biased;
-            output = &mut fut => return Ok(output),
-            _ = &mut sleep => {
-                if progress.swap(false, Ordering::Relaxed) {
-                    sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                } else {
-                    return Err(());
-                }
-            }
-        }
-    }
 }
 
 pub struct ConnectProcessor {
@@ -79,29 +53,16 @@ impl ConnectProcessor {
 }
 
 impl ConnectProcessor {
-    pub async fn process_bidirectional(
+    async fn wait_for_authenticated_connection(
         &self,
-        context: Arc<RuntimeContext>,
-        connection: Arc<Connection>,
-    ) -> Result<()> {
-        // Wait for the QUIC/TLS handshake to finish before starting the auth_timeout clock so
-        // slow or failed handshakes are never misreported as authentication timeouts.
-        let handshake_ok = tokio::select! {
-            biased;
-            _ = connection.closed() => return Ok(()),
-            ok = context.wait_for_handshake() => ok,
-        };
-        if !handshake_ok {
-            return Ok(());
-        }
-
-        let auth_result = tokio::select! {
-            biased;
-            _ = connection.closed() => return Ok(()),
-            res = context.wait_for_auth() => res,
+        context: &RuntimeContext,
+        connection: &Connection,
+    ) -> Result<bool> {
+        let Some(auth_result) = context.wait_for_handshake_and_auth(connection).await else {
+            return Ok(false);
         };
         match auth_result {
-            AuthWaitResult::Authenticated => {}
+            AuthWaitResult::Authenticated => Ok(true),
             AuthWaitResult::Rejected => {
                 connection.close(0u32.into(), b"authentication failed");
                 bail!("Authentication rejected");
@@ -134,6 +95,20 @@ impl ConnectProcessor {
                 bail!("Authentication timed out");
             }
         }
+    }
+
+    pub async fn process_bidirectional(
+        &self,
+        context: Arc<RuntimeContext>,
+        connection: Arc<Connection>,
+    ) -> Result<()> {
+        const LABEL: &str = "TUIC TCP relay";
+        if !self
+            .wait_for_authenticated_connection(&context, &connection)
+            .await?
+        {
+            return Ok(());
+        }
 
         let conn_task_slots = context.task_slots();
         let incoming = context.incoming();
@@ -146,11 +121,7 @@ impl ConnectProcessor {
                 biased;
                 _ = connection.closed() => break,
                 Some(result) = relay_tasks.join_next(), if !relay_tasks.is_empty() => {
-                    match result {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => debug!("TUIC TCP relay failed: {}", error),
-                        Err(error) => debug!("TUIC TCP relay task failed: {}", error),
-                    }
+                    log_join_result(LABEL, result);
                     continue;
                 }
                 accepted = connection.accept_bi() => match accepted {
@@ -159,322 +130,29 @@ impl ConnectProcessor {
                 },
             };
 
-            let permits = loop {
-                let global_permit = tokio::select! {
-                    biased;
-                    _ = connection.closed() => {
-                        reset_quic_stream_pair(&mut send, &mut recv);
-                        break None;
-                    }
-                    Some(result) = relay_tasks.join_next(), if !relay_tasks.is_empty() => {
-                        match result {
-                            Ok(Ok(())) => {}
-                            Ok(Err(error)) => debug!("TUIC TCP relay failed: {}", error),
-                            Err(error) => debug!("TUIC TCP relay task failed: {}", error),
-                        }
-                        continue;
-                    }
-                    permit = Arc::clone(&self.task_slots).acquire_owned() => permit?,
-                };
-                match Arc::clone(&conn_task_slots).try_acquire_owned() {
-                    Ok(conn_permit) => break Some((conn_permit, global_permit)),
-                    Err(_) => {
-                        // Release global permit before awaiting per-connection slot so we never
-                        // hold one semaphore across a blocking wait on another.
-                        drop(global_permit);
-                        tokio::select! {
-                            biased;
-                            _ = connection.closed() => {
-                                reset_quic_stream_pair(&mut send, &mut recv);
-                                break None;
-                            }
-                            Some(result) = relay_tasks.join_next(), if !relay_tasks.is_empty() => {
-                                match result {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(error)) => debug!("TUIC TCP relay failed: {}", error),
-                                    Err(error) => debug!("TUIC TCP relay task failed: {}", error),
-                                }
-                            }
-                            permit = conn_task_slots.acquire() => {
-                                if permit.is_err() {
-                                    reset_quic_stream_pair(&mut send, &mut recv);
-                                    break None;
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-            let Some((conn_permit, permit)) = permits else {
+            let Some((conn_permit, permit)) = acquire_connection_permits(
+                &connection,
+                &self.task_slots,
+                &conn_task_slots,
+                &mut relay_tasks,
+                LABEL,
+            )
+            .await?
+            else {
+                reset_quic_stream_pair(&mut send, &mut recv);
                 break;
             };
 
-            let connection = Arc::clone(&connection);
-            let connect_timeout = self.connect_timeout;
-            let metrics = Arc::clone(&self.metrics);
-            let incoming = incoming.clone();
-
-            relay_tasks.spawn(async move {
-                let _conn_permit = conn_permit;
-                let _permit = permit;
-                let connect = match tokio::time::timeout(
-                    connect_timeout,
-                    Command::read_from(&mut recv),
-                )
-                .await
-                {
-                    Ok(Ok(Command::Connect(connect))) => connect,
-                    Ok(Ok(command)) => {
-                        reset_quic_stream_pair(&mut send, &mut recv);
-                        bail!(
-                            "Expected Connect command from client {} but received {}",
-                            connection.remote_address(),
-                            command
-                        );
-                    }
-                    Ok(Err(error)) => {
-                        reset_quic_stream_pair(&mut send, &mut recv);
-                        return Err(error).context(format!(
-                            "Failed to parse Connect command from {}",
-                            connection.remote_address()
-                        ));
-                    }
-                    Err(_) => {
-                        reset_quic_stream_pair(&mut send, &mut recv);
-                        bail!(
-                            "Timed out reading Connect command from {} after {:?}",
-                            connection.remote_address(),
-                            connect_timeout
-                        );
-                    }
-                };
-
-                let client_addr: Arc<str> = incoming
-                    .as_ref()
-                    .map(|i| Arc::clone(&i.peer_addr))
-                    .unwrap_or_else(|| Arc::from(connection.remote_address().to_string()));
-                let outgoing = metrics.track_outgoing(
-                    "TUIC TCP",
-                    client_addr,
-                    connect.address().to_string(),
-                    "Connecting",
-                    incoming,
-                );
-
-                let dial_deadline = tokio::time::Instant::now() + connect_timeout;
-                let (socket_addrs, from_dns_cache) =
-                    if let Some(cached) = connect.address().resolve_cached_all() {
-                        (cached, matches!(connect.address(), TuicAddress::Domain(..)))
-                    } else {
-                        match tokio::time::timeout_at(
-                            dial_deadline,
-                            connect.address().resolve_socket_addresses(),
-                        )
-                        .await
-                        {
-                            Ok(Ok(addrs)) => (addrs, false),
-                            Ok(Err(error)) => {
-                                reset_quic_stream_pair(&mut send, &mut recv);
-                                metrics
-                                    .tuic
-                                    .tcp_dial_failures
-                                    .fetch_add(1, Ordering::Relaxed);
-                                outgoing.mark_failed(error.to_string());
-                                return Err(error).with_context(|| {
-                                    format!("Failed to resolve address {}", connect.address())
-                                });
-                            }
-                            Err(error) => {
-                                reset_quic_stream_pair(&mut send, &mut recv);
-                                metrics
-                                    .tuic
-                                    .tcp_dial_failures
-                                    .fetch_add(1, Ordering::Relaxed);
-                                outgoing.mark_failed("DNS resolution timeout");
-                                bail!(
-                                    "Timed out resolving address {}: {}",
-                                    connect.address(),
-                                    error
-                                );
-                            }
-                        }
-                    };
-
-                let socket_addrs = match crate::net::acl::filter_allowed_addrs(socket_addrs) {
-                    Ok(addrs) => addrs,
-                    Err(error) => {
-                        reset_quic_stream_pair(&mut send, &mut recv);
-                        metrics
-                            .tuic
-                            .tcp_dial_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                        metrics.record_acl_block(
-                            "TUIC v5",
-                            connection.remote_address(),
-                            format!("Blocked TCP target {}", connect.address()),
-                        );
-                        outgoing.mark_failed(error.to_string());
-                        return Err(error).with_context(|| {
-                            format!("Blocked TUIC TCP target {}", connect.address())
-                        });
-                    }
-                };
-
-                let remaining_timeout =
-                    dial_deadline.saturating_duration_since(tokio::time::Instant::now());
-                let dial_res = match net_tcp::connect_any(
-                    socket_addrs.clone(),
-                    remaining_timeout.max(Duration::from_millis(1)),
-                )
-                .await
-                {
-                    Ok(s) => Ok(s),
-                    Err(first_err) if from_dns_cache => {
-                        // Cached edge IP may have rotated or gone down; evict and retry once
-                        // if fresh DNS returns different addresses within the dial budget.
-                        if let TuicAddress::Domain(host, _) = connect.address() {
-                            crate::net::dns::invalidate_host(host);
-                        }
-                        let left =
-                            dial_deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if left >= Duration::from_millis(200)
-                            && let Ok(Ok(fresh_addrs)) = tokio::time::timeout_at(
-                                dial_deadline,
-                                connect.address().resolve_socket_addresses(),
-                            )
-                            .await
-                            && let Ok(allowed) = crate::net::acl::filter_allowed_addrs(fresh_addrs)
-                            && allowed != socket_addrs
-                        {
-                            let retry_left = dial_deadline
-                                .saturating_duration_since(tokio::time::Instant::now())
-                                .max(Duration::from_millis(1));
-                            net_tcp::connect_any(allowed, retry_left).await
-                        } else {
-                            Err(first_err)
-                        }
-                    }
-                    Err(err) => Err(err),
-                };
-
-                let tcp_stream = match dial_res {
-                    Ok(s) => s,
-                    Err(e) => {
-                        reset_quic_stream_pair(&mut send, &mut recv);
-                        metrics
-                            .tuic
-                            .tcp_dial_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                        outgoing.mark_failed(format!("{e:#}"));
-                        debug!("Failed to connect to {}, error:{:#}", connect.address(), e);
-                        bail!("Failed to connect to {}, error:{:#}", connect.address(), e);
-                    }
-                };
-
-                if let Ok(peer) = tcp_stream.peer_addr() {
-                    if let TuicAddress::Domain(host, _) = connect.address() {
-                        crate::net::dns::record_tcp_winner(host, peer.ip());
-                    }
-                    outgoing.set_resolved_addr(peer);
-                }
-                outgoing.set_state("Relaying");
-
-                let _relay_guard = metrics.tuic.track_tcp_relay();
-                let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
-
-                let mut quic_recv = recv;
-                let mut quic_send = send;
-
-                let quic_to_tcp_progress = AtomicBool::new(false);
-                let tcp_to_quic_progress = AtomicBool::new(false);
-
-                let mut quic_to_tcp = Box::pin(copy_quic_to_tcp_counted(
-                    &mut quic_recv,
-                    &mut tcp_write,
-                    Arc::clone(&metrics.tuic.bytes_tx),
-                    outgoing.tx_counter(),
-                    outgoing.parent_tx_counter(),
-                    &quic_to_tcp_progress,
-                ));
-                let mut tcp_to_quic = Box::pin(copy_tcp_to_quic_counted(
-                    &mut tcp_read,
-                    &mut quic_send,
-                    Arc::clone(&metrics.tuic.bytes_rx),
-                    outgoing.rx_counter(),
-                    outgoing.parent_rx_counter(),
-                    &tcp_to_quic_progress,
-                ));
-
-                tokio::select! {
-                    result = &mut quic_to_tcp => {
-                        drop(quic_to_tcp);
-                        let _ = tcp_write.shutdown().await;
-                        match result {
-                            Ok(_) => {
-                                match drain_with_idle_timeout(
-                                    tcp_to_quic,
-                                    &tcp_to_quic_progress,
-                                    UPSTREAM_HALF_CLOSE_DRAIN_TIMEOUT,
-                                )
-                                .await
-                                {
-                                    Ok(Ok(_)) => {
-                                        let _ = quic_send.finish();
-                                    }
-                                    Ok(Err(error)) => {
-                                        let _ = quic_send.reset(0u32.into());
-                                        debug!(
-                                            "TCP to QUIC drain failed after client half-close: {}",
-                                            error
-                                        );
-                                    }
-                                    Err(()) => {
-                                        let _ = quic_send.reset(0u32.into());
-                                        debug!(
-                                            "TCP to QUIC drain idled out after {:?}",
-                                            UPSTREAM_HALF_CLOSE_DRAIN_TIMEOUT
-                                        );
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                drop(tcp_to_quic);
-                                let _ = quic_send.reset(0u32.into());
-                                debug!("QUIC to TCP relay failed: {}", error);
-                            }
-                        }
-                    }
-                    result = &mut tcp_to_quic => {
-                        drop(tcp_to_quic);
-                        match result {
-                            Ok(_) => {
-                                let _ = quic_send.finish();
-                                if !matches!(
-                                    drain_with_idle_timeout(
-                                        quic_to_tcp,
-                                        &quic_to_tcp_progress,
-                                        CLIENT_HALF_CLOSE_DRAIN_TIMEOUT,
-                                    )
-                                    .await,
-                                    Ok(Ok(_))
-                                ) {
-                                    let _ = quic_recv.stop(0u32.into());
-                                }
-                                let _ = tcp_write.shutdown().await;
-                            }
-                            Err(error) => {
-                                drop(quic_to_tcp);
-                                let _ = quic_send.reset(0u32.into());
-                                let _ = quic_recv.stop(0u32.into());
-                                let _ = tcp_write.shutdown().await;
-                                debug!("TCP to QUIC relay failed: {}", error);
-                            }
-                        }
-                    }
-                }
-
-                anyhow::Ok(())
-            });
+            relay_tasks.spawn(handle_connect_stream(
+                send,
+                recv,
+                conn_permit,
+                permit,
+                Arc::clone(&connection),
+                self.connect_timeout,
+                Arc::clone(&self.metrics),
+                incoming.clone(),
+            ));
         }
 
         // The QUIC connection has closed; abort lingering TCP relay tasks promptly.
@@ -482,6 +160,187 @@ impl ConnectProcessor {
         while relay_tasks.join_next().await.is_some() {}
 
         Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_connect_stream(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    _conn_permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    connection: Arc<Connection>,
+    connect_timeout: Duration,
+    metrics: Arc<ServerMetrics>,
+    incoming: Option<Arc<IncomingConnEntry>>,
+) -> Result<()> {
+    let connect = match tokio::time::timeout(connect_timeout, Command::read_from(&mut recv)).await {
+        Ok(Ok(Command::Connect(connect))) => connect,
+        Ok(Ok(command)) => {
+            reset_quic_stream_pair(&mut send, &mut recv);
+            bail!(
+                "Expected Connect command from client {} but received {}",
+                connection.remote_address(),
+                command
+            );
+        }
+        Ok(Err(error)) => {
+            reset_quic_stream_pair(&mut send, &mut recv);
+            return Err(error).context(format!(
+                "Failed to parse Connect command from {}",
+                connection.remote_address()
+            ));
+        }
+        Err(_) => {
+            reset_quic_stream_pair(&mut send, &mut recv);
+            bail!(
+                "Timed out reading Connect command from {} after {:?}",
+                connection.remote_address(),
+                connect_timeout
+            );
+        }
+    };
+
+    let client_addr = outgoing_client_addr(incoming.as_ref(), connection.remote_address());
+    let outgoing = metrics.track_outgoing(
+        "TUIC TCP",
+        client_addr,
+        connect.address().to_string(),
+        "Connecting",
+        incoming,
+    );
+
+    let Some(target) = OutboundTarget::from_tuic(connect.address()) else {
+        reset_quic_stream_pair(&mut send, &mut recv);
+        metrics
+            .tuic
+            .tcp_dial_failures
+            .fetch_add(1, Ordering::Relaxed);
+        outgoing.mark_failed("Empty TUIC Connect address");
+        bail!("Cannot connect to an empty TUIC address");
+    };
+
+    let dial_ctx = TcpDialContext {
+        protocol_label: "TUIC v5",
+        client_addr: connection.remote_address(),
+        timeout: connect_timeout,
+        metrics: &metrics,
+        dial_failures: &metrics.tuic.tcp_dial_failures,
+        outgoing: &outgoing,
+        shutdown: None,
+    };
+    let tcp_stream = match dial_outbound_tcp(target, &dial_ctx).await {
+        Ok(Some(stream)) => stream,
+        Ok(None) => {
+            reset_quic_stream_pair(&mut send, &mut recv);
+            return Ok(());
+        }
+        Err(error) => {
+            reset_quic_stream_pair(&mut send, &mut recv);
+            debug!("Failed to connect to {}, error:{:#}", target, error);
+            return Err(error);
+        }
+    };
+
+    let _relay_guard = metrics.tuic.track_tcp_relay();
+    relay_quic_tcp(send, recv, tcp_stream, &metrics, &outgoing).await;
+    Ok(())
+}
+
+async fn relay_quic_tcp(
+    mut quic_send: SendStream,
+    mut quic_recv: RecvStream,
+    tcp_stream: TcpStream,
+    metrics: &ServerMetrics,
+    outgoing: &OutgoingConnGuard,
+) {
+    let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
+    let quic_to_tcp_progress = AtomicBool::new(false);
+    let tcp_to_quic_progress = AtomicBool::new(false);
+
+    let mut quic_to_tcp = Box::pin(copy_quic_to_tcp_counted(
+        &mut quic_recv,
+        &mut tcp_write,
+        Arc::clone(&metrics.tuic.bytes_tx),
+        outgoing.tx_counter(),
+        outgoing.parent_tx_counter(),
+        &quic_to_tcp_progress,
+    ));
+    let mut tcp_to_quic = Box::pin(copy_tcp_to_quic_counted(
+        &mut tcp_read,
+        &mut quic_send,
+        Arc::clone(&metrics.tuic.bytes_rx),
+        outgoing.rx_counter(),
+        outgoing.parent_rx_counter(),
+        &tcp_to_quic_progress,
+    ));
+
+    tokio::select! {
+        result = &mut quic_to_tcp => {
+            drop(quic_to_tcp);
+            let _ = tcp_write.shutdown().await;
+            match result {
+                Ok(_) => {
+                    match drain_with_idle_timeout(
+                        tcp_to_quic,
+                        &tcp_to_quic_progress,
+                        UPSTREAM_HALF_CLOSE_DRAIN_TIMEOUT,
+                    )
+                    .await
+                    {
+                        Some(Ok(_)) => {
+                            let _ = quic_send.finish();
+                        }
+                        Some(Err(error)) => {
+                            let _ = quic_send.reset(0u32.into());
+                            debug!(
+                                "TCP to QUIC drain failed after client half-close: {}",
+                                error
+                            );
+                        }
+                        None => {
+                            let _ = quic_send.reset(0u32.into());
+                            debug!(
+                                "TCP to QUIC drain idled out after {:?}",
+                                UPSTREAM_HALF_CLOSE_DRAIN_TIMEOUT
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    drop(tcp_to_quic);
+                    let _ = quic_send.reset(0u32.into());
+                    debug!("QUIC to TCP relay failed: {}", error);
+                }
+            }
+        }
+        result = &mut tcp_to_quic => {
+            drop(tcp_to_quic);
+            match result {
+                Ok(_) => {
+                    let _ = quic_send.finish();
+                    if !matches!(
+                        drain_with_idle_timeout(
+                            quic_to_tcp,
+                            &quic_to_tcp_progress,
+                            CLIENT_HALF_CLOSE_DRAIN_TIMEOUT,
+                        )
+                        .await,
+                        Some(Ok(_))
+                    ) {
+                        let _ = quic_recv.stop(0u32.into());
+                    }
+                    let _ = tcp_write.shutdown().await;
+                }
+                Err(error) => {
+                    drop(quic_to_tcp);
+                    let _ = quic_send.reset(0u32.into());
+                    let _ = quic_recv.stop(0u32.into());
+                    let _ = tcp_write.shutdown().await;
+                    debug!("TCP to QUIC relay failed: {}", error);
+                }
+            }
+        }
     }
 }
 
@@ -684,51 +543,4 @@ async fn copy_tcp_to_quic_counted<R: AsyncReadExt + Unpin>(
 
     counters.flush();
     Ok(total)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn drain_with_idle_timeout_allows_active_slow_stream_past_single_window() {
-        let progress = AtomicBool::new(false);
-        let fut = async {
-            // 6 chunks spaced 35ms apart = 210ms total, well past the 120ms idle timeout.
-            for _ in 0..6 {
-                tokio::time::sleep(Duration::from_millis(35)).await;
-                progress.store(true, Ordering::Relaxed);
-            }
-            anyhow::Ok(6u64)
-        };
-
-        let result = drain_with_idle_timeout(fut, &progress, Duration::from_millis(120)).await;
-        assert_eq!(result.unwrap().unwrap(), 6);
-    }
-
-    #[tokio::test]
-    async fn drain_with_idle_timeout_reclaims_stalled_stream() {
-        let progress = AtomicBool::new(true); // stale flag from pre-half-close traffic
-        let fut = std::future::pending::<Result<u64>>();
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            drain_with_idle_timeout(fut, &progress, Duration::from_millis(60)),
-        )
-        .await
-        .expect("stalled drain must time out promptly");
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn drain_with_idle_timeout_propagates_inner_error_distinctly() {
-        let progress = AtomicBool::new(false);
-        let fut = async {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            Err::<u64, _>(anyhow::anyhow!("upstream TCP reset"))
-        };
-
-        let result = drain_with_idle_timeout(fut, &progress, Duration::from_millis(200)).await;
-        assert!(matches!(result, Ok(Err(_))));
-    }
 }

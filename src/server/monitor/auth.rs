@@ -72,31 +72,10 @@ impl AuthRateLimiter {
             // If still at capacity under an IP-flood attack, batch-evict the ~5% oldest unlocked
             // entries with the fewest failures instead of failing open for new brute-force IPs.
             if self.entries.len() >= MAX_TRACKED_AUTH_IPS {
-                let evict_target = (MAX_TRACKED_AUTH_IPS / 20).max(1);
-                let mut candidates: Vec<(bool, usize, Option<Instant>, IpAddr)> = self
-                    .entries
-                    .iter()
-                    .map(|e| {
-                        let st = e.value();
-                        let is_locked = st.locked_until.is_some_and(|u| u > now);
-                        (
-                            is_locked,
-                            st.failures.len(),
-                            st.failures.back().copied(),
-                            *e.key(),
-                        )
-                    })
-                    .collect();
-                if candidates.len() > evict_target {
-                    candidates
-                        .select_nth_unstable_by_key(evict_target, |(locked, len, last, _)| {
-                            (*locked, *len, *last)
-                        });
-                    candidates.truncate(evict_target);
-                }
-                for (_, _, _, victim) in candidates {
-                    self.entries.remove(&victim);
-                }
+                crate::net::util::evict_batch_by_key(&self.entries, MAX_TRACKED_AUTH_IPS, |st| {
+                    let is_locked = st.locked_until.is_some_and(|u| u > now);
+                    (is_locked, st.failures.len(), st.failures.back().copied())
+                });
             }
         }
 
@@ -128,67 +107,70 @@ pub(super) async fn auth_and_headers(
     request: Request,
     next: Next,
 ) -> Response {
-    let token_guard = state.auth_token.load();
+    let mut response = match check_auth_and_origin(&state, &request) {
+        Ok(()) => next.run(request).await,
+        Err(rejected) => rejected,
+    };
+    apply_security_headers(response.headers_mut());
+    response
+}
 
+fn check_auth_and_origin(state: &MonitorState, request: &Request) -> Result<(), Response> {
     if matches!(
         *request.method(),
         Method::POST | Method::PUT | Method::DELETE | Method::PATCH
     ) && !passes_same_origin_check(request.headers())
     {
-        let mut resp = (StatusCode::FORBIDDEN, "Cross-origin request rejected").into_response();
-        apply_security_headers(resp.headers_mut());
-        return resp;
+        return Err((StatusCode::FORBIDDEN, "Cross-origin request rejected").into_response());
     }
 
-    if let Some(expected) = token_guard.as_ref().as_deref() {
-        let client_ip = request
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0.ip().to_canonical());
-        let now = Instant::now();
+    let token_guard = state.auth_token.load();
+    let Some(expected) = token_guard.as_ref().as_deref() else {
+        return Ok(());
+    };
 
-        if let Some(ip) = client_ip
-            && let Some(retry_after) = state.auth_rate.locked_retry_after(ip, now)
-        {
-            let mut resp = (
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many failed authentication attempts",
-            )
-                .into_response();
-            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
-                resp.headers_mut().insert(header::RETRY_AFTER, val);
-            }
-            apply_security_headers(resp.headers_mut());
-            return resp;
+    let client_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_canonical());
+    let now = Instant::now();
+
+    if let Some(ip) = client_ip
+        && let Some(retry_after) = state.auth_rate.locked_retry_after(ip, now)
+    {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed authentication attempts",
+        )
+            .into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
         }
+        return Err(resp);
+    }
 
-        let authorized = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|header_val| verify_authorization_header(header_val, expected));
+    let authorized = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|header_val| verify_authorization_header(header_val, expected));
 
-        if !authorized {
-            if let Some(ip) = client_ip {
-                state.auth_rate.record_failure(ip, now);
-            }
-            let mut resp = (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
-            resp.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Basic realm=\"iWay Monitor\""),
-            );
-            apply_security_headers(resp.headers_mut());
-            return resp;
-        }
-
+    if !authorized {
         if let Some(ip) = client_ip {
-            state.auth_rate.clear(ip);
+            state.auth_rate.record_failure(ip, now);
         }
+        let mut resp = (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"iWay Monitor\""),
+        );
+        return Err(resp);
     }
 
-    let mut response = next.run(request).await;
-    apply_security_headers(response.headers_mut());
-    response
+    if let Some(ip) = client_ip {
+        state.auth_rate.clear(ip);
+    }
+    Ok(())
 }
 
 fn apply_security_headers(headers: &mut axum::http::HeaderMap) {

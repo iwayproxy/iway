@@ -16,10 +16,11 @@ pub const UDP_BATCH_SIZE: usize = 64;
 #[cfg(target_os = "linux")]
 mod imp {
     use super::UDP_BATCH_SIZE;
+    use crate::net::util::retry_eintr;
     use parking_lot::Mutex;
     use std::io;
     use std::mem::{size_of, zeroed};
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
     use std::os::fd::AsRawFd;
     use std::sync::LazyLock;
     use tokio::io::Interest;
@@ -117,28 +118,19 @@ mod imp {
             }
 
             let received = socket.try_io(Interest::READABLE, || {
-                loop {
+                retry_eintr(|| {
                     // SAFETY: `msgs[..count]` points to valid buffers/addrs owned by `storage`
                     // for the duration of the non-blocking `recvmmsg` syscall.
-                    let ret = unsafe {
+                    unsafe {
                         libc::recvmmsg(
                             fd,
                             msgs_ptr,
                             count as libc::c_uint,
                             libc::MSG_DONTWAIT as _,
                             std::ptr::null_mut(),
-                        )
-                    };
-                    if ret < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        break Err(err);
-                    } else {
-                        break Ok(ret as usize);
+                        ) as isize
                     }
-                }
+                })
             })?;
 
             let mut delivered = 0usize;
@@ -218,22 +210,14 @@ mod imp {
         }
 
         socket.try_io(Interest::WRITABLE, || {
-            loop {
+            retry_eintr(|| {
                 // SAFETY: `msgs[..count]` references stack arrays and input `packets` slices
                 // that remain valid for the duration of the non-blocking `sendmmsg` syscall.
-                let ret = unsafe {
+                unsafe {
                     libc::sendmmsg(fd, msgs_ptr, count as libc::c_uint, libc::MSG_DONTWAIT as _)
-                };
-                if ret < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break Err(err);
-                } else {
-                    break Ok(ret as usize);
+                        as isize
                 }
-            }
+            })
         })
     }
 
@@ -301,10 +285,6 @@ mod imp {
             _ => None,
         }
     }
-
-    // Keep `IpAddr` imported only if needed; avoid unused import warnings on Linux.
-    #[allow(dead_code)]
-    fn _ensure_ip_addr(_: IpAddr) {}
 }
 
 #[cfg(not(target_os = "linux"))]

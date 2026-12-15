@@ -112,6 +112,17 @@ impl RollupBucket {
         self.max_udp_sessions = self.max_udp_sessions.max(pt.active_udp_sessions);
     }
 
+    fn merge_bucket(&mut self, other: &RollupBucket) {
+        self.timestamp_secs = other.timestamp_secs;
+        self.uptime_secs = other.uptime_secs;
+        self.samples = self.samples.saturating_add(other.samples);
+        self.tx_bps_sum = self.tx_bps_sum.saturating_add(other.tx_bps_sum);
+        self.rx_bps_sum = self.rx_bps_sum.saturating_add(other.rx_bps_sum);
+        self.max_connections = self.max_connections.max(other.max_connections);
+        self.max_relays = self.max_relays.max(other.max_relays);
+        self.max_udp_sessions = self.max_udp_sessions.max(other.max_udp_sessions);
+    }
+
     fn to_point(&self) -> HistoryPoint {
         let samples = self.samples.max(1);
         let count = u128::from(samples);
@@ -187,36 +198,24 @@ impl RollupRing {
         let mut i = 0;
         while i < filtered.len() {
             let group_id = filtered[i].bucket_id / group_u64;
-            let mut last = filtered[i];
-            let mut samples: u64 = 0;
-            let mut tx_sum: u128 = 0;
-            let mut rx_sum: u128 = 0;
-            let mut max_connections = 0usize;
-            let mut max_relays = 0usize;
-            let mut max_udp_sessions = 0usize;
+            let first = filtered[i];
+            let mut acc = RollupBucket {
+                bucket_id: group_id,
+                timestamp_secs: first.timestamp_secs,
+                uptime_secs: first.uptime_secs,
+                samples: first.samples,
+                tx_bps_sum: first.tx_bps_sum,
+                rx_bps_sum: first.rx_bps_sum,
+                max_connections: first.max_connections,
+                max_relays: first.max_relays,
+                max_udp_sessions: first.max_udp_sessions,
+            };
+            i += 1;
             while i < filtered.len() && (filtered[i].bucket_id / group_u64) == group_id {
-                let b = filtered[i];
-                last = b;
-                samples = samples.saturating_add(b.samples);
-                tx_sum = tx_sum.saturating_add(b.tx_bps_sum);
-                rx_sum = rx_sum.saturating_add(b.rx_bps_sum);
-                max_connections = max_connections.max(b.max_connections);
-                max_relays = max_relays.max(b.max_relays);
-                max_udp_sessions = max_udp_sessions.max(b.max_udp_sessions);
+                acc.merge_bucket(filtered[i]);
                 i += 1;
             }
-            let samples = samples.max(1);
-            let denom = u128::from(samples);
-            out.push(HistoryPoint {
-                timestamp_secs: last.timestamp_secs,
-                uptime_secs: last.uptime_secs,
-                active_connections: max_connections,
-                active_relays: max_relays,
-                active_udp_sessions: max_udp_sessions,
-                tx_bps: (tx_sum / denom) as u64,
-                rx_bps: (rx_sum / denom) as u64,
-                samples,
-            });
+            out.push(acc.to_point());
         }
         (grouped_secs, out)
     }

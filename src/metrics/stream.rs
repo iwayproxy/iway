@@ -11,38 +11,84 @@ use crate::net::util::ShardedCounter;
 const COUNTER_FLUSH_THRESHOLD: u64 = 256 * 1024;
 const INTERACTIVE_CHUNK_THRESHOLD: u64 = 8 * 1024;
 
+#[derive(Default)]
+struct DirectionCounters {
+    atomic: Option<Arc<AtomicU64>>,
+    sharded: Option<Arc<ShardedCounter>>,
+    extra: Option<Arc<AtomicU64>>,
+    parent: Option<Arc<AtomicU64>>,
+    pending: u64,
+}
+
+impl DirectionCounters {
+    fn with_atomic(counter: Arc<AtomicU64>) -> Self {
+        Self {
+            atomic: Some(counter),
+            ..Self::default()
+        }
+    }
+
+    fn with_sharded(counter: Arc<ShardedCounter>) -> Self {
+        Self {
+            sharded: Some(counter),
+            ..Self::default()
+        }
+    }
+
+    fn for_connection(extra: Arc<AtomicU64>, parent: Option<Arc<AtomicU64>>) -> Self {
+        Self {
+            extra: Some(extra),
+            parent,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, delta: u64) {
+        self.pending += delta;
+        if self.pending >= COUNTER_FLUSH_THRESHOLD || delta < INTERACTIVE_CHUNK_THRESHOLD {
+            self.flush();
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        let delta = self.pending;
+        if delta == 0 {
+            return;
+        }
+        self.pending = 0;
+        if let Some(c) = &self.atomic {
+            c.fetch_add(delta, Ordering::Relaxed);
+        }
+        if let Some(c) = &self.sharded {
+            c.add(delta);
+        }
+        if let Some(c) = &self.extra {
+            c.fetch_add(delta, Ordering::Relaxed);
+        }
+        if let Some(c) = &self.parent {
+            c.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Zero-allocation `AsyncRead`/`AsyncWrite` wrapper that batches atomic byte counter
 /// updates during bulk transfers while flushing small/interactive transfers immediately
 /// and flushing any remainder on idle, shutdown, or drop.
 /// `read_bytes` counts bytes read from the inner stream; `write_bytes` counts bytes written to it.
 pub struct CountingStream<S> {
     inner: S,
-    read_bytes: Option<Arc<AtomicU64>>,
-    write_bytes: Option<Arc<AtomicU64>>,
-    sharded_read: Option<Arc<ShardedCounter>>,
-    sharded_write: Option<Arc<ShardedCounter>>,
-    extra_read: Option<Arc<AtomicU64>>,
-    extra_write: Option<Arc<AtomicU64>>,
-    parent_read: Option<Arc<AtomicU64>>,
-    parent_write: Option<Arc<AtomicU64>>,
-    pending_read: u64,
-    pending_write: u64,
+    read: DirectionCounters,
+    write: DirectionCounters,
 }
 
 impl<S> CountingStream<S> {
     pub fn new(inner: S, read_bytes: Arc<AtomicU64>, write_bytes: Arc<AtomicU64>) -> Self {
         Self {
             inner,
-            read_bytes: Some(read_bytes),
-            write_bytes: Some(write_bytes),
-            sharded_read: None,
-            sharded_write: None,
-            extra_read: None,
-            extra_write: None,
-            parent_read: None,
-            parent_write: None,
-            pending_read: 0,
-            pending_write: 0,
+            read: DirectionCounters::with_atomic(read_bytes),
+            write: DirectionCounters::with_atomic(write_bytes),
         }
     }
 
@@ -55,16 +101,8 @@ impl<S> CountingStream<S> {
     ) -> Self {
         Self {
             inner,
-            read_bytes: None,
-            write_bytes: None,
-            sharded_read: Some(read_bytes),
-            sharded_write: Some(write_bytes),
-            extra_read: None,
-            extra_write: None,
-            parent_read: None,
-            parent_write: None,
-            pending_read: 0,
-            pending_write: 0,
+            read: DirectionCounters::with_sharded(read_bytes),
+            write: DirectionCounters::with_sharded(write_bytes),
         }
     }
 
@@ -79,16 +117,8 @@ impl<S> CountingStream<S> {
     ) -> Self {
         Self {
             inner,
-            read_bytes: None,
-            write_bytes: None,
-            sharded_read: None,
-            sharded_write: None,
-            extra_read: Some(read_bytes),
-            extra_write: Some(write_bytes),
-            parent_read,
-            parent_write,
-            pending_read: 0,
-            pending_write: 0,
+            read: DirectionCounters::for_connection(read_bytes, parent_read),
+            write: DirectionCounters::for_connection(write_bytes, parent_write),
         }
     }
 
@@ -99,76 +129,18 @@ impl<S> CountingStream<S> {
         parent_read: Option<Arc<AtomicU64>>,
         parent_write: Option<Arc<AtomicU64>>,
     ) -> Self {
-        self.extra_read = Some(read_bytes);
-        self.extra_write = Some(write_bytes);
-        self.parent_read = parent_read;
-        self.parent_write = parent_write;
+        self.read.extra = Some(read_bytes);
+        self.write.extra = Some(write_bytes);
+        self.read.parent = parent_read;
+        self.write.parent = parent_write;
         self
-    }
-
-    #[inline]
-    fn record_read(&mut self, delta: u64) {
-        self.pending_read += delta;
-        if self.pending_read >= COUNTER_FLUSH_THRESHOLD || delta < INTERACTIVE_CHUNK_THRESHOLD {
-            self.flush_read_counters();
-        }
-    }
-
-    #[inline]
-    fn record_write(&mut self, delta: u64) {
-        self.pending_write += delta;
-        if self.pending_write >= COUNTER_FLUSH_THRESHOLD || delta < INTERACTIVE_CHUNK_THRESHOLD {
-            self.flush_write_counters();
-        }
-    }
-
-    #[inline]
-    fn flush_read_counters(&mut self) {
-        let delta = self.pending_read;
-        if delta == 0 {
-            return;
-        }
-        self.pending_read = 0;
-        if let Some(c) = &self.read_bytes {
-            c.fetch_add(delta, Ordering::Relaxed);
-        }
-        if let Some(c) = &self.sharded_read {
-            c.add(delta);
-        }
-        if let Some(c) = &self.extra_read {
-            c.fetch_add(delta, Ordering::Relaxed);
-        }
-        if let Some(c) = &self.parent_read {
-            c.fetch_add(delta, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    fn flush_write_counters(&mut self) {
-        let delta = self.pending_write;
-        if delta == 0 {
-            return;
-        }
-        self.pending_write = 0;
-        if let Some(c) = &self.write_bytes {
-            c.fetch_add(delta, Ordering::Relaxed);
-        }
-        if let Some(c) = &self.sharded_write {
-            c.add(delta);
-        }
-        if let Some(c) = &self.extra_write {
-            c.fetch_add(delta, Ordering::Relaxed);
-        }
-        if let Some(c) = &self.parent_write {
-            c.fetch_add(delta, Ordering::Relaxed);
-        }
     }
 }
 
 impl<S> Drop for CountingStream<S> {
     fn drop(&mut self) {
-        self.flush_read_counters();
-        self.flush_write_counters();
+        self.read.flush();
+        self.write.flush();
     }
 }
 
@@ -184,14 +156,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
             Poll::Ready(Ok(())) => {
                 let delta = buf.filled().len().saturating_sub(before) as u64;
                 if delta > 0 {
-                    self.record_read(delta);
+                    self.read.record(delta);
                 } else {
-                    self.flush_read_counters();
+                    self.read.flush();
                 }
             }
-            Poll::Ready(Err(_)) | Poll::Pending => {
-                self.flush_read_counters();
-            }
+            Poll::Ready(Err(_)) | Poll::Pending => self.read.flush(),
         }
         res
     }
@@ -205,8 +175,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
     ) -> Poll<std::io::Result<usize>> {
         let res = Pin::new(&mut self.inner).poll_write(cx, buf);
         match &res {
-            Poll::Ready(Ok(n)) if *n > 0 => self.record_write(*n as u64),
-            Poll::Ready(_) | Poll::Pending => self.flush_write_counters(),
+            Poll::Ready(Ok(n)) if *n > 0 => self.write.record(*n as u64),
+            Poll::Ready(_) | Poll::Pending => self.write.flush(),
         }
         res
     }
@@ -218,8 +188,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
     ) -> Poll<std::io::Result<usize>> {
         let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
         match &res {
-            Poll::Ready(Ok(n)) if *n > 0 => self.record_write(*n as u64),
-            Poll::Ready(_) | Poll::Pending => self.flush_write_counters(),
+            Poll::Ready(Ok(n)) if *n > 0 => self.write.record(*n as u64),
+            Poll::Ready(_) | Poll::Pending => self.write.flush(),
         }
         res
     }
@@ -229,12 +199,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.flush_write_counters();
+        self.write.flush();
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.flush_write_counters();
+        self.write.flush();
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

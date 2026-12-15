@@ -1,31 +1,135 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroize;
 
-#[derive(Serialize, Deserialize, Clone)]
+use crate::authenticate::tuic::SecretBytes;
+
+const DEFAULT_SERVER_ADDR: &str = "[::]:443";
+const DEFAULT_CERT_PATH: &str = "server.crt";
+const DEFAULT_KEY_PATH: &str = "server.key";
+
+pub const DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION: usize = 1024 * 1024;
+pub const DEFAULT_MAX_UDP_SESSIONS: usize = 1024;
+pub const DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS: usize = 4096;
+pub const DEFAULT_MAX_TASKS_PER_CONNECTION: usize = 512;
+pub const DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION: usize = 512;
+pub const DEFAULT_MAX_TUIC_CONNECTIONS: usize = 1024;
+
+pub const DEFAULT_MONITOR_LISTEN_ADDR: &str = "127.0.0.1:9090";
+pub const DEFAULT_MONITOR_REFRESH_INTERVAL_MS: u64 = 1000;
+pub const DEFAULT_MONITOR_MAX_CLIENTS: usize = 16;
+pub const DEFAULT_MONITOR_THEME: &str = "midnight";
+pub const VALID_MONITOR_THEMES: &[&str] = &["midnight", "obsidian", "terminal", "daylight", "nord"];
+
+pub const DEFAULT_SECURITY_MAX_FAILURES: u64 = 20;
+pub const DEFAULT_SECURITY_WINDOW_SECS: u64 = 300;
+pub const DEFAULT_SECURITY_BAN_DURATION_SECS: u64 = 900;
+pub const DEFAULT_CERT_CHECK_INTERVAL_SECS: u64 = 60;
+
+/// String wrapper that redacts itself in `Debug` output and zeroizes its heap buffer on drop.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct SecretString(String);
+
+impl SecretString {
+    #[inline]
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+#[inline]
+fn trimmed_nonempty(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+#[inline]
+fn ensure_nonzero(name: &str, value: u64) -> Result<()> {
+    if value == 0 {
+        bail!("{name} must be greater than zero");
+    }
+    Ok(())
+}
+
+fn validate_tls_endpoint(
+    section: &str,
+    server_addr: &str,
+    cert_path: &str,
+    key_path: &str,
+    shard_field: &str,
+    shards: usize,
+) -> Result<()> {
+    server_addr
+        .parse::<SocketAddr>()
+        .with_context(|| format!("Invalid [{section}].server_addr"))?;
+    if cert_path.trim().is_empty() {
+        bail!("[{section}].cert_path must not be empty");
+    }
+    if key_path.trim().is_empty() {
+        bail!("[{section}].key_path must not be empty");
+    }
+    if shards == 0 || shards > 64 {
+        bail!("[{section}].{shard_field} must be between 1 and 64");
+    }
+    Ok(())
+}
+
+macro_rules! config_getters {
+    ($($kind:ident $name:ident -> $ret:ty;)*) => {
+        $(config_getters!(@one $kind $name -> $ret);)*
+    };
+    (@one copy $name:ident -> $ret:ty) => {
+        pub fn $name(&self) -> $ret {
+            self.$name
+        }
+    };
+    (@one ref $name:ident -> $ret:ty) => {
+        pub fn $name(&self) -> $ret {
+            &self.$name
+        }
+    };
+    (@one secs $name:ident -> $ret:ty) => {
+        pub fn $name(&self) -> $ret {
+            Duration::from_secs(self.$name)
+        }
+    };
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UserConfig {
     uuid: String,
-    password: String,
-}
-
-impl fmt::Debug for UserConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UserConfig")
-            .field("uuid", &self.uuid)
-            .field("password", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl Drop for UserConfig {
-    fn drop(&mut self) {
-        self.password.zeroize();
-    }
+    password: SecretString,
 }
 
 impl UserConfig {
@@ -34,31 +138,19 @@ impl UserConfig {
     }
 
     pub fn password(&self) -> &str {
-        &self.password
+        self.password.as_str()
     }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct TrojanConfig {
-    #[serde(default = "default_trojan_enabled")]
     enabled: bool,
-
-    #[serde(default = "default_server_addr")]
     server_addr: String,
-
-    #[serde(default = "default_cert_path")]
     cert_path: String,
-
-    #[serde(default = "default_key_path")]
     key_path: String,
-
-    #[serde(default)]
     users: Vec<UserConfig>,
-
-    #[serde(default)]
     fallback_addr: Option<String>,
-
-    #[serde(default = "default_trojan_tcp_listeners")]
     tcp_listeners: usize,
 }
 
@@ -69,7 +161,7 @@ impl Default for TrojanConfig {
             server_addr: DEFAULT_SERVER_ADDR.to_string(),
             cert_path: DEFAULT_CERT_PATH.to_string(),
             key_path: DEFAULT_KEY_PATH.to_string(),
-            users: vec![],
+            users: Vec::new(),
             fallback_addr: None,
             tcp_listeners: 1,
         }
@@ -77,56 +169,65 @@ impl Default for TrojanConfig {
 }
 
 impl TrojanConfig {
-    pub fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn server_addr(&self) -> &str {
-        &self.server_addr
-    }
-
-    pub fn cert_path(&self) -> &str {
-        &self.cert_path
-    }
-
-    pub fn key_path(&self) -> &str {
-        &self.key_path
-    }
-
-    pub fn users(&self) -> &[UserConfig] {
-        &self.users
+    config_getters! {
+        copy enabled -> bool;
+        ref server_addr -> &str;
+        ref cert_path -> &str;
+        ref key_path -> &str;
+        ref users -> &[UserConfig];
+        copy tcp_listeners -> usize;
     }
 
     pub fn fallback_addr(&self) -> Option<&str> {
-        self.fallback_addr
-            .as_deref()
-            .map(str::trim)
-            .filter(|addr| !addr.is_empty())
+        trimmed_nonempty(self.fallback_addr.as_deref())
     }
 
-    pub fn tcp_listeners(&self) -> usize {
-        self.tcp_listeners
+    pub fn parse_fallback_addr(&self) -> Result<Option<SocketAddr>> {
+        self.fallback_addr()
+            .map(|addr| {
+                addr.parse::<SocketAddr>()
+                    .context("Invalid [trojan].fallback_addr")
+            })
+            .transpose()
+    }
+
+    pub fn parse_passwords(&self) -> Result<Vec<String>> {
+        let mut passwords = Vec::with_capacity(self.users.len());
+        for user in &self.users {
+            if user.password().is_empty() {
+                bail!("Trojan user passwords must not be empty");
+            }
+            passwords.push(user.password().to_string());
+        }
+        Ok(passwords)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        validate_tls_endpoint(
+            "trojan",
+            &self.server_addr,
+            &self.cert_path,
+            &self.key_path,
+            "tcp_listeners",
+            self.tcp_listeners,
+        )?;
+        self.parse_fallback_addr()?;
+        self.parse_passwords()?;
+        Ok(())
     }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct TuicConfig {
-    #[serde(default = "default_tuic_enabled")]
     enabled: bool,
-
-    #[serde(default = "default_server_addr")]
     server_addr: String,
-
-    #[serde(default = "default_cert_path")]
     cert_path: String,
-
-    #[serde(default = "default_key_path")]
     key_path: String,
-
-    #[serde(default)]
     users: Vec<UserConfig>,
-
-    #[serde(default = "default_tuic_udp_endpoints")]
     udp_endpoints: usize,
 }
 
@@ -137,98 +238,126 @@ impl Default for TuicConfig {
             server_addr: DEFAULT_SERVER_ADDR.to_string(),
             cert_path: DEFAULT_CERT_PATH.to_string(),
             key_path: DEFAULT_KEY_PATH.to_string(),
-            users: vec![],
+            users: Vec::new(),
             udp_endpoints: 1,
         }
     }
 }
 
 impl TuicConfig {
-    pub fn enabled(&self) -> bool {
-        self.enabled
+    config_getters! {
+        copy enabled -> bool;
+        ref server_addr -> &str;
+        ref cert_path -> &str;
+        ref key_path -> &str;
+        ref users -> &[UserConfig];
+        copy udp_endpoints -> usize;
     }
 
-    pub fn server_addr(&self) -> &str {
-        &self.server_addr
+    pub fn parse_users(&self) -> Result<Vec<(uuid::Uuid, Arc<SecretBytes>)>> {
+        let mut seen = HashSet::with_capacity(self.users.len());
+        let mut parsed = Vec::with_capacity(self.users.len());
+        for user in &self.users {
+            let id = uuid::Uuid::parse_str(user.uuid())
+                .with_context(|| format!("Invalid TUIC user UUID: {}", user.uuid()))?;
+            if !seen.insert(id) {
+                bail!("Duplicate TUIC user UUID: {id}");
+            }
+            if user.password().is_empty() {
+                bail!("TUIC user passwords must not be empty");
+            }
+            parsed.push((
+                id,
+                Arc::new(SecretBytes::from_slice(user.password().as_bytes())),
+            ));
+        }
+        Ok(parsed)
     }
 
-    pub fn cert_path(&self) -> &str {
-        &self.cert_path
-    }
-
-    pub fn key_path(&self) -> &str {
-        &self.key_path
-    }
-
-    pub fn users(&self) -> &[UserConfig] {
-        &self.users
-    }
-
-    pub fn udp_endpoints(&self) -> usize {
-        self.udp_endpoints
+    fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        validate_tls_endpoint(
+            "tuic",
+            &self.server_addr,
+            &self.cert_path,
+            &self.key_path,
+            "udp_endpoints",
+            self.udp_endpoints,
+        )?;
+        self.parse_users()?;
+        Ok(())
     }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct UdpSessionConfig {
-    #[serde(default = "default_udp_session_timeout")]
     session_timeout: u64,
-
-    #[serde(default = "default_udp_socket_timeout")]
     socket_timeout: u64,
-
     max_sessions: Option<usize>,
-
     max_reassembly_bytes_per_session: Option<usize>,
 }
 
-pub const DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION: usize = 1024 * 1024;
-pub const DEFAULT_MAX_UDP_SESSIONS: usize = 1024;
-pub const DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS: usize = 4096;
-pub const DEFAULT_MAX_TASKS_PER_CONNECTION: usize = 512;
-pub const DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION: usize = 512;
-pub const DEFAULT_MAX_TUIC_CONNECTIONS: usize = 1024;
+impl Default for UdpSessionConfig {
+    fn default() -> Self {
+        Self {
+            session_timeout: 30,
+            socket_timeout: 10,
+            max_sessions: None,
+            max_reassembly_bytes_per_session: None,
+        }
+    }
+}
+
+impl UdpSessionConfig {
+    config_getters! {
+        secs session_timeout -> Duration;
+        secs socket_timeout -> Duration;
+    }
+
+    pub fn max_reassembly_bytes_per_session(&self) -> usize {
+        self.max_reassembly_bytes_per_session
+            .unwrap_or(DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION)
+    }
+
+    pub fn max_sessions(&self) -> usize {
+        self.max_sessions.unwrap_or(DEFAULT_MAX_UDP_SESSIONS)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure_nonzero("[udp_session].session_timeout", self.session_timeout)?;
+        ensure_nonzero("[udp_session].socket_timeout", self.socket_timeout)?;
+        ensure_nonzero("[udp_session].max_sessions", self.max_sessions() as u64)?;
+        ensure_nonzero(
+            "[udp_session].max_reassembly_bytes_per_session",
+            self.max_reassembly_bytes_per_session() as u64,
+        )?;
+        Ok(())
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct RuntimeConfig {
-    #[serde(default)]
     worker_threads: Option<usize>,
-
-    #[serde(default = "default_max_concurrent_connection_tasks")]
     max_connection_tasks: usize,
-
-    #[serde(default = "default_max_tasks_per_connection")]
     max_tasks_per_connection: usize,
-
-    #[serde(default = "default_max_concurrent_datagrams_per_connection")]
     max_datagrams_per_connection: usize,
-
-    #[serde(default = "default_max_tuic_connections")]
     max_tuic_connections: usize,
-
-    #[serde(default = "default_tcp_connect_timeout")]
     tcp_connect_timeout: u64,
-
-    #[serde(default = "default_tls_handshake_timeout")]
     tls_handshake_timeout: u64,
-
-    #[serde(default = "default_auth_timeout")]
     auth_timeout: u64,
-
-    #[serde(default = "default_shutdown_grace_period")]
     shutdown_grace_period: u64,
-
     /// Enable Linux `io_uring` data-plane acceleration when supported by the kernel
     /// (automatically falls back to `epoll`/`recvmmsg` if unavailable or blocked by seccomp).
-    #[serde(default = "default_io_uring_enabled")]
     io_uring: bool,
-
     /// Enable Linux Kernel TLS 1.3 (`kTLS`) offload for Trojan TCP relays.
     ///
     /// Defaults to `false` because software kTLS (`tls_sw` without hardware NIC TLS offload)
     /// is slower than userspace `aws-lc-rs` AVX2/VAES/AES-NI/NEON assembly on most VPS/cloud VMs.
     /// Enable on bare-metal Linux hosts with hardware kTLS NIC offload (e.g. ConnectX-6 DX+).
-    #[serde(default = "default_ktls_enabled")]
     ktls: bool,
 }
 
@@ -244,137 +373,70 @@ impl Default for RuntimeConfig {
             tls_handshake_timeout: 10,
             auth_timeout: 10,
             shutdown_grace_period: 5,
-            io_uring: default_io_uring_enabled(),
-            ktls: default_ktls_enabled(),
+            io_uring: true,
+            ktls: false,
         }
     }
 }
 
 impl RuntimeConfig {
-    pub fn worker_threads(&self) -> Option<usize> {
-        self.worker_threads
+    config_getters! {
+        copy worker_threads -> Option<usize>;
+        copy max_connection_tasks -> usize;
+        copy max_tasks_per_connection -> usize;
+        copy max_datagrams_per_connection -> usize;
+        copy max_tuic_connections -> usize;
+        secs tcp_connect_timeout -> Duration;
+        secs tls_handshake_timeout -> Duration;
+        secs auth_timeout -> Duration;
+        secs shutdown_grace_period -> Duration;
+        copy io_uring -> bool;
+        copy ktls -> bool;
     }
 
-    pub fn max_connection_tasks(&self) -> usize {
-        self.max_connection_tasks
-    }
-
-    pub fn max_tasks_per_connection(&self) -> usize {
-        self.max_tasks_per_connection
-    }
-
-    pub fn max_datagrams_per_connection(&self) -> usize {
-        self.max_datagrams_per_connection
-    }
-
-    pub fn max_tuic_connections(&self) -> usize {
-        self.max_tuic_connections
-    }
-
-    pub fn tcp_connect_timeout(&self) -> Duration {
-        Duration::from_secs(self.tcp_connect_timeout)
-    }
-
-    pub fn tls_handshake_timeout(&self) -> Duration {
-        Duration::from_secs(self.tls_handshake_timeout)
-    }
-
-    pub fn auth_timeout(&self) -> Duration {
-        Duration::from_secs(self.auth_timeout)
-    }
-
-    pub fn shutdown_grace_period(&self) -> Duration {
-        Duration::from_secs(self.shutdown_grace_period)
-    }
-
-    pub fn io_uring(&self) -> bool {
-        self.io_uring
-    }
-
-    pub fn ktls(&self) -> bool {
-        self.ktls
-    }
-}
-
-impl Default for UdpSessionConfig {
-    fn default() -> Self {
-        Self {
-            session_timeout: 30,
-            socket_timeout: 10,
-            max_sessions: None,
-            max_reassembly_bytes_per_session: None,
+    fn validate(&self) -> Result<()> {
+        ensure_nonzero(
+            "[runtime].max_connection_tasks",
+            self.max_connection_tasks as u64,
+        )?;
+        ensure_nonzero(
+            "[runtime].max_tasks_per_connection",
+            self.max_tasks_per_connection as u64,
+        )?;
+        ensure_nonzero(
+            "[runtime].max_datagrams_per_connection",
+            self.max_datagrams_per_connection as u64,
+        )?;
+        ensure_nonzero(
+            "[runtime].max_tuic_connections",
+            self.max_tuic_connections as u64,
+        )?;
+        ensure_nonzero("[runtime].tcp_connect_timeout", self.tcp_connect_timeout)?;
+        ensure_nonzero(
+            "[runtime].tls_handshake_timeout",
+            self.tls_handshake_timeout,
+        )?;
+        ensure_nonzero("[runtime].auth_timeout", self.auth_timeout)?;
+        ensure_nonzero(
+            "[runtime].shutdown_grace_period",
+            self.shutdown_grace_period,
+        )?;
+        if let Some(worker_threads) = self.worker_threads {
+            ensure_nonzero("[runtime].worker_threads", worker_threads as u64)?;
         }
+        Ok(())
     }
 }
 
-impl UdpSessionConfig {
-    pub fn session_timeout(&self) -> Duration {
-        Duration::from_secs(self.session_timeout)
-    }
-
-    pub fn socket_timeout(&self) -> Duration {
-        Duration::from_secs(self.socket_timeout)
-    }
-
-    pub fn max_reassembly_bytes_per_session(&self) -> usize {
-        self.max_reassembly_bytes_per_session
-            .unwrap_or(DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION)
-    }
-
-    pub fn max_sessions(&self) -> usize {
-        self.max_sessions.unwrap_or(DEFAULT_MAX_UDP_SESSIONS)
-    }
-}
-
-pub const DEFAULT_MONITOR_LISTEN_ADDR: &str = "127.0.0.1:9090";
-pub const DEFAULT_MONITOR_REFRESH_INTERVAL_MS: u64 = 1000;
-pub const DEFAULT_MONITOR_MAX_CLIENTS: usize = 16;
-pub const DEFAULT_MONITOR_THEME: &str = "midnight";
-pub const VALID_MONITOR_THEMES: &[&str] = &["midnight", "obsidian", "terminal", "daylight", "nord"];
-
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct MonitorConfig {
-    #[serde(default)]
     enabled: bool,
-
-    #[serde(default = "default_monitor_listen_addr")]
     listen_addr: String,
-
-    #[serde(default)]
-    auth_token: Option<String>,
-
-    #[serde(default = "default_monitor_refresh_interval_ms")]
+    auth_token: Option<SecretString>,
     refresh_interval_ms: u64,
-
-    #[serde(default = "default_monitor_max_clients")]
     max_clients: usize,
-
-    #[serde(default = "default_monitor_theme")]
     theme: String,
-}
-
-impl fmt::Debug for MonitorConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MonitorConfig")
-            .field("enabled", &self.enabled)
-            .field("listen_addr", &self.listen_addr)
-            .field(
-                "auth_token",
-                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("refresh_interval_ms", &self.refresh_interval_ms)
-            .field("max_clients", &self.max_clients)
-            .field("theme", &self.theme)
-            .finish()
-    }
-}
-
-impl Drop for MonitorConfig {
-    fn drop(&mut self) {
-        if let Some(token) = &mut self.auth_token {
-            token.zeroize();
-        }
-    }
 }
 
 impl Default for MonitorConfig {
@@ -391,74 +453,69 @@ impl Default for MonitorConfig {
 }
 
 impl MonitorConfig {
-    pub fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn listen_addr(&self) -> &str {
-        &self.listen_addr
+    config_getters! {
+        copy enabled -> bool;
+        ref listen_addr -> &str;
+        copy max_clients -> usize;
+        ref theme -> &str;
     }
 
     pub fn auth_token(&self) -> Option<&str> {
-        self.auth_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        trimmed_nonempty(self.raw_auth_token())
     }
 
     pub fn raw_auth_token(&self) -> Option<&str> {
-        self.auth_token.as_deref()
+        self.auth_token.as_ref().map(SecretString::as_str)
     }
 
     pub fn refresh_interval(&self) -> Duration {
         Duration::from_millis(self.refresh_interval_ms)
     }
 
-    pub fn max_clients(&self) -> usize {
-        self.max_clients
-    }
-
-    pub fn theme(&self) -> &str {
-        &self.theme
+    fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.listen_addr
+            .parse::<SocketAddr>()
+            .context("Invalid [monitor].listen_addr")?;
+        if let Some(token) = self.raw_auth_token()
+            && token.trim().is_empty()
+        {
+            bail!("[monitor].auth_token must not be empty when set");
+        }
+        if self.refresh_interval_ms < 100 {
+            bail!("[monitor].refresh_interval_ms must be at least 100");
+        }
+        ensure_nonzero("[monitor].max_clients", self.max_clients as u64)?;
+        if !VALID_MONITOR_THEMES.contains(&self.theme.as_str()) {
+            bail!(
+                "Invalid [monitor].theme '{}'; expected one of: {}",
+                self.theme,
+                VALID_MONITOR_THEMES.join(", ")
+            );
+        }
+        Ok(())
     }
 }
 
-pub const DEFAULT_SECURITY_MAX_FAILURES: u64 = 20;
-pub const DEFAULT_SECURITY_WINDOW_SECS: u64 = 300;
-pub const DEFAULT_SECURITY_BAN_DURATION_SECS: u64 = 900;
-pub const DEFAULT_CERT_CHECK_INTERVAL_SECS: u64 = 60;
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct SecurityConfig {
-    #[serde(default = "default_security_auto_ban_enabled")]
     auto_ban_enabled: bool,
-
-    #[serde(default = "default_security_max_failures")]
     max_failures: u64,
-
-    #[serde(default = "default_security_window_secs")]
     window_secs: u64,
-
-    #[serde(default = "default_security_ban_duration_secs")]
     ban_duration_secs: u64,
-
-    #[serde(default)]
     whitelist: Vec<String>,
-
-    #[serde(default = "default_cert_check_interval_secs")]
     cert_check_interval_secs: u64,
-
-    #[serde(default)]
     block_private_outbound: bool,
-
-    #[serde(default)]
     blocked_outbound_cidrs: Vec<String>,
 }
 
 impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
-            auto_ban_enabled: default_security_auto_ban_enabled(),
+            auto_ban_enabled: true,
             max_failures: DEFAULT_SECURITY_MAX_FAILURES,
             window_secs: DEFAULT_SECURITY_WINDOW_SECS,
             ban_duration_secs: DEFAULT_SECURITY_BAN_DURATION_SECS,
@@ -471,98 +528,62 @@ impl Default for SecurityConfig {
 }
 
 impl SecurityConfig {
-    pub fn auto_ban_enabled(&self) -> bool {
-        self.auto_ban_enabled
-    }
-
-    pub fn max_failures(&self) -> u64 {
-        self.max_failures
-    }
-
-    pub fn window_secs(&self) -> u64 {
-        self.window_secs
-    }
-
-    pub fn ban_duration_secs(&self) -> u64 {
-        self.ban_duration_secs
-    }
-
-    pub fn whitelist(&self) -> &[String] {
-        &self.whitelist
+    config_getters! {
+        copy auto_ban_enabled -> bool;
+        copy max_failures -> u64;
+        copy window_secs -> u64;
+        copy ban_duration_secs -> u64;
+        ref whitelist -> &[String];
+        copy block_private_outbound -> bool;
+        ref blocked_outbound_cidrs -> &[String];
     }
 
     pub fn cert_check_interval(&self) -> Duration {
         Duration::from_secs(self.cert_check_interval_secs)
     }
 
-    pub fn block_private_outbound(&self) -> bool {
-        self.block_private_outbound
-    }
-
-    pub fn blocked_outbound_cidrs(&self) -> &[String] {
-        &self.blocked_outbound_cidrs
+    fn validate(&self) -> Result<()> {
+        ensure_nonzero("[security].max_failures", self.max_failures)?;
+        ensure_nonzero("[security].window_secs", self.window_secs)?;
+        ensure_nonzero("[security].ban_duration_secs", self.ban_duration_secs)?;
+        ensure_nonzero(
+            "[security].cert_check_interval_secs",
+            self.cert_check_interval_secs,
+        )?;
+        for ip in &self.whitelist {
+            ip.parse::<IpAddr>()
+                .with_context(|| format!("Invalid IP in [security].whitelist: {ip}"))?;
+        }
+        for cidr in &self.blocked_outbound_cidrs {
+            cidr.parse::<crate::net::acl::IpCidr>().with_context(|| {
+                format!("Invalid CIDR in [security].blocked_outbound_cidrs: {cidr}")
+            })?;
+        }
+        Ok(())
     }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
 pub struct Config {
-    #[serde(default)]
     trojan: TrojanConfig,
-
-    #[serde(default)]
     tuic: TuicConfig,
-    #[serde(default)]
     udp_session: UdpSessionConfig,
-    #[serde(default)]
     runtime: RuntimeConfig,
-    #[serde(default)]
     monitor: MonitorConfig,
-    #[serde(default)]
     security: SecurityConfig,
 }
 
-const DEFAULT_SERVER_ADDR: &str = "[::]:443";
-const DEFAULT_CERT_PATH: &str = "server.crt";
-const DEFAULT_KEY_PATH: &str = "server.key";
-
-macro_rules! default_fns {
-    ($($name:ident -> $ty:ty = $val:expr;)*) => {
-        $(fn $name() -> $ty { $val })*
-    };
-}
-
-default_fns! {
-    default_server_addr -> String = String::from(DEFAULT_SERVER_ADDR);
-    default_cert_path -> String = String::from(DEFAULT_CERT_PATH);
-    default_key_path -> String = String::from(DEFAULT_KEY_PATH);
-    default_udp_session_timeout -> u64 = 30;
-    default_udp_socket_timeout -> u64 = 10;
-    default_trojan_enabled -> bool = false;
-    default_tuic_enabled -> bool = false;
-    default_trojan_tcp_listeners -> usize = 1;
-    default_tuic_udp_endpoints -> usize = 1;
-    default_max_concurrent_connection_tasks -> usize = DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS;
-    default_max_tasks_per_connection -> usize = DEFAULT_MAX_TASKS_PER_CONNECTION;
-    default_max_concurrent_datagrams_per_connection -> usize = DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION;
-    default_max_tuic_connections -> usize = DEFAULT_MAX_TUIC_CONNECTIONS;
-    default_tcp_connect_timeout -> u64 = 10;
-    default_tls_handshake_timeout -> u64 = 10;
-    default_auth_timeout -> u64 = 10;
-    default_shutdown_grace_period -> u64 = 5;
-    default_io_uring_enabled -> bool = true;
-    default_ktls_enabled -> bool = false;
-    default_monitor_listen_addr -> String = String::from(DEFAULT_MONITOR_LISTEN_ADDR);
-    default_monitor_refresh_interval_ms -> u64 = DEFAULT_MONITOR_REFRESH_INTERVAL_MS;
-    default_monitor_max_clients -> usize = DEFAULT_MONITOR_MAX_CLIENTS;
-    default_monitor_theme -> String = String::from(DEFAULT_MONITOR_THEME);
-    default_security_auto_ban_enabled -> bool = true;
-    default_security_max_failures -> u64 = DEFAULT_SECURITY_MAX_FAILURES;
-    default_security_window_secs -> u64 = DEFAULT_SECURITY_WINDOW_SECS;
-    default_security_ban_duration_secs -> u64 = DEFAULT_SECURITY_BAN_DURATION_SECS;
-    default_cert_check_interval_secs -> u64 = DEFAULT_CERT_CHECK_INTERVAL_SECS;
-}
-
 impl Config {
+    config_getters! {
+        ref trojan -> &TrojanConfig;
+        ref tuic -> &TuicConfig;
+        ref udp_session -> &UdpSessionConfig;
+        ref runtime -> &RuntimeConfig;
+        ref monitor -> &MonitorConfig;
+        ref security -> &SecurityConfig;
+    }
+
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let content = fs::read_to_string(path).context("Failed to read config file")?;
         let config: Self = toml::from_str(&content).context("Failed to parse config file")?;
@@ -576,175 +597,13 @@ impl Config {
         Ok(())
     }
 
-    pub fn trojan(&self) -> &TrojanConfig {
-        &self.trojan
-    }
-
-    pub fn tuic(&self) -> &TuicConfig {
-        &self.tuic
-    }
-
-    pub fn udp_session(&self) -> &UdpSessionConfig {
-        &self.udp_session
-    }
-
-    pub fn runtime(&self) -> &RuntimeConfig {
-        &self.runtime
-    }
-
-    pub fn monitor(&self) -> &MonitorConfig {
-        &self.monitor
-    }
-
-    pub fn security(&self) -> &SecurityConfig {
-        &self.security
-    }
-
     pub fn validate(&self) -> Result<()> {
-        if self.trojan.enabled {
-            self.trojan
-                .server_addr
-                .parse::<std::net::SocketAddr>()
-                .context("Invalid [trojan].server_addr")?;
-            if let Some(fallback_addr) = self.trojan.fallback_addr() {
-                fallback_addr
-                    .parse::<std::net::SocketAddr>()
-                    .context("Invalid [trojan].fallback_addr")?;
-            }
-            if self.trojan.cert_path.trim().is_empty() {
-                anyhow::bail!("[trojan].cert_path must not be empty");
-            }
-            if self.trojan.key_path.trim().is_empty() {
-                anyhow::bail!("[trojan].key_path must not be empty");
-            }
-            if self.trojan.tcp_listeners == 0 || self.trojan.tcp_listeners > 64 {
-                anyhow::bail!("[trojan].tcp_listeners must be between 1 and 64");
-            }
-            for user in &self.trojan.users {
-                if user.password.is_empty() {
-                    anyhow::bail!("Trojan user passwords must not be empty");
-                }
-            }
-        }
-
-        if self.tuic.enabled {
-            self.tuic
-                .server_addr
-                .parse::<std::net::SocketAddr>()
-                .context("Invalid [tuic].server_addr")?;
-            if self.tuic.cert_path.trim().is_empty() {
-                anyhow::bail!("[tuic].cert_path must not be empty");
-            }
-            if self.tuic.key_path.trim().is_empty() {
-                anyhow::bail!("[tuic].key_path must not be empty");
-            }
-            if self.tuic.udp_endpoints == 0 || self.tuic.udp_endpoints > 64 {
-                anyhow::bail!("[tuic].udp_endpoints must be between 1 and 64");
-            }
-            let mut seen_uuids = HashSet::with_capacity(self.tuic.users.len());
-            for user in &self.tuic.users {
-                let parsed = uuid::Uuid::parse_str(&user.uuid)
-                    .with_context(|| format!("Invalid TUIC user UUID: {}", user.uuid))?;
-                if !seen_uuids.insert(parsed) {
-                    anyhow::bail!("Duplicate TUIC user UUID: {parsed}");
-                }
-                if user.password.is_empty() {
-                    anyhow::bail!("TUIC user passwords must not be empty");
-                }
-            }
-        }
-
-        if self.monitor.enabled {
-            self.monitor
-                .listen_addr
-                .parse::<std::net::SocketAddr>()
-                .context("Invalid [monitor].listen_addr")?;
-            if let Some(token) = &self.monitor.auth_token
-                && token.trim().is_empty()
-            {
-                anyhow::bail!("[monitor].auth_token must not be empty when set");
-            }
-            if self.monitor.refresh_interval_ms < 100 {
-                anyhow::bail!("[monitor].refresh_interval_ms must be at least 100");
-            }
-            if self.monitor.max_clients == 0 {
-                anyhow::bail!("[monitor].max_clients must be greater than zero");
-            }
-            if !VALID_MONITOR_THEMES.contains(&self.monitor.theme.as_str()) {
-                anyhow::bail!(
-                    "Invalid [monitor].theme '{}'; expected one of: {}",
-                    self.monitor.theme,
-                    VALID_MONITOR_THEMES.join(", ")
-                );
-            }
-        }
-
-        if self.security.max_failures == 0 {
-            anyhow::bail!("[security].max_failures must be greater than zero");
-        }
-        if self.security.window_secs == 0 {
-            anyhow::bail!("[security].window_secs must be greater than zero");
-        }
-        if self.security.ban_duration_secs == 0 {
-            anyhow::bail!("[security].ban_duration_secs must be greater than zero");
-        }
-        if self.security.cert_check_interval_secs == 0 {
-            anyhow::bail!("[security].cert_check_interval_secs must be greater than zero");
-        }
-        for ip in &self.security.whitelist {
-            ip.parse::<std::net::IpAddr>()
-                .with_context(|| format!("Invalid IP in [security].whitelist: {ip}"))?;
-        }
-        for cidr in &self.security.blocked_outbound_cidrs {
-            cidr.parse::<crate::net::acl::IpCidr>().with_context(|| {
-                format!("Invalid CIDR in [security].blocked_outbound_cidrs: {cidr}")
-            })?;
-        }
-
-        if self.udp_session.session_timeout == 0 {
-            anyhow::bail!("[udp_session].session_timeout must be greater than zero");
-        }
-        if self.udp_session.socket_timeout == 0 {
-            anyhow::bail!("[udp_session].socket_timeout must be greater than zero");
-        }
-        if self.udp_session.max_sessions() == 0 {
-            anyhow::bail!("[udp_session].max_sessions must be greater than zero");
-        }
-        if self.udp_session.max_reassembly_bytes_per_session() == 0 {
-            anyhow::bail!(
-                "[udp_session].max_reassembly_bytes_per_session must be greater than zero"
-            );
-        }
-        if self.runtime.max_connection_tasks == 0 {
-            anyhow::bail!("[runtime].max_connection_tasks must be greater than zero");
-        }
-        if self.runtime.max_tasks_per_connection == 0 {
-            anyhow::bail!("[runtime].max_tasks_per_connection must be greater than zero");
-        }
-        if self.runtime.max_datagrams_per_connection == 0 {
-            anyhow::bail!("[runtime].max_datagrams_per_connection must be greater than zero");
-        }
-        if self.runtime.max_tuic_connections == 0 {
-            anyhow::bail!("[runtime].max_tuic_connections must be greater than zero");
-        }
-        if self.runtime.tcp_connect_timeout == 0 {
-            anyhow::bail!("[runtime].tcp_connect_timeout must be greater than zero");
-        }
-        if self.runtime.tls_handshake_timeout == 0 {
-            anyhow::bail!("[runtime].tls_handshake_timeout must be greater than zero");
-        }
-        if self.runtime.auth_timeout == 0 {
-            anyhow::bail!("[runtime].auth_timeout must be greater than zero");
-        }
-        if self.runtime.shutdown_grace_period == 0 {
-            anyhow::bail!("[runtime].shutdown_grace_period must be greater than zero");
-        }
-        if let Some(worker_threads) = self.runtime.worker_threads
-            && worker_threads == 0
-        {
-            anyhow::bail!("[runtime].worker_threads must be greater than zero");
-        }
-
+        self.trojan.validate()?;
+        self.tuic.validate()?;
+        self.monitor.validate()?;
+        self.security.validate()?;
+        self.udp_session.validate()?;
+        self.runtime.validate()?;
         Ok(())
     }
 }
@@ -801,7 +660,7 @@ mod tests {
         config.tuic.enabled = true;
         config.tuic.users = vec![UserConfig {
             uuid: "not-a-uuid".to_string(),
-            password: "password".to_string(),
+            password: "password".into(),
         }];
 
         let error = config.validate().unwrap_err();
@@ -812,7 +671,7 @@ mod tests {
     fn rejects_duplicate_tuic_uuids_and_redacts_password_debug() {
         let user = UserConfig {
             uuid: "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b".to_string(),
-            password: "super-secret-password".to_string(),
+            password: "super-secret-password".into(),
         };
         let debug_str = format!("{user:?}");
         assert!(!debug_str.contains("super-secret-password"));
@@ -829,7 +688,7 @@ mod tests {
     fn validates_monitor_config_and_redacts_token_debug() {
         let mut config = Config::default();
         config.monitor.enabled = true;
-        config.monitor.auth_token = Some("my-secret-token".to_string());
+        config.monitor.auth_token = Some("my-secret-token".into());
         let debug_str = format!("{:?}", config.monitor);
         assert!(!debug_str.contains("my-secret-token"));
         assert!(debug_str.contains("[REDACTED]"));

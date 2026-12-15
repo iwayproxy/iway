@@ -1,10 +1,16 @@
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Error, Result, bail};
 use async_trait::async_trait;
 use monitor::MonitorServer;
-use tokio::sync::{Mutex, watch::Receiver};
-use tracing::info;
+use tokio::sync::{Mutex, Semaphore, watch::Receiver};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info};
 use trojan::TrojanServer;
 use tuic::TuicServer;
 
@@ -16,15 +22,112 @@ pub mod tls;
 mod trojan;
 pub mod trojan_fallback;
 mod tuic;
-pub use tuic::{
-    build_tuic_endpoint_config, build_tuic_transport_config, wrap_fast_quic_udp_socket,
-};
+pub use crate::net::quic_udp::wrap_fast_quic_udp_socket;
+pub use tuic::{build_tuic_endpoint_config, build_tuic_transport_config};
 
 pub(super) async fn wait_for_shutdown(shutdown_rx: &mut Option<Receiver<()>>) {
     if let Some(rx) = shutdown_rx {
         let _ = rx.changed().await;
     } else {
         std::future::pending::<()>().await;
+    }
+}
+
+/// Resolves the active `SO_REUSEPORT` shard count: uses `requested.max(1)` on Linux where the
+/// kernel balances traffic across shards by 4-tuple hash, and falls back to `1` on other OSes.
+pub(super) fn resolve_reuse_port_shards(
+    requested: usize,
+    server_label: &str,
+    shard_kind: &str,
+) -> usize {
+    let requested = requested.max(1);
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (server_label, shard_kind);
+        requested
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if requested > 1 {
+            tracing::warn!(
+                "[{server_label}] SO_REUSEPORT multi-{shard_kind} sharding requires Linux kernel load-balancing; falling back to 1 {shard_kind}"
+            );
+        }
+        1
+    }
+}
+
+/// Pauses accepting while `slots` has 0 free permits so kernel backlogs absorb bursts without
+/// hoarding permits across idle `accept()` calls on multi-shard `SO_REUSEPORT` listeners.
+/// Returns `true` when ready to accept, or `false` if shutdown was signalled.
+pub(super) async fn wait_for_connection_slot(
+    slots: &Semaphore,
+    connections: &mut JoinSet<()>,
+    shutdown: &CancellationToken,
+    shutdown_rx: &mut Option<Receiver<()>>,
+    server_label: &str,
+) -> bool {
+    while slots.available_permits() == 0 {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return false,
+            _ = wait_for_shutdown(shutdown_rx) => {
+                shutdown.cancel();
+                return false;
+            }
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result {
+                    debug!("[{server_label}] Connection task failed: {error}");
+                }
+            }
+            permit = slots.acquire() => return permit.is_ok(),
+        }
+    }
+    true
+}
+
+/// Waits up to `grace_period` for active connection tasks to finish, then aborts and reaps
+/// any remaining tasks so shutdown always completes in bounded time.
+pub(super) async fn drain_connections(
+    connections: &mut JoinSet<()>,
+    grace_period: Duration,
+    server_label: &str,
+) {
+    let drain = async {
+        while let Some(result) = connections.join_next().await {
+            if let Err(error) = result {
+                debug!("[{server_label}] Connection task failed during shutdown: {error}");
+            }
+        }
+    };
+    if tokio::time::timeout(grace_period, drain).await.is_err() {
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+        info!("[{server_label}] Aborted connections after shutdown grace period");
+    }
+}
+
+/// Awaits every handle in `handles` and returns the first error encountered (if any).
+pub(super) async fn join_all_first_error<T>(
+    handles: impl IntoIterator<Item = JoinHandle<Result<T, Error>>>,
+    panic_context: &'static str,
+) -> Result<(), Error> {
+    let mut first_error = None;
+    for handle in handles {
+        let outcome = match handle.await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => Err(err),
+            Err(err) => Err(Error::from(err).context(panic_context)),
+        };
+        if let Err(err) = outcome
+            && first_error.is_none()
+        {
+            first_error = Some(err);
+        }
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -215,27 +318,7 @@ impl ServerManager {
             handles.push(handle);
         }
 
-        let mut first_error = None;
-        for handle in handles {
-            match handle.await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                    }
-                }
-                Err(e) => {
-                    if first_error.is_none() {
-                        first_error = Some(Error::from(e).context("Server start task panicked"));
-                    }
-                }
-            }
-        }
-
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-
+        join_all_first_error(handles, "Server start task panicked").await?;
         Ok(Instant::now())
     }
 
@@ -259,27 +342,7 @@ impl ServerManager {
             }));
         }
 
-        let mut first_error = None;
-        for handle in handles {
-            match handle.await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                    }
-                }
-                Err(e) => {
-                    if first_error.is_none() {
-                        first_error = Some(Error::from(e).context("Server stop task panicked"));
-                    }
-                }
-            }
-        }
-
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-
+        join_all_first_error(handles, "Server stop task panicked").await?;
         Ok(Instant::now())
     }
 }
@@ -290,6 +353,19 @@ pub enum ServerStatus {
     Initialized(Instant),
     Running(Instant),
     Stopped(Instant),
+}
+
+impl ServerStatus {
+    pub fn ensure_initialized(&self) -> Result<(), Error> {
+        match self {
+            Self::Initialized(_) => Ok(()),
+            Self::Initializing(_) => bail!("Server is still initializing"),
+            Self::Running(_) => bail!("Server is already running"),
+            Self::Stopped(stopped_at) => {
+                bail!("Cannot start: server was stopped at {stopped_at:?}")
+            }
+        }
+    }
 }
 
 #[cfg(test)]

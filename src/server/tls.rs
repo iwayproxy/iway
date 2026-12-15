@@ -244,15 +244,27 @@ pub fn build_certified_key(
     Ok(Arc::new(cert_key))
 }
 
+fn build_base_tls_server_config(resolver: Arc<PeerAwareCertResolver>) -> Result<ServerConfig> {
+    ServerConfig::builder_with_provider(build_tls_provider())
+        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+        .with_context(|| "Failed to set TLS protocol versions")?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver as Arc<dyn rustls::server::ResolvesServerCert>)
+        .pipe_ok()
+}
+
+trait PipeOk: Sized {
+    fn pipe_ok<E>(self) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+}
+impl PipeOk for ServerConfig {}
+
 /// Builds a TLS 1.3-only `ServerConfig` backed by the post-quantum `aws-lc-rs` provider
 /// and stateless rotating RFC 5077 session tickets (for TCP TLS servers like Trojan where
 /// 0-RTT early data is not used).
 pub fn build_tls_server_config(resolver: Arc<PeerAwareCertResolver>) -> Result<ServerConfig> {
-    let mut config = ServerConfig::builder_with_provider(build_tls_provider())
-        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
-        .with_context(|| "Failed to set TLS protocol versions")?
-        .with_no_client_auth()
-        .with_cert_resolver(resolver as Arc<dyn rustls::server::ResolvesServerCert>);
+    let mut config = build_base_tls_server_config(resolver)?;
     config.ticketer = crypto::aws_lc_rs::Ticketer::new()
         .context("Failed to initialize stateless TLS session ticketer")?;
     #[cfg(target_os = "linux")]
@@ -266,11 +278,7 @@ pub fn build_tls_server_config(resolver: Arc<PeerAwareCertResolver>) -> Result<S
 /// provider with a large stateful single-use session cache (`4096` entries), required by
 /// `rustls` (RFC 8446 §8.1) to issue and accept 0-RTT early-data tickets.
 pub fn build_quic_tls_server_config(resolver: Arc<PeerAwareCertResolver>) -> Result<ServerConfig> {
-    let mut config = ServerConfig::builder_with_provider(build_tls_provider())
-        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
-        .with_context(|| "Failed to set TLS protocol versions")?
-        .with_no_client_auth()
-        .with_cert_resolver(resolver as Arc<dyn rustls::server::ResolvesServerCert>);
+    let mut config = build_base_tls_server_config(resolver)?;
     config.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
     config.max_early_data_size = u32::MAX;
     config.send_half_rtt_data = true;

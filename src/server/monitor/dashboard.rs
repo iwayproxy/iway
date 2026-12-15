@@ -61,9 +61,10 @@ pub(super) fn render_dashboard_html(s: &MetricsSnapshot, default_theme: &str) ->
         );
     }
 
-    let safe_theme = match default_theme {
-        "midnight" | "obsidian" | "terminal" | "daylight" | "nord" => default_theme,
-        _ => "midnight",
+    let safe_theme = if crate::config::VALID_MONITOR_THEMES.contains(&default_theme) {
+        default_theme
+    } else {
+        crate::config::DEFAULT_MONITOR_THEME
     };
 
     format!(

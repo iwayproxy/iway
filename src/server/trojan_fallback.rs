@@ -52,25 +52,7 @@ impl FallbackHandler {
                 Ok(())
             }
             Err(error) => {
-                if let Some(guard) = outgoing {
-                    guard.mark_failed(format!("{error:#}"));
-                }
-                warn!(
-                    "[Trojan] Failed to connect to fallback server {}: {:#}",
-                    fallback_addr, error
-                );
-
-                drain_buffered_input(&mut client_stream).await;
-                let _ = client_stream
-                    .write_all(
-                        b"HTTP/1.1 502 Bad Gateway\r\n\
-                          Content-Length: 0\r\n\
-                          Connection: close\r\n\
-                          \r\n",
-                    )
-                    .await;
-                let _ = client_stream.shutdown().await;
-                Err(error.context("Fallback server connection failed"))
+                send_bad_gateway_and_fail(&mut client_stream, fallback_addr, error, outgoing).await
             }
         }
     }
@@ -105,14 +87,10 @@ impl FallbackHandler {
                         guard.parent_rx_counter(),
                         guard.parent_tx_counter(),
                     );
-                    crate::processor::trojan::relay_tcp(
-                        &mut client_stream,
-                        &mut counted,
-                        256 * 1024,
-                    )
-                    .await?;
+                    crate::net::relay::relay_tcp(&mut client_stream, &mut counted, 256 * 1024)
+                        .await?;
                 } else {
-                    crate::processor::trojan::relay_tcp(
+                    crate::net::relay::relay_tcp(
                         &mut client_stream,
                         &mut fallback_stream,
                         256 * 1024,
@@ -123,25 +101,7 @@ impl FallbackHandler {
                 Ok(())
             }
             Err(error) => {
-                if let Some(guard) = outgoing {
-                    guard.mark_failed(format!("{error:#}"));
-                }
-                warn!(
-                    "[Trojan] Failed to connect to fallback server {}: {:#}",
-                    fallback_addr, error
-                );
-
-                drain_buffered_input(&mut client_stream).await;
-                let _ = client_stream
-                    .write_all(
-                        b"HTTP/1.1 502 Bad Gateway\r\n\
-                          Content-Length: 0\r\n\
-                          Connection: close\r\n\
-                          \r\n",
-                    )
-                    .await;
-                let _ = client_stream.shutdown().await;
-                Err(error.context("Fallback server connection failed"))
+                send_bad_gateway_and_fail(&mut client_stream, fallback_addr, error, outgoing).await
             }
         }
     }
@@ -165,6 +125,33 @@ impl FallbackHandler {
         let _ = client_stream.shutdown().await;
         Ok(())
     }
+}
+
+async fn send_bad_gateway_and_fail<S: AsyncRead + AsyncWrite + Unpin>(
+    client_stream: &mut S,
+    fallback_addr: SocketAddr,
+    error: anyhow::Error,
+    outgoing: Option<&OutgoingConnGuard>,
+) -> Result<()> {
+    if let Some(guard) = outgoing {
+        guard.mark_failed(format!("{error:#}"));
+    }
+    warn!(
+        "[Trojan] Failed to connect to fallback server {}: {:#}",
+        fallback_addr, error
+    );
+
+    drain_buffered_input(client_stream).await;
+    let _ = client_stream
+        .write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\n\
+              Content-Length: 0\r\n\
+              Connection: close\r\n\
+              \r\n",
+        )
+        .await;
+    let _ = client_stream.shutdown().await;
+    Err(error.context("Fallback server connection failed"))
 }
 
 /// Non-blocking drain of already-buffered client request bytes (up to 8 KiB) before closing

@@ -114,6 +114,27 @@ impl RuntimeContext {
         false
     }
 
+    /// Waits for the 1-RTT QUIC/TLS handshake and then for TUIC authentication, aborting
+    /// cleanly with `None` if the connection closes or the handshake fails.
+    pub async fn wait_for_handshake_and_auth(
+        &self,
+        connection: &quinn::Connection,
+    ) -> Option<AuthWaitResult> {
+        let handshake_ok = tokio::select! {
+            biased;
+            _ = connection.closed() => return None,
+            ok = self.wait_for_handshake() => ok,
+        };
+        if !handshake_ok {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = connection.closed() => None,
+            res = self.wait_for_auth() => Some(res),
+        }
+    }
+
     pub fn incoming(&self) -> Option<Arc<IncomingConnEntry>> {
         self.incoming.clone()
     }
@@ -237,6 +258,66 @@ impl RuntimeContext {
 impl Drop for RuntimeContext {
     fn drop(&mut self) {
         self.close_all_sessions();
+    }
+}
+
+#[inline]
+pub(crate) fn log_join_result<T>(
+    label: &str,
+    result: std::result::Result<anyhow::Result<T>, tokio::task::JoinError>,
+) {
+    match result {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => debug!("{label} failed: {error}"),
+        Err(error) => debug!("{label} task failed: {error}"),
+    }
+}
+
+/// Acquires both a global task permit and a per-connection task permit without ever holding
+/// one semaphore across a blocking wait on the other (preventing deadlock), while reaping
+/// finished tasks in `tasks` and exiting cleanly with `Ok(None)` if `connection` closes.
+pub(crate) async fn acquire_connection_permits<T: 'static>(
+    connection: &quinn::Connection,
+    global_slots: &Arc<Semaphore>,
+    conn_slots: &Arc<Semaphore>,
+    tasks: &mut tokio::task::JoinSet<anyhow::Result<T>>,
+    label: &str,
+) -> anyhow::Result<
+    Option<(
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::OwnedSemaphorePermit,
+    )>,
+> {
+    loop {
+        let global_permit = tokio::select! {
+            biased;
+            _ = connection.closed() => return Ok(None),
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                log_join_result(label, result);
+                continue;
+            }
+            permit = Arc::clone(global_slots).acquire_owned() => permit?,
+        };
+        match Arc::clone(conn_slots).try_acquire_owned() {
+            Ok(conn_permit) => return Ok(Some((conn_permit, global_permit))),
+            Err(_) => {
+                // Release global permit before awaiting per-connection slot so we never
+                // hold one semaphore across a blocking wait on another.
+                drop(global_permit);
+                tokio::select! {
+                    biased;
+                    _ = connection.closed() => return Ok(None),
+                    Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                        log_join_result(label, result);
+                    }
+                    permit = conn_slots.acquire() => {
+                        if permit.is_err() {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

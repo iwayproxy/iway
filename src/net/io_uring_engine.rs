@@ -15,71 +15,40 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
+use crate::net::relay::{DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT, relay_bidirectional_half_close};
 use bytes::Bytes;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
-/// Maximum idle time (with zero bytes transferred) to wait for the sibling direction
-/// to close once one half of a raw TCP fallback relay has reached EOF.
-const ZERO_COPY_HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-
-async fn drain_half_close_idle<F, T>(
-    fut: F,
-    progress: &AtomicBool,
-    idle_timeout: Duration,
-) -> std::result::Result<T, ()>
-where
-    F: std::future::Future<Output = T>,
-{
-    tokio::pin!(fut);
-    progress.store(false, Ordering::Relaxed);
-    let sleep = tokio::time::sleep(idle_timeout);
-    tokio::pin!(sleep);
-
-    loop {
-        tokio::select! {
-            biased;
-            out = &mut fut => return Ok(out),
-            _ = &mut sleep => {
-                if progress.swap(false, Ordering::Relaxed) {
-                    sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                } else {
-                    return Err(());
-                }
-            }
-        }
-    }
+async fn send_owned_via_udp_batch(
+    socket: &UdpSocket,
+    packets: &[(SocketAddr, Bytes)],
+) -> io::Result<usize> {
+    let slices: Vec<(SocketAddr, &[u8])> = packets.iter().map(|(a, b)| (*a, b.as_ref())).collect();
+    crate::net::udp_batch::send_batch(socket, &slices).await
 }
 
-async fn relay_bidirectional_half_close<F1, F2>(
-    l2r: F1,
-    l2r_progress: &AtomicBool,
-    r2l: F2,
-    r2l_progress: &AtomicBool,
-    idle_timeout: Duration,
+async fn copy_one_way<F>(
+    reader: &mut tokio::net::tcp::ReadHalf<'_>,
+    writer: &mut tokio::net::tcp::WriteHalf<'_>,
+    progress: &AtomicBool,
+    on_bytes: F,
 ) -> io::Result<()>
 where
-    F1: std::future::Future<Output = io::Result<()>>,
-    F2: std::future::Future<Output = io::Result<()>>,
+    F: Fn(u64),
 {
-    tokio::pin!(l2r);
-    tokio::pin!(r2l);
-    tokio::select! {
-        res = &mut l2r => {
-            res?;
-            match drain_half_close_idle(r2l, r2l_progress, idle_timeout).await {
-                Ok(r) => r,
-                Err(()) => Ok(()),
-            }
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            let _ = writer.shutdown().await;
+            return Ok(());
         }
-        res = &mut r2l => {
-            res?;
-            match drain_half_close_idle(l2r, l2r_progress, idle_timeout).await {
-                Ok(r) => r,
-                Err(()) => Ok(()),
-            }
-        }
+        progress.store(true, Ordering::Relaxed);
+        writer.write_all(&buf[..n]).await?;
+        progress.store(true, Ordering::Relaxed);
+        on_bytes(n as u64);
     }
 }
 
@@ -92,8 +61,9 @@ pub struct IoUringStats {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{IoUringStats, ZERO_COPY_HALF_CLOSE_IDLE_TIMEOUT, relay_bidirectional_half_close};
+    use super::{IoUringStats, copy_one_way, send_owned_via_udp_batch};
     use crate::net::udp_batch::socket_addr_to_sockaddr;
+    use crate::net::util::retry_eintr;
     use bytes::Bytes;
     use io_uring::{IoUring, Probe, opcode, types};
     use parking_lot::Mutex;
@@ -105,8 +75,8 @@ mod imp {
     use std::ptr::{NonNull, addr_of_mut};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
-    use tokio::net::{TcpStream, UdpSocket};
+    use tokio::io::{AsyncWriteExt, Interest};
+    use tokio::net::UdpSocket;
     use tokio::sync::oneshot;
     use tracing::info;
 
@@ -508,9 +478,7 @@ mod imp {
                 Err(err) => Err(err),
             };
         }
-        let slices: Vec<(SocketAddr, &[u8])> =
-            packets.iter().map(|(a, b)| (*a, b.as_ref())).collect();
-        crate::net::udp_batch::send_batch(socket, &slices).await
+        send_owned_via_udp_batch(socket, packets).await
     }
 
     struct KernelPipe {
@@ -526,7 +494,7 @@ mod imp {
             if ret < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // Best-effort pipe capacity bump to 256 KiB for high-BDP zero-copy splice.
+            // Best-effort pipe capacity bump to 512 KiB for high-BDP zero-copy splice.
             // SAFETY: `fds[1]` is a valid pipe fd.
             let _ = unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, PIPE_BUF_BYTES) };
             Ok(Self {
@@ -544,27 +512,26 @@ mod imp {
         )
     }
 
-    async fn copy_one_way_fallback<F>(
-        reader: &mut tokio::net::tcp::ReadHalf<'_>,
-        writer: &mut tokio::net::tcp::WriteHalf<'_>,
-        progress: &AtomicBool,
-        on_bytes: F,
-    ) -> io::Result<()>
-    where
-        F: Fn(u64),
-    {
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                let _ = writer.shutdown().await;
-                return Ok(());
+    #[inline]
+    fn splice_nonblocking(
+        fd_in: RawFd,
+        fd_out: RawFd,
+        len: usize,
+        flags: libc::c_uint,
+    ) -> io::Result<usize> {
+        retry_eintr(|| {
+            // SAFETY: Caller passes valid open non-blocking socket/pipe fds.
+            unsafe {
+                libc::splice(
+                    fd_in,
+                    std::ptr::null_mut(),
+                    fd_out,
+                    std::ptr::null_mut(),
+                    len,
+                    flags,
+                )
             }
-            progress.store(true, Ordering::Relaxed);
-            writer.write_all(&buf[..n]).await?;
-            progress.store(true, Ordering::Relaxed);
-            on_bytes(n as u64);
-        }
+        })
     }
 
     async fn drain_pipe_to_writer<F>(
@@ -581,18 +548,11 @@ mod imp {
         while buffered > 0 {
             let want = buffered.min(buf.len());
             // SAFETY: `pipe_read_fd` is a valid open non-blocking pipe fd holding `buffered` bytes.
-            let n = unsafe { libc::read(pipe_read_fd, buf.as_mut_ptr().cast(), want) };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
+            let n =
+                retry_eintr(|| unsafe { libc::read(pipe_read_fd, buf.as_mut_ptr().cast(), want) })?;
             if n == 0 {
                 break;
             }
-            let n = n as usize;
             writer.write_all(&buf[..n]).await?;
             buffered -= n;
             progress.store(true, Ordering::Relaxed);
@@ -601,7 +561,7 @@ mod imp {
         Ok(())
     }
 
-    async fn splice_one_way<F>(
+    pub(super) async fn relay_one_way<F>(
         reader: &mut tokio::net::tcp::ReadHalf<'_>,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
         progress: &AtomicBool,
@@ -619,28 +579,12 @@ mod imp {
                 let r_sock = reader.as_ref();
                 r_sock.readable().await?;
                 match r_sock.try_io(Interest::READABLE, || {
-                    loop {
-                        // SAFETY: Both socket and pipe fds are valid and open.
-                        let n = unsafe {
-                            libc::splice(
-                                r_sock.as_raw_fd(),
-                                std::ptr::null_mut(),
-                                pipe.write_fd.as_raw_fd(),
-                                std::ptr::null_mut(),
-                                SPLICE_CHUNK_BYTES,
-                                libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
-                            )
-                        };
-                        if n < 0 {
-                            let err = io::Error::last_os_error();
-                            if err.kind() == io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            break Err(err);
-                        } else {
-                            break Ok(n as usize);
-                        }
-                    }
+                    splice_nonblocking(
+                        r_sock.as_raw_fd(),
+                        pipe.write_fd.as_raw_fd(),
+                        SPLICE_CHUNK_BYTES,
+                        libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+                    )
                 }) {
                     Ok(0) => eof = true,
                     Ok(n) => {
@@ -650,7 +594,7 @@ mod imp {
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(err) if is_splice_unsupported(&err) => {
                         drop(pipe);
-                        return copy_one_way_fallback(reader, writer, progress, on_bytes).await;
+                        return copy_one_way(reader, writer, progress, on_bytes).await;
                     }
                     Err(err) => return Err(err),
                 }
@@ -667,28 +611,12 @@ mod imp {
                     splice_flags |= libc::SPLICE_F_MORE;
                 }
                 match w_sock.try_io(Interest::WRITABLE, || {
-                    loop {
-                        // SAFETY: Both pipe and socket fds are valid and open.
-                        let n = unsafe {
-                            libc::splice(
-                                pipe.read_fd.as_raw_fd(),
-                                std::ptr::null_mut(),
-                                w_sock.as_raw_fd(),
-                                std::ptr::null_mut(),
-                                buffered,
-                                splice_flags,
-                            )
-                        };
-                        if n < 0 {
-                            let err = io::Error::last_os_error();
-                            if err.kind() == io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            break Err(err);
-                        } else {
-                            break Ok(n as usize);
-                        }
-                    }
+                    splice_nonblocking(
+                        pipe.read_fd.as_raw_fd(),
+                        w_sock.as_raw_fd(),
+                        buffered,
+                        splice_flags,
+                    )
                 }) {
                     Ok(0) => {
                         return Err(io::Error::new(
@@ -718,7 +646,7 @@ mod imp {
                             let _ = writer.shutdown().await;
                             return Ok(());
                         }
-                        return copy_one_way_fallback(reader, writer, progress, on_bytes).await;
+                        return copy_one_way(reader, writer, progress, on_bytes).await;
                     }
                     Err(err) => return Err(err),
                 }
@@ -730,44 +658,17 @@ mod imp {
             }
         }
     }
-
-    /// Zero-copy bidirectional Linux kernel `splice(2)` relay between two raw `TcpStream`s
-    /// (preserves half-close semantics with bounded idle drain so zombie peers cannot leak slots).
-    pub async fn relay_tcp_zero_copy<FL, FR>(
-        left: &mut TcpStream,
-        right: &mut TcpStream,
-        on_left_to_right: FL,
-        on_right_to_left: FR,
-    ) -> io::Result<()>
-    where
-        FL: Fn(u64),
-        FR: Fn(u64),
-    {
-        let (mut left_r, mut left_w) = left.split();
-        let (mut right_r, mut right_w) = right.split();
-        let l2r_progress = AtomicBool::new(false);
-        let r2l_progress = AtomicBool::new(false);
-        relay_bidirectional_half_close(
-            splice_one_way(&mut left_r, &mut right_w, &l2r_progress, on_left_to_right),
-            &l2r_progress,
-            splice_one_way(&mut right_r, &mut left_w, &r2l_progress, on_right_to_left),
-            &r2l_progress,
-            ZERO_COPY_HALF_CLOSE_IDLE_TIMEOUT,
-        )
-        .await
-    }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    use super::{IoUringStats, ZERO_COPY_HALF_CLOSE_IDLE_TIMEOUT, relay_bidirectional_half_close};
+    use super::{IoUringStats, copy_one_way, send_owned_via_udp_batch};
     use bytes::Bytes;
     use std::io;
     use std::net::SocketAddr;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpStream, UdpSocket};
+    use std::sync::atomic::AtomicBool;
+    use tokio::net::UdpSocket;
 
     #[inline]
     pub fn init(_enabled: bool) -> bool {
@@ -788,12 +689,10 @@ mod imp {
         socket: &Arc<UdpSocket>,
         packets: &[(SocketAddr, Bytes)],
     ) -> io::Result<usize> {
-        let slices: Vec<(SocketAddr, &[u8])> =
-            packets.iter().map(|(a, b)| (*a, b.as_ref())).collect();
-        crate::net::udp_batch::send_batch(socket, &slices).await
+        send_owned_via_udp_batch(socket, packets).await
     }
 
-    async fn copy_one_way<F>(
+    pub(super) async fn relay_one_way<F>(
         reader: &mut tokio::net::tcp::ReadHalf<'_>,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
         progress: &AtomicBool,
@@ -802,42 +701,7 @@ mod imp {
     where
         F: Fn(u64),
     {
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                let _ = writer.shutdown().await;
-                return Ok(());
-            }
-            progress.store(true, Ordering::Relaxed);
-            writer.write_all(&buf[..n]).await?;
-            progress.store(true, Ordering::Relaxed);
-            on_bytes(n as u64);
-        }
-    }
-
-    pub async fn relay_tcp_zero_copy<FL, FR>(
-        left: &mut TcpStream,
-        right: &mut TcpStream,
-        on_left_to_right: FL,
-        on_right_to_left: FR,
-    ) -> io::Result<()>
-    where
-        FL: Fn(u64),
-        FR: Fn(u64),
-    {
-        let (mut left_r, mut left_w) = left.split();
-        let (mut right_r, mut right_w) = right.split();
-        let l2r_progress = AtomicBool::new(false);
-        let r2l_progress = AtomicBool::new(false);
-        relay_bidirectional_half_close(
-            copy_one_way(&mut left_r, &mut right_w, &l2r_progress, on_left_to_right),
-            &l2r_progress,
-            copy_one_way(&mut right_r, &mut left_w, &r2l_progress, on_right_to_left),
-            &r2l_progress,
-            ZERO_COPY_HALF_CLOSE_IDLE_TIMEOUT,
-        )
-        .await
+        copy_one_way(reader, writer, progress, on_bytes).await
     }
 }
 
@@ -866,8 +730,8 @@ pub async fn send_udp_batch_owned(
     imp::send_udp_batch_owned(socket, packets).await
 }
 
-/// Zero-copy bidirectional TCP relay (`splice(2)` on Linux, `copy_bidirectional` fallback on
-/// non-Linux) for raw `TcpStream` pairs such as Trojan plaintext fallback.
+/// Zero-copy bidirectional TCP relay (`splice(2)` on Linux, `copy_one_way` fallback on
+/// non-Linux) for raw `TcpStream` pairs such as Trojan plaintext fallback and kTLS offload.
 pub async fn relay_tcp_zero_copy<FL, FR>(
     left: &mut TcpStream,
     right: &mut TcpStream,
@@ -878,7 +742,18 @@ where
     FL: Fn(u64),
     FR: Fn(u64),
 {
-    imp::relay_tcp_zero_copy(left, right, on_left_to_right, on_right_to_left).await
+    let (mut left_r, mut left_w) = left.split();
+    let (mut right_r, mut right_w) = right.split();
+    let l2r_progress = AtomicBool::new(false);
+    let r2l_progress = AtomicBool::new(false);
+    relay_bidirectional_half_close(
+        imp::relay_one_way(&mut left_r, &mut right_w, &l2r_progress, on_left_to_right),
+        &l2r_progress,
+        imp::relay_one_way(&mut right_r, &mut left_w, &r2l_progress, on_right_to_left),
+        &r2l_progress,
+        DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT,
+    )
+    .await
 }
 
 #[cfg(test)]

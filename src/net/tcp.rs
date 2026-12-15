@@ -20,11 +20,11 @@ pub fn bind_tcp_listener_with_reuse_port(
     backlog: i32,
     reuse_port: bool,
 ) -> std::io::Result<TcpListener> {
-    let domain = match addr {
-        SocketAddr::V4(_) => socket2::Domain::IPV4,
-        SocketAddr::V6(_) => socket2::Domain::IPV6,
-    };
-    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
     socket.set_reuse_address(true)?;
     if reuse_port {
         #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
@@ -41,16 +41,12 @@ pub fn bind_tcp_listener_with_reuse_port(
         use std::os::fd::AsRawFd;
         // Best-effort TCP Fast Open (queue depth 256) so TFO-capable Trojan clients save 1 RTT.
         let qlen: libc::c_int = 256;
-        // SAFETY: Valid TCP socket fd and properly sized `c_int` option value.
-        let _ = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_TCP,
-                libc::TCP_FASTOPEN,
-                (&qlen as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
+        let _ = crate::net::util::setsockopt_val(
+            socket.as_raw_fd(),
+            libc::SOL_TCP,
+            libc::TCP_FASTOPEN,
+            &qlen,
+        );
     }
     socket.listen(backlog.max(128))?;
     socket.set_nonblocking(true)?;
@@ -101,6 +97,37 @@ fn interleave_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAd
     ordered
 }
 
+async fn connect_single(
+    addr: SocketAddr,
+    deadline: tokio::time::Instant,
+    timeout: Duration,
+) -> Result<TcpStream> {
+    match tokio::time::timeout_at(deadline, connect(addr)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(error)) => Err(error
+            .context(format!("Failed to connect to {addr}"))
+            .context("Failed to connect to any resolved address")),
+        Err(error) => Err(anyhow::anyhow!(
+            "TCP connection attempts timed out after {timeout:?}: {error}"
+        )
+        .context("Failed to connect to any resolved address")),
+    }
+}
+
+fn spawn_next_attempt(
+    remaining: &mut std::vec::IntoIter<SocketAddr>,
+    in_flight: &mut JoinSet<Result<TcpStream>>,
+    deadline: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    let addr = remaining.next()?;
+    in_flight.spawn(async move {
+        connect(addr)
+            .await
+            .map_err(|e| e.context(format!("Failed to connect to {addr}")))
+    });
+    Some((tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY).min(deadline))
+}
+
 pub async fn connect_any(
     addrs: impl IntoIterator<Item = SocketAddr>,
     timeout: Duration,
@@ -112,50 +139,22 @@ pub async fn connect_any(
 
     let deadline = tokio::time::Instant::now() + timeout;
     let Some(second) = iter.next() else {
-        return match tokio::time::timeout_at(deadline, connect(first)).await {
-            Ok(Ok(stream)) => Ok(stream),
-            Ok(Err(error)) => Err(error
-                .context(format!("Failed to connect to {first}"))
-                .context("Failed to connect to any resolved address")),
-            Err(error) => Err(anyhow::anyhow!(
-                "TCP connection attempts timed out after {timeout:?}: {error}"
-            )
-            .context("Failed to connect to any resolved address")),
-        };
+        return connect_single(first, deadline, timeout).await;
     };
 
     let ordered = interleave_addrs([first, second].into_iter().chain(iter));
     if ordered.len() == 1 {
-        let addr = ordered[0];
-        return match tokio::time::timeout_at(deadline, connect(addr)).await {
-            Ok(Ok(stream)) => Ok(stream),
-            Ok(Err(error)) => Err(error
-                .context(format!("Failed to connect to {addr}"))
-                .context("Failed to connect to any resolved address")),
-            Err(error) => Err(anyhow::anyhow!(
-                "TCP connection attempts timed out after {timeout:?}: {error}"
-            )
-            .context("Failed to connect to any resolved address")),
-        };
+        return connect_single(ordered[0], deadline, timeout).await;
     }
 
     let mut remaining = ordered.into_iter();
     let mut in_flight = JoinSet::new();
     let mut last_error = None;
-
-    if let Some(first) = remaining.next() {
-        in_flight.spawn(async move {
-            connect(first)
-                .await
-                .map_err(|e| e.context(format!("Failed to connect to {first}")))
-        });
-    }
-
-    let mut next_attempt_at = (tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY).min(deadline);
+    let mut next_attempt_at =
+        spawn_next_attempt(&mut remaining, &mut in_flight, deadline).unwrap_or(deadline);
 
     while !in_flight.is_empty() || remaining.len() > 0 {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             last_error = Some(anyhow::anyhow!(
                 "TCP connection attempts timed out after {timeout:?}"
             ));
@@ -163,14 +162,8 @@ pub async fn connect_any(
         }
 
         if remaining.len() > 0 && in_flight.is_empty() {
-            if let Some(addr) = remaining.next() {
-                in_flight.spawn(async move {
-                    connect(addr)
-                        .await
-                        .map_err(|e| e.context(format!("Failed to connect to {addr}")))
-                });
-                next_attempt_at =
-                    (tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY).min(deadline);
+            if let Some(next) = spawn_next_attempt(&mut remaining, &mut in_flight, deadline) {
+                next_attempt_at = next;
             }
             continue;
         }
@@ -184,13 +177,8 @@ pub async fn connect_any(
                     Some(Ok(Err(err))) => {
                         last_error = Some(err);
                         // Launch the next address immediately instead of waiting out the stagger delay.
-                        if let Some(addr) = remaining.next() {
-                            in_flight.spawn(async move {
-                                connect(addr)
-                                    .await
-                                    .map_err(|e| e.context(format!("Failed to connect to {addr}")))
-                            });
-                            next_attempt_at = (tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY).min(deadline);
+                        if let Some(next) = spawn_next_attempt(&mut remaining, &mut in_flight, deadline) {
+                            next_attempt_at = next;
                         }
                     }
                     Some(Err(join_err)) => {
@@ -200,13 +188,8 @@ pub async fn connect_any(
                 }
             }
             _ = tokio::time::sleep_until(next_attempt_at), if has_more => {
-                if let Some(addr) = remaining.next() {
-                    in_flight.spawn(async move {
-                        connect(addr)
-                            .await
-                            .map_err(|e| e.context(format!("Failed to connect to {addr}")))
-                    });
-                    next_attempt_at = (tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY).min(deadline);
+                if let Some(next) = spawn_next_attempt(&mut remaining, &mut in_flight, deadline) {
+                    next_attempt_at = next;
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {
@@ -248,33 +231,20 @@ pub fn configure_tcp_stream(stream: &TcpStream) {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
         // Best-effort Linux TCP BBR congestion control on servers where `tcp_bbr` is available
         // (avoids CUBIC loss collapse on high-RTT/lossy WANs; silently falls back if unavailable).
-        const BBR_NAME: &[u8] = b"bbr";
-        // SAFETY: Valid TCP socket fd and `TCP_CONGESTION` option string.
-        let _ = unsafe {
-            libc::setsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_TCP,
-                libc::TCP_CONGESTION,
-                BBR_NAME.as_ptr().cast(),
-                BBR_NAME.len() as libc::socklen_t,
-            )
-        };
+        let _ = crate::net::util::setsockopt_bytes(fd, libc::SOL_TCP, libc::TCP_CONGESTION, b"bbr");
         // Abort connections whose transmitted data stays unacknowledged for 60s
         // (aligns with keepalive 15s * 4 probes; SO_KEEPALIVE alone does not fire
         // while unacked data sits in the send buffer).
         let user_timeout_ms: libc::c_uint = 60_000;
-        // SAFETY: Valid TCP socket fd and properly sized `c_uint` option value.
-        let _ = unsafe {
-            libc::setsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_TCP,
-                libc::TCP_USER_TIMEOUT,
-                (&user_timeout_ms as *const libc::c_uint).cast(),
-                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
-            )
-        };
+        let _ = crate::net::util::setsockopt_val(
+            fd,
+            libc::SOL_TCP,
+            libc::TCP_USER_TIMEOUT,
+            &user_timeout_ms,
+        );
     }
 }
 

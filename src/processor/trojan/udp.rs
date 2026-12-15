@@ -3,21 +3,47 @@ use bytes::{BufMut, Bytes, BytesMut};
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, split};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::metrics::{IncomingConnEntry, ServerMetrics};
+use crate::metrics::{IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
 use crate::net::io_uring_engine::send_udp_batch_owned;
 use crate::net::udp_batch::{UDP_BATCH_SIZE, UdpRecvBatch};
-use crate::net::util::{ProxyUdpSockets, bind_proxy_udp_sockets, unmap_ipv4_mapped};
+use crate::net::util::{
+    ActivityTracker, ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets,
+    is_udp_unreachable_io_error, map_for_dual_stack, unmap_ipv4_mapped,
+};
+use crate::processor::outbound::{
+    OutboundTarget, lookup_allowed_v4_fallback, outgoing_client_addr, resolve_udp_target,
+};
 use crate::protocol::trojan::address::{Address, AddressType};
 
-const UDP_PROXY_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 const UDP_FLUSH_BATCH_LIMIT: usize = 128 * 1024;
+
+#[inline]
+fn record_udp_tx(metrics: &ServerMetrics, outgoing: &OutgoingConnGuard, packets: u64, bytes: u64) {
+    metrics
+        .trojan
+        .udp_packets_tx
+        .fetch_add(packets, Ordering::Relaxed);
+    metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
+    outgoing.add_tx(bytes);
+}
+
+struct UdpSendContext {
+    sockets: ProxyUdpSockets,
+    dns_timeout: Duration,
+    idle_timeout: Duration,
+    cancel: CancellationToken,
+    metrics: Arc<ServerMetrics>,
+    outgoing: Arc<OutgoingConnGuard>,
+    activity: Arc<ActivityTracker>,
+    client_addr: SocketAddr,
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_udp_associate_stream<S>(
@@ -34,10 +60,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let _udp_guard = metrics.trojan.track_udp_session();
-    let client_addr_str: Arc<str> = incoming
-        .as_ref()
-        .map(|i| Arc::clone(&i.peer_addr))
-        .unwrap_or_else(|| Arc::from(client_addr.to_string()));
+    let client_addr_str = outgoing_client_addr(incoming.as_ref(), client_addr);
     let outgoing = Arc::new(metrics.track_outgoing(
         "Trojan UDP",
         client_addr_str,
@@ -47,405 +70,45 @@ where
     ));
 
     let (raw_reader, mut stream_writer) = split(stream);
-    let mut stream_reader =
+    let stream_reader =
         Cursor::new(initial_payload).chain(BufReader::with_capacity(64 * 1024, raw_reader));
-    let (udp_resp_tx, mut udp_resp_rx) = mpsc::channel::<(SocketAddr, Bytes)>(1024);
+    let (udp_resp_tx, udp_resp_rx) = mpsc::channel::<(SocketAddr, Bytes)>(1024);
     let cancel = shutdown.child_token();
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
 
-    let mut recv_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    let (udp_dual, udp_v4_sock, udp_v6_sock) =
-        match bind_proxy_udp_sockets(UDP_PROXY_SOCKET_BUF_BYTES)? {
-            ProxyUdpSockets::Dual(dual) => {
-                recv_handles.push(tokio::spawn(receive_udp_packets(
-                    Arc::clone(&dual),
-                    udp_resp_tx.clone(),
-                    cancel.clone(),
-                )));
-                (Some(Arc::clone(&dual)), Some(Arc::clone(&dual)), Some(dual))
-            }
-            ProxyUdpSockets::Split { v4, v6 } => {
-                if let Some(socket) = &v4 {
-                    recv_handles.push(tokio::spawn(receive_udp_packets(
-                        Arc::clone(socket),
-                        udp_resp_tx.clone(),
-                        cancel.clone(),
-                    )));
-                }
-                if let Some(socket) = &v6 {
-                    recv_handles.push(tokio::spawn(receive_udp_packets(
-                        Arc::clone(socket),
-                        udp_resp_tx.clone(),
-                        cancel.clone(),
-                    )));
-                }
-                (None, v4, v6)
-            }
-        };
+    let sockets = bind_proxy_udp_sockets(UDP_PROXY_SOCKET_BUF_BYTES)?;
+    let mut recv_handles = Vec::with_capacity(2);
+    sockets.for_each_socket(|sock| {
+        recv_handles.push(tokio::spawn(receive_udp_packets(
+            Arc::clone(sock),
+            udp_resp_tx.clone(),
+            cancel.clone(),
+        )));
+    });
 
-    let activity = Arc::new(SharedActivity::new());
-
-    let send_task = {
-        let udp_dual = udp_dual.clone();
-        let udp_v4_sock = udp_v4_sock.clone();
-        let udp_v6_sock = udp_v6_sock.clone();
-        let cancel = cancel.clone();
-        let metrics = Arc::clone(&metrics);
-        let outgoing = Arc::clone(&outgoing);
-        let activity = Arc::clone(&activity);
-
-        tokio::spawn(async move {
-            let mut payload = Vec::new();
-            let mut send_batch: Vec<(SocketAddr, Bytes)> = Vec::new();
-            let mut last_dst: Option<Address> = None;
-            let mut last_resolved: Option<SocketAddr> = None;
-            let idle_sleep = tokio::time::sleep(idle_timeout);
-            tokio::pin!(idle_sleep);
-            loop {
-                // Pin `read_trojan_udp_frame` outside the idle-timer select loop so waking to
-                // refresh `idle_sleep` never cancels and desynchronizes an in-flight frame read.
-                let frame = {
-                    let read_fut = read_trojan_udp_frame(&mut stream_reader, &mut payload);
-                    tokio::pin!(read_fut);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => break None,
-                            result = &mut read_fut => match result {
-                                Ok(frame) => {
-                                    activity.touch(idle_timeout);
-                                    break Some(frame);
-                                }
-                                Err(error) => {
-                                    tracing::debug!("Failed to read Trojan UDP frame: {}", error);
-                                    cancel.cancel();
-                                    break None;
-                                }
-                            },
-                            _ = &mut idle_sleep => {
-                                match activity.remaining(idle_timeout) {
-                                    Some(wait) => {
-                                        idle_sleep
-                                            .as_mut()
-                                            .reset(tokio::time::Instant::now() + wait);
-                                    }
-                                    None => {
-                                        tracing::debug!(
-                                            "Trojan UDP association timed out after {:?}",
-                                            idle_timeout
-                                        );
-                                        cancel.cancel();
-                                        break None;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                };
-                let Some(frame) = frame else {
-                    break;
-                };
-
-                let target = if let Some(cached) = frame.dst.resolve_cached() {
-                    cached
-                } else {
-                    match tokio::time::timeout(dns_timeout, frame.dst.to_socket_addrs()).await {
-                        Ok(Ok(address)) => address,
-                        Ok(Err(error)) => {
-                            tracing::debug!(
-                                "Failed to resolve Trojan UDP target {}: {}",
-                                frame.dst,
-                                error
-                            );
-                            continue;
-                        }
-                        Err(_) => {
-                            tracing::debug!("Timed out resolving Trojan UDP target {}", frame.dst);
-                            continue;
-                        }
-                    }
-                };
-
-                let Some(target) = crate::net::acl::allow_and_normalize(target) else {
-                    metrics.record_acl_block(
-                        "Trojan",
-                        client_addr,
-                        format!("Blocked UDP target {target}"),
-                    );
-                    tracing::debug!("Blocked Trojan UDP destination {} by security ACL", target);
-                    continue;
-                };
-
-                if last_dst.as_ref() != Some(&frame.dst) {
-                    outgoing.set_target(frame.dst.to_string());
-                    last_dst = Some(frame.dst);
-                }
-                if last_resolved != Some(target) {
-                    outgoing.set_resolved_addr(target);
-                    last_resolved = Some(target);
-                }
-
-                if let Some(dual) = udp_dual.as_ref() {
-                    let destination = map_for_dual_stack(target);
-                    // When additional complete UDP frames are already buffered in the TLS
-                    // BufReader, drain up to UDP_BATCH_SIZE cached-target datagrams and flush
-                    // them in one io_uring / sendmmsg batch syscall.
-                    if has_buffered_frames(&stream_reader) {
-                        send_batch.clear();
-                        send_batch.push((destination, Bytes::copy_from_slice(&payload)));
-                        drain_buffered_dual_frames(
-                            &mut stream_reader,
-                            destination,
-                            &mut send_batch,
-                            &metrics,
-                            client_addr,
-                        );
-                        let batch_pkts = send_batch.len() as u64;
-                        match send_udp_batch_owned(dual, &send_batch).await {
-                            Ok(sent) => {
-                                let bytes = sent as u64;
-                                metrics
-                                    .trojan
-                                    .udp_packets_tx
-                                    .fetch_add(batch_pkts, Ordering::Relaxed);
-                                metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
-                                outgoing.add_tx(bytes);
-                            }
-                            Err(error) => {
-                                if crate::net::util::is_udp_unreachable_io_error(&error)
-                                    && let Some(v4_addr) =
-                                        lookup_v4_fallback(last_dst.as_ref(), target)
-                                {
-                                    let v4_dest = map_for_dual_stack(v4_addr);
-                                    for (dest, _) in &mut send_batch {
-                                        if *dest == destination {
-                                            *dest = v4_dest;
-                                        }
-                                    }
-                                    match send_udp_batch_owned(dual, &send_batch).await {
-                                        Ok(sent) => {
-                                            outgoing.set_resolved_addr(v4_addr);
-                                            last_resolved = Some(v4_addr);
-                                            let bytes = sent as u64;
-                                            metrics
-                                                .trojan
-                                                .udp_packets_tx
-                                                .fetch_add(batch_pkts, Ordering::Relaxed);
-                                            metrics
-                                                .trojan
-                                                .bytes_tx
-                                                .fetch_add(bytes, Ordering::Relaxed);
-                                            outgoing.add_tx(bytes);
-                                        }
-                                        Err(fallback_err) => {
-                                            tracing::error!(
-                                                "Failed to send UDP batch (IPv4 fallback {}): {}",
-                                                v4_dest,
-                                                fallback_err
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    tracing::error!("Failed to send UDP batch: {}", error);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    match dual.send_to(&payload, destination).await {
-                        Ok(sent) => {
-                            let bytes = sent as u64;
-                            metrics
-                                .trojan
-                                .udp_packets_tx
-                                .fetch_add(1, Ordering::Relaxed);
-                            metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
-                            outgoing.add_tx(bytes);
-                        }
-                        Err(error) => {
-                            if crate::net::util::is_udp_unreachable_io_error(&error)
-                                && let Some(v4_addr) = lookup_v4_fallback(last_dst.as_ref(), target)
-                            {
-                                let v4_dest = map_for_dual_stack(v4_addr);
-                                match dual.send_to(&payload, v4_dest).await {
-                                    Ok(sent) => {
-                                        outgoing.set_resolved_addr(v4_addr);
-                                        last_resolved = Some(v4_addr);
-                                        let bytes = sent as u64;
-                                        metrics
-                                            .trojan
-                                            .udp_packets_tx
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
-                                        outgoing.add_tx(bytes);
-                                    }
-                                    Err(fallback_err) => {
-                                        tracing::error!(
-                                            "Failed to send UDP to {} (IPv4 fallback {}): {}",
-                                            destination,
-                                            v4_dest,
-                                            fallback_err
-                                        );
-                                    }
-                                }
-                            } else {
-                                tracing::error!("Failed to send UDP to {}: {}", destination, error);
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                let target = unmap_ipv4_mapped(target);
-                if target.is_ipv4() {
-                    if let Some(socket) = udp_v4_sock.as_ref() {
-                        match socket.send_to(&payload, target).await {
-                            Ok(sent) => {
-                                let bytes = sent as u64;
-                                metrics
-                                    .trojan
-                                    .udp_packets_tx
-                                    .fetch_add(1, Ordering::Relaxed);
-                                metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
-                                outgoing.add_tx(bytes);
-                            }
-                            Err(error) => {
-                                tracing::error!("Failed to send UDP to {}: {}", target, error);
-                            }
-                        }
-                    }
-                } else {
-                    let unreachable_err = match udp_v6_sock.as_ref() {
-                        Some(socket) => match socket.send_to(&payload, target).await {
-                            Ok(sent) => {
-                                let bytes = sent as u64;
-                                metrics
-                                    .trojan
-                                    .udp_packets_tx
-                                    .fetch_add(1, Ordering::Relaxed);
-                                metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
-                                outgoing.add_tx(bytes);
-                                None
-                            }
-                            Err(error) if crate::net::util::is_udp_unreachable_io_error(&error) => {
-                                Some(Some(error))
-                            }
-                            Err(error) => {
-                                tracing::error!("Failed to send UDP to {}: {}", target, error);
-                                None
-                            }
-                        },
-                        None => Some(None),
-                    };
-                    if let Some(orig_err) = unreachable_err {
-                        if let Some(v4_sock) = udp_v4_sock.as_ref()
-                            && let Some(v4_addr) = lookup_v4_fallback(last_dst.as_ref(), target)
-                        {
-                            match v4_sock.send_to(&payload, v4_addr).await {
-                                Ok(sent) => {
-                                    outgoing.set_resolved_addr(v4_addr);
-                                    last_resolved = Some(v4_addr);
-                                    let bytes = sent as u64;
-                                    metrics
-                                        .trojan
-                                        .udp_packets_tx
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    metrics.trojan.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
-                                    outgoing.add_tx(bytes);
-                                }
-                                Err(fallback_err) => {
-                                    tracing::error!(
-                                        "Failed to send UDP to {} (IPv4 fallback {}): {}",
-                                        target,
-                                        v4_addr,
-                                        fallback_err
-                                    );
-                                }
-                            }
-                        } else if let Some(error) = orig_err {
-                            tracing::error!("Failed to send UDP to {}: {}", target, error);
-                        }
-                    }
-                }
-            }
-        })
+    let activity = Arc::new(ActivityTracker::new());
+    let send_ctx = UdpSendContext {
+        sockets,
+        dns_timeout,
+        idle_timeout,
+        cancel: cancel.clone(),
+        metrics: Arc::clone(&metrics),
+        outgoing: Arc::clone(&outgoing),
+        activity: Arc::clone(&activity),
+        client_addr,
     };
+    let send_task = tokio::spawn(run_udp_send_loop(stream_reader, send_ctx));
 
-    let mut frame_buf = BytesMut::with_capacity(8192);
-    let idle_sleep = tokio::time::sleep(idle_timeout);
-    tokio::pin!(idle_sleep);
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break,
-            msg = udp_resp_rx.recv() => {
-                match msg {
-                    Some((src, payload)) => {
-                        activity.touch(idle_timeout);
-                        frame_buf.clear();
-                        let mut total_rx = payload.len() as u64;
-                        let mut rx_packets = 1u64;
-                        let addr = Address::Socket(unmap_ipv4_mapped(src));
-                        if encode_trojan_udp_frame(&mut frame_buf, &addr, payload.as_ref()).is_err() {
-                            continue;
-                        }
-                        while frame_buf.len() < UDP_FLUSH_BATCH_LIMIT {
-                            match udp_resp_rx.try_recv() {
-                                Ok((next_src, next_payload)) => {
-                                    let next_addr = Address::Socket(unmap_ipv4_mapped(next_src));
-                                    if encode_trojan_udp_frame(&mut frame_buf, &next_addr, next_payload.as_ref()).is_ok() {
-                                        total_rx += next_payload.len() as u64;
-                                        rx_packets += 1;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        metrics
-                            .trojan
-                            .udp_packets_rx
-                            .fetch_add(rx_packets, Ordering::Relaxed);
-                        metrics.trojan.bytes_rx.fetch_add(total_rx, Ordering::Relaxed);
-                        outgoing.add_rx(total_rx);
-                        let write_res = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => break,
-                            res = tokio::time::timeout(idle_timeout, async {
-                                stream_writer.write_all(&frame_buf).await?;
-                                stream_writer.flush().await
-                            }) => res,
-                        };
-                        match write_res {
-                            Ok(Ok(())) => {}
-                            Ok(Err(error)) => {
-                                tracing::debug!("Failed to write UDP frame to TLS: {}", error);
-                                break;
-                            }
-                            Err(_) => {
-                                tracing::debug!(
-                                    "Timed out writing Trojan UDP response after {:?}",
-                                    idle_timeout
-                                );
-                                break;
-                            }
-                        }
-                    }
-                    None => break,
-                }
-            }
-            _ = &mut idle_sleep => {
-                match activity.remaining(idle_timeout) {
-                    Some(wait) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + wait);
-                    }
-                    None => {
-                        tracing::debug!("Trojan UDP association timed out after {:?}", idle_timeout);
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    run_udp_write_loop(
+        &mut stream_writer,
+        udp_resp_rx,
+        idle_timeout,
+        &cancel,
+        &metrics,
+        &outgoing,
+        &activity,
+    )
+    .await;
 
     cancel.cancel();
     drop(udp_resp_tx);
@@ -462,33 +125,296 @@ where
     Ok(())
 }
 
-struct SharedActivity {
-    started_at: Instant,
-    last_active_nanos: AtomicU64,
+async fn run_udp_send_loop<R: AsyncRead + Unpin>(
+    mut stream_reader: tokio::io::Chain<Cursor<Vec<u8>>, BufReader<R>>,
+    ctx: UdpSendContext,
+) {
+    let mut payload = Vec::new();
+    let mut send_batch: Vec<(SocketAddr, Bytes)> = Vec::new();
+    let mut last_dst: Option<Address> = None;
+    let mut last_resolved: Option<SocketAddr> = None;
+    let idle_sleep = tokio::time::sleep(ctx.idle_timeout);
+    tokio::pin!(idle_sleep);
+
+    loop {
+        // Pin `read_trojan_udp_frame` outside the idle-timer select loop so waking to
+        // refresh `idle_sleep` never cancels and desynchronizes an in-flight frame read.
+        let frame = {
+            let read_fut = read_trojan_udp_frame(&mut stream_reader, &mut payload);
+            tokio::pin!(read_fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => break None,
+                    result = &mut read_fut => match result {
+                        Ok(frame) => {
+                            ctx.activity.touch_coalesced(ctx.idle_timeout);
+                            break Some(frame);
+                        }
+                        Err(error) => {
+                            tracing::debug!("Failed to read Trojan UDP frame: {}", error);
+                            ctx.cancel.cancel();
+                            break None;
+                        }
+                    },
+                    _ = &mut idle_sleep => {
+                        match ctx.activity.remaining(ctx.idle_timeout) {
+                            Some(wait) => {
+                                idle_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + wait);
+                            }
+                            None => {
+                                tracing::debug!(
+                                    "Trojan UDP association timed out after {:?}",
+                                    ctx.idle_timeout
+                                );
+                                ctx.cancel.cancel();
+                                break None;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let Some(frame) = frame else {
+            break;
+        };
+
+        let target = match resolve_udp_target(
+            OutboundTarget::from_trojan(&frame.dst),
+            ctx.dns_timeout,
+            "Trojan",
+            ctx.client_addr,
+            Some(&ctx.metrics),
+        )
+        .await
+        {
+            Ok(target) => target,
+            Err(error) => {
+                tracing::debug!("Skipping Trojan UDP target {}: {error:#}", frame.dst);
+                continue;
+            }
+        };
+
+        if last_dst.as_ref() != Some(&frame.dst) {
+            ctx.outgoing.set_target(frame.dst.to_string());
+            last_dst = Some(frame.dst);
+        }
+        if last_resolved != Some(target) {
+            ctx.outgoing.set_resolved_addr(target);
+            last_resolved = Some(target);
+        }
+
+        if let Some(dual) = ctx.sockets.dual_socket()
+            && has_buffered_frames(&stream_reader)
+        {
+            send_udp_dual_batch(
+                dual,
+                &mut stream_reader,
+                target,
+                &payload,
+                &mut send_batch,
+                last_dst.as_ref(),
+                &mut last_resolved,
+                &ctx,
+            )
+            .await;
+            continue;
+        }
+
+        send_udp_single(
+            &ctx,
+            target,
+            &payload,
+            last_dst.as_ref(),
+            &mut last_resolved,
+        )
+        .await;
+    }
 }
 
-impl SharedActivity {
-    fn new() -> Self {
-        Self {
-            started_at: Instant::now(),
-            last_active_nanos: AtomicU64::new(0),
+#[allow(clippy::too_many_arguments)]
+async fn send_udp_dual_batch<R: AsyncRead + Unpin>(
+    dual: &Arc<UdpSocket>,
+    stream_reader: &mut tokio::io::Chain<Cursor<Vec<u8>>, BufReader<R>>,
+    target: SocketAddr,
+    first_payload: &[u8],
+    send_batch: &mut Vec<(SocketAddr, Bytes)>,
+    last_dst: Option<&Address>,
+    last_resolved: &mut Option<SocketAddr>,
+    ctx: &UdpSendContext,
+) {
+    let destination = map_for_dual_stack(target);
+    send_batch.clear();
+    send_batch.push((destination, Bytes::copy_from_slice(first_payload)));
+    drain_buffered_dual_frames(
+        stream_reader,
+        destination,
+        send_batch,
+        &ctx.metrics,
+        ctx.client_addr,
+    );
+    let batch_pkts = send_batch.len() as u64;
+    match send_udp_batch_owned(dual, send_batch).await {
+        Ok(sent) => record_udp_tx(&ctx.metrics, &ctx.outgoing, batch_pkts, sent as u64),
+        Err(error) => {
+            if is_udp_unreachable_io_error(&error)
+                && let Some(dst) = last_dst
+                && let Some(v4_addr) =
+                    lookup_allowed_v4_fallback(OutboundTarget::from_trojan(dst), target)
+            {
+                let v4_dest = map_for_dual_stack(v4_addr);
+                for (dest, _) in send_batch.iter_mut() {
+                    if *dest == destination {
+                        *dest = v4_dest;
+                    }
+                }
+                match send_udp_batch_owned(dual, send_batch).await {
+                    Ok(sent) => {
+                        ctx.outgoing.set_resolved_addr(v4_addr);
+                        *last_resolved = Some(v4_addr);
+                        record_udp_tx(&ctx.metrics, &ctx.outgoing, batch_pkts, sent as u64);
+                    }
+                    Err(fallback_err) => {
+                        tracing::error!(
+                            "Failed to send UDP batch (IPv4 fallback {}): {}",
+                            v4_dest,
+                            fallback_err
+                        );
+                    }
+                }
+            } else {
+                tracing::error!("Failed to send UDP batch: {}", error);
+            }
         }
     }
+}
 
-    fn touch(&self, idle_timeout: Duration) {
-        let elapsed = self.started_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let coalesce = (idle_timeout.as_nanos().min(u64::MAX as u128) as u64 / 4).min(100_000_000);
-        let prev = self.last_active_nanos.load(Ordering::Relaxed);
-        if elapsed.saturating_sub(prev) >= coalesce {
-            self.last_active_nanos.fetch_max(elapsed, Ordering::Relaxed);
+async fn send_udp_single(
+    ctx: &UdpSendContext,
+    target: SocketAddr,
+    payload: &[u8],
+    last_dst: Option<&Address>,
+    last_resolved: &mut Option<SocketAddr>,
+) {
+    let target = if ctx.sockets.dual_socket().is_some() {
+        target
+    } else {
+        unmap_ipv4_mapped(target)
+    };
+    match ctx.sockets.send_to(payload, target).await {
+        Ok(sent) => record_udp_tx(&ctx.metrics, &ctx.outgoing, 1, sent as u64),
+        Err(error) => {
+            if is_udp_unreachable_io_error(&error)
+                && let Some(dst) = last_dst
+                && let Some(v4_addr) =
+                    lookup_allowed_v4_fallback(OutboundTarget::from_trojan(dst), target)
+            {
+                match ctx.sockets.send_to(payload, v4_addr).await {
+                    Ok(sent) => {
+                        ctx.outgoing.set_resolved_addr(v4_addr);
+                        *last_resolved = Some(v4_addr);
+                        record_udp_tx(&ctx.metrics, &ctx.outgoing, 1, sent as u64);
+                    }
+                    Err(fallback_err) => {
+                        tracing::error!(
+                            "Failed to send UDP to {} (IPv4 fallback {}): {}",
+                            target,
+                            v4_addr,
+                            fallback_err
+                        );
+                    }
+                }
+            } else {
+                tracing::error!("Failed to send UDP to {}: {}", target, error);
+            }
         }
     }
+}
 
-    fn remaining(&self, idle_timeout: Duration) -> Option<Duration> {
-        let now = self.started_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let last = self.last_active_nanos.load(Ordering::Relaxed);
-        let idle = Duration::from_nanos(now.saturating_sub(last));
-        idle_timeout.checked_sub(idle).filter(|d| !d.is_zero())
+async fn run_udp_write_loop<W: AsyncWrite + Unpin>(
+    stream_writer: &mut W,
+    mut udp_resp_rx: mpsc::Receiver<(SocketAddr, Bytes)>,
+    idle_timeout: Duration,
+    cancel: &CancellationToken,
+    metrics: &ServerMetrics,
+    outgoing: &OutgoingConnGuard,
+    activity: &ActivityTracker,
+) {
+    let mut frame_buf = BytesMut::with_capacity(8192);
+    let idle_sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle_sleep);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            msg = udp_resp_rx.recv() => {
+                let Some((src, payload)) = msg else {
+                    break;
+                };
+                activity.touch_coalesced(idle_timeout);
+                frame_buf.clear();
+                let mut total_rx = payload.len() as u64;
+                let mut rx_packets = 1u64;
+                let addr = Address::Socket(unmap_ipv4_mapped(src));
+                if encode_trojan_udp_frame(&mut frame_buf, &addr, payload.as_ref()).is_err() {
+                    continue;
+                }
+                while frame_buf.len() < UDP_FLUSH_BATCH_LIMIT {
+                    match udp_resp_rx.try_recv() {
+                        Ok((next_src, next_payload)) => {
+                            let next_addr = Address::Socket(unmap_ipv4_mapped(next_src));
+                            if encode_trojan_udp_frame(&mut frame_buf, &next_addr, next_payload.as_ref()).is_ok() {
+                                total_rx += next_payload.len() as u64;
+                                rx_packets += 1;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                metrics
+                    .trojan
+                    .udp_packets_rx
+                    .fetch_add(rx_packets, Ordering::Relaxed);
+                metrics.trojan.bytes_rx.fetch_add(total_rx, Ordering::Relaxed);
+                outgoing.add_rx(total_rx);
+                let write_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = tokio::time::timeout(idle_timeout, async {
+                        stream_writer.write_all(&frame_buf).await?;
+                        stream_writer.flush().await
+                    }) => res,
+                };
+                match write_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::debug!("Failed to write UDP frame to TLS: {}", error);
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            "Timed out writing Trojan UDP response after {:?}",
+                            idle_timeout
+                        );
+                        break;
+                    }
+                }
+            }
+            _ = &mut idle_sleep => {
+                match activity.remaining(idle_timeout) {
+                    Some(wait) => {
+                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + wait);
+                    }
+                    None => {
+                        tracing::debug!("Trojan UDP association timed out after {:?}", idle_timeout);
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -587,31 +513,6 @@ async fn receive_udp_packets(
                 }
             }
         }
-    }
-}
-
-#[inline]
-fn lookup_v4_fallback(dst: Option<&Address>, failed_target: SocketAddr) -> Option<SocketAddr> {
-    if !failed_target.is_ipv6() {
-        return None;
-    }
-    let Address::Domain(host, port) = dst? else {
-        return None;
-    };
-    let v4_raw = crate::net::dns::lookup_cached_v4(host, *port)?;
-    crate::net::acl::allow_and_normalize(v4_raw)
-}
-
-#[inline]
-fn map_for_dual_stack(target: SocketAddr) -> SocketAddr {
-    match target {
-        SocketAddr::V4(address) => SocketAddr::V6(std::net::SocketAddrV6::new(
-            address.ip().to_ipv6_mapped(),
-            address.port(),
-            0,
-            0,
-        )),
-        SocketAddr::V6(_) => target,
     }
 }
 

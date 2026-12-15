@@ -64,16 +64,7 @@ impl Default for ShardedCounter {
 impl ShardedCounter {
     pub const fn new() -> Self {
         Self {
-            shards: [
-                CachePadded::new(AtomicU64::new(0)),
-                CachePadded::new(AtomicU64::new(0)),
-                CachePadded::new(AtomicU64::new(0)),
-                CachePadded::new(AtomicU64::new(0)),
-                CachePadded::new(AtomicU64::new(0)),
-                CachePadded::new(AtomicU64::new(0)),
-                CachePadded::new(AtomicU64::new(0)),
-                CachePadded::new(AtomicU64::new(0)),
-            ],
+            shards: [const { CachePadded::new(AtomicU64::new(0)) }; COUNTER_SHARDS],
         }
     }
 
@@ -447,6 +438,213 @@ pub fn unmap_ipv4_mapped(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Linux `setsockopt(2)` wrapper for typed plain-old-data option values.
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn setsockopt_val<T>(
+    fd: std::os::fd::RawFd,
+    level: libc::c_int,
+    optname: libc::c_int,
+    val: &T,
+) -> std::io::Result<()> {
+    // SAFETY: Caller passes a valid socket fd and a properly typed option value `val`.
+    let ret = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            optname,
+            (val as *const T).cast(),
+            std::mem::size_of::<T>() as libc::socklen_t,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Linux `setsockopt(2)` wrapper for raw byte-slice options (e.g., `TCP_CONGESTION`, `TCP_ULP`,
+/// `SOL_TLS` crypto info structs).
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn setsockopt_bytes(
+    fd: std::os::fd::RawFd,
+    level: libc::c_int,
+    optname: libc::c_int,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    // SAFETY: Caller passes a valid socket fd and a byte slice matching the option's ABI layout.
+    let ret = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            optname,
+            bytes.as_ptr().cast(),
+            bytes.len() as libc::socklen_t,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Retries a POSIX syscall returning `< 0` on error while `errno == EINTR`.
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn retry_eintr(mut f: impl FnMut() -> isize) -> std::io::Result<usize> {
+    loop {
+        let ret = f();
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(ret as usize);
+    }
+}
+
+/// Target kernel send/receive buffer size for outbound proxy UDP sockets.
+pub const UDP_PROXY_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maps an IPv4 socket address to an IPv4-mapped IPv6 address for dual-stack IPv6 sockets.
+#[inline]
+pub fn map_for_dual_stack(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) => SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port()),
+        SocketAddr::V6(_) => addr,
+    }
+}
+
+/// Lock-free monotonic idle-activity tracker used to expire idle UDP associations.
+#[derive(Debug)]
+pub struct ActivityTracker {
+    epoch: Instant,
+    last_active_nanos: AtomicU64,
+}
+
+impl Default for ActivityTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActivityTracker {
+    const MAX_COALESCE_NANOS: u64 = 100_000_000;
+
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            last_active_nanos: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn duration_nanos(duration: Duration) -> u64 {
+        duration.as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    #[inline]
+    fn coalesce_nanos(timeout: Duration) -> u64 {
+        (Self::duration_nanos(timeout) / 4).min(Self::MAX_COALESCE_NANOS)
+    }
+
+    #[inline]
+    fn elapsed_nanos(&self, now: Instant) -> u64 {
+        Self::duration_nanos(now.saturating_duration_since(self.epoch))
+    }
+
+    /// Coalesced hot-path activity update that avoids atomic RMW traffic on bursts
+    /// while remaining accurate within `min(idle_timeout / 4, 100ms)`.
+    #[inline]
+    pub fn touch_coalesced(&self, idle_timeout: Duration) {
+        let elapsed = self.elapsed_nanos(Instant::now());
+        let coalesce = Self::coalesce_nanos(idle_timeout);
+        let prev = self.last_active_nanos.load(Ordering::Relaxed);
+        if elapsed.saturating_sub(prev) >= coalesce {
+            self.last_active_nanos.fetch_max(elapsed, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn remaining(&self, idle_timeout: Duration) -> Option<Duration> {
+        let now_ns = self.elapsed_nanos(Instant::now());
+        let last_ns = self.last_active_nanos.load(Ordering::Relaxed);
+        let idle = Duration::from_nanos(now_ns.saturating_sub(last_ns));
+        idle_timeout.checked_sub(idle).filter(|d| !d.is_zero())
+    }
+
+    /// Touches the tracker (coalesced) and returns `true` if the session had not yet expired
+    /// at `now` (including the coalescing slack `min(timeout / 4, 100ms)`).
+    #[inline]
+    pub fn touch_if_active_with_slack(&self, now: Instant, timeout: Duration) -> bool {
+        let now_ns = self.elapsed_nanos(now);
+        let last_ns = self.last_active_nanos.load(Ordering::Relaxed);
+        let age = now_ns.saturating_sub(last_ns);
+        let coalesce = Self::coalesce_nanos(timeout);
+        if age >= Self::duration_nanos(timeout).saturating_add(coalesce) {
+            return false;
+        }
+        if age >= coalesce {
+            self.last_active_nanos.fetch_max(now_ns, Ordering::Relaxed);
+        }
+        true
+    }
+
+    #[inline]
+    pub fn is_expired_with_slack(&self, now: Instant, timeout: Duration) -> bool {
+        let age = self
+            .elapsed_nanos(now)
+            .saturating_sub(self.last_active_nanos.load(Ordering::Relaxed));
+        age >= Self::duration_nanos(timeout).saturating_add(Self::coalesce_nanos(timeout))
+    }
+
+    #[inline]
+    pub fn remaining_with_slack(&self, now: Instant, timeout: Duration) -> Duration {
+        let age = self
+            .elapsed_nanos(now)
+            .saturating_sub(self.last_active_nanos.load(Ordering::Relaxed));
+        let deadline = Self::duration_nanos(timeout).saturating_add(Self::coalesce_nanos(timeout));
+        Duration::from_nanos(deadline.saturating_sub(age).max(1_000_000))
+    }
+
+    #[cfg(test)]
+    pub fn last_active_nanos(&self) -> u64 {
+        self.last_active_nanos.load(Ordering::Relaxed)
+    }
+}
+
+/// Evicts the oldest/lowest-priority ~5% batch of entries (at least 1) from a bounded
+/// `DashMap` when inserting a new key would exceed `max_entries`.
+pub fn evict_batch_by_key<K, V, S, O, F>(
+    map: &dashmap::DashMap<K, V, S>,
+    max_entries: usize,
+    mut score: F,
+) where
+    K: Eq + std::hash::Hash + Clone,
+    S: BuildHasher + Clone,
+    O: Ord,
+    F: FnMut(&V) -> O,
+{
+    let evict_count = (max_entries / 20).max(1);
+    let mut entries: Vec<(K, O)> = map
+        .iter()
+        .map(|entry| (entry.key().clone(), score(entry.value())))
+        .collect();
+    if entries.len() > evict_count {
+        entries.select_nth_unstable_by(evict_count, |a, b| a.1.cmp(&b.1));
+        entries.truncate(evict_count);
+    }
+    for (key, _) in entries {
+        map.remove(&key);
+    }
+}
+
 /// Best-effort tuning of UDP socket kernel send/receive buffers with graceful fallback
 /// when OS limits (`net.core.rmem_max` / `net.core.wmem_max` or macOS `maxsockbuf`) are
 /// lower than requested. On Linux, attempts `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` first so
@@ -462,47 +660,34 @@ pub fn tune_udp_socket_buffers(socket: &socket2::Socket, desired_bytes: usize) {
         256 * 1024,
     ];
 
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let force_bytes = desired_bytes.min(libc::c_int::MAX as usize) as libc::c_int;
-        // SAFETY: Valid UDP socket fd and properly sized `c_int` buffer size option.
-        let rcv_forced = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUFFORCE,
-                (&force_bytes as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            ) == 0
-        };
-        let snd_forced = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUFFORCE,
-                (&force_bytes as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            ) == 0
-        };
-        if rcv_forced && snd_forced {
-            return;
+    fn try_fallback(desired: usize, mut set: impl FnMut(usize) -> std::io::Result<()>) {
+        for size in
+            std::iter::once(desired).chain(FALLBACK_SIZES.into_iter().filter(|&s| s < desired))
+        {
+            if set(size).is_ok() {
+                break;
+            }
         }
     }
 
-    for size in std::iter::once(desired_bytes)
-        .chain(FALLBACK_SIZES.into_iter().filter(|&s| s < desired_bytes))
-    {
-        if socket.set_recv_buffer_size(size).is_ok() {
-            break;
-        }
+    #[cfg(target_os = "linux")]
+    let (rcv_forced, snd_forced) = {
+        use std::os::fd::AsRawFd;
+        let force_bytes = desired_bytes.min(libc::c_int::MAX as usize) as libc::c_int;
+        let fd = socket.as_raw_fd();
+        (
+            setsockopt_val(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &force_bytes).is_ok(),
+            setsockopt_val(fd, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, &force_bytes).is_ok(),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (rcv_forced, snd_forced) = (false, false);
+
+    if !rcv_forced {
+        try_fallback(desired_bytes, |s| socket.set_recv_buffer_size(s));
     }
-    for size in std::iter::once(desired_bytes)
-        .chain(FALLBACK_SIZES.into_iter().filter(|&s| s < desired_bytes))
-    {
-        if socket.set_send_buffer_size(size).is_ok() {
-            break;
-        }
+    if !snd_forced {
+        try_fallback(desired_bytes, |s| socket.set_send_buffer_size(s));
     }
 }
 
@@ -521,11 +706,11 @@ pub fn bind_tuned_udp_socket_with_reuse_port(
     desired_buf_bytes: usize,
     reuse_port: bool,
 ) -> std::io::Result<std::net::UdpSocket> {
-    let domain = match addr {
-        SocketAddr::V4(_) => socket2::Domain::IPV4,
-        SocketAddr::V6(_) => socket2::Domain::IPV6,
-    };
-    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
     if let SocketAddr::V6(v6) = addr
         && v6.ip().is_unspecified()
     {
@@ -554,40 +739,95 @@ pub enum ProxyUdpSockets {
     },
 }
 
+impl ProxyUdpSockets {
+    /// Returns the socket and target address (IPv4-mapped for dual-stack) for sending to `addr`.
+    #[inline]
+    pub fn resolve_send_target(
+        &self,
+        addr: SocketAddr,
+    ) -> Option<(&Arc<tokio::net::UdpSocket>, SocketAddr)> {
+        match self {
+            Self::Dual(sock) => Some((sock, map_for_dual_stack(addr))),
+            Self::Split { v4, v6 } => match addr {
+                SocketAddr::V4(_) => v4.as_ref().map(|s| (s, addr)),
+                SocketAddr::V6(_) => v6.as_ref().map(|s| (s, addr)),
+            },
+        }
+    }
+
+    #[inline]
+    pub fn dual_socket(&self) -> Option<&Arc<tokio::net::UdpSocket>> {
+        match self {
+            Self::Dual(sock) => Some(sock),
+            Self::Split { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn try_send_to(&self, payload: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        let Some((sock, target)) = self.resolve_send_target(addr) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("No UDP socket available for destination {addr}"),
+            ));
+        };
+        sock.try_send_to(payload, target)
+    }
+
+    pub async fn send_to(&self, payload: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        let Some((sock, target)) = self.resolve_send_target(addr) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("No UDP socket available for destination {addr}"),
+            ));
+        };
+        sock.send_to(payload, target).await
+    }
+
+    pub fn for_each_socket(&self, mut f: impl FnMut(&Arc<tokio::net::UdpSocket>)) {
+        match self {
+            Self::Dual(sock) => f(sock),
+            Self::Split { v4, v6 } => {
+                if let Some(s) = v4 {
+                    f(s);
+                }
+                if let Some(s) = v6 {
+                    f(s);
+                }
+            }
+        }
+    }
+}
+
 /// Binds an ephemeral dual-stack UDP socket with tuned kernel buffers, falling back
 /// to separate IPv4 and IPv6 sockets if dual-stack is unsupported by the OS.
 pub fn bind_proxy_udp_sockets(desired_buf_bytes: usize) -> std::io::Result<ProxyUdpSockets> {
-    let dual = (|| -> std::io::Result<Arc<tokio::net::UdpSocket>> {
-        let sock = socket2::Socket::new(
-            socket2::Domain::IPV6,
+    let bind_tokio = |addr: SocketAddr,
+                      require_dual_stack: bool|
+     -> std::io::Result<Arc<tokio::net::UdpSocket>> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(addr),
             socket2::Type::DGRAM,
             Some(socket2::Protocol::UDP),
         )?;
-        sock.set_only_v6(false)?;
-        tune_udp_socket_buffers(&sock, desired_buf_bytes);
-        let bind_addr = SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
-        sock.bind(&socket2::SockAddr::from(bind_addr))?;
-        sock.set_nonblocking(true)?;
-        let std_sock: std::net::UdpSocket = sock.into();
+        if require_dual_stack {
+            socket.set_only_v6(false)?;
+        }
+        tune_udp_socket_buffers(&socket, desired_buf_bytes);
+        socket.bind(&socket2::SockAddr::from(addr))?;
+        socket.set_nonblocking(true)?;
+        let std_sock: std::net::UdpSocket = socket.into();
         Ok(Arc::new(tokio::net::UdpSocket::from_std(std_sock)?))
-    })()
-    .ok();
+    };
 
-    if let Some(dual_sock) = dual {
+    let v6_bind = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+    if let Ok(dual_sock) = bind_tokio(v6_bind, true) {
         return Ok(ProxyUdpSockets::Dual(dual_sock));
     }
 
     let v4_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-    let v4 = bind_tuned_udp_socket(v4_bind, desired_buf_bytes)
-        .and_then(tokio::net::UdpSocket::from_std)
-        .map(Arc::new)
-        .ok();
-
-    let v6_bind = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
-    let v6 = bind_tuned_udp_socket(v6_bind, desired_buf_bytes)
-        .and_then(tokio::net::UdpSocket::from_std)
-        .map(Arc::new)
-        .ok();
+    let v4 = bind_tokio(v4_bind, false).ok();
+    let v6 = bind_tokio(v6_bind, false).ok();
 
     if v4.is_none() && v6.is_none() {
         return Err(std::io::Error::other(

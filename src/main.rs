@@ -194,6 +194,25 @@ fn format_cert_expiry_status(expires: Option<u64>) -> String {
     }
 }
 
+fn validate_tls_pair_with_expiry(
+    section: &str,
+    cert_path_str: &str,
+    key_path_str: &str,
+) -> Result<Option<u64>> {
+    let cert_path = Path::new(cert_path_str);
+    let key_path = Path::new(key_path_str);
+    let certs = iway::server::tls::load_certs(cert_path)
+        .with_context(|| format!("[{section}] invalid cert_path {}", cert_path.display()))?;
+    let key = iway::server::tls::load_key(key_path)
+        .with_context(|| format!("[{section}] invalid key_path {}", key_path.display()))?;
+    let expires = certs
+        .first()
+        .and_then(iway::server::tls::parse_cert_not_after_unix);
+    let _ = iway::server::tls::build_certified_key(certs, key)
+        .with_context(|| format!("[{section}] failed to build TLS certified key"))?;
+    Ok(expires)
+}
+
 fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
     let config = config::Config::from_file(path)
         .with_context(|| format!("Failed to validate configuration from {}", path.display()))?;
@@ -203,17 +222,11 @@ fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
 
     if config.tuic().enabled() {
         enabled_servers += 1;
-        let cert_path = Path::new(config.tuic().cert_path());
-        let key_path = Path::new(config.tuic().key_path());
-        let certs = iway::server::tls::load_certs(cert_path)
-            .with_context(|| format!("[tuic] invalid cert_path {}", cert_path.display()))?;
-        let key = iway::server::tls::load_key(key_path)
-            .with_context(|| format!("[tuic] invalid key_path {}", key_path.display()))?;
-        let expires = certs
-            .first()
-            .and_then(iway::server::tls::parse_cert_not_after_unix);
-        let _ = iway::server::tls::build_certified_key(certs, key)
-            .context("[tuic] failed to build TLS certified key")?;
+        let expires = validate_tls_pair_with_expiry(
+            "tuic",
+            config.tuic().cert_path(),
+            config.tuic().key_path(),
+        )?;
         summary.push(format!(
             "TUIC v5: listen={}, users={}, udp_endpoints={}, cert_expires={}",
             config.tuic().server_addr(),
@@ -225,17 +238,11 @@ fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
 
     if config.trojan().enabled() {
         enabled_servers += 1;
-        let cert_path = Path::new(config.trojan().cert_path());
-        let key_path = Path::new(config.trojan().key_path());
-        let certs = iway::server::tls::load_certs(cert_path)
-            .with_context(|| format!("[trojan] invalid cert_path {}", cert_path.display()))?;
-        let key = iway::server::tls::load_key(key_path)
-            .with_context(|| format!("[trojan] invalid key_path {}", key_path.display()))?;
-        let expires = certs
-            .first()
-            .and_then(iway::server::tls::parse_cert_not_after_unix);
-        let _ = iway::server::tls::build_certified_key(certs, key)
-            .context("[trojan] failed to build TLS certified key")?;
+        let expires = validate_tls_pair_with_expiry(
+            "trojan",
+            config.trojan().cert_path(),
+            config.trojan().key_path(),
+        )?;
         summary.push(format!(
             "Trojan: listen={}, users={}, tcp_listeners={}, fallback={}, cert_expires={}",
             config.trojan().server_addr(),

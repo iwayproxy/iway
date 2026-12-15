@@ -1,11 +1,12 @@
 mod connections;
 mod history;
 mod process;
+mod protocol;
 mod security;
 mod stream;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -24,13 +25,17 @@ pub use history::{
     HistoryPayload, HistoryPoint, HistoryRange,
 };
 pub use process::ProcessHealthSnapshot;
+pub use protocol::{
+    ActiveGuard, ProtocolMetrics, ProtocolSnapshot, TrojanMetrics, TrojanSnapshot, TuicMetrics,
+    TuicSnapshot,
+};
 pub use security::{
     BannedIpSnapshot, CertInfoSnapshot, ClientEventKind, ClientEventSnapshot,
     ClientProfileSnapshot, SecuritySnapshot,
 };
 pub use stream::CountingStream;
 
-use crate::net::util::{FxBuildHasher, ShardedCounter};
+use crate::net::util::FxBuildHasher;
 use history::HistoryState;
 use process::{CachedProcessHealth, collect_process_health};
 use security::{BanEntry, CertRecord, ClientProfile, SecurityPolicy};
@@ -47,6 +52,13 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn push_bounded_front<T>(ring: &mut VecDeque<T>, capacity: usize, item: T) {
+    if ring.len() == capacity {
+        ring.pop_back();
+    }
+    ring.push_front(item);
+}
+
 pub(super) fn truncate_detail(mut msg: String, max_len: usize) -> String {
     if msg.chars().count() > max_len {
         if max_len <= 3 {
@@ -60,228 +72,11 @@ pub(super) fn truncate_detail(mut msg: String, max_len: usize) -> String {
     msg
 }
 
-/// RAII guard that increments an active counter on creation and decrements on drop,
-/// preventing drift on early returns, cancellations, or panics.
-pub struct ActiveGuard {
-    counter: Arc<AtomicUsize>,
-}
-
-impl ActiveGuard {
-    pub fn new(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self {
-            counter: Arc::clone(counter),
-        }
-    }
-}
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct ServerStateInfo {
     pub name: String,
     pub status: String,
     pub listen_addr: String,
-}
-
-pub struct TrojanMetrics {
-    pub active_connections: Arc<AtomicUsize>,
-    pub total_connections: AtomicU64,
-    pub max_connections: AtomicUsize,
-    pub tls_handshake_failures: AtomicU64,
-    pub auth_successes: AtomicU64,
-    pub plaintext_fallbacks: AtomicU64,
-    pub tls_fallbacks: AtomicU64,
-    pub active_tcp_relays: Arc<AtomicUsize>,
-    pub total_tcp_relays: AtomicU64,
-    pub tcp_dial_failures: AtomicU64,
-    pub active_udp_sessions: Arc<AtomicUsize>,
-    pub total_udp_sessions: AtomicU64,
-    pub udp_packets_tx: ShardedCounter,
-    pub udp_packets_rx: ShardedCounter,
-    pub bytes_tx: Arc<ShardedCounter>,
-    pub bytes_rx: Arc<ShardedCounter>,
-}
-
-impl Default for TrojanMetrics {
-    fn default() -> Self {
-        Self {
-            active_connections: Arc::new(AtomicUsize::new(0)),
-            total_connections: AtomicU64::new(0),
-            max_connections: AtomicUsize::new(0),
-            tls_handshake_failures: AtomicU64::new(0),
-            auth_successes: AtomicU64::new(0),
-            plaintext_fallbacks: AtomicU64::new(0),
-            tls_fallbacks: AtomicU64::new(0),
-            active_tcp_relays: Arc::new(AtomicUsize::new(0)),
-            total_tcp_relays: AtomicU64::new(0),
-            tcp_dial_failures: AtomicU64::new(0),
-            active_udp_sessions: Arc::new(AtomicUsize::new(0)),
-            total_udp_sessions: AtomicU64::new(0),
-            udp_packets_tx: ShardedCounter::new(),
-            udp_packets_rx: ShardedCounter::new(),
-            bytes_tx: Arc::new(ShardedCounter::new()),
-            bytes_rx: Arc::new(ShardedCounter::new()),
-        }
-    }
-}
-
-impl TrojanMetrics {
-    pub fn track_connection(&self) -> ActiveGuard {
-        self.total_connections.fetch_add(1, Ordering::Relaxed);
-        ActiveGuard::new(&self.active_connections)
-    }
-
-    pub fn track_tcp_relay(&self) -> ActiveGuard {
-        self.total_tcp_relays.fetch_add(1, Ordering::Relaxed);
-        ActiveGuard::new(&self.active_tcp_relays)
-    }
-
-    pub fn track_udp_session(&self) -> ActiveGuard {
-        self.total_udp_sessions.fetch_add(1, Ordering::Relaxed);
-        ActiveGuard::new(&self.active_udp_sessions)
-    }
-
-    pub fn snapshot(&self) -> TrojanSnapshot {
-        TrojanSnapshot {
-            active_connections: self.active_connections.load(Ordering::Relaxed),
-            total_connections: self.total_connections.load(Ordering::Relaxed),
-            max_connections: self.max_connections.load(Ordering::Relaxed),
-            tls_handshake_failures: self.tls_handshake_failures.load(Ordering::Relaxed),
-            auth_successes: self.auth_successes.load(Ordering::Relaxed),
-            plaintext_fallbacks: self.plaintext_fallbacks.load(Ordering::Relaxed),
-            tls_fallbacks: self.tls_fallbacks.load(Ordering::Relaxed),
-            active_tcp_relays: self.active_tcp_relays.load(Ordering::Relaxed),
-            total_tcp_relays: self.total_tcp_relays.load(Ordering::Relaxed),
-            tcp_dial_failures: self.tcp_dial_failures.load(Ordering::Relaxed),
-            active_udp_sessions: self.active_udp_sessions.load(Ordering::Relaxed),
-            total_udp_sessions: self.total_udp_sessions.load(Ordering::Relaxed),
-            udp_packets_tx: self.udp_packets_tx.load(),
-            udp_packets_rx: self.udp_packets_rx.load(),
-            bytes_tx: self.bytes_tx.load(),
-            bytes_rx: self.bytes_rx.load(),
-        }
-    }
-}
-
-pub struct TuicMetrics {
-    pub active_connections: Arc<AtomicUsize>,
-    pub total_connections: AtomicU64,
-    pub max_connections: AtomicUsize,
-    pub handshake_failures: AtomicU64,
-    pub auth_successes: AtomicU64,
-    pub auth_failures: AtomicU64,
-    pub active_tcp_relays: Arc<AtomicUsize>,
-    pub total_tcp_relays: AtomicU64,
-    pub tcp_dial_failures: AtomicU64,
-    pub active_udp_sessions: Arc<AtomicUsize>,
-    pub total_udp_sessions: AtomicU64,
-    pub udp_packets_tx: ShardedCounter,
-    pub udp_packets_rx: ShardedCounter,
-    pub bytes_tx: Arc<ShardedCounter>,
-    pub bytes_rx: Arc<ShardedCounter>,
-}
-
-impl Default for TuicMetrics {
-    fn default() -> Self {
-        Self {
-            active_connections: Arc::new(AtomicUsize::new(0)),
-            total_connections: AtomicU64::new(0),
-            max_connections: AtomicUsize::new(0),
-            handshake_failures: AtomicU64::new(0),
-            auth_successes: AtomicU64::new(0),
-            auth_failures: AtomicU64::new(0),
-            active_tcp_relays: Arc::new(AtomicUsize::new(0)),
-            total_tcp_relays: AtomicU64::new(0),
-            tcp_dial_failures: AtomicU64::new(0),
-            active_udp_sessions: Arc::new(AtomicUsize::new(0)),
-            total_udp_sessions: AtomicU64::new(0),
-            udp_packets_tx: ShardedCounter::new(),
-            udp_packets_rx: ShardedCounter::new(),
-            bytes_tx: Arc::new(ShardedCounter::new()),
-            bytes_rx: Arc::new(ShardedCounter::new()),
-        }
-    }
-}
-
-impl TuicMetrics {
-    pub fn track_connection(&self) -> ActiveGuard {
-        self.total_connections.fetch_add(1, Ordering::Relaxed);
-        ActiveGuard::new(&self.active_connections)
-    }
-
-    pub fn track_tcp_relay(&self) -> ActiveGuard {
-        self.total_tcp_relays.fetch_add(1, Ordering::Relaxed);
-        ActiveGuard::new(&self.active_tcp_relays)
-    }
-
-    pub fn track_udp_session(&self) -> ActiveGuard {
-        self.total_udp_sessions.fetch_add(1, Ordering::Relaxed);
-        ActiveGuard::new(&self.active_udp_sessions)
-    }
-
-    pub fn snapshot(&self) -> TuicSnapshot {
-        TuicSnapshot {
-            active_connections: self.active_connections.load(Ordering::Relaxed),
-            total_connections: self.total_connections.load(Ordering::Relaxed),
-            max_connections: self.max_connections.load(Ordering::Relaxed),
-            handshake_failures: self.handshake_failures.load(Ordering::Relaxed),
-            auth_successes: self.auth_successes.load(Ordering::Relaxed),
-            auth_failures: self.auth_failures.load(Ordering::Relaxed),
-            active_tcp_relays: self.active_tcp_relays.load(Ordering::Relaxed),
-            total_tcp_relays: self.total_tcp_relays.load(Ordering::Relaxed),
-            tcp_dial_failures: self.tcp_dial_failures.load(Ordering::Relaxed),
-            active_udp_sessions: self.active_udp_sessions.load(Ordering::Relaxed),
-            total_udp_sessions: self.total_udp_sessions.load(Ordering::Relaxed),
-            udp_packets_tx: self.udp_packets_tx.load(),
-            udp_packets_rx: self.udp_packets_rx.load(),
-            bytes_tx: self.bytes_tx.load(),
-            bytes_rx: self.bytes_rx.load(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct TrojanSnapshot {
-    pub active_connections: usize,
-    pub total_connections: u64,
-    pub max_connections: usize,
-    pub tls_handshake_failures: u64,
-    pub auth_successes: u64,
-    pub plaintext_fallbacks: u64,
-    pub tls_fallbacks: u64,
-    pub active_tcp_relays: usize,
-    pub total_tcp_relays: u64,
-    pub tcp_dial_failures: u64,
-    pub active_udp_sessions: usize,
-    pub total_udp_sessions: u64,
-    pub udp_packets_tx: u64,
-    pub udp_packets_rx: u64,
-    pub bytes_tx: u64,
-    pub bytes_rx: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct TuicSnapshot {
-    pub active_connections: usize,
-    pub total_connections: u64,
-    pub max_connections: usize,
-    pub handshake_failures: u64,
-    pub auth_successes: u64,
-    pub auth_failures: u64,
-    pub active_tcp_relays: usize,
-    pub total_tcp_relays: u64,
-    pub tcp_dial_failures: u64,
-    pub active_udp_sessions: usize,
-    pub total_udp_sessions: u64,
-    pub udp_packets_tx: u64,
-    pub udp_packets_rx: u64,
-    pub bytes_tx: u64,
-    pub bytes_rx: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -340,7 +135,7 @@ pub struct StatusPayload {
 }
 
 pub struct ServerMetrics {
-    pub(super) started_at: Instant,
+    started_at: Instant,
     started_unix_secs: u64,
     worker_threads: AtomicUsize,
     next_conn_id: AtomicU64,
@@ -354,8 +149,8 @@ pub struct ServerMetrics {
     banned_rejections: AtomicU64,
     acl_blocks: AtomicU64,
     process_health: RwLock<Option<CachedProcessHealth>>,
-    pub(super) incoming_connections: DashMap<u64, Arc<IncomingConnEntry>, FxBuildHasher>,
-    pub(super) outgoing_connections: DashMap<u64, Arc<OutgoingConnEntry>, FxBuildHasher>,
+    incoming_connections: DashMap<u64, Arc<IncomingConnEntry>, FxBuildHasher>,
+    outgoing_connections: DashMap<u64, Arc<OutgoingConnEntry>, FxBuildHasher>,
     recent_closed: RwLock<VecDeque<ClosedConnectionSnapshot>>,
     clients: DashMap<IpAddr, ClientProfile, FxBuildHasher>,
     recent_client_events: RwLock<VecDeque<ClientEventSnapshot>>,
@@ -472,507 +267,11 @@ impl ServerMetrics {
     }
 
     pub(super) fn push_closed_connection(&self, record: ClosedConnectionSnapshot) {
-        let mut closed = self.recent_closed.write();
-        if closed.len() == RECENT_CLOSED_CAPACITY {
-            closed.pop_back();
-        }
-        closed.push_front(record);
-    }
-
-    fn ensure_client_capacity(&self, ip: IpAddr) {
-        if self.clients.len() < MAX_TRACKED_CLIENTS || self.clients.contains_key(&ip) {
-            return;
-        }
-        // Amortized O(1) batch eviction: remove the oldest ~5% (at least 1) so sustained
-        // unique-IP churn does not scan all 1,024 entries on every single insert.
-        let evict_target = (MAX_TRACKED_CLIENTS / 20).max(1);
-        let mut candidates: Vec<(u64, IpAddr)> = self
-            .clients
-            .iter()
-            .map(|entry| {
-                (
-                    entry.value().last_seen_secs.load(Ordering::Relaxed),
-                    *entry.key(),
-                )
-            })
-            .collect();
-        if candidates.len() > evict_target {
-            candidates.select_nth_unstable_by_key(evict_target, |&(ts, _)| ts);
-            candidates.truncate(evict_target);
-        }
-        for (_, evict_ip) in candidates {
-            self.clients.remove(&evict_ip);
-        }
-    }
-
-    pub(super) fn add_client_closed_bytes(
-        &self,
-        ip: IpAddr,
-        protocol: &'static str,
-        tx: u64,
-        rx: u64,
-    ) {
-        let ip = ip.to_canonical();
-        if let Some(entry) = self.clients.get(&ip) {
-            entry.mark_protocol(protocol);
-            entry.closed_bytes_tx.fetch_add(tx, Ordering::Relaxed);
-            entry.closed_bytes_rx.fetch_add(rx, Ordering::Relaxed);
-            return;
-        }
-        let now_secs = self.fast_unix_secs();
-        self.ensure_client_capacity(ip);
-        let entry = self
-            .clients
-            .entry(ip)
-            .or_insert_with(|| ClientProfile::new(now_secs, protocol, "Closed".to_string()));
-        entry.mark_protocol(protocol);
-        entry.closed_bytes_tx.fetch_add(tx, Ordering::Relaxed);
-        entry.closed_bytes_rx.fetch_add(rx, Ordering::Relaxed);
-    }
-
-    pub fn configure_security(&self, cfg: &crate::config::SecurityConfig) {
-        let whitelist_ips: Vec<IpAddr> = cfg
-            .whitelist()
-            .iter()
-            .filter_map(|raw| raw.parse::<IpAddr>().ok().map(|ip| ip.to_canonical()))
-            .collect();
-        let whitelist: std::collections::HashSet<IpAddr> = whitelist_ips.iter().copied().collect();
-        {
-            let mut policy = self.security_policy.write();
-            policy.auto_ban_enabled = cfg.auto_ban_enabled();
-            policy.max_failures = cfg.max_failures();
-            policy.window_secs = cfg.window_secs();
-            policy.ban_duration_secs = cfg.ban_duration_secs();
-            policy.whitelist = whitelist;
-        }
-        // Immediately lift any active bans or failure history for newly whitelisted IPs.
-        for ip in whitelist_ips {
-            self.unban_ip(ip);
-        }
-    }
-
-    pub fn register_certificate(
-        &self,
-        protocol: impl Into<String>,
-        path: impl Into<String>,
-        expires_at_secs: Option<u64>,
-    ) {
-        let protocol = protocol.into();
-        let record = CertRecord {
-            protocol: protocol.clone(),
-            path: path.into(),
-            expires_at_secs,
-            last_reloaded_secs: unix_now_secs(),
-        };
-        self.certificates.write().insert(protocol, record);
-    }
-
-    #[inline]
-    pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
-        if self.active_bans.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let ip = ip.to_canonical();
-        let now = Instant::now();
-        if let Some(entry) = self.banned_ips.get(&ip) {
-            if entry.expires_at > now {
-                return true;
-            }
-            drop(entry);
-            // Atomic conditional removal prevents deleting a concurrently inserted fresh ban.
-            if self
-                .banned_ips
-                .remove_if(&ip, |_, e| e.expires_at <= now)
-                .is_some()
-            {
-                self.active_bans.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        false
-    }
-
-    #[inline]
-    pub fn check_and_count_banned(&self, ip: IpAddr) -> bool {
-        if self.is_ip_banned(ip) {
-            self.banned_rejections.fetch_add(1, Ordering::Relaxed);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn ban_ip(&self, ip: IpAddr, duration_secs: u64, reason: impl Into<String>, auto: bool) {
-        let ip = ip.to_canonical();
-        let now = Instant::now();
-        let now_secs = unix_now_secs();
-        let duration_secs = duration_secs.max(1);
-        let reason = truncate_detail(reason.into(), 140);
-        let expires_at = now
-            .checked_add(Duration::from_secs(duration_secs))
-            .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86_400));
-
-        if self.banned_ips.len() >= MAX_TRACKED_CLIENTS && !self.banned_ips.contains_key(&ip) {
-            self.banned_ips.retain(|_, entry| {
-                if entry.expires_at > now {
-                    true
-                } else {
-                    self.active_bans.fetch_sub(1, Ordering::AcqRel);
-                    false
-                }
-            });
-            if self.banned_ips.len() >= MAX_TRACKED_CLIENTS {
-                let victim = if auto {
-                    // For auto-bans, evict the soonest-expiring existing auto-ban so a full
-                    // table never fails open against active attackers.
-                    self.banned_ips
-                        .iter()
-                        .filter(|entry| entry.value().auto)
-                        .min_by_key(|entry| entry.value().expires_at)
-                        .map(|entry| *entry.key())
-                } else {
-                    self.banned_ips
-                        .iter()
-                        .min_by_key(|entry| entry.value().expires_at)
-                        .map(|entry| *entry.key())
-                };
-                if let Some(soonest) = victim {
-                    if self.banned_ips.remove(&soonest).is_some() {
-                        self.active_bans.fetch_sub(1, Ordering::AcqRel);
-                    }
-                } else {
-                    // Table is 100% full of manual bans; still clear failure_windows so the
-                    // per-IP VecDeque cannot grow without bound.
-                    self.failure_windows.remove(&ip);
-                    return;
-                }
-            }
-        }
-
-        let new_entry = BanEntry {
-            banned_at_secs: now_secs,
-            expires_at,
-            reason: reason.clone(),
-            auto,
-        };
-        // Increment `active_bans` while holding the DashMap shard write lock BEFORE the entry
-        // becomes visible so no concurrent `unban_ip`/expiry can `fetch_sub` before `fetch_add`.
-        match self.banned_ips.entry(ip) {
-            dashmap::mapref::entry::Entry::Occupied(mut slot) => {
-                slot.insert(new_entry);
-            }
-            dashmap::mapref::entry::Entry::Vacant(slot) => {
-                self.active_bans.fetch_add(1, Ordering::AcqRel);
-                slot.insert(new_entry);
-            }
-        }
-        self.failure_windows.remove(&ip);
-
-        if !auto {
-            // Ensure manually banned IPs (even if unseen) appear in the dashboard Clients tab.
-            self.ensure_client_capacity(ip);
-            let mut entry = self.clients.entry(ip).or_insert_with(|| {
-                ClientProfile::new(now_secs, "Security", format!("IP Banned: {reason}"))
-            });
-            entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
-            entry.last_event = format!("IP Banned: {reason}");
-        } else if let Some(mut entry) = self.clients.get_mut(&ip) {
-            entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
-            entry.last_event = format!("IP Banned: {reason}");
-        }
-
-        let event = ClientEventSnapshot {
-            id: self.next_event_id.fetch_add(1, Ordering::Relaxed),
-            timestamp_secs: now_secs,
-            uptime_secs: self.started_at.elapsed().as_secs(),
-            protocol: "Security",
-            event_type: ClientEventKind::IpBanned.as_str(),
-            client_ip: ip.to_string(),
-            client_addr: ip.to_string(),
-            detail: format!("{reason} (for {duration_secs}s)"),
-        };
-        let mut events = self.recent_client_events.write();
-        if events.len() == RECENT_CLIENT_EVENTS_CAPACITY {
-            events.pop_back();
-        }
-        events.push_front(event);
-    }
-
-    pub fn unban_ip(&self, ip: IpAddr) -> bool {
-        let ip = ip.to_canonical();
-        self.failure_windows.remove(&ip);
-        let removed = self.banned_ips.remove(&ip).is_some();
-        if removed {
-            self.active_bans.fetch_sub(1, Ordering::AcqRel);
-            if let Some(mut entry) = self.clients.get_mut(&ip) {
-                entry
-                    .last_seen_secs
-                    .fetch_max(unix_now_secs(), Ordering::Relaxed);
-                entry.last_event = "Unbanned".to_string();
-            }
-        }
-        removed
-    }
-
-    fn maybe_trigger_auto_ban(&self, ip: IpAddr, now: Instant, protocol: &'static str) {
-        let ip = ip.to_canonical();
-        if ip.is_loopback() {
-            return;
-        }
-        let (enabled, max_failures, window_secs, ban_duration_secs, whitelisted) = {
-            let policy = self.security_policy.read();
-            (
-                policy.auto_ban_enabled,
-                policy.max_failures,
-                policy.window_secs,
-                policy.ban_duration_secs,
-                policy.whitelist.contains(&ip),
-            )
-        };
-        if !enabled || whitelisted || self.is_ip_banned(ip) {
-            return;
-        }
-
-        let window_dur = Duration::from_secs(window_secs);
-        // Prevent unbounded tracking table under DDoS from spoofed/random IPs without failing
-        // open: prune expired windows first, then batch-evict the oldest ~5% lowest-count entries.
-        if self.failure_windows.len() >= MAX_TRACKED_CLIENTS
-            && !self.failure_windows.contains_key(&ip)
-        {
-            self.failure_windows.retain(|_, q| {
-                q.back()
-                    .is_some_and(|&ts| now.saturating_duration_since(ts) <= window_dur)
-            });
-            if self.failure_windows.len() >= MAX_TRACKED_CLIENTS {
-                let evict_target = (MAX_TRACKED_CLIENTS / 20).max(1);
-                let mut candidates: Vec<(usize, Option<Instant>, IpAddr)> = self
-                    .failure_windows
-                    .iter()
-                    .map(|e| (e.value().len(), e.value().back().copied(), *e.key()))
-                    .collect();
-                if candidates.len() > evict_target {
-                    candidates
-                        .select_nth_unstable_by_key(evict_target, |(len, last, _)| (*len, *last));
-                    candidates.truncate(evict_target);
-                }
-                for (_, _, victim) in candidates {
-                    self.failure_windows.remove(&victim);
-                }
-            }
-        }
-
-        let cap = (max_failures as usize).max(1);
-        let failure_count = {
-            let mut window = self.failure_windows.entry(ip).or_default();
-            while window
-                .front()
-                .is_some_and(|&ts| now.saturating_duration_since(ts) > window_dur)
-            {
-                window.pop_front();
-            }
-            if window.len() < cap {
-                window.push_back(now);
-            } else {
-                window.pop_front();
-                window.push_back(now);
-            }
-            window.len() as u64
-        };
-
-        if failure_count >= max_failures {
-            self.ban_ip(
-                ip,
-                ban_duration_secs,
-                format!(
-                    "Auto-banned ({protocol}: {failure_count} auth failures in {window_secs}s)"
-                ),
-                true,
-            );
-        }
-    }
-
-    pub fn record_client_connection(&self, ip: IpAddr, protocol: &'static str) {
-        let ip = ip.to_canonical();
-        let now_secs = self.fast_unix_secs();
-        // Fast path: single shared shard read-lock + atomic increments for repeat clients.
-        if let Some(entry) = self.clients.get(&ip) {
-            entry.touch_connection(now_secs, protocol);
-            return;
-        }
-        self.ensure_client_capacity(ip);
-        let entry = self
-            .clients
-            .entry(ip)
-            .or_insert_with(|| ClientProfile::new(now_secs, protocol, "Connected".to_string()));
-        entry.touch_connection(now_secs, protocol);
-    }
-
-    pub fn record_client_auth_success(&self, ip: IpAddr, protocol: &'static str) {
-        let ip = ip.to_canonical();
-        let now_secs = self.fast_unix_secs();
-        // Valid authentication proves the client has legitimate credentials; clear any prior auth failure window.
-        if !self.failure_windows.is_empty() {
-            self.failure_windows.remove(&ip);
-        }
-        if let Some(mut entry) = self.clients.get_mut(&ip) {
-            entry.mark_protocol(protocol);
-            entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
-            entry.auth_successes.fetch_add(1, Ordering::Relaxed);
-            if entry.last_event != "Authenticated" {
-                entry.last_event = "Authenticated".to_string();
-            }
-            return;
-        }
-        self.ensure_client_capacity(ip);
-        let mut entry = self
-            .clients
-            .entry(ip)
-            .or_insert_with(|| ClientProfile::new(now_secs, protocol, "Authenticated".to_string()));
-        entry.mark_protocol(protocol);
-        entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
-        entry.auth_successes.fetch_add(1, Ordering::Relaxed);
-        entry.last_event = "Authenticated".to_string();
-    }
-
-    pub fn record_acl_block(
-        &self,
-        protocol: &'static str,
-        peer_addr: SocketAddr,
-        detail: impl Into<String>,
-    ) {
-        self.acl_blocks.fetch_add(1, Ordering::Relaxed);
-        self.record_client_event(protocol, ClientEventKind::AclBlocked, peer_addr, detail);
-    }
-
-    pub fn record_client_event(
-        &self,
-        protocol: &'static str,
-        kind: ClientEventKind,
-        peer_addr: SocketAddr,
-        detail: impl Into<String>,
-    ) {
-        let now = Instant::now();
-        let now_secs = unix_now_secs();
-        let uptime_secs = now.saturating_duration_since(self.started_at).as_secs();
-        let detail = truncate_detail(detail.into(), 140);
-        let event_type = kind.as_str();
-        let ip = peer_addr.ip().to_canonical();
-
-        self.ensure_client_capacity(ip);
-        {
-            let mut entry = self
-                .clients
-                .entry(ip)
-                .or_insert_with(|| ClientProfile::new(now_secs, protocol, event_type.to_string()));
-            entry.mark_protocol(protocol);
-            entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
-            match kind {
-                ClientEventKind::HandshakeFailed => {
-                    entry.handshake_failures = entry.handshake_failures.saturating_add(1);
-                }
-                ClientEventKind::AuthFailed | ClientEventKind::RequestTimeout => {
-                    entry.auth_failures = entry.auth_failures.saturating_add(1);
-                }
-                ClientEventKind::PlaintextProbe | ClientEventKind::TlsFallback => {
-                    entry.fallbacks = entry.fallbacks.saturating_add(1);
-                }
-                ClientEventKind::AclBlocked | ClientEventKind::IpBanned => {}
-            }
-            entry.last_event = if detail.is_empty() {
-                event_type.to_string()
-            } else {
-                format!("{event_type}: {detail}")
-            };
-        }
-
-        let event = ClientEventSnapshot {
-            id: self.next_event_id.fetch_add(1, Ordering::Relaxed),
-            timestamp_secs: now_secs,
-            uptime_secs,
-            protocol,
-            event_type,
-            client_ip: ip.to_string(),
-            client_addr: peer_addr.to_string(),
-            detail,
-        };
-        {
-            let mut events = self.recent_client_events.write();
-            if events.len() == RECENT_CLIENT_EVENTS_CAPACITY {
-                events.pop_back();
-            }
-            events.push_front(event);
-        }
-
-        // Only repeated authentication failures (invalid password/token/UUID) trigger auto-ban;
-        // transient network errors (handshake timeouts/resets, request timeouts) must never ban users.
-        if kind == ClientEventKind::AuthFailed {
-            self.maybe_trigger_auto_ban(ip, now, protocol);
-        }
-    }
-
-    fn snapshot_security(
-        &self,
-        now: Instant,
-        now_secs: u64,
-    ) -> (SecuritySnapshot, Vec<BannedIpSnapshot>) {
-        self.banned_ips.retain(|_, entry| {
-            if entry.expires_at > now {
-                true
-            } else {
-                self.active_bans.fetch_sub(1, Ordering::AcqRel);
-                false
-            }
-        });
-        let mut banned: Vec<BannedIpSnapshot> = self
-            .banned_ips
-            .iter()
-            .filter(|entry| entry.expires_at > now)
-            .map(|entry| {
-                let remaining_secs = entry.expires_at.saturating_duration_since(now).as_secs();
-                BannedIpSnapshot {
-                    ip: entry.key().to_string(),
-                    banned_at_secs: entry.banned_at_secs,
-                    expires_at_secs: now_secs.saturating_add(remaining_secs),
-                    remaining_secs,
-                    reason: entry.reason.clone(),
-                    auto: entry.auto,
-                }
-            })
-            .collect();
-        banned.sort_unstable_by_key(|b| std::cmp::Reverse(b.banned_at_secs));
-
-        let policy = self.security_policy.read();
-        let security = SecuritySnapshot {
-            auto_ban_enabled: policy.auto_ban_enabled,
-            max_failures: policy.max_failures,
-            window_secs: policy.window_secs,
-            ban_duration_secs: policy.ban_duration_secs,
-            banned_rejections: self.banned_rejections.load(Ordering::Relaxed),
-            acl_blocks: self.acl_blocks.load(Ordering::Relaxed),
-            active_bans: banned.len(),
-        };
-        (security, banned)
-    }
-
-    fn snapshot_certificates(&self, now_secs: u64) -> Vec<CertInfoSnapshot> {
-        self.certificates
-            .read()
-            .values()
-            .map(|rec| {
-                let days_remaining = rec.expires_at_secs.map(|exp| {
-                    let diff = (exp as i128) - (now_secs as i128);
-                    // Euclidean division maps `[0, 86399]` -> `0` (<1d left) and
-                    // `[-86400, -1]` -> `-1` (expired), avoiding false "Expired" on the final day.
-                    diff.div_euclid(86_400) as i64
-                });
-                CertInfoSnapshot {
-                    protocol: rec.protocol.clone(),
-                    path: rec.path.clone(),
-                    expires_at_secs: rec.expires_at_secs,
-                    days_remaining,
-                    last_reloaded_secs: rec.last_reloaded_secs,
-                }
-            })
-            .collect()
+        push_bounded_front(
+            &mut self.recent_closed.write(),
+            RECENT_CLOSED_CAPACITY,
+            record,
+        );
     }
 
     fn process_health_snapshot(&self, now: Instant) -> ProcessHealthSnapshot {
@@ -988,54 +287,6 @@ impl ServerMetrics {
             snapshot: snapshot.clone(),
         });
         snapshot
-    }
-
-    fn snapshot_clients(
-        &self,
-        now: Instant,
-        now_secs: u64,
-    ) -> (Vec<ClientProfileSnapshot>, Vec<ClientEventSnapshot>) {
-        let mut active_bytes_by_ip: HashMap<IpAddr, (u64, u64)> = HashMap::new();
-        for entry in self.incoming_connections.iter() {
-            let e = entry.value();
-            let tx = e.bytes_tx.load(Ordering::Relaxed);
-            let rx = e.bytes_rx.load(Ordering::Relaxed);
-            let totals = active_bytes_by_ip.entry(e.peer_ip).or_insert((0, 0));
-            totals.0 = totals.0.saturating_add(tx);
-            totals.1 = totals.1.saturating_add(rx);
-        }
-
-        let mut clients: Vec<_> = self
-            .clients
-            .iter()
-            .map(|entry| {
-                let ip = *entry.key();
-                let (active_tx, active_rx) = active_bytes_by_ip.get(&ip).copied().unwrap_or((0, 0));
-                let ban_expires_secs =
-                    self.banned_ips
-                        .get(&ip)
-                        .filter(|b| b.expires_at > now)
-                        .map(|b| {
-                            now_secs.saturating_add(
-                                b.expires_at.saturating_duration_since(now).as_secs(),
-                            )
-                        });
-                entry
-                    .value()
-                    .snapshot(ip, active_tx, active_rx, ban_expires_secs)
-            })
-            .collect();
-        clients.sort_unstable_by_key(|c| {
-            (
-                std::cmp::Reverse(c.is_banned),
-                std::cmp::Reverse(c.last_seen_secs),
-                std::cmp::Reverse(c.auth_failures + c.handshake_failures),
-            )
-        });
-        clients.truncate(MAX_SNAPSHOT_CONNECTIONS);
-
-        let recent_client_events = self.recent_client_events.read().iter().cloned().collect();
-        (clients, recent_client_events)
     }
 
     fn snapshot_connections(
@@ -1154,14 +405,7 @@ impl ServerMetrics {
         let now = Instant::now();
         let now_secs = unix_now_secs();
         if self.active_bans.load(Ordering::Acquire) > 0 {
-            self.banned_ips.retain(|_, entry| {
-                if entry.expires_at > now {
-                    true
-                } else {
-                    self.active_bans.fetch_sub(1, Ordering::AcqRel);
-                    false
-                }
-            });
+            self.prune_expired_bans(now);
         }
         let (tx_bps, rx_bps) = {
             let history = self.history.read();

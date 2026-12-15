@@ -411,22 +411,7 @@ mod imp {
     }
 
     fn set_tcp_ulp_tls(fd: std::os::fd::RawFd) -> io::Result<()> {
-        const ULP_NAME: &[u8] = b"tls\0";
-        // SAFETY: Valid established TCP socket fd and NUL-terminated `"tls\0"` ULP name.
-        let ret = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_TCP,
-                TCP_ULP,
-                ULP_NAME.as_ptr().cast(),
-                ULP_NAME.len() as libc::socklen_t,
-            )
-        };
-        if ret == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        crate::net::util::setsockopt_bytes(fd, libc::SOL_TCP, TCP_ULP, b"tls\0")
     }
 
     fn set_tls_direction(
@@ -434,23 +419,7 @@ mod imp {
         dir: libc::c_int,
         info: &KernelCryptoInfo,
     ) -> io::Result<()> {
-        let bytes = info.as_bytes();
-        // SAFETY: Valid TCP socket fd with `tls` ULP enabled and properly sized `#[repr(C)]`
-        // `tls12_crypto_info_*` struct matching `<linux/tls.h>`.
-        let ret = unsafe {
-            libc::setsockopt(
-                fd,
-                SOL_TLS,
-                dir,
-                bytes.as_ptr().cast(),
-                bytes.len() as libc::socklen_t,
-            )
-        };
-        if ret == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        crate::net::util::setsockopt_bytes(fd, SOL_TLS, dir, info.as_bytes())
     }
 
     pub struct KtlsAccepted {

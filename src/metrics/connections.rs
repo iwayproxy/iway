@@ -185,7 +185,7 @@ impl OutgoingConnGuard {
     }
 
     pub fn set_resolved_addr(&self, addr: SocketAddr) {
-        if *self.entry.resolved_addr.read() == Some(addr) {
+        if self.resolved_addr_matches(addr) {
             return;
         }
         *self.entry.resolved_addr.write() = Some(addr);
