@@ -20,6 +20,7 @@ server_addr = "[::]:443"
 cert_path = "server.crt"
 key_path = "server.key"
 # udp_endpoints = 1 # Increase (>1) on Linux for SO_REUSEPORT multi-socket QUIC sharding
+# congestion_control = "bbr" # bbr | cubic | new_reno
 
 [[tuic.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"

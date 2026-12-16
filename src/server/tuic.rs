@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::authenticate::tuic::TuicAuthenticationManager;
 use crate::common::SecretBytes;
+use crate::config::TuicCongestionControl;
 use crate::metrics::{ClientEventKind, ServerMetrics};
 use crate::net::quic_cc::TuicBbrConfig;
 use crate::net::quic_udp::wrap_fast_quic_udp_socket;
@@ -27,12 +28,13 @@ use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig, VarInt};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 pub struct TuicServer {
     name: &'static str,
     socket: SocketAddr,
     udp_endpoints: usize,
+    congestion_control: TuicCongestionControl,
     eps: Vec<Endpoint>,
     certs: TlsCertManager,
     auth: Arc<TuicAuthenticationManager>,
@@ -88,6 +90,7 @@ impl TuicServer {
             name: "TUIC v5",
             socket,
             udp_endpoints: config.tuic().udp_endpoints().max(1),
+            congestion_control: config.tuic().congestion_control(),
             eps: Vec::new(),
             certs: TlsCertManager::new(
                 "TUIC v5",
@@ -420,8 +423,11 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
 }
 
 /// Maximum UDP payload size advertised in QUIC `max_udp_payload_size` transport parameter
-/// and used as the PLPMTUD upper bound (9000 B jumbo Ethernet minus IPv6+UDP headers).
-pub const TUIC_MAX_UDP_PAYLOAD_SIZE: u16 = 8952;
+/// and used as the PLPMTUD upper bound (1500 B standard Internet Ethernet MTU minus 40 B IPv6
+/// and 8 B UDP headers). Keeping this at 1452 B prevents Quinn's binary-search PLPMTUD from
+/// blasting 5 KB / 3 KB / 2 KB black-holed probes on real Internet paths (which otherwise waste
+/// ~10 s stuck at 1200 B and can trigger ISP/NAT UDP policing).
+pub const TUIC_MAX_UDP_PAYLOAD_SIZE: u16 = 1452;
 
 pub fn build_tuic_endpoint_config() -> Result<EndpointConfig, Error> {
     let mut ec = EndpointConfig::default();
@@ -431,28 +437,46 @@ pub fn build_tuic_endpoint_config() -> Result<EndpointConfig, Error> {
 }
 
 pub fn build_tuic_transport_config() -> Result<TransportConfig, Error> {
+    build_tuic_transport_config_with_cc(TuicCongestionControl::Bbr)
+}
+
+pub fn build_tuic_transport_config_with_cc(
+    cc: TuicCongestionControl,
+) -> Result<TransportConfig, Error> {
     let mut tc = TransportConfig::default();
 
     let mut mtu_discovery = quinn::MtuDiscoveryConfig::default();
-    // Safe on all paths: RFC 8899 PLPMTUD probes upward once after handshake from the 1200 B
-    // floor (converging to ~1452 B on standard Internet paths or up to 8952 B on jumbo VPCs/LANs).
-    // Keep the RFC 8899 10-minute re-probe interval so standard 1500 B Internet paths are never
-    // bombarded with oversized probes every minute (which can trigger ISP UDP policing).
+    // Safe on all Internet paths: RFC 8899 PLPMTUD probes upward once after handshake from the
+    // 1200 B floor to 1452 B in ~3 RTTs without sending oversized jumbo UDP probes.
     mtu_discovery
         .upper_bound(TUIC_MAX_UDP_PAYLOAD_SIZE)
-        .minimum_change(64)
+        .minimum_change(32)
         .interval(Duration::from_secs(600))
         .black_hole_cooldown(Duration::from_secs(60));
 
-    let mut bbr = TuicBbrConfig::default();
-    // Loss-tolerant BBRv2-style congestion control with a 512 KiB initial window:
-    // avoids CUBIC's gradual collapse under random WAN packet loss (0.2-2%), eliminates
-    // pacer starvation on jittery/low-RTT links, and ramps up 2x faster on WAN BDP paths
-    // without overflowing shared OS UDP RX buffers under multi-connection fan-in.
-    bbr.initial_window(512 * 1024);
+    const INITIAL_CONGESTION_WINDOW: u64 = 512 * 1024;
+    let cc_factory: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> = match cc {
+        TuicCongestionControl::Bbr => {
+            let mut bbr = TuicBbrConfig::default();
+            bbr.initial_window(INITIAL_CONGESTION_WINDOW);
+            Arc::new(bbr)
+        }
+        TuicCongestionControl::Cubic => {
+            let mut cubic = quinn::congestion::CubicConfig::default();
+            cubic.initial_window(INITIAL_CONGESTION_WINDOW);
+            Arc::new(cubic)
+        }
+        TuicCongestionControl::NewReno => {
+            let mut reno = quinn::congestion::NewRenoConfig::default();
+            reno.initial_window(INITIAL_CONGESTION_WINDOW);
+            Arc::new(reno)
+        }
+    };
 
     // Keep `initial_mtu` at the RFC 9000 §14.1 safe floor (1200 B UDP payload) so large
     // post-quantum TLS 1.3 handshake flights never black-hole on constrained-MTU paths.
+    // Keep `initial_rtt` at 100 ms so >75 ms international WAN links never fire spurious
+    // handshake PTOs or overflow first-hop ISP queues with a 25 MB/s initial pacer burst.
     // Leave `ack_frequency_config` at `None` (RFC default = ACK every 2 packets) so tail
     // bursts at the end of a stream/request never incur a `max_ack_delay` wait.
     // Keep `send_fairness(true)` (Quinn default) so a sustained bulk download on one stream
@@ -465,12 +489,12 @@ pub fn build_tuic_transport_config() -> Result<TransportConfig, Error> {
         .packet_threshold(5)
         .datagram_receive_buffer_size(Some(8 * 1024 * 1024))
         .datagram_send_buffer_size(8 * 1024 * 1024)
-        .initial_rtt(Duration::from_millis(25))
+        .initial_rtt(Duration::from_millis(100))
         .initial_mtu(1200)
         .min_mtu(1200)
         .mtu_discovery_config(Some(mtu_discovery))
         .keep_alive_interval(Some(Duration::from_secs(15)))
-        .congestion_controller_factory(Arc::new(bbr))
+        .congestion_controller_factory(cc_factory)
         .max_idle_timeout(Some(
             Duration::from_secs(60)
                 .try_into()
@@ -502,11 +526,12 @@ impl Server for TuicServer {
 
         let mut config = ServerConfig::with_crypto(Arc::new(quic_server_config));
 
-        let transport_config = build_tuic_transport_config()?;
+        let transport_config = build_tuic_transport_config_with_cc(self.congestion_control)?;
 
         config.transport_config(Arc::new(transport_config));
 
         const QUIC_UDP_SOCKET_BUF_BYTES: usize = 16 * 1024 * 1024;
+        let cc_mode = self.congestion_control;
         let eps = bind_reuse_port_shards(
             self.udp_endpoints,
             self.socket,
@@ -526,11 +551,19 @@ impl Server for TuicServer {
                         (sock_ref.recv_buffer_size(), sock_ref.send_buffer_size())
                     {
                         info!(
-                            "[TUIC v5] UDP socket buffers: rcvbuf={} KiB, sndbuf={} KiB (endpoints={})",
+                            "[TUIC v5] UDP socket buffers: rcvbuf={} KiB, sndbuf={} KiB (endpoints={}, cc={})",
                             rcv / 1024,
                             snd / 1024,
-                            endpoint_count
+                            endpoint_count,
+                            cc_mode
                         );
+                        if rcv < 1024 * 1024 || snd < 1024 * 1024 {
+                            warn!(
+                                "[TUIC v5] OS UDP socket buffer is small (rcvbuf={} KiB, sndbuf={} KiB) and will throttle QUIC throughput under bursty WAN traffic; raise net.core.rmem_max and net.core.wmem_max (e.g. `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216`)",
+                                rcv / 1024,
+                                snd / 1024
+                            );
+                        }
                     }
                 }
                 let ep = Endpoint::new_with_abstract_socket(
@@ -686,6 +719,14 @@ mod tests {
             "PLPMTUD should remain enabled to probe upward after handshake: {debug_repr}"
         );
         assert!(
+            debug_repr.contains("upper_bound: 1452"),
+            "PLPMTUD upper_bound should stay at standard 1452 B Internet MTU to avoid black-holed jumbo probes: {debug_repr}"
+        );
+        assert!(
+            debug_repr.contains("initial_rtt: 100ms"),
+            "initial_rtt should be 100ms so WAN handshakes avoid spurious PTOs and initial queue blowouts: {debug_repr}"
+        );
+        assert!(
             debug_repr.contains("ack_frequency_config: None"),
             "ack_frequency_config should stay None so tail bursts never incur max_ack_delay waits: {debug_repr}"
         );
@@ -693,5 +734,8 @@ mod tests {
             debug_repr.contains("send_fairness: true"),
             "send_fairness must remain enabled so bulk downloads never starve sibling TUIC streams: {debug_repr}"
         );
+        // Ensure alternative congestion controllers construct cleanly.
+        assert!(build_tuic_transport_config_with_cc(TuicCongestionControl::Cubic).is_ok());
+        assert!(build_tuic_transport_config_with_cc(TuicCongestionControl::NewReno).is_ok());
     }
 }

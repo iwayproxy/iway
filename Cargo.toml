@@ -10,7 +10,7 @@ dashmap = "6.1.0"
 thiserror = "2.0.18"
 anyhow = "1.0.100"
 
-tokio = { version = "1.53.2", features = [
+tokio = { version = "1.54.2", features = [
     "io-util",
     "macros",
     "net",
@@ -27,8 +27,10 @@ quinn = { version = "0.11.12", default-features = false, features = [
     "rustls-aws-lc-rs",
 ] }
 quinn-proto = { version = "0.11.12", default-features = false }
+# Must stay on the same semver major version as `quinn`'s `quinn-udp` dependency so trait types
+# match and `fast-apple-datapath` feature unification applies to `quinn`.
 quinn-udp = { version = "0.5.16", features = ["fast-apple-datapath"] }
-socket2 = "0.6.1"
+socket2 = "0.6.7"
 rustls = { version = "0.23.40", default-features = false, features = [
     "aws_lc_rs",
     "logging",
@@ -42,9 +44,9 @@ sha2 = "0.11.3"
 
 arc-swap = "1.5"
 
-tracing = "0.1"
-tracing-subscriber = "0.3"
-tracing-appender = "0.2"
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+tracing-appender = "0.2.6"
 
 zeroize = { version = "1.6", features = ["derive"] }
 subtle = "2.5"
@@ -89,4 +91,3 @@ codegen-units = 1
 panic = "abort"
 strip = true
 debug = false
-

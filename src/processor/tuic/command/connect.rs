@@ -446,12 +446,12 @@ async fn copy_tcp_to_quic_counted(
         }
         // Coalesce any immediately-buffered kernel TCP bytes without blocking so bulk
         // downloads submit larger `Bytes` slabs and minimize QUIC connection-mutex wakeups.
+        // Break on any non-fatal/read error too so already-buffered bytes in `buf` are
+        // delivered to QUIC first; the next `read_buf().await` will surface persistent errors.
         while buf.len() < COALESCE_TARGET && buf.capacity() - buf.len() >= 16 * 1024 {
             match tcp_read.try_read_buf(&mut buf) {
-                Ok(0) => break,
+                Ok(0) | Err(_) => break,
                 Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(err) => return Err(err.into()),
             }
         }
         let chunk_len = buf.len();

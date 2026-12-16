@@ -216,6 +216,25 @@ impl TrojanConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuicCongestionControl {
+    #[default]
+    Bbr,
+    Cubic,
+    NewReno,
+}
+
+impl std::fmt::Display for TuicCongestionControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bbr => f.write_str("bbr"),
+            Self::Cubic => f.write_str("cubic"),
+            Self::NewReno => f.write_str("new_reno"),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct TuicConfig {
@@ -225,6 +244,7 @@ pub struct TuicConfig {
     key_path: String,
     users: Vec<UserConfig>,
     udp_endpoints: usize,
+    congestion_control: TuicCongestionControl,
 }
 
 impl Default for TuicConfig {
@@ -236,6 +256,7 @@ impl Default for TuicConfig {
             key_path: DEFAULT_KEY_PATH.to_string(),
             users: Vec::new(),
             udp_endpoints: 1,
+            congestion_control: TuicCongestionControl::Bbr,
         }
     }
 }
@@ -248,6 +269,7 @@ impl TuicConfig {
         ref key_path -> &str;
         ref users -> &[UserConfig];
         copy udp_endpoints -> usize;
+        copy congestion_control -> TuicCongestionControl;
     }
 
     pub fn parse_users(&self) -> Result<Vec<(uuid::Uuid, Arc<SecretBytes>)>> {
@@ -629,6 +651,10 @@ impl Config {
             self.tuic.udp_endpoints != next.tuic.udp_endpoints,
             "tuic.udp_endpoints",
         );
+        check(
+            self.tuic.congestion_control != next.tuic.congestion_control,
+            "tuic.congestion_control",
+        );
 
         check(self.trojan.enabled != next.trojan.enabled, "trojan.enabled");
         check(
@@ -948,5 +974,29 @@ mod tests {
                 "runtime.ktls",
             ]
         );
+    }
+
+    #[test]
+    fn parses_tuic_congestion_control_modes() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            default_cfg.tuic().congestion_control(),
+            TuicCongestionControl::Bbr
+        );
+
+        let cubic_cfg: Config = toml::from_str("[tuic]\ncongestion_control = \"cubic\"\n").unwrap();
+        assert_eq!(
+            cubic_cfg.tuic().congestion_control(),
+            TuicCongestionControl::Cubic
+        );
+
+        let reno_cfg: Config =
+            toml::from_str("[tuic]\ncongestion_control = \"new_reno\"\n").unwrap();
+        assert_eq!(
+            reno_cfg.tuic().congestion_control(),
+            TuicCongestionControl::NewReno
+        );
+
+        assert!(toml::from_str::<Config>("[tuic]\ncongestion_control = \"invalid\"\n").is_err());
     }
 }
