@@ -15,8 +15,8 @@ use crate::processor::tuic::notifier::OneShotNotifier;
 use crate::server::tls::{TlsCertManager, build_quic_tls_server_config};
 
 use super::{
-    Server, ServerStatus, drain_connections, resolve_reuse_port_shards, wait_for_connection_slot,
-    wait_for_shutdown,
+    Server, ServerStatus, bind_reuse_port_shards, drain_connections, join_all_first_error,
+    wait_for_connection_slot, wait_for_shutdown,
 };
 
 use anyhow::{Context, Error, Result, bail};
@@ -36,20 +36,9 @@ pub struct TuicServer {
     certs: TlsCertManager,
     auth: Arc<TuicAuthenticationManager>,
     status: ServerStatus,
-    processor: Arc<TuicConnectionProcessor>,
-    max_reassembly_bytes_per_session: usize,
-    max_udp_sessions: usize,
-    session_timeout: Duration,
-    socket_timeout: Duration,
-    max_connections: usize,
-    max_tasks_per_connection: usize,
-    connection_handshake_timeout: Duration,
-    auth_timeout: Duration,
-    shutdown_grace_period: Duration,
-    shutdown: CancellationToken,
+    accept_ctx: Arc<TuicAcceptContext>,
     shutdown_rx: Option<Receiver<()>>,
-    metrics: Arc<ServerMetrics>,
-    accept_tasks: Vec<JoinHandle<()>>,
+    accept_tasks: Vec<JoinHandle<Result<(), Error>>>,
 }
 
 impl TuicServer {
@@ -83,6 +72,23 @@ impl TuicServer {
             Arc::clone(&metrics),
         ));
 
+        let accept_ctx = Arc::new(TuicAcceptContext {
+            processor,
+            max_reassembly_bytes_per_session: config
+                .udp_session()
+                .max_reassembly_bytes_per_session(),
+            max_udp_sessions: config.udp_session().max_sessions(),
+            session_timeout: config.udp_session().session_timeout(),
+            socket_timeout: config.udp_session().socket_timeout(),
+            connection_slots: Arc::new(tokio::sync::Semaphore::new(max_connections)),
+            max_tasks_per_connection: config.runtime().max_tasks_per_connection(),
+            connection_handshake_timeout: config.runtime().tls_handshake_timeout(),
+            auth_timeout: config.runtime().auth_timeout(),
+            shutdown_grace_period: config.runtime().shutdown_grace_period(),
+            shutdown: CancellationToken::new(),
+            metrics,
+        });
+
         Ok(Self {
             name: "TUIC v5",
             socket,
@@ -95,21 +101,8 @@ impl TuicServer {
             ),
             auth,
             status: ServerStatus::Initializing(Instant::now()),
-            processor,
-            max_reassembly_bytes_per_session: config
-                .udp_session()
-                .max_reassembly_bytes_per_session(),
-            max_udp_sessions: config.udp_session().max_sessions(),
-            session_timeout: config.udp_session().session_timeout(),
-            socket_timeout: config.udp_session().socket_timeout(),
-            max_connections,
-            max_tasks_per_connection: config.runtime().max_tasks_per_connection(),
-            connection_handshake_timeout: config.runtime().tls_handshake_timeout(),
-            auth_timeout: config.runtime().auth_timeout(),
-            shutdown_grace_period: config.runtime().shutdown_grace_period(),
-            shutdown: CancellationToken::new(),
+            accept_ctx,
             shutdown_rx,
-            metrics,
             accept_tasks: Vec::new(),
         })
     }
@@ -157,7 +150,7 @@ async fn run_accept_loop(
     endpoint: Endpoint,
     ctx: Arc<TuicAcceptContext>,
     mut shutdown_rx: Option<Receiver<()>>,
-) {
+) -> Result<(), Error> {
     let mut connections = JoinSet::new();
 
     loop {
@@ -220,7 +213,98 @@ async fn run_accept_loop(
         });
     }
 
+    ctx.shutdown.cancel();
     drain_connections(&mut connections, ctx.shutdown_grace_period, "TUIC v5").await;
+    Ok(())
+}
+
+async fn await_quic_handshake_step<T, E, Fut>(
+    ctx: &TuicAcceptContext,
+    peer_addr: SocketAddr,
+    hs_meta: Option<&str>,
+    deadline: tokio::time::Instant,
+    fut: Fut,
+) -> Option<T>
+where
+    E: std::fmt::Display,
+    Fut: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    let result = tokio::select! {
+        biased;
+        _ = ctx.shutdown.cancelled() => return None,
+        res = tokio::time::timeout_at(deadline, fut) => res,
+    };
+    match result {
+        Ok(Ok(val)) => Some(val),
+        Ok(Err(error)) => {
+            record_handshake_failure(
+                &ctx.metrics,
+                peer_addr,
+                hs_meta,
+                &format!("failed: {error}"),
+            );
+            None
+        }
+        Err(_) => {
+            record_handshake_failure(
+                &ctx.metrics,
+                peer_addr,
+                hs_meta,
+                &format!("timed out ({:?})", ctx.connection_handshake_timeout),
+            );
+            None
+        }
+    }
+}
+
+async fn monitor_zero_rtt_handshake(
+    zero_rtt_accepted: impl std::future::Future<Output = bool>,
+    hs_tx: tokio::sync::watch::Sender<Option<bool>>,
+    connection: &quinn::Connection,
+    context: &RuntimeContext,
+    ctx: &TuicAcceptContext,
+    hs_meta: Option<&str>,
+    deadline: tokio::time::Instant,
+) {
+    let peer_addr = connection.remote_address();
+    tokio::select! {
+        biased;
+        _accepted_0rtt = zero_rtt_accepted => {
+            if let Some(error) = connection.close_reason()
+                && !context.is_authenticated()
+            {
+                if !matches!(
+                    error,
+                    quinn::ConnectionError::LocallyClosed
+                        | quinn::ConnectionError::ApplicationClosed(_)
+                ) {
+                    record_handshake_failure(
+                        &ctx.metrics,
+                        peer_addr,
+                        hs_meta,
+                        &format!("failed: {error}"),
+                    );
+                }
+                context.mark_auth_recorded();
+                let _ = hs_tx.send(Some(false));
+                context.auth_done(false).await;
+                return;
+            }
+            let _ = hs_tx.send(Some(true));
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            context.mark_auth_recorded();
+            let _ = hs_tx.send(Some(false));
+            context.auth_done(false).await;
+            record_handshake_failure(
+                &ctx.metrics,
+                peer_addr,
+                hs_meta,
+                &format!("timed out ({:?})", ctx.connection_handshake_timeout),
+            );
+            connection.close(0u32.into(), b"handshake timeout");
+        }
+    }
 }
 
 async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcceptContext>) {
@@ -240,10 +324,19 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
         }
     };
     let handshake_deadline = tokio::time::Instant::now() + ctx.connection_handshake_timeout;
-    let hs_meta = match tokio::time::timeout_at(handshake_deadline, connecting.handshake_data())
+    let hs_meta = {
+        let Some(hs_data) = await_quic_handshake_step(
+            &ctx,
+            peer_addr,
+            None,
+            handshake_deadline,
+            connecting.handshake_data(),
+        )
         .await
-    {
-        Ok(Ok(data)) => data
+        else {
+            return;
+        };
+        hs_data
             .downcast_ref::<quinn::crypto::rustls::HandshakeData>()
             .map(|hs| {
                 let sni = hs.server_name.as_deref().unwrap_or("-");
@@ -253,44 +346,24 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
                     .map(|p| String::from_utf8_lossy(p).into_owned())
                     .unwrap_or_else(|| "-".to_string());
                 format!("sni={sni}, alpn={alpn}")
-            }),
-        Ok(Err(error)) => {
-            record_handshake_failure(&ctx.metrics, peer_addr, None, &format!("failed: {error}"));
-            return;
-        }
-        Err(_) => {
-            record_handshake_failure(
-                &ctx.metrics,
-                peer_addr,
-                None,
-                &format!("timed out ({:?})", ctx.connection_handshake_timeout),
-            );
-            return;
-        }
+            })
     };
     let (connection, zero_rtt_accepted) = match connecting.into_0rtt() {
         Ok((connection, zero_rtt_accepted)) => (connection, Some(zero_rtt_accepted)),
-        Err(connecting) => match tokio::time::timeout_at(handshake_deadline, connecting).await {
-            Ok(Ok(connection)) => (connection, None),
-            Ok(Err(error)) => {
-                record_handshake_failure(
-                    &ctx.metrics,
-                    peer_addr,
-                    hs_meta.as_deref(),
-                    &format!("failed: {error}"),
-                );
+        Err(connecting) => {
+            let Some(connection) = await_quic_handshake_step(
+                &ctx,
+                peer_addr,
+                hs_meta.as_deref(),
+                handshake_deadline,
+                connecting,
+            )
+            .await
+            else {
                 return;
-            }
-            Err(_) => {
-                record_handshake_failure(
-                    &ctx.metrics,
-                    peer_addr,
-                    hs_meta.as_deref(),
-                    &format!("timed out ({:?})", ctx.connection_handshake_timeout),
-                );
-                return;
-            }
-        },
+            };
+            (connection, None)
+        }
     };
 
     let _conn_guard = ctx.metrics.tuic.track_connection();
@@ -320,51 +393,18 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
     let connection = Arc::new(connection);
     debug!("New TUIC connection (ID: {})", connection.stable_id());
 
-    let hs_conn = Arc::clone(&connection);
-    let hs_metrics = Arc::clone(&ctx.metrics);
-    let hs_context = Arc::clone(&context);
-    let hs_timeout = ctx.connection_handshake_timeout;
-    let handshake_monitor = async move {
-        let Some(zero_rtt_accepted) = zero_rtt_accepted else {
-            return;
-        };
-        tokio::select! {
-            biased;
-            _accepted_0rtt = zero_rtt_accepted => {
-                if let Some(error) = hs_conn.close_reason()
-                    && !hs_context.is_authenticated()
-                {
-                    if !matches!(
-                        error,
-                        quinn::ConnectionError::LocallyClosed
-                            | quinn::ConnectionError::ApplicationClosed(_)
-                    ) {
-                        record_handshake_failure(
-                            &hs_metrics,
-                            peer_addr,
-                            hs_meta.as_deref(),
-                            &format!("failed: {error}"),
-                        );
-                    }
-                    hs_context.mark_auth_recorded();
-                    let _ = hs_tx.send(Some(false));
-                    hs_context.auth_done(false).await;
-                    return;
-                }
-                let _ = hs_tx.send(Some(true));
-            }
-            _ = tokio::time::sleep_until(handshake_deadline) => {
-                hs_context.mark_auth_recorded();
-                let _ = hs_tx.send(Some(false));
-                hs_context.auth_done(false).await;
-                record_handshake_failure(
-                    &hs_metrics,
-                    peer_addr,
-                    hs_meta.as_deref(),
-                    &format!("timed out ({hs_timeout:?})"),
-                );
-                hs_conn.close(0u32.into(), b"handshake timeout");
-            }
+    let handshake_monitor = async {
+        if let Some(zero_rtt) = zero_rtt_accepted {
+            monitor_zero_rtt_handshake(
+                zero_rtt,
+                hs_tx,
+                &connection,
+                &context,
+                &ctx,
+                hs_meta.as_deref(),
+                handshake_deadline,
+            )
+            .await;
         }
     };
 
@@ -425,12 +465,13 @@ pub fn build_tuic_transport_config() -> Result<TransportConfig, Error> {
     // post-quantum TLS 1.3 handshake flights never black-hole on constrained-MTU paths.
     // Leave `ack_frequency_config` at `None` (RFC default) so clients with a 25 ms `min_ack_delay`
     // never stall waiting for batched ACKs or delay loss recovery on WAN paths.
+    // Keep `send_fairness(true)` (Quinn default) so a sustained bulk download on one stream
+    // never starves sibling TCP streams or QUIC-mode UDP replies sharing the TUIC connection.
     tc.max_concurrent_bidi_streams(1024u32.into())
         .max_concurrent_uni_streams(1024u32.into())
         .stream_receive_window(VarInt::from_u32(16 * 1024 * 1024))
         .receive_window(VarInt::from_u32(32 * 1024 * 1024))
         .send_window(32 * 1024 * 1024)
-        .send_fairness(false)
         .packet_threshold(5)
         .datagram_receive_buffer_size(Some(4 * 1024 * 1024))
         .datagram_send_buffer_size(4 * 1024 * 1024)
@@ -455,7 +496,7 @@ impl Server for TuicServer {
     }
 
     async fn init(&mut self) -> Result<Instant, Error> {
-        let cert_resolver = self.certs.init(&self.metrics)?;
+        let cert_resolver = self.certs.init(&self.accept_ctx.metrics)?;
 
         let mut rustls_config = build_quic_tls_server_config(cert_resolver)?;
 
@@ -471,47 +512,47 @@ impl Server for TuicServer {
         config.transport_config(Arc::new(transport_config));
 
         const QUIC_UDP_SOCKET_BUF_BYTES: usize = 16 * 1024 * 1024;
-        let endpoint_count = resolve_reuse_port_shards(self.udp_endpoints, "TUIC v5", "endpoint");
-        let reuse_port = endpoint_count > 1;
-
-        let mut bind_addr = self.socket;
-        let mut eps = Vec::with_capacity(endpoint_count);
-        for idx in 0..endpoint_count {
-            let std_socket = bind_tuned_udp_socket_with_reuse_port(
-                bind_addr,
-                QUIC_UDP_SOCKET_BUF_BYTES,
-                reuse_port,
-            )
-            .with_context(|| format!("Failed to bind TUIC UDP socket #{idx} on {bind_addr}"))?;
-            if idx == 0 {
-                if bind_addr.port() == 0 {
-                    bind_addr = std_socket.local_addr().unwrap_or(bind_addr);
+        let eps = bind_reuse_port_shards(
+            self.udp_endpoints,
+            self.socket,
+            "TUIC v5",
+            "endpoint",
+            |idx, bind_addr, reuse_port, endpoint_count| {
+                let std_socket = bind_tuned_udp_socket_with_reuse_port(
+                    bind_addr,
+                    QUIC_UDP_SOCKET_BUF_BYTES,
+                    reuse_port,
+                )
+                .with_context(|| format!("Failed to bind TUIC UDP socket #{idx} on {bind_addr}"))?;
+                let resolved = std_socket.local_addr().ok();
+                if idx == 0 {
+                    let sock_ref = socket2::SockRef::from(&std_socket);
+                    if let (Ok(rcv), Ok(snd)) =
+                        (sock_ref.recv_buffer_size(), sock_ref.send_buffer_size())
+                    {
+                        info!(
+                            "[TUIC v5] UDP socket buffers: rcvbuf={} KiB, sndbuf={} KiB (endpoints={})",
+                            rcv / 1024,
+                            snd / 1024,
+                            endpoint_count
+                        );
+                    }
                 }
-                let sock_ref = socket2::SockRef::from(&std_socket);
-                if let (Ok(rcv), Ok(snd)) =
-                    (sock_ref.recv_buffer_size(), sock_ref.send_buffer_size())
-                {
-                    info!(
-                        "[TUIC v5] UDP socket buffers: rcvbuf={} KiB, sndbuf={} KiB (endpoints={})",
-                        rcv / 1024,
-                        snd / 1024,
-                        endpoint_count
-                    );
-                }
-            }
-            let ep = Endpoint::new_with_abstract_socket(
-                build_tuic_endpoint_config()?,
-                Some(config.clone()),
-                wrap_fast_quic_udp_socket(std_socket)?,
-                Arc::new(TokioRuntime),
-            )?;
-            eps.push(ep);
-        }
+                let ep = Endpoint::new_with_abstract_socket(
+                    build_tuic_endpoint_config()?,
+                    Some(config.clone()),
+                    wrap_fast_quic_udp_socket(std_socket)?,
+                    Arc::new(TokioRuntime),
+                )?;
+                Ok((ep, resolved))
+            },
+        )?;
 
         let local_addr = eps[0].local_addr().unwrap_or(self.socket);
         self.eps = eps;
         self.status = ServerStatus::Initialized(Instant::now());
-        self.metrics
+        self.accept_ctx
+            .metrics
             .register_server(self.name, &local_addr.to_string(), "Initialized");
         Ok(Instant::now())
     }
@@ -532,32 +573,20 @@ impl Server for TuicServer {
             self.eps.len()
         );
 
-        let accept_ctx = Arc::new(TuicAcceptContext {
-            processor: Arc::clone(&self.processor),
-            max_reassembly_bytes_per_session: self.max_reassembly_bytes_per_session,
-            max_udp_sessions: self.max_udp_sessions,
-            session_timeout: self.session_timeout,
-            socket_timeout: self.socket_timeout,
-            connection_slots: Arc::new(tokio::sync::Semaphore::new(self.max_connections)),
-            max_tasks_per_connection: self.max_tasks_per_connection,
-            connection_handshake_timeout: self.connection_handshake_timeout,
-            auth_timeout: self.auth_timeout,
-            shutdown_grace_period: self.shutdown_grace_period,
-            shutdown: self.shutdown.clone(),
-            metrics: Arc::clone(&self.metrics),
-        });
         self.accept_tasks.clear();
         for ep in &self.eps {
             self.accept_tasks.push(tokio::spawn(run_accept_loop(
                 ep.clone(),
-                Arc::clone(&accept_ctx),
+                Arc::clone(&self.accept_ctx),
                 self.shutdown_rx.clone(),
             )));
         }
 
         let instant = Instant::now();
         self.status = ServerStatus::Running(instant);
-        self.metrics.set_server_status(self.name, "Running");
+        self.accept_ctx
+            .metrics
+            .set_server_status(self.name, "Running");
         Ok(instant)
     }
 
@@ -566,8 +595,10 @@ impl Server for TuicServer {
             ServerStatus::Running(_) | ServerStatus::Initialized(_) => {
                 info!("Stopping TUIC server");
                 self.status = ServerStatus::Stopped(Instant::now());
-                self.metrics.set_server_status(self.name, "Stopped");
-                self.shutdown.cancel();
+                self.accept_ctx
+                    .metrics
+                    .set_server_status(self.name, "Stopped");
+                self.accept_ctx.shutdown.cancel();
 
                 for ep in &self.eps {
                     ep.close(0u32.into(), b"Server shutdown");
@@ -576,9 +607,8 @@ impl Server for TuicServer {
                     info!("TUIC endpoint(s) closed");
                 }
                 self.eps.clear();
-                for accept_task in self.accept_tasks.drain(..) {
-                    accept_task.await.context("TUIC accept loop task failed")?;
-                }
+                join_all_first_error(self.accept_tasks.drain(..), "TUIC accept loop task failed")
+                    .await?;
                 Ok(Instant::now())
             }
             ServerStatus::Initializing(_) => bail!("Cannot stop: server is still initializing"),
@@ -602,7 +632,7 @@ impl Server for TuicServer {
 
         // Load and validate the new TLS certificate before mutating auth or stored paths.
         self.certs
-            .reload_from(plan.cert_path, plan.key_path, &self.metrics)?;
+            .reload_from(plan.cert_path, plan.key_path, &self.accept_ctx.metrics)?;
         self.auth.update_users(plan.users);
         info!(
             "[TUIC v5] Hot-reloaded TLS certificate and {} user(s)",
@@ -612,7 +642,7 @@ impl Server for TuicServer {
     }
 
     async fn reload_cert_if_changed(&mut self) -> Result<bool, Error> {
-        self.certs.reload_if_changed(&self.metrics)
+        self.certs.reload_if_changed(&self.accept_ctx.metrics)
     }
 }
 
@@ -658,8 +688,8 @@ mod tests {
             "ack_frequency_config should stay None so WAN clients never stall on min_ack_delay: {debug_repr}"
         );
         assert!(
-            debug_repr.contains("send_fairness: false"),
-            "send_fairness should be disabled so multi-stream writes pack full GSO bursts: {debug_repr}"
+            debug_repr.contains("send_fairness: true"),
+            "send_fairness must remain enabled so bulk downloads never starve sibling TUIC streams: {debug_repr}"
         );
     }
 }

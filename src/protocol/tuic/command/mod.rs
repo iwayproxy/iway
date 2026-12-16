@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use bytes::{BufMut, Bytes};
 use std::{convert::TryFrom, fmt};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncRead;
 
 use crate::protocol::tuic::{
     command::{
@@ -114,7 +114,7 @@ impl fmt::Display for Command {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CommandType {
     Authenticate = 0x00,
@@ -125,28 +125,8 @@ pub enum CommandType {
 }
 
 impl CommandType {
-    pub async fn read_from<R>(r: &mut R) -> Result<Self>
-    where
-        R: AsyncRead + Unpin,
-    {
-        let value = r
-            .read_u8()
-            .await
-            .context("Failed to read command type from stream")?;
-        CommandType::try_from(value).context(format!(
-            "Failed to parse CommandType from byte: 0x{value:02x}"
-        ))
-    }
-
     pub fn write_to<W: BufMut>(&self, w: &mut W) {
-        let v = match self {
-            CommandType::Authenticate => 0x00,
-            CommandType::Connect => 0x01,
-            CommandType::Packet => 0x02,
-            CommandType::Dissociate => 0x03,
-            CommandType::Heartbeat => 0x04,
-        };
-        w.put_u8(v);
+        w.put_u8(*self as u8);
     }
 
     pub fn as_str(&self) -> &'static str {

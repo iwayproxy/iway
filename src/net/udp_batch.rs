@@ -290,10 +290,62 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use super::UDP_BATCH_SIZE;
-    use crate::net::util::PooledUdpBuf;
+    use parking_lot::Mutex;
     use std::io;
     use std::net::SocketAddr;
+    use std::ops::{Deref, DerefMut};
+    use std::sync::LazyLock;
     use tokio::net::UdpSocket;
+
+    const UDP_BUF_POOL_MAX_BUFFERS: usize = 64;
+    const UDP_RECV_BUF_SIZE: usize = u16::MAX as usize;
+
+    static GLOBAL_UDP_BUF_POOL: LazyLock<Mutex<Vec<Vec<u8>>>> =
+        LazyLock::new(|| Mutex::new(Vec::with_capacity(UDP_BUF_POOL_MAX_BUFFERS)));
+
+    /// Bounded pool of reusable 64 KiB UDP receive buffers so idle UDP associations hold
+    /// 0 bytes of receive buffer memory while active bursts reuse hot L2/L3 cache lines.
+    pub(super) struct PooledUdpBuf {
+        buf: Vec<u8>,
+    }
+
+    impl PooledUdpBuf {
+        #[inline]
+        pub(super) fn acquire() -> Self {
+            let buf = GLOBAL_UDP_BUF_POOL
+                .lock()
+                .pop()
+                .unwrap_or_else(|| vec![0u8; UDP_RECV_BUF_SIZE]);
+            Self { buf }
+        }
+    }
+
+    impl Deref for PooledUdpBuf {
+        type Target = [u8];
+
+        #[inline(always)]
+        fn deref(&self) -> &Self::Target {
+            &self.buf
+        }
+    }
+
+    impl DerefMut for PooledUdpBuf {
+        #[inline(always)]
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.buf
+        }
+    }
+
+    impl Drop for PooledUdpBuf {
+        fn drop(&mut self) {
+            if self.buf.len() == UDP_RECV_BUF_SIZE {
+                let mut pool = GLOBAL_UDP_BUF_POOL.lock();
+                if pool.len() < UDP_BUF_POOL_MAX_BUFFERS {
+                    pool.push(std::mem::take(&mut self.buf));
+                }
+            }
+        }
+    }
 
     /// Cross-platform fallback batch receiver backed by `PooledUdpBuf`.
     pub struct UdpRecvBatch {
@@ -376,6 +428,55 @@ pub use imp::{UdpRecvBatch, try_send_batch};
 #[cfg(target_os = "linux")]
 pub(crate) use imp::socket_addr_to_sockaddr;
 
+/// Flow-control action returned by `UdpRecvBatch::drain_batches` callbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecvBatchControl {
+    /// Keep processing packets in this batch and fetch further batches up to `max_batches`.
+    Continue,
+    /// Finish draining already-dequeued packets in the current batch, then stop fetching more.
+    FinishBatch,
+    /// Stop processing immediately.
+    Stop,
+}
+
+impl UdpRecvBatch {
+    /// Drains up to `max_batches` batches of datagrams from `socket`, stopping immediately
+    /// on `WouldBlock`, a short read (`< UDP_BATCH_SIZE`), or when `on_packet` requests stop.
+    /// Acquires and releases the pooled receive buffer automatically.
+    pub fn drain_batches<F>(
+        socket: &UdpSocket,
+        max_batches: usize,
+        mut on_packet: F,
+    ) -> std::io::Result<()>
+    where
+        F: FnMut(SocketAddr, &[u8]) -> RecvBatchControl,
+    {
+        let mut batch = Self::acquire();
+        for _ in 0..max_batches {
+            let mut fetch_next = true;
+            match batch.recv_batch(socket, UDP_BATCH_SIZE, |src, payload| {
+                match on_packet(src, payload) {
+                    RecvBatchControl::Continue => true,
+                    RecvBatchControl::FinishBatch => {
+                        fetch_next = false;
+                        true
+                    }
+                    RecvBatchControl::Stop => {
+                        fetch_next = false;
+                        false
+                    }
+                }
+            }) {
+                Ok(n) if n < UDP_BATCH_SIZE || !fetch_next => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Async helper that sends a batch of datagrams, waiting for socket writability only
 /// if the kernel send buffer is momentarily full.
 pub async fn send_batch(
@@ -446,5 +547,19 @@ mod tests {
                 b"pkt-three".to_vec()
             ]
         );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn pooled_udp_buf_returns_full_64k_buffer_and_reuses_allocation() {
+        let ptr1 = {
+            let mut b = imp::PooledUdpBuf::acquire();
+            assert_eq!(b.len(), u16::MAX as usize);
+            b[0] = 0xAA;
+            b.as_ptr() as usize
+        };
+        let b2 = imp::PooledUdpBuf::acquire();
+        assert_eq!(b2.len(), u16::MAX as usize);
+        assert_eq!(b2.as_ptr() as usize, ptr1);
     }
 }

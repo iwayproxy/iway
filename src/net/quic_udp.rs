@@ -70,13 +70,20 @@ impl AsyncUdpSocket for FastQuicUdpSocket {
         match self.inner.send((&self.io).into(), transmit) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                // Clear Tokio's cached write readiness so `writable().await` waits for the next
-                // OS readiness edge instead of busy-spinning.
-                let _ = self.io.try_io(tokio::io::Interest::WRITABLE, || {
-                    Err::<(), _>(io::Error::from(io::ErrorKind::WouldBlock))
-                });
-                self.send_blocked.store(true, Ordering::Release);
-                Err(err)
+                // Retry inside Tokio's `try_io` so the reactor captures the readiness epoch
+                // BEFORE the syscall and only clears cached `WRITABLE` readiness if the socket
+                // is still blocked—preventing edge-triggered lost-wakeup stalls if EPOLLOUT /
+                // EVFILT_WRITE arrived right after the fast-path attempt.
+                match self.io.try_io(tokio::io::Interest::WRITABLE, || {
+                    self.inner.send((&self.io).into(), transmit)
+                }) {
+                    Ok(()) => Ok(()),
+                    Err(retry_err) if retry_err.kind() == io::ErrorKind::WouldBlock => {
+                        self.send_blocked.store(true, Ordering::Release);
+                        Err(retry_err)
+                    }
+                    Err(retry_err) => Err(retry_err),
+                }
             }
             Err(err) => Err(err),
         }
@@ -95,6 +102,12 @@ impl AsyncUdpSocket for FastQuicUdpSocket {
                 Ok(n) => return Poll::Ready(Ok(n)),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     std::task::ready!(self.io.poll_recv_ready(cx))?;
+                }
+                Err(err) if is_transient_quic_recv_error(&err) => {
+                    // Mirror Quinn's built-in `TokioRuntime::poll_recv`: per-datagram / transient
+                    // errors (such as `WSAEMSGSIZE` on Windows from an oversized UDP packet or
+                    // ICMP unreachable/ENOBUFS) must NOT bubble up and kill `EndpointDriver`.
+                    tracing::debug!("Ignoring transient QUIC UDP recv error: {err}");
                 }
                 Err(err) => return Poll::Ready(Err(err)),
             }
@@ -118,6 +131,46 @@ impl AsyncUdpSocket for FastQuicUdpSocket {
     }
 }
 
+/// Returns `true` for per-datagram / transient UDP recv errors (such as `WSAEMSGSIZE` / `EMSGSIZE`
+/// from an oversized remote UDP packet, ICMP unreachable, or transient buffer pressure) that
+/// must not terminate Quinn's `EndpointDriver`.
+#[inline]
+fn is_transient_quic_recv_error(err: &io::Error) -> bool {
+    if crate::net::udp::is_transient_udp_recv_error(err)
+        || matches!(
+            err.kind(),
+            io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NetworkDown
+                | io::ErrorKind::OutOfMemory
+        )
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // WSAEMSGSIZE (10040), WSAENETRESET (10052), WSAENOBUFS (10055)
+        if matches!(err.raw_os_error(), Some(10040 | 10052 | 10055)) {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        // EMSGSIZE, ENOBUFS, ENOMEM (Linux/BSD/macOS numeric values via ErrorKind or raw codes)
+        #[cfg(target_os = "linux")]
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EMSGSIZE | libc::ENOBUFS | libc::ENOMEM)
+        ) {
+            return true;
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        if matches!(err.raw_os_error(), Some(40 | 55 | 12)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Wraps a non-blocking `std::net::UdpSocket` into a zero-overhead `quinn::AsyncUdpSocket`
 /// backed by `quinn-udp` (`sendmsg_x`/`recvmsg_x` on Apple, `UDP_SEGMENT` GSO + `UDP_GRO` +
 /// `recvmmsg` on Linux).
@@ -129,4 +182,37 @@ pub fn wrap_fast_quic_udp_socket(sock: std::net::UdpSocket) -> io::Result<Arc<dy
         inner,
         send_blocked: AtomicBool::new(false),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_transient_quic_recv_errors_without_killing_endpoint() {
+        assert!(is_transient_quic_recv_error(&io::Error::from(
+            io::ErrorKind::ConnectionReset
+        )));
+        assert!(is_transient_quic_recv_error(&io::Error::from(
+            io::ErrorKind::ConnectionRefused
+        )));
+        assert!(is_transient_quic_recv_error(&io::Error::from(
+            io::ErrorKind::HostUnreachable
+        )));
+        #[cfg(windows)]
+        assert!(is_transient_quic_recv_error(&io::Error::from_raw_os_error(
+            10040
+        )));
+        #[cfg(target_os = "linux")]
+        assert!(is_transient_quic_recv_error(&io::Error::from_raw_os_error(
+            libc::EMSGSIZE
+        )));
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        assert!(is_transient_quic_recv_error(&io::Error::from_raw_os_error(
+            40
+        )));
+        assert!(!is_transient_quic_recv_error(&io::Error::from(
+            io::ErrorKind::BrokenPipe
+        )));
+    }
 }

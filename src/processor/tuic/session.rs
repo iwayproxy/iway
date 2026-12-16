@@ -18,10 +18,10 @@ use tracing::debug;
 
 use crate::config::DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION;
 use crate::metrics::{ActiveGuard, IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
-use crate::net::udp_batch::{UDP_BATCH_SIZE, UdpRecvBatch};
+use crate::net::udp_batch::{RecvBatchControl, UdpRecvBatch};
 use crate::net::util::{
     ActivityTracker, ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets,
-    unmap_ipv4_mapped,
+    is_transient_udp_recv_error, unmap_ipv4_mapped,
 };
 use crate::processor::tuic::reassembly::FragmentStore;
 use crate::protocol::tuic::{address::Address, command::packet::Packet};
@@ -169,12 +169,14 @@ impl UdpSession {
     }
 
     fn record_tx(&self, remote_addr: SocketAddr, bytes: u64) {
-        if let Some(metrics) = &self.inner.metrics {
-            metrics.tuic.udp_packets_tx.fetch_add(1, Ordering::Relaxed);
-            metrics.tuic.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
-        }
         if let Some(outgoing) = &self.inner.outgoing {
             outgoing.set_resolved_addr(remote_addr);
+        }
+        if let Some(metrics) = &self.inner.metrics {
+            metrics
+                .tuic
+                .record_udp_tx(1, bytes, self.inner.outgoing.as_ref());
+        } else if let Some(outgoing) = &self.inner.outgoing {
             outgoing.add_tx(bytes);
         }
     }
@@ -458,7 +460,6 @@ async fn run_udp_recv_loop(
             }
         }
 
-        let mut batch = UdpRecvBatch::acquire();
         let mut burst_packets = 0u64;
         let mut burst_bytes = 0u64;
         let mut fatal = false;
@@ -472,66 +473,57 @@ async fn run_udp_recv_loop(
         let native_max_datagram_size = (relay_mode == UdpRelayMode::Native)
             .then(|| connection.max_datagram_size().unwrap_or(1200));
 
-        for _ in 0..max_batches {
-            if session.inner.cancel.is_cancelled() {
-                break;
+        let drain_res = UdpRecvBatch::drain_batches(&socket, max_batches, |src, payload| {
+            burst_packets += 1;
+            burst_bytes += payload.len() as u64;
+            let unmapped_src = unmap_ipv4_mapped(src);
+            let pkt_id = session.inner.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+
+            match relay_mode {
+                UdpRelayMode::Native => {
+                    if forward_native_udp_datagram(
+                        &connection,
+                        assoc_id,
+                        pkt_id,
+                        unmapped_src,
+                        payload,
+                        native_max_datagram_size,
+                        &mut encode_slab,
+                    ) {
+                        fatal = true;
+                        return RecvBatchControl::Stop;
+                    }
+                }
+                UdpRelayMode::Quic => {
+                    if let Err(error) = Packet::encode_socket_packets_into(
+                        payload,
+                        assoc_id,
+                        pkt_id,
+                        unmapped_src,
+                        None,
+                        &mut encode_slab,
+                        |encoded| quic_frames.push(encoded),
+                    ) {
+                        debug!(
+                            "Failed to encode TUIC QUIC UDP response for assoc_id={assoc_id} from {unmapped_src}: {error}"
+                        );
+                    }
+                }
             }
-            let recv_res = batch.recv_batch(&socket, UDP_BATCH_SIZE, |src, payload| {
-                burst_packets += 1;
-                burst_bytes += payload.len() as u64;
-                let unmapped_src = unmap_ipv4_mapped(src);
-                let pkt_id = session.inner.next_pkt_id.fetch_add(1, Ordering::Relaxed);
-
-                match relay_mode {
-                    UdpRelayMode::Native => {
-                        if forward_native_udp_datagram(
-                            &connection,
-                            assoc_id,
-                            pkt_id,
-                            unmapped_src,
-                            payload,
-                            native_max_datagram_size,
-                            &mut encode_slab,
-                        ) {
-                            fatal = true;
-                            return false;
-                        }
-                    }
-                    UdpRelayMode::Quic => {
-                        if let Err(error) = Packet::encode_socket_packets_into(
-                            payload,
-                            assoc_id,
-                            pkt_id,
-                            unmapped_src,
-                            None,
-                            &mut encode_slab,
-                            |encoded| quic_frames.push(encoded),
-                        ) {
-                            debug!(
-                                "Failed to encode TUIC QUIC UDP response for assoc_id={assoc_id} from {unmapped_src}: {error}"
-                            );
-                        }
-                    }
-                }
-                !session.inner.cancel.is_cancelled()
-            });
-
-            match recv_res {
-                #[cfg(not(target_os = "linux"))]
-                Ok(n) if n < UDP_BATCH_SIZE || fatal => break,
-                #[cfg(target_os = "linux")]
-                Ok(_) if fatal => break,
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(error) => {
-                    debug!("TUIC UDP socket recv error for assoc_id={assoc_id}: {error}");
-                    fatal = true;
-                    break;
-                }
+            if session.inner.cancel.is_cancelled() {
+                RecvBatchControl::Stop
+            } else {
+                RecvBatchControl::Continue
+            }
+        });
+        if let Err(error) = drain_res {
+            if is_transient_udp_recv_error(&error) {
+                debug!("Ignoring transient TUIC UDP recv error for assoc_id={assoc_id}: {error}");
+            } else {
+                debug!("TUIC UDP socket recv error for assoc_id={assoc_id}: {error}");
+                fatal = true;
             }
         }
-        // Return the pooled batch buffer before any async QUIC stream writes.
-        drop(batch);
 
         if relay_mode == UdpRelayMode::Quic
             && !quic_frames.is_empty()
@@ -550,16 +542,12 @@ async fn run_udp_recv_loop(
         if burst_packets > 0 {
             session.touch_if_active(Instant::now(), idle_timeout);
             if let Some(metrics) = &session.inner.metrics {
-                metrics
-                    .tuic
-                    .udp_packets_rx
-                    .fetch_add(burst_packets, Ordering::Relaxed);
-                metrics
-                    .tuic
-                    .bytes_rx
-                    .fetch_add(burst_bytes, Ordering::Relaxed);
-            }
-            if let Some(outgoing) = &session.inner.outgoing {
+                metrics.tuic.record_udp_rx(
+                    burst_packets,
+                    burst_bytes,
+                    session.inner.outgoing.as_ref(),
+                );
+            } else if let Some(outgoing) = &session.inner.outgoing {
                 outgoing.add_rx(burst_bytes);
             }
         }

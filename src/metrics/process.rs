@@ -1,5 +1,6 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use parking_lot::RwLock;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -9,12 +10,48 @@ pub struct ProcessHealthSnapshot {
     pub fd_limit: Option<u64>,
 }
 
-pub(super) struct CachedProcessHealth {
-    pub(super) sampled_at: Instant,
-    pub(super) snapshot: ProcessHealthSnapshot,
+struct CachedProcessHealth {
+    sampled_at: Instant,
+    snapshot: ProcessHealthSnapshot,
 }
 
-pub(super) fn collect_process_health() -> ProcessHealthSnapshot {
+pub(super) struct ProcessHealthCache {
+    cached: RwLock<Option<CachedProcessHealth>>,
+}
+
+impl ProcessHealthCache {
+    const REFRESH_TTL: Duration = Duration::from_secs(10);
+
+    pub(super) fn new() -> Self {
+        Self {
+            cached: RwLock::new(None),
+        }
+    }
+
+    pub(super) fn snapshot(&self, now: Instant) -> ProcessHealthSnapshot {
+        if let Some(cached) = self.cached.read().as_ref()
+            && now.saturating_duration_since(cached.sampled_at) < Self::REFRESH_TTL
+        {
+            return cached.snapshot.clone();
+        }
+        let snapshot = collect_process_health();
+        *self.cached.write() = Some(CachedProcessHealth {
+            sampled_at: now,
+            snapshot: snapshot.clone(),
+        });
+        snapshot
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn count_open_fds(dir: &str) -> Option<usize> {
+    // Subtract 1 for the directory reader FD opened by `read_dir`.
+    std::fs::read_dir(dir)
+        .ok()
+        .map(|iter| iter.count().saturating_sub(1))
+}
+
+fn collect_process_health() -> ProcessHealthSnapshot {
     #[cfg(target_os = "linux")]
     {
         // Fast single-line `/proc/self/statm` avoids scanning all of `/proc/self/status`.
@@ -30,10 +67,7 @@ pub(super) fn collect_process_health() -> ProcessHealthSnapshot {
                     None
                 }
             });
-        // Subtract 1 for the directory reader FD opened by `read_dir("/proc/self/fd")`.
-        let open_fds = std::fs::read_dir("/proc/self/fd")
-            .ok()
-            .map(|iter| iter.count().saturating_sub(1));
+        let open_fds = count_open_fds("/proc/self/fd");
         let fd_limit = {
             let mut rl = libc::rlimit {
                 rlim_cur: 0,
@@ -112,10 +146,7 @@ pub(super) fn collect_process_health() -> ProcessHealthSnapshot {
             }
         };
 
-        // Subtract 1 for the directory reader FD opened by `read_dir("/dev/fd")`.
-        let open_fds = std::fs::read_dir("/dev/fd")
-            .ok()
-            .map(|iter| iter.count().saturating_sub(1));
+        let open_fds = count_open_fds("/dev/fd");
         let fd_limit = {
             let mut rl = Rlimit {
                 rlim_cur: 0,

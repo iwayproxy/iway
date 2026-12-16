@@ -6,10 +6,10 @@ use crate::metrics::{
     ServerMetrics,
 };
 use crate::processor::outbound::{
-    OutboundTarget, TcpDialContext, dial_outbound_tcp, outgoing_client_addr,
+    OutboundTarget, TcpDialContext, dial_outbound_tcp, outgoing_client_addr, run_cancellable,
 };
 use crate::protocol::trojan::command::{CommandType, ReadTrojanRequest, TrojanRequest};
-use crate::server::trojan_fallback::FallbackHandler;
+use crate::server::trojan_fallback;
 use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
 use std::net::SocketAddr;
@@ -21,10 +21,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
-#[allow(dead_code)]
 pub struct RuntimeContext {
     pub client_addr: SocketAddr,
-    pub authenticated: bool,
     pub incoming: Option<Arc<IncomingConnEntry>>,
 }
 
@@ -32,7 +30,6 @@ impl RuntimeContext {
     pub fn new(client_addr: SocketAddr) -> Self {
         Self {
             client_addr,
-            authenticated: false,
             incoming: None,
         }
     }
@@ -40,7 +37,6 @@ impl RuntimeContext {
     pub fn with_incoming(client_addr: SocketAddr, incoming: Arc<IncomingConnEntry>) -> Self {
         Self {
             client_addr,
-            authenticated: false,
             incoming: Some(incoming),
         }
     }
@@ -65,11 +61,6 @@ impl TrojanConnectionProcessor {
             udp_idle_timeout: Duration::from_secs(30),
             metrics: Arc::new(ServerMetrics::new()),
         }
-    }
-
-    pub fn with_optional_fallback_addr(self, fallback_addr: Option<SocketAddr>) -> Self {
-        self.fallback_addr.store(Arc::new(fallback_addr));
-        self
     }
 
     pub fn with_shared_fallback_addr(
@@ -127,35 +118,41 @@ impl TrojanConnectionProcessor {
 
         match trojan_request.command {
             CommandType::Connect => {
-                let (remaining_prefix, client_tcp) = prefixed.into_parts();
+                let (remaining_prefix, mut client_tcp) = prefixed.into_parts();
                 if !remaining_prefix.is_empty() {
                     initial_payload.extend_from_slice(&remaining_prefix);
                 }
-                self.handle_connect_ktls(
-                    client_tcp,
-                    trojan_request,
-                    initial_payload,
-                    context,
-                    shutdown,
+                let tx_global = Arc::clone(&self.metrics.trojan.bytes_tx);
+                let rx_global = Arc::clone(&self.metrics.trojan.bytes_rx);
+                self.run_connect_relay(
+                    &trojan_request,
+                    &initial_payload,
+                    &context,
+                    &shutdown,
+                    |mut server_stream, outgoing| async move {
+                        crate::net::io_uring_engine::relay_tcp_zero_copy(
+                            &mut client_tcp,
+                            &mut server_stream,
+                            |n| {
+                                tx_global.add(n);
+                                outgoing.add_tx(n);
+                            },
+                            |n| {
+                                rx_global.add(n);
+                                outgoing.add_rx(n);
+                            },
+                        )
+                        .await
+                        .map_err(anyhow::Error::from)
+                    },
                 )
-                .await?;
+                .await
             }
             CommandType::UdpAssociate => {
-                udp::handle_udp_associate_stream(
-                    prefixed,
-                    initial_payload,
-                    self.connect_timeout,
-                    self.udp_idle_timeout,
-                    shutdown,
-                    Arc::clone(&self.metrics),
-                    context.client_addr,
-                    context.incoming.clone(),
-                )
-                .await?;
+                self.handle_udp_associate(prefixed, initial_payload, &context, shutdown)
+                    .await
             }
         }
-
-        Ok(())
     }
 
     pub async fn process_stream<S>(
@@ -176,31 +173,57 @@ impl TrojanConnectionProcessor {
 
         match trojan_request.command {
             CommandType::Connect => {
-                self.handle_connect_stream(
-                    stream,
-                    trojan_request,
-                    initial_payload,
-                    context,
-                    shutdown,
+                let bytes_rx = Arc::clone(&self.metrics.trojan.bytes_rx);
+                let bytes_tx = Arc::clone(&self.metrics.trojan.bytes_tx);
+                self.run_connect_relay(
+                    &trojan_request,
+                    &initial_payload,
+                    &context,
+                    &shutdown,
+                    |server_stream, outgoing| async move {
+                        let counted_upstream =
+                            CountingStream::with_sharded(server_stream, bytes_rx, bytes_tx)
+                                .with_connection_counters(
+                                    outgoing.rx_counter(),
+                                    outgoing.tx_counter(),
+                                    outgoing.parent_rx_counter(),
+                                    outgoing.parent_tx_counter(),
+                                );
+                        relay_tcp(stream, counted_upstream, 256 * 1024).await
+                    },
                 )
-                .await?;
+                .await
             }
             CommandType::UdpAssociate => {
-                udp::handle_udp_associate_stream(
-                    stream,
-                    initial_payload,
-                    self.connect_timeout,
-                    self.udp_idle_timeout,
-                    shutdown,
-                    Arc::clone(&self.metrics),
-                    context.client_addr,
-                    context.incoming.clone(),
-                )
-                .await?;
+                self.handle_udp_associate(stream, initial_payload, &context, shutdown)
+                    .await
             }
         }
+    }
 
-        Ok(())
+    async fn handle_udp_associate<S>(
+        &self,
+        stream: S,
+        initial_payload: Vec<u8>,
+        context: &RuntimeContext,
+        shutdown: CancellationToken,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        udp::handle_udp_associate_stream(
+            stream,
+            initial_payload,
+            udp::UdpAssociateConfig {
+                dns_timeout: self.connect_timeout,
+                idle_timeout: self.udp_idle_timeout,
+                shutdown,
+                metrics: Arc::clone(&self.metrics),
+                client_addr: context.client_addr,
+                incoming: context.incoming.clone(),
+            },
+        )
+        .await
     }
 
     async fn read_request_or_fallback<S>(
@@ -212,13 +235,16 @@ impl TrojanConnectionProcessor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let read_result = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return Ok(None),
-            res = tokio::time::timeout(
+        let Some(read_result) = run_cancellable(
+            Some(shutdown),
+            tokio::time::timeout(
                 self.request_timeout,
                 TrojanRequest::read_from_with_fallback(&mut *stream, &self.auth),
-            ) => res,
+            ),
+        )
+        .await
+        else {
+            return Ok(None);
         };
 
         match read_result {
@@ -299,7 +325,7 @@ impl TrojanConnectionProcessor {
                 "[Trojan] Serving default fallback response to {} (no fallback_addr configured)",
                 context.client_addr
             );
-            return FallbackHandler::handle_default_response(stream).await;
+            return trojan_fallback::handle_default_response(stream).await;
         };
         let client_addr = outgoing_client_addr(context.incoming.as_ref(), context.client_addr);
         let outgoing = self.metrics.track_outgoing(
@@ -314,24 +340,25 @@ impl TrojanConnectionProcessor {
             context.client_addr,
             fallback_addr
         );
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => Ok(()),
-            res = FallbackHandler::handle_fallback_tracked(
+        run_cancellable(
+            Some(shutdown),
+            trojan_fallback::handle_fallback_tracked(
                 stream,
                 prefix,
                 fallback_addr,
                 self.connect_timeout,
                 Some(&outgoing),
-            ) => res,
-        }
+            ),
+        )
+        .await
+        .unwrap_or(Ok(()))
     }
 
     async fn prepare_connect_relay(
         &self,
         request: &TrojanRequest,
         initial_payload: &[u8],
-        context: &Arc<RuntimeContext>,
+        context: &RuntimeContext,
         shutdown: &CancellationToken,
     ) -> Result<Option<(TcpStream, OutgoingConnGuard, ActiveGuard)>> {
         let client_addr = outgoing_client_addr(context.incoming.as_ref(), context.client_addr);
@@ -368,80 +395,28 @@ impl TrojanConnectionProcessor {
         Ok(Some((server_stream, outgoing, relay_guard)))
     }
 
-    async fn handle_connect_ktls(
+    async fn run_connect_relay<F, Fut>(
         &self,
-        mut client_stream: TcpStream,
-        request: TrojanRequest,
-        initial_payload: Vec<u8>,
-        context: Arc<RuntimeContext>,
-        shutdown: CancellationToken,
-    ) -> Result<()> {
-        let Some((mut server_stream, outgoing, _relay_guard)) = self
-            .prepare_connect_relay(&request, &initial_payload, &context, &shutdown)
-            .await?
-        else {
-            return Ok(());
-        };
-
-        let tx_global = Arc::clone(&self.metrics.trojan.bytes_tx);
-        let rx_global = Arc::clone(&self.metrics.trojan.bytes_rx);
-        let res = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => Ok(()),
-            res = crate::net::io_uring_engine::relay_tcp_zero_copy(
-                &mut client_stream,
-                &mut server_stream,
-                |n| {
-                    tx_global.add(n);
-                    outgoing.add_tx(n);
-                },
-                |n| {
-                    rx_global.add(n);
-                    outgoing.add_rx(n);
-                },
-            ) => res.map_err(anyhow::Error::from),
-        };
-        if let Err(err) = &res {
-            outgoing.mark_failed(err.to_string());
-        }
-        res
-    }
-
-    async fn handle_connect_stream<S>(
-        &self,
-        stream: S,
-        request: TrojanRequest,
-        initial_payload: Vec<u8>,
-        context: Arc<RuntimeContext>,
-        shutdown: CancellationToken,
+        request: &TrojanRequest,
+        initial_payload: &[u8],
+        context: &RuntimeContext,
+        shutdown: &CancellationToken,
+        relay: F,
     ) -> Result<()>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnOnce(TcpStream, Arc<OutgoingConnGuard>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
     {
         let Some((server_stream, outgoing, _relay_guard)) = self
-            .prepare_connect_relay(&request, &initial_payload, &context, &shutdown)
+            .prepare_connect_relay(request, initial_payload, context, shutdown)
             .await?
         else {
             return Ok(());
         };
-
-        let counted_upstream = CountingStream::with_sharded(
-            server_stream,
-            Arc::clone(&self.metrics.trojan.bytes_rx),
-            Arc::clone(&self.metrics.trojan.bytes_tx),
-        )
-        .with_connection_counters(
-            outgoing.rx_counter(),
-            outgoing.tx_counter(),
-            outgoing.parent_rx_counter(),
-            outgoing.parent_tx_counter(),
-        );
-
-        let res = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => Ok(()),
-            res = relay_tcp(stream, counted_upstream, 256 * 1024) => res,
-        };
+        let outgoing = Arc::new(outgoing);
+        let res = run_cancellable(Some(shutdown), relay(server_stream, Arc::clone(&outgoing)))
+            .await
+            .unwrap_or(Ok(()));
         if let Err(err) = &res {
             outgoing.mark_failed(err.to_string());
         }

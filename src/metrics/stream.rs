@@ -12,39 +12,59 @@ const COUNTER_FLUSH_THRESHOLD: u64 = 256 * 1024;
 const INTERACTIVE_CHUNK_THRESHOLD: u64 = 8 * 1024;
 
 #[derive(Default)]
-struct DirectionCounters {
-    atomic: Option<Arc<AtomicU64>>,
-    sharded: Option<Arc<ShardedCounter>>,
+enum PrimaryCounter {
+    #[default]
+    None,
+    Atomic(Arc<AtomicU64>),
+    Sharded(Arc<ShardedCounter>),
+}
+
+/// Batched byte counter that coalesces bulk atomic updates (>= 256 KiB) while flushing
+/// small/interactive chunks (< 8 KiB) immediately and flushing any remainder on drop.
+#[derive(Default)]
+pub(crate) struct BatchedByteCounter {
+    primary: PrimaryCounter,
     extra: Option<Arc<AtomicU64>>,
     parent: Option<Arc<AtomicU64>>,
     pending: u64,
 }
 
-impl DirectionCounters {
-    fn with_atomic(counter: Arc<AtomicU64>) -> Self {
+impl BatchedByteCounter {
+    fn build(
+        primary: PrimaryCounter,
+        extra: Option<Arc<AtomicU64>>,
+        parent: Option<Arc<AtomicU64>>,
+    ) -> Self {
         Self {
-            atomic: Some(counter),
-            ..Self::default()
-        }
-    }
-
-    fn with_sharded(counter: Arc<ShardedCounter>) -> Self {
-        Self {
-            sharded: Some(counter),
-            ..Self::default()
-        }
-    }
-
-    fn for_connection(extra: Arc<AtomicU64>, parent: Option<Arc<AtomicU64>>) -> Self {
-        Self {
-            extra: Some(extra),
+            primary,
+            extra,
             parent,
-            ..Self::default()
+            pending: 0,
         }
+    }
+
+    pub(crate) fn with_atomic(counter: Arc<AtomicU64>) -> Self {
+        Self::build(PrimaryCounter::Atomic(counter), None, None)
+    }
+
+    pub(crate) fn with_sharded(counter: Arc<ShardedCounter>) -> Self {
+        Self::build(PrimaryCounter::Sharded(counter), None, None)
+    }
+
+    pub(crate) fn with_sharded_and_connection(
+        primary: Arc<ShardedCounter>,
+        extra: Arc<AtomicU64>,
+        parent: Option<Arc<AtomicU64>>,
+    ) -> Self {
+        Self::build(PrimaryCounter::Sharded(primary), Some(extra), parent)
+    }
+
+    pub(crate) fn for_connection(extra: Arc<AtomicU64>, parent: Option<Arc<AtomicU64>>) -> Self {
+        Self::build(PrimaryCounter::None, Some(extra), parent)
     }
 
     #[inline]
-    fn record(&mut self, delta: u64) {
+    pub(crate) fn record(&mut self, delta: u64) {
         self.pending += delta;
         if self.pending >= COUNTER_FLUSH_THRESHOLD || delta < INTERACTIVE_CHUNK_THRESHOLD {
             self.flush();
@@ -52,17 +72,18 @@ impl DirectionCounters {
     }
 
     #[inline]
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         let delta = self.pending;
         if delta == 0 {
             return;
         }
         self.pending = 0;
-        if let Some(c) = &self.atomic {
-            c.fetch_add(delta, Ordering::Relaxed);
-        }
-        if let Some(c) = &self.sharded {
-            c.add(delta);
+        match &self.primary {
+            PrimaryCounter::None => {}
+            PrimaryCounter::Atomic(c) => {
+                c.fetch_add(delta, Ordering::Relaxed);
+            }
+            PrimaryCounter::Sharded(c) => c.add(delta),
         }
         if let Some(c) = &self.extra {
             c.fetch_add(delta, Ordering::Relaxed);
@@ -70,6 +91,20 @@ impl DirectionCounters {
         if let Some(c) = &self.parent {
             c.fetch_add(delta, Ordering::Relaxed);
         }
+    }
+
+    #[inline]
+    fn record_write_poll(&mut self, res: &Poll<std::io::Result<usize>>) {
+        match res {
+            Poll::Ready(Ok(n)) if *n > 0 => self.record(*n as u64),
+            Poll::Ready(_) | Poll::Pending => self.flush(),
+        }
+    }
+}
+
+impl Drop for BatchedByteCounter {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -79,16 +114,16 @@ impl DirectionCounters {
 /// `read_bytes` counts bytes read from the inner stream; `write_bytes` counts bytes written to it.
 pub struct CountingStream<S> {
     inner: S,
-    read: DirectionCounters,
-    write: DirectionCounters,
+    read: BatchedByteCounter,
+    write: BatchedByteCounter,
 }
 
 impl<S> CountingStream<S> {
     pub fn new(inner: S, read_bytes: Arc<AtomicU64>, write_bytes: Arc<AtomicU64>) -> Self {
         Self {
             inner,
-            read: DirectionCounters::with_atomic(read_bytes),
-            write: DirectionCounters::with_atomic(write_bytes),
+            read: BatchedByteCounter::with_atomic(read_bytes),
+            write: BatchedByteCounter::with_atomic(write_bytes),
         }
     }
 
@@ -101,8 +136,8 @@ impl<S> CountingStream<S> {
     ) -> Self {
         Self {
             inner,
-            read: DirectionCounters::with_sharded(read_bytes),
-            write: DirectionCounters::with_sharded(write_bytes),
+            read: BatchedByteCounter::with_sharded(read_bytes),
+            write: BatchedByteCounter::with_sharded(write_bytes),
         }
     }
 
@@ -117,8 +152,8 @@ impl<S> CountingStream<S> {
     ) -> Self {
         Self {
             inner,
-            read: DirectionCounters::for_connection(read_bytes, parent_read),
-            write: DirectionCounters::for_connection(write_bytes, parent_write),
+            read: BatchedByteCounter::for_connection(read_bytes, parent_read),
+            write: BatchedByteCounter::for_connection(write_bytes, parent_write),
         }
     }
 
@@ -134,13 +169,6 @@ impl<S> CountingStream<S> {
         self.read.parent = parent_read;
         self.write.parent = parent_write;
         self
-    }
-}
-
-impl<S> Drop for CountingStream<S> {
-    fn drop(&mut self) {
-        self.read.flush();
-        self.write.flush();
     }
 }
 
@@ -174,10 +202,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        match &res {
-            Poll::Ready(Ok(n)) if *n > 0 => self.write.record(*n as u64),
-            Poll::Ready(_) | Poll::Pending => self.write.flush(),
-        }
+        self.write.record_write_poll(&res);
         res
     }
 
@@ -187,10 +212,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         bufs: &[IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
         let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        match &res {
-            Poll::Ready(Ok(n)) if *n > 0 => self.write.record(*n as u64),
-            Poll::Ready(_) | Poll::Pending => self.write.flush(),
-        }
+        self.write.record_write_poll(&res);
         res
     }
 
@@ -206,5 +228,33 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         self.write.flush();
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn counting_stream_tracks_read_and_write_bytes() {
+        let (mut peer, local) = tokio::io::duplex(128);
+        let read_bytes = Arc::new(AtomicU64::new(0));
+        let write_bytes = Arc::new(AtomicU64::new(0));
+        let mut counted =
+            CountingStream::new(local, Arc::clone(&read_bytes), Arc::clone(&write_bytes));
+
+        peer.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 5];
+        counted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+
+        counted.write_all(b"world!").await.unwrap();
+        let mut reply = [0u8; 6];
+        peer.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"world!");
+
+        assert_eq!(read_bytes.load(Ordering::Relaxed), 5);
+        assert_eq!(write_bytes.load(Ordering::Relaxed), 6);
     }
 }

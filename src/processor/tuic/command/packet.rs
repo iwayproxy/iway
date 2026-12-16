@@ -52,11 +52,9 @@ impl PacketProcessor {
                 };
                 (Some(session), address, assembled_payload)
             } else {
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!(
-                        "associate(ID:{assoc_id}) packet(ID: {pkt_id}) received fragment, waiting for more"
-                    );
-                }
+                debug!(
+                    "associate(ID:{assoc_id}) packet(ID: {pkt_id}) received fragment, waiting for more"
+                );
                 return Ok(());
             }
         };
@@ -103,12 +101,10 @@ impl PacketProcessor {
             }
         }
 
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            debug!(
-                "associate(ID:{assoc_id}) packet(ID:{pkt_id}) forwarded {} bytes to {remote_addr} ({relay_mode:?})",
-                payload.len()
-            );
-        }
+        debug!(
+            "associate(ID:{assoc_id}) packet(ID:{pkt_id}) forwarded {} bytes to {remote_addr} ({relay_mode:?})",
+            payload.len()
+        );
 
         Ok(())
     }

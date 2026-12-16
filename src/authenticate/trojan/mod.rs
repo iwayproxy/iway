@@ -91,21 +91,12 @@ impl ZeroizingHashTable {
     /// constant-time guarantees).
     #[inline(always)]
     fn ct_eq_56(a: &[u8; HEX_HASH_LEN], b: &[u8; HEX_HASH_LEN]) -> Choice {
+        let (a_chunks, _) = a.as_chunks::<8>();
+        let (b_chunks, _) = b.as_chunks::<8>();
         let mut diff = 0u64;
-        diff |= u64::from_ne_bytes(a[0..8].try_into().unwrap())
-            ^ u64::from_ne_bytes(b[0..8].try_into().unwrap());
-        diff |= u64::from_ne_bytes(a[8..16].try_into().unwrap())
-            ^ u64::from_ne_bytes(b[8..16].try_into().unwrap());
-        diff |= u64::from_ne_bytes(a[16..24].try_into().unwrap())
-            ^ u64::from_ne_bytes(b[16..24].try_into().unwrap());
-        diff |= u64::from_ne_bytes(a[24..32].try_into().unwrap())
-            ^ u64::from_ne_bytes(b[24..32].try_into().unwrap());
-        diff |= u64::from_ne_bytes(a[32..40].try_into().unwrap())
-            ^ u64::from_ne_bytes(b[32..40].try_into().unwrap());
-        diff |= u64::from_ne_bytes(a[40..48].try_into().unwrap())
-            ^ u64::from_ne_bytes(b[40..48].try_into().unwrap());
-        diff |= u64::from_ne_bytes(a[48..56].try_into().unwrap())
-            ^ u64::from_ne_bytes(b[48..56].try_into().unwrap());
+        for (ca, cb) in a_chunks.iter().zip(b_chunks.iter()) {
+            diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
+        }
         diff.ct_eq(&0u64)
     }
 

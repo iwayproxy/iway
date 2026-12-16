@@ -74,6 +74,7 @@ pub struct HistoryPayload {
     pub points: Vec<HistoryPoint>,
 }
 
+#[derive(Clone, Copy)]
 struct RollupBucket {
     bucket_id: u64,
     timestamp_secs: u64,
@@ -102,14 +103,7 @@ impl RollupBucket {
     }
 
     fn merge(&mut self, pt: HistoryPoint) {
-        self.timestamp_secs = pt.timestamp_secs;
-        self.uptime_secs = pt.uptime_secs;
-        self.samples = self.samples.saturating_add(1);
-        self.tx_bps_sum = self.tx_bps_sum.saturating_add(u128::from(pt.tx_bps));
-        self.rx_bps_sum = self.rx_bps_sum.saturating_add(u128::from(pt.rx_bps));
-        self.max_connections = self.max_connections.max(pt.active_connections);
-        self.max_relays = self.max_relays.max(pt.active_relays);
-        self.max_udp_sessions = self.max_udp_sessions.max(pt.active_udp_sessions);
+        self.merge_bucket(&Self::new(self.bucket_id, pt));
     }
 
     fn merge_bucket(&mut self, other: &RollupBucket) {
@@ -123,7 +117,7 @@ impl RollupBucket {
         self.max_udp_sessions = self.max_udp_sessions.max(other.max_udp_sessions);
     }
 
-    fn to_point(&self) -> HistoryPoint {
+    fn to_point(self) -> HistoryPoint {
         let samples = self.samples.max(1);
         let count = u128::from(samples);
         HistoryPoint {
@@ -177,15 +171,16 @@ impl RollupRing {
             return (self.bucket_secs, Vec::new());
         };
         let cutoff = latest.uptime_secs.saturating_sub(window_secs);
-        let filtered: Vec<&RollupBucket> = self
-            .buckets
-            .iter()
-            .filter(|b| b.uptime_secs >= cutoff)
-            .collect();
-        if group_size <= 1 || filtered.len() <= 360 {
+        let start = self.buckets.partition_point(|b| b.uptime_secs < cutoff);
+        let count = self.buckets.len() - start;
+        if group_size <= 1 || count <= 360 {
             return (
                 self.bucket_secs,
-                filtered.into_iter().map(RollupBucket::to_point).collect(),
+                self.buckets
+                    .range(start..)
+                    .copied()
+                    .map(RollupBucket::to_point)
+                    .collect(),
             );
         }
 
@@ -194,26 +189,20 @@ impl RollupRing {
         // Weight throughput averages by exact raw sample sums to avoid partial-bucket distortion.
         let group_u64 = group_size as u64;
         let grouped_secs = self.bucket_secs.saturating_mul(group_u64);
-        let mut out = Vec::with_capacity(filtered.len().div_ceil(group_size));
-        let mut i = 0;
-        while i < filtered.len() {
-            let group_id = filtered[i].bucket_id / group_u64;
-            let first = filtered[i];
+        let mut out = Vec::with_capacity(count.div_ceil(group_size));
+        let mut iter = self.buckets.range(start..).peekable();
+        while let Some(&first) = iter.next() {
+            let group_id = first.bucket_id / group_u64;
             let mut acc = RollupBucket {
                 bucket_id: group_id,
-                timestamp_secs: first.timestamp_secs,
-                uptime_secs: first.uptime_secs,
-                samples: first.samples,
-                tx_bps_sum: first.tx_bps_sum,
-                rx_bps_sum: first.rx_bps_sum,
-                max_connections: first.max_connections,
-                max_relays: first.max_relays,
-                max_udp_sessions: first.max_udp_sessions,
+                ..first
             };
-            i += 1;
-            while i < filtered.len() && (filtered[i].bucket_id / group_u64) == group_id {
-                acc.merge_bucket(filtered[i]);
-                i += 1;
+            while let Some(&&next) = iter.peek() {
+                if (next.bucket_id / group_u64) != group_id {
+                    break;
+                }
+                acc.merge_bucket(&next);
+                iter.next();
             }
             out.push(acc.to_point());
         }
@@ -222,16 +211,16 @@ impl RollupRing {
 }
 
 pub(super) struct HistoryState {
-    pub(super) points: VecDeque<HistoryPoint>,
+    points: VecDeque<HistoryPoint>,
     rollup_1s: RollupRing,
     rollup_10s: RollupRing,
     rollup_1m: RollupRing,
     rollup_15m: RollupRing,
-    pub(super) last_tx: u64,
-    pub(super) last_rx: u64,
-    pub(super) last_sampled: Instant,
-    pub(super) last_tx_bps: u64,
-    pub(super) last_rx_bps: u64,
+    last_tx: u64,
+    last_rx: u64,
+    last_sampled: Instant,
+    last_tx_bps: u64,
+    last_rx_bps: u64,
 }
 
 impl HistoryState {
@@ -250,7 +239,56 @@ impl HistoryState {
         }
     }
 
-    pub(super) fn record_point(&mut self, pt: HistoryPoint) {
+    pub(super) fn last_bps(&self) -> (u64, u64) {
+        (self.last_tx_bps, self.last_rx_bps)
+    }
+
+    pub(super) fn points_vec(&self) -> Vec<HistoryPoint> {
+        self.points.iter().copied().collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_sample(
+        &mut self,
+        now: Instant,
+        timestamp_secs: u64,
+        uptime_secs: u64,
+        total_tx: u64,
+        total_rx: u64,
+        active_connections: usize,
+        active_relays: usize,
+        active_udp_sessions: usize,
+    ) -> (u64, u64) {
+        let elapsed = now
+            .saturating_duration_since(self.last_sampled)
+            .as_secs_f64();
+        let (tx_bps, rx_bps) = if elapsed > 0.05 {
+            let tx_rate = (total_tx.saturating_sub(self.last_tx) as f64 / elapsed).round() as u64;
+            let rx_rate = (total_rx.saturating_sub(self.last_rx) as f64 / elapsed).round() as u64;
+            self.last_tx = total_tx;
+            self.last_rx = total_rx;
+            self.last_sampled = now;
+            self.last_tx_bps = tx_rate;
+            self.last_rx_bps = rx_rate;
+            (tx_rate, rx_rate)
+        } else {
+            (self.last_tx_bps, self.last_rx_bps)
+        };
+
+        self.record_point(HistoryPoint {
+            timestamp_secs,
+            uptime_secs,
+            active_connections,
+            active_relays,
+            active_udp_sessions,
+            tx_bps,
+            rx_bps,
+            samples: 1,
+        });
+        (tx_bps, rx_bps)
+    }
+
+    fn record_point(&mut self, pt: HistoryPoint) {
         if self.points.len() == HISTORY_CAPACITY {
             self.points.pop_front();
         }
@@ -284,11 +322,6 @@ impl HistoryState {
         }
     }
 
-    fn select_1m_grouped(&self, window_secs: u64, allow_group: bool) -> (u64, Vec<HistoryPoint>) {
-        let group = if allow_group { 4 } else { 1 };
-        self.rollup_1m.collect_window(window_secs, group)
-    }
-
     pub(super) fn select_range(&self, range: HistoryRange) -> HistoryPayload {
         let window_secs = range.window_secs();
         let (bucket_secs, points) = match range {
@@ -296,25 +329,23 @@ impl HistoryState {
                 (1, self.collect_raw_window(window_secs))
             }
             HistoryRange::OneHour => self.select_short_or_10s(window_secs),
-            HistoryRange::SixHours => {
+            HistoryRange::SixHours | HistoryRange::TwentyFourHours => {
                 if self.rollup_1m.len() < 12 {
                     self.select_short_or_10s(window_secs)
                 } else {
-                    self.select_1m_grouped(window_secs, false)
-                }
-            }
-            HistoryRange::TwentyFourHours => {
-                if self.rollup_1m.len() < 12 {
-                    self.select_short_or_10s(window_secs)
-                } else {
-                    self.select_1m_grouped(window_secs, true)
+                    let group = if range == HistoryRange::TwentyFourHours {
+                        4
+                    } else {
+                        1
+                    };
+                    self.rollup_1m.collect_window(window_secs, group)
                 }
             }
             HistoryRange::SevenDays => {
                 if self.rollup_15m.len() >= 12 {
                     self.rollup_15m.collect_window(window_secs, 2)
                 } else if self.rollup_1m.len() >= 12 {
-                    self.select_1m_grouped(window_secs, true)
+                    self.rollup_1m.collect_window(window_secs, 4)
                 } else {
                     self.select_short_or_10s(window_secs)
                 }
@@ -326,6 +357,114 @@ impl HistoryState {
             window_secs,
             bucket_secs,
             points,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE_TS: u64 = 1_700_000_000;
+
+    fn make_point(
+        uptime_secs: u64,
+        conns: usize,
+        relays: usize,
+        udp: usize,
+        tx: u64,
+        rx: u64,
+    ) -> HistoryPoint {
+        HistoryPoint {
+            timestamp_secs: BASE_TS + uptime_secs,
+            uptime_secs,
+            active_connections: conns,
+            active_relays: relays,
+            active_udp_sessions: udp,
+            tx_bps: tx,
+            rx_bps: rx,
+            samples: 1,
+        }
+    }
+
+    #[test]
+    fn history_ring_buffer_caps_at_capacity() {
+        let mut history = HistoryState::new(Instant::now());
+        for i in 0..(HISTORY_CAPACITY + 25) as u64 {
+            history.record_point(make_point(i, 0, 0, 0, 0, 0));
+        }
+        assert_eq!(history.points_vec().len(), HISTORY_CAPACITY);
+    }
+
+    #[test]
+    fn tiered_history_aggregates_and_serves_long_ranges() {
+        let mut h = HistoryState::new(Instant::now());
+        // Simulate 8 hours (28_800s) sampled every 10 seconds (2,880 samples).
+        for i in 0..=2_880u64 {
+            h.record_point(make_point(
+                i * 10,
+                (i % 20) as usize,
+                (i % 30) as usize,
+                (i % 5) as usize,
+                1_000 + (i % 500),
+                2_000 + (i % 700),
+            ));
+        }
+
+        let r5m = h.select_range(HistoryRange::FiveMin);
+        assert_eq!(r5m.range, "5m");
+        assert_eq!(r5m.bucket_secs, 1);
+        assert_eq!(r5m.points.len(), 31); // 0..=300s at 10s step
+
+        let r1h = h.select_range(HistoryRange::OneHour);
+        assert_eq!(r1h.range, "1h");
+        assert_eq!(r1h.bucket_secs, 10);
+        assert_eq!(r1h.points.len(), HISTORY_10S_CAPACITY);
+
+        let r6h = h.select_range(HistoryRange::SixHours);
+        assert_eq!(r6h.range, "6h");
+        assert_eq!(r6h.bucket_secs, 60);
+        assert_eq!(r6h.points.len(), 361); // 360m inclusive window
+
+        let r24h = h.select_range(HistoryRange::TwentyFourHours);
+        assert_eq!(r24h.range, "24h");
+        assert_eq!(r24h.bucket_secs, 240);
+        assert!(r24h.points.len() <= 360);
+        assert!(r24h.points.len() >= 100);
+
+        let r7d = h.select_range(HistoryRange::SevenDays);
+        assert_eq!(r7d.range, "7d");
+        assert_eq!(r7d.bucket_secs, 900);
+        assert_eq!(r7d.points.len(), 33); // 8h = 32 intervals + bucket 0
+    }
+
+    #[test]
+    fn rollup_grouping_aligns_buckets_and_weights_partial_buckets_by_samples() {
+        let mut h = HistoryState::new(Instant::now());
+        // Buckets 364 and 365 share aligned 4m group `364 / 4 = 91`: 10 samples at tx=100
+        // plus 1 sample at tx=1_200 must produce exact sample-weighted tx_bps = 200.
+        for minute in 0..364u64 {
+            for s in 0..10u64 {
+                h.record_point(make_point(minute * 60 + s, 1, 1, 0, 100, 50));
+            }
+        }
+        for s in 0..10u64 {
+            h.record_point(make_point(364 * 60 + s, 2, 2, 0, 100, 50));
+        }
+        h.record_point(make_point(365 * 60, 3, 4, 1, 1_200, 50));
+
+        let r24h = h.select_range(HistoryRange::TwentyFourHours);
+        assert_eq!(r24h.bucket_secs, 240);
+        let last = r24h.points.last().unwrap();
+        assert_eq!(last.uptime_secs / r24h.bucket_secs, 91);
+        assert_eq!(last.samples, 11);
+        assert_eq!(last.tx_bps, 200);
+        assert_eq!(last.active_connections, 3);
+        assert_eq!(last.active_relays, 4);
+        for pair in r24h.points.windows(2) {
+            assert!(
+                pair[0].uptime_secs / r24h.bucket_secs < pair[1].uptime_secs / r24h.bucket_secs
+            );
         }
     }
 }

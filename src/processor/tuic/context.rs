@@ -8,7 +8,7 @@ use tokio::sync::{Semaphore, watch};
 use tracing::{debug, warn};
 
 use crate::config::DEFAULT_MAX_TASKS_PER_CONNECTION;
-use crate::metrics::{IncomingConnEntry, ServerMetrics};
+use crate::metrics::{ClientEventKind, IncomingConnEntry, ServerMetrics};
 use crate::processor::tuic::{
     notifier::{AuthWaitResult, OneShotNotifier},
     session::UdpSession,
@@ -103,15 +103,20 @@ impl RuntimeContext {
             return true;
         };
         let mut rx = rx.clone();
-        if let Some(done) = *rx.borrow() {
-            return done;
+        let _ = rx.wait_for(|v| v.is_some()).await;
+        rx.borrow().unwrap_or(false)
+    }
+
+    /// Waits for TUIC authentication, returning `None` if `connection` closes first.
+    pub async fn wait_for_auth_or_closed(
+        &self,
+        connection: &quinn::Connection,
+    ) -> Option<AuthWaitResult> {
+        tokio::select! {
+            biased;
+            _ = connection.closed() => None,
+            res = self.wait_for_auth() => Some(res),
         }
-        while rx.changed().await.is_ok() {
-            if let Some(done) = *rx.borrow() {
-                return done;
-            }
-        }
-        false
     }
 
     /// Waits for the 1-RTT QUIC/TLS handshake and then for TUIC authentication, aborting
@@ -128,11 +133,32 @@ impl RuntimeContext {
         if !handshake_ok {
             return None;
         }
-        tokio::select! {
-            biased;
-            _ = connection.closed() => None,
-            res = self.wait_for_auth() => Some(res),
+        self.wait_for_auth_or_closed(connection).await
+    }
+
+    /// Marks authentication failed, records the failure event once (appending `handshake_meta`
+    /// when present), and closes `connection` with `close_reason`.
+    pub(crate) async fn fail_auth_once(
+        &self,
+        connection: &quinn::Connection,
+        metrics: &ServerMetrics,
+        kind: ClientEventKind,
+        count_auth_failure: bool,
+        detail: String,
+        close_reason: &[u8],
+    ) {
+        self.auth_done(false).await;
+        if self.mark_auth_recorded() {
+            if count_auth_failure {
+                metrics.tuic.auth_failures.fetch_add(1, Ordering::Relaxed);
+            }
+            let full_detail = match self.handshake_meta() {
+                Some(meta) => format!("{detail} [{meta}]"),
+                None => detail,
+            };
+            metrics.record_client_event("TUIC v5", kind, connection.remote_address(), full_detail);
         }
+        connection.close(0u32.into(), close_reason);
     }
 
     pub fn incoming(&self) -> Option<Arc<IncomingConnEntry>> {
@@ -231,17 +257,13 @@ impl RuntimeContext {
         match r {
             Some((_associate_id, session)) => {
                 session.close();
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!("Removed UDP session with associate_id: {}", associate_id);
-                }
+                debug!("Removed UDP session with associate_id: {}", associate_id);
             }
             None => {
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!(
-                        "Failed to remove session: no such associate_id: {}",
-                        associate_id
-                    );
-                }
+                debug!(
+                    "Failed to remove session: no such associate_id: {}",
+                    associate_id
+                );
             }
         }
     }
@@ -261,62 +283,110 @@ impl Drop for RuntimeContext {
     }
 }
 
-#[inline]
-pub(crate) fn log_join_result<T>(
-    label: &str,
-    result: std::result::Result<anyhow::Result<T>, tokio::task::JoinError>,
-) {
-    match result {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => debug!("{label} failed: {error}"),
-        Err(error) => debug!("{label} task failed: {error}"),
-    }
+/// Managed `JoinSet` for per-connection TUIC tasks that logs task errors, reaps finished
+/// tasks while acquiring permits, and aborts/drains cleanly on connection close.
+pub(crate) struct TaskGroup {
+    label: &'static str,
+    set: tokio::task::JoinSet<anyhow::Result<()>>,
 }
 
-/// Acquires both a global task permit and a per-connection task permit without ever holding
-/// one semaphore across a blocking wait on the other (preventing deadlock), while reaping
-/// finished tasks in `tasks` and exiting cleanly with `Ok(None)` if `connection` closes.
-pub(crate) async fn acquire_connection_permits<T: 'static>(
-    connection: &quinn::Connection,
-    global_slots: &Arc<Semaphore>,
-    conn_slots: &Arc<Semaphore>,
-    tasks: &mut tokio::task::JoinSet<anyhow::Result<T>>,
-    label: &str,
-) -> anyhow::Result<
-    Option<(
-        tokio::sync::OwnedSemaphorePermit,
-        tokio::sync::OwnedSemaphorePermit,
-    )>,
-> {
-    loop {
-        let global_permit = tokio::select! {
-            biased;
-            _ = connection.closed() => return Ok(None),
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                log_join_result(label, result);
-                continue;
-            }
-            permit = Arc::clone(global_slots).acquire_owned() => permit?,
-        };
-        match Arc::clone(conn_slots).try_acquire_owned() {
-            Ok(conn_permit) => return Ok(Some((conn_permit, global_permit))),
-            Err(_) => {
-                // Release global permit before awaiting per-connection slot so we never
-                // hold one semaphore across a blocking wait on another.
-                drop(global_permit);
-                tokio::select! {
-                    biased;
-                    _ = connection.closed() => return Ok(None),
-                    Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                        log_join_result(label, result);
-                    }
-                    permit = conn_slots.acquire() => {
-                        if permit.is_err() {
-                            return Ok(None);
-                        }
-                    }
+impl TaskGroup {
+    pub(crate) fn new(label: &'static str) -> Self {
+        Self {
+            label,
+            set: tokio::task::JoinSet::new(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    pub(crate) fn spawn<F>(&mut self, task: F)
+    where
+        F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        self.set.spawn(task);
+    }
+
+    pub(crate) fn log_result(
+        &self,
+        result: std::result::Result<anyhow::Result<()>, tokio::task::JoinError>,
+    ) {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => debug!("{} failed: {error}", self.label),
+            Err(error) => debug!("{} task failed: {error}", self.label),
+        }
+    }
+
+    pub(crate) fn reap_ready(&mut self) {
+        while let Some(result) = self.set.try_join_next() {
+            self.log_result(result);
+        }
+    }
+
+    pub(crate) async fn join_next(
+        &mut self,
+    ) -> Option<std::result::Result<anyhow::Result<()>, tokio::task::JoinError>> {
+        self.set.join_next().await
+    }
+
+    pub(crate) async fn abort_and_drain(&mut self) {
+        self.set.abort_all();
+        while self.set.join_next().await.is_some() {}
+    }
+
+    /// Acquires one permit from `sem` while reaping completed tasks and exiting with `Ok(None)`
+    /// if `connection` closes.
+    pub(crate) async fn acquire_one_permit(
+        &mut self,
+        connection: &quinn::Connection,
+        sem: &Arc<Semaphore>,
+    ) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        loop {
+            tokio::select! {
+                biased;
+                _ = connection.closed() => return Ok(None),
+                Some(result) = self.set.join_next(), if !self.set.is_empty() => {
+                    self.log_result(result);
                 }
+                permit = Arc::clone(sem).acquire_owned() => return Ok(Some(permit?)),
             }
+        }
+    }
+
+    /// Acquires both a global task permit and a per-connection task permit without ever holding
+    /// one semaphore across a blocking wait on the other (preventing deadlock).
+    pub(crate) async fn acquire_connection_permits(
+        &mut self,
+        connection: &quinn::Connection,
+        global_slots: &Arc<Semaphore>,
+        conn_slots: &Arc<Semaphore>,
+    ) -> anyhow::Result<
+        Option<(
+            tokio::sync::OwnedSemaphorePermit,
+            tokio::sync::OwnedSemaphorePermit,
+        )>,
+    > {
+        loop {
+            let Some(global_permit) = self.acquire_one_permit(connection, global_slots).await?
+            else {
+                return Ok(None);
+            };
+            if let Ok(conn_permit) = Arc::clone(conn_slots).try_acquire_owned() {
+                return Ok(Some((conn_permit, global_permit)));
+            }
+            // Release global permit before awaiting per-connection slot so we never
+            // hold one semaphore across a blocking wait on another.
+            drop(global_permit);
+            let Some(conn_permit) = self.acquire_one_permit(connection, conn_slots).await? else {
+                return Ok(None);
+            };
+            if let Ok(global_permit) = Arc::clone(global_slots).try_acquire_owned() {
+                return Ok(Some((conn_permit, global_permit)));
+            }
+            drop(conn_permit);
         }
     }
 }

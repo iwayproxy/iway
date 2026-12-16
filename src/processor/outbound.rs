@@ -1,7 +1,7 @@
 //! Shared outbound target resolution, ACL enforcement, IPv6->IPv4 UDP fallback,
 //! and Happy Eyeballs TCP dialing used by both Trojan and TUIC processors.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,6 +19,7 @@ use crate::net::dns::{
 use crate::net::tcp as net_tcp;
 use crate::protocol::trojan::address::Address as TrojanAddress;
 use crate::protocol::tuic::address::Address as TuicAddress;
+use crate::protocol::wire::{BorrowedWireAddr, WireAddrKind, parse_wire_addr_body};
 
 /// Borrowed protocol-agnostic outbound target (IP literal or domain + port).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +44,16 @@ impl<'a> OutboundTarget<'a> {
             TuicAddress::Domain(host, port) => Some(Self::Domain(host.as_str(), *port)),
             TuicAddress::None => None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn parse_wire_body(kind: WireAddrKind, body: &'a [u8]) -> Option<(Self, usize)> {
+        let (addr, consumed) = parse_wire_addr_body(kind, body).ok()?;
+        let target = match addr {
+            BorrowedWireAddr::Socket(sa) => Self::Socket(sa),
+            BorrowedWireAddr::Domain(host, port) => Self::Domain(host, port),
+        };
+        Some((target, consumed))
     }
 
     #[inline]
@@ -130,6 +141,28 @@ pub(crate) fn lookup_allowed_v4_fallback(
     allow_and_normalize(lookup_cached_v4(host, port)?)
 }
 
+/// Validates a resolved UDP target against the active ACL policy, recording an ACL block
+/// event on `metrics` if rejected.
+#[inline]
+pub(crate) fn allow_udp_target(
+    raw_addr: SocketAddr,
+    protocol_label: &'static str,
+    client_addr: SocketAddr,
+    metrics: Option<&ServerMetrics>,
+) -> Option<SocketAddr> {
+    let allowed = allow_and_normalize(raw_addr);
+    if allowed.is_none()
+        && let Some(metrics) = metrics
+    {
+        metrics.record_acl_block(
+            protocol_label,
+            client_addr,
+            format!("Blocked UDP target {raw_addr}"),
+        );
+    }
+    allowed
+}
+
 /// Resolves a UDP target (using the zero-allocation DNS cache first), enforces the
 /// outbound security ACL, and records ACL blocks on `metrics`.
 pub(crate) async fn resolve_udp_target(
@@ -147,17 +180,9 @@ pub(crate) async fn resolve_udp_target(
             .with_context(|| format!("Timed out resolving UDP target address {target}"))??
     };
 
-    let Some(allowed) = allow_and_normalize(raw_addr) else {
-        if let Some(metrics) = metrics {
-            metrics.record_acl_block(
-                protocol_label,
-                client_addr,
-                format!("Blocked UDP target {raw_addr}"),
-            );
-        }
-        bail!("Blocked {protocol_label} UDP destination {raw_addr} by security ACL policy");
-    };
-    Ok(allowed)
+    allow_udp_target(raw_addr, protocol_label, client_addr, metrics).ok_or_else(|| {
+        anyhow!("Blocked {protocol_label} UDP destination {raw_addr} by security ACL policy")
+    })
 }
 
 pub(crate) struct TcpDialContext<'a> {
@@ -170,7 +195,14 @@ pub(crate) struct TcpDialContext<'a> {
     pub shutdown: Option<&'a CancellationToken>,
 }
 
-async fn run_cancellable<T>(
+impl TcpDialContext<'_> {
+    fn record_failure(&self, reason: impl Into<String>) {
+        self.dial_failures.fetch_add(1, Ordering::Relaxed);
+        self.outgoing.mark_failed(reason);
+    }
+}
+
+pub(crate) async fn run_cancellable<T>(
     shutdown: Option<&CancellationToken>,
     fut: impl std::future::Future<Output = T>,
 ) -> Option<T> {
@@ -183,6 +215,48 @@ async fn run_cancellable<T>(
     } else {
         Some(fut.await)
     }
+}
+
+#[inline]
+fn remaining_budget(deadline: tokio::time::Instant) -> Duration {
+    deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(Duration::from_millis(1))
+}
+
+async fn retry_with_fresh_dns(
+    target: OutboundTarget<'_>,
+    previous_addrs: &[SocketAddr],
+    dial_deadline: tokio::time::Instant,
+    ctx: &TcpDialContext<'_>,
+) -> Option<Result<TcpStream>> {
+    if let Some(host) = target.domain_host() {
+        invalidate_host(host);
+    }
+    if dial_deadline.saturating_duration_since(tokio::time::Instant::now())
+        < Duration::from_millis(200)
+    {
+        return None;
+    }
+    let fresh = run_cancellable(
+        ctx.shutdown,
+        tokio::time::timeout_at(dial_deadline, target.resolve_all()),
+    )
+    .await?;
+    let Ok(Ok(fresh_addrs)) = fresh else {
+        return None;
+    };
+    let Ok(allowed) = filter_allowed_addrs(fresh_addrs) else {
+        return None;
+    };
+    if allowed == previous_addrs {
+        return None;
+    }
+    run_cancellable(
+        ctx.shutdown,
+        net_tcp::connect_any(allowed, remaining_budget(dial_deadline)),
+    )
+    .await
 }
 
 /// Resolves, ACL-filters, and connects an outbound TCP stream using Happy Eyeballs with
@@ -208,13 +282,11 @@ pub(crate) async fn dial_outbound_tcp(
         match resolve_result {
             Ok(Ok(addrs)) => (addrs, false),
             Ok(Err(err)) => {
-                ctx.dial_failures.fetch_add(1, Ordering::Relaxed);
-                ctx.outgoing.mark_failed(err.to_string());
+                ctx.record_failure(err.to_string());
                 return Err(err.context(format!("Failed to resolve address {target}")));
             }
             Err(err) => {
-                ctx.dial_failures.fetch_add(1, Ordering::Relaxed);
-                ctx.outgoing.mark_failed("DNS resolution timeout");
+                ctx.record_failure("DNS resolution timeout");
                 return Err(anyhow::Error::from(err)
                     .context(format!("Timed out resolving target address {target}")));
             }
@@ -224,13 +296,12 @@ pub(crate) async fn dial_outbound_tcp(
     let target_addrs = match filter_allowed_addrs(target_addrs) {
         Ok(addrs) => addrs,
         Err(err) => {
-            ctx.dial_failures.fetch_add(1, Ordering::Relaxed);
             ctx.metrics.record_acl_block(
                 ctx.protocol_label,
                 ctx.client_addr,
                 format!("Blocked TCP target {target}"),
             );
-            ctx.outgoing.mark_failed(err.to_string());
+            ctx.record_failure(err.to_string());
             return Err(err.context(format!(
                 "Blocked {} TCP target {target}",
                 ctx.protocol_label
@@ -238,55 +309,24 @@ pub(crate) async fn dial_outbound_tcp(
         }
     };
 
-    let first_timeout = dial_deadline
-        .saturating_duration_since(tokio::time::Instant::now())
-        .max(Duration::from_millis(1));
-    let Some(connect_result) = run_cancellable(
+    let Some(first_result) = run_cancellable(
         ctx.shutdown,
-        net_tcp::connect_any(target_addrs.clone(), first_timeout),
+        net_tcp::connect_any(target_addrs.clone(), remaining_budget(dial_deadline)),
     )
     .await
     else {
         return Ok(None);
     };
 
-    let connect_result = match connect_result {
+    let connect_result = match first_result {
         Ok(stream) => Ok(stream),
         Err(first_err) if from_dns_cache => {
-            // Cached edge IP may have rotated or gone down; evict and retry once
-            // if fresh DNS returns different allowed addresses within the dial budget.
-            if let Some(host) = target.domain_host() {
-                invalidate_host(host);
-            }
-            let left = dial_deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left >= Duration::from_millis(200) {
-                let Some(fresh) = run_cancellable(
-                    ctx.shutdown,
-                    tokio::time::timeout_at(dial_deadline, target.resolve_all()),
-                )
-                .await
-                else {
+            match retry_with_fresh_dns(target, &target_addrs, dial_deadline, ctx).await {
+                Some(res) => res,
+                None if ctx.shutdown.is_some_and(CancellationToken::is_cancelled) => {
                     return Ok(None);
-                };
-                if let Ok(Ok(fresh_addrs)) = fresh
-                    && let Ok(allowed) = filter_allowed_addrs(fresh_addrs)
-                    && allowed != target_addrs
-                {
-                    let retry_timeout = dial_deadline
-                        .saturating_duration_since(tokio::time::Instant::now())
-                        .max(Duration::from_millis(1));
-                    let Some(retry_res) =
-                        run_cancellable(ctx.shutdown, net_tcp::connect_any(allowed, retry_timeout))
-                            .await
-                    else {
-                        return Ok(None);
-                    };
-                    retry_res
-                } else {
-                    Err(first_err)
                 }
-            } else {
-                Err(first_err)
+                None => Err(first_err),
             }
         }
         Err(err) => Err(err),
@@ -295,8 +335,7 @@ pub(crate) async fn dial_outbound_tcp(
     let server_stream = match connect_result {
         Ok(stream) => stream,
         Err(err) => {
-            ctx.dial_failures.fetch_add(1, Ordering::Relaxed);
-            ctx.outgoing.mark_failed(format!("{err:#}"));
+            ctx.record_failure(format!("{err:#}"));
             return Err(err.context(format!("Failed to connect to {target}")));
         }
     };

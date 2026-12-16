@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -35,11 +35,7 @@ pub(super) async fn wait_for_shutdown(shutdown_rx: &mut Option<Receiver<()>>) {
 
 /// Resolves the active `SO_REUSEPORT` shard count: uses `requested.max(1)` on Linux where the
 /// kernel balances traffic across shards by 4-tuple hash, and falls back to `1` on other OSes.
-pub(super) fn resolve_reuse_port_shards(
-    requested: usize,
-    server_label: &str,
-    shard_kind: &str,
-) -> usize {
+fn resolve_reuse_port_shards(requested: usize, server_label: &str, shard_kind: &str) -> usize {
     let requested = requested.max(1);
     #[cfg(target_os = "linux")]
     {
@@ -55,6 +51,35 @@ pub(super) fn resolve_reuse_port_shards(
         }
         1
     }
+}
+
+/// Binds `SO_REUSEPORT` shards for a server, resolving ephemeral `:0` ports on shard 0 so
+/// subsequent shards share the exact same OS-assigned port.
+pub(super) fn bind_reuse_port_shards<T, F>(
+    requested: usize,
+    addr: SocketAddr,
+    server_label: &str,
+    shard_kind: &str,
+    mut bind_one: F,
+) -> Result<Vec<T>>
+where
+    F: FnMut(usize, SocketAddr, bool, usize) -> Result<(T, Option<SocketAddr>)>,
+{
+    let count = resolve_reuse_port_shards(requested, server_label, shard_kind);
+    let reuse_port = count > 1;
+    let mut bind_addr = addr;
+    let mut shards = Vec::with_capacity(count);
+    for idx in 0..count {
+        let (shard, resolved_addr) = bind_one(idx, bind_addr, reuse_port, count)?;
+        if idx == 0
+            && bind_addr.port() == 0
+            && let Some(actual) = resolved_addr
+        {
+            bind_addr = actual;
+        }
+        shards.push(shard);
+    }
+    Ok(shards)
 }
 
 /// Pauses accepting while `slots` has 0 free permits so kernel backlogs absorb bursts without
@@ -157,16 +182,16 @@ pub trait Server: Send + Sync {
 }
 
 pub struct ServerManager {
-    servers: HashMap<String, Arc<Mutex<dyn Server>>>,
+    servers: Vec<Arc<Mutex<dyn Server>>>,
     metrics: Arc<ServerMetrics>,
 }
 
 impl ServerManager {
     pub fn new_with_config(
-        config: std::sync::Arc<crate::config::Config>,
+        config: Arc<crate::config::Config>,
         shutdown_rx: Option<Receiver<()>>,
     ) -> Result<Self, Error> {
-        let mut servers: HashMap<String, Arc<Mutex<dyn Server>>> = HashMap::new();
+        let mut servers: Vec<Arc<Mutex<dyn Server>>> = Vec::new();
         let metrics = Arc::new(ServerMetrics::new());
         metrics.configure_security(config.security());
         crate::net::io_uring_engine::init(config.runtime().io_uring());
@@ -177,51 +202,34 @@ impl ServerManager {
         )
         .context("Failed to configure outbound ACL")?;
 
-        let sr = shutdown_rx.as_ref().cloned();
-
         if config.tuic().enabled() {
-            let tuic_server = TuicServer::new_with_config(
-                std::sync::Arc::clone(&config),
-                sr.clone(),
+            let server = TuicServer::new_with_config(
+                Arc::clone(&config),
+                shutdown_rx.clone(),
                 Arc::clone(&metrics),
             )
             .context("Failed to create TUIC server")?;
-
-            const TUIC_SERVER_NAME: &str = "Tuic";
-            servers.insert(
-                String::from(TUIC_SERVER_NAME),
-                Arc::new(Mutex::new(tuic_server)),
-            );
+            servers.push(Arc::new(Mutex::new(server)));
         }
 
         if config.trojan().enabled() {
-            let trojan_server = TrojanServer::new_with_config(
-                std::sync::Arc::clone(&config),
-                sr.clone(),
+            let server = TrojanServer::new_with_config(
+                Arc::clone(&config),
+                shutdown_rx.clone(),
                 Arc::clone(&metrics),
             )
             .context("Failed to create Trojan server")?;
-
-            const TROJAN_SERVER_NAME: &str = "Trojan";
-            servers.insert(
-                String::from(TROJAN_SERVER_NAME),
-                Arc::new(Mutex::new(trojan_server)),
-            );
+            servers.push(Arc::new(Mutex::new(server)));
         }
 
         if config.monitor().enabled() {
-            let monitor_server = MonitorServer::new_with_config(
-                std::sync::Arc::clone(&config),
-                sr.clone(),
+            let server = MonitorServer::new_with_config(
+                Arc::clone(&config),
+                shutdown_rx,
                 Arc::clone(&metrics),
             )
             .context("Failed to create Monitor server")?;
-
-            const MONITOR_SERVER_NAME: &str = "Monitor";
-            servers.insert(
-                String::from(MONITOR_SERVER_NAME),
-                Arc::new(Mutex::new(monitor_server)),
-            );
+            servers.push(Arc::new(Mutex::new(server)));
         }
 
         if servers.is_empty() {
@@ -238,14 +246,15 @@ impl ServerManager {
     pub async fn reload_config(&self, config: &crate::config::Config) -> Result<(), Error> {
         // Phase 1: Validate every candidate subsystem (ACL + all running servers) before
         // mutating any live state so partial failures leave the previous configuration intact.
-        crate::net::acl::OutboundAcl::from_raw(
+        let acl = crate::net::acl::OutboundAcl::from_raw(
             config.security().block_private_outbound(),
             config.security().blocked_outbound_cidrs(),
         )
         .context("Failed to validate outbound ACL")?;
 
-        for (name, server) in &self.servers {
+        for server in &self.servers {
             let server = server.lock().await;
+            let name = server.name();
             server
                 .validate_reload(config)
                 .await
@@ -253,15 +262,12 @@ impl ServerManager {
         }
 
         // Phase 2: Commit validated changes atomically across ACL, security policy, and servers.
-        crate::net::acl::configure_outbound_acl(
-            config.security().block_private_outbound(),
-            config.security().blocked_outbound_cidrs(),
-        )
-        .context("Failed to reload outbound ACL")?;
+        crate::net::acl::install_outbound_acl(acl);
         self.metrics.configure_security(config.security());
         let mut first_error = None;
-        for (name, server) in &self.servers {
+        for server in &self.servers {
             let mut server = server.lock().await;
+            let name = server.name();
             if let Err(err) = server
                 .reload_config(config)
                 .await
@@ -278,45 +284,49 @@ impl ServerManager {
     }
 
     pub async fn reload_certificates_if_changed(&self) {
-        for (name, server) in &self.servers {
+        for server in &self.servers {
             let mut server = server.lock().await;
+            let name = server.name();
             match server.reload_cert_if_changed().await {
-                Ok(true) => info!("Hot-reloaded TLS certificate for {}", name),
+                Ok(true) => info!("Hot-reloaded TLS certificate for {name}"),
                 Ok(false) => {}
                 Err(err) => {
-                    tracing::warn!("Failed to hot-reload TLS certificate for {}: {}", name, err);
+                    tracing::warn!("Failed to hot-reload TLS certificate for {name}: {err}");
                 }
             }
         }
     }
 
     pub async fn init(&self) -> Result<Instant, Error> {
-        for (name, server) in &self.servers {
+        for server in &self.servers {
             let mut server = server.lock().await;
+            let name = server.name();
             server
                 .init()
                 .await
                 .with_context(|| format!("Failed to initialize server {name}"))?;
-            info!("Server {} initialized successfully", server.name());
+            info!("Server {name} initialized successfully");
         }
         Ok(Instant::now())
     }
 
     pub async fn start(&self) -> Result<Instant, Error> {
         // Spawn start tasks for each server and wait for them to complete
-        let mut handles = Vec::new();
-        for server in self.servers.values() {
-            let server = Arc::clone(server);
-            let handle = tokio::spawn(async move {
-                let mut server = server.lock().await;
-                let name = server.name();
-                server
-                    .start()
-                    .await
-                    .with_context(|| format!("Failed to start server {name}"))
-            });
-            handles.push(handle);
-        }
+        let handles: Vec<_> = self
+            .servers
+            .iter()
+            .map(|server| {
+                let server = Arc::clone(server);
+                tokio::spawn(async move {
+                    let mut server = server.lock().await;
+                    let name = server.name();
+                    server
+                        .start()
+                        .await
+                        .with_context(|| format!("Failed to start server {name}"))
+                })
+            })
+            .collect();
 
         join_all_first_error(handles, "Server start task panicked").await?;
         Ok(Instant::now())
@@ -325,22 +335,25 @@ impl ServerManager {
     pub async fn stop(&self) -> Result<Instant, Error> {
         // Stop all servers concurrently so total shutdown latency is bounded by one
         // `shutdown_grace_period` instead of the sum across enabled servers.
-        let mut handles = Vec::with_capacity(self.servers.len());
-        for (name, server) in &self.servers {
-            let name = name.clone();
-            let server = Arc::clone(server);
-            handles.push(tokio::spawn(async move {
-                let mut server = server.lock().await;
-                let res = server
-                    .stop()
-                    .await
-                    .with_context(|| format!("Failed to stop server {name}"));
-                if res.is_ok() {
-                    info!("Server {} stopped successfully", name);
-                }
-                res
-            }));
-        }
+        let handles: Vec<_> = self
+            .servers
+            .iter()
+            .map(|server| {
+                let server = Arc::clone(server);
+                tokio::spawn(async move {
+                    let mut server = server.lock().await;
+                    let name = server.name();
+                    let res = server
+                        .stop()
+                        .await
+                        .with_context(|| format!("Failed to stop server {name}"));
+                    if res.is_ok() {
+                        info!("Server {name} stopped successfully");
+                    }
+                    res
+                })
+            })
+            .collect();
 
         join_all_first_error(handles, "Server stop task panicked").await?;
         Ok(Instant::now())
@@ -413,10 +426,8 @@ mod tests {
     }
 
     fn manager_with(server: TestServer) -> ServerManager {
-        let mut servers: HashMap<String, Arc<Mutex<dyn Server>>> = HashMap::new();
-        servers.insert(server.name().to_string(), Arc::new(Mutex::new(server)));
         ServerManager {
-            servers,
+            servers: vec![Arc::new(Mutex::new(server))],
             metrics: Arc::new(ServerMetrics::new()),
         }
     }
@@ -499,17 +510,16 @@ mod tests {
             }
         }
 
-        let mut servers: HashMap<String, Arc<Mutex<dyn Server>>> = HashMap::new();
-        for name in ["s1", "s2", "s3"] {
-            servers.insert(
-                name.to_string(),
+        let servers: Vec<Arc<Mutex<dyn Server>>> = ["s1", "s2", "s3"]
+            .into_iter()
+            .map(|name| {
                 Arc::new(Mutex::new(SlowStopServer {
                     name,
                     delay: std::time::Duration::from_millis(80),
                     status: ServerStatus::Running(Instant::now()),
-                })),
-            );
-        }
+                })) as Arc<Mutex<dyn Server>>
+            })
+            .collect();
         let manager = ServerManager {
             servers,
             metrics: Arc::new(ServerMetrics::new()),

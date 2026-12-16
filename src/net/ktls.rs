@@ -39,26 +39,47 @@ pub(crate) const TLS_CIPHER_CHACHA20_POLY1305: u16 = 54;
 #[cfg(any(target_os = "linux", test))]
 #[repr(C)]
 #[derive(Clone, ZeroizeOnDrop)]
-pub(crate) struct TlsCryptoInfoAesGcm128 {
+pub(crate) struct TlsCryptoInfoAesGcm<const KEY_LEN: usize> {
     pub version: u16,
     pub cipher_type: u16,
     pub iv: [u8; 8],
-    pub key: [u8; 16],
+    pub key: [u8; KEY_LEN],
     pub salt: [u8; 4],
     pub rec_seq: [u8; 8],
 }
 
 #[cfg(any(target_os = "linux", test))]
-#[repr(C)]
-#[derive(Clone, ZeroizeOnDrop)]
-pub(crate) struct TlsCryptoInfoAesGcm256 {
-    pub version: u16,
-    pub cipher_type: u16,
-    pub iv: [u8; 8],
-    pub key: [u8; 32],
-    pub salt: [u8; 4],
-    pub rec_seq: [u8; 8],
+impl<const KEY_LEN: usize> TlsCryptoInfoAesGcm<KEY_LEN> {
+    fn from_secret(cipher_type: u16, key: &[u8], iv: &[u8], rec_seq: [u8; 8]) -> Option<Self> {
+        let key: [u8; KEY_LEN] = key.try_into().ok()?;
+        let iv_all: [u8; 12] = iv.try_into().ok()?;
+        Some(Self {
+            version: TLS_1_3_VERSION,
+            cipher_type,
+            iv: iv_all[4..12].try_into().expect("8 bytes"),
+            key,
+            salt: iv_all[..4].try_into().expect("4 bytes"),
+            rec_seq,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    const fn zeroed(cipher_type: u16) -> Self {
+        Self {
+            version: TLS_1_3_VERSION,
+            cipher_type,
+            iv: [0u8; 8],
+            key: [0u8; KEY_LEN],
+            salt: [0u8; 4],
+            rec_seq: [0u8; 8],
+        }
+    }
 }
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) type TlsCryptoInfoAesGcm128 = TlsCryptoInfoAesGcm<16>;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) type TlsCryptoInfoAesGcm256 = TlsCryptoInfoAesGcm<32>;
 
 #[cfg(any(target_os = "linux", test))]
 #[repr(C)]
@@ -78,6 +99,13 @@ pub(crate) enum KernelCryptoInfo {
     Chacha20Poly1305(TlsCryptoInfoChacha20Poly1305),
 }
 
+/// # Safety
+/// `T` must be a `#[repr(C)]` plain-old-data struct with no uninitialized padding bytes.
+#[cfg(any(target_os = "linux", test))]
+unsafe fn pod_as_bytes<T>(val: &T) -> &[u8] {
+    unsafe { std::slice::from_raw_parts((val as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
+}
+
 #[cfg(any(target_os = "linux", test))]
 impl KernelCryptoInfo {
     /// Converts `rustls` TLS 1.3 `(seq, ConnectionTrafficSecrets)` into the exact Linux
@@ -88,52 +116,26 @@ impl KernelCryptoInfo {
     pub(crate) fn from_rustls(seq: u64, secrets: &ConnectionTrafficSecrets) -> Option<Self> {
         let rec_seq = seq.to_be_bytes();
         match secrets {
-            ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
-                let key_bytes: [u8; 16] = key.as_ref().try_into().ok()?;
-                let iv_bytes = iv.as_ref();
-                if iv_bytes.len() != 12 {
-                    return None;
-                }
-                let mut salt = [0u8; 4];
-                let mut explicit_iv = [0u8; 8];
-                salt.copy_from_slice(&iv_bytes[..4]);
-                explicit_iv.copy_from_slice(&iv_bytes[4..12]);
-                Some(Self::Aes128Gcm(TlsCryptoInfoAesGcm128 {
-                    version: TLS_1_3_VERSION,
-                    cipher_type: TLS_CIPHER_AES_GCM_128,
-                    iv: explicit_iv,
-                    key: key_bytes,
-                    salt,
-                    rec_seq,
-                }))
-            }
-            ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
-                let key_bytes: [u8; 32] = key.as_ref().try_into().ok()?;
-                let iv_bytes = iv.as_ref();
-                if iv_bytes.len() != 12 {
-                    return None;
-                }
-                let mut salt = [0u8; 4];
-                let mut explicit_iv = [0u8; 8];
-                salt.copy_from_slice(&iv_bytes[..4]);
-                explicit_iv.copy_from_slice(&iv_bytes[4..12]);
-                Some(Self::Aes256Gcm(TlsCryptoInfoAesGcm256 {
-                    version: TLS_1_3_VERSION,
-                    cipher_type: TLS_CIPHER_AES_GCM_256,
-                    iv: explicit_iv,
-                    key: key_bytes,
-                    salt,
-                    rec_seq,
-                }))
-            }
+            ConnectionTrafficSecrets::Aes128Gcm { key, iv } => TlsCryptoInfoAesGcm128::from_secret(
+                TLS_CIPHER_AES_GCM_128,
+                key.as_ref(),
+                iv.as_ref(),
+                rec_seq,
+            )
+            .map(Self::Aes128Gcm),
+            ConnectionTrafficSecrets::Aes256Gcm { key, iv } => TlsCryptoInfoAesGcm256::from_secret(
+                TLS_CIPHER_AES_GCM_256,
+                key.as_ref(),
+                iv.as_ref(),
+                rec_seq,
+            )
+            .map(Self::Aes256Gcm),
             ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
-                let key_bytes: [u8; 32] = key.as_ref().try_into().ok()?;
-                let iv_bytes: [u8; 12] = iv.as_ref().try_into().ok()?;
                 Some(Self::Chacha20Poly1305(TlsCryptoInfoChacha20Poly1305 {
                     version: TLS_1_3_VERSION,
                     cipher_type: TLS_CIPHER_CHACHA20_POLY1305,
-                    iv: iv_bytes,
-                    key: key_bytes,
+                    iv: iv.as_ref().try_into().ok()?,
+                    key: key.as_ref().try_into().ok()?,
                     rec_seq,
                 }))
             }
@@ -141,41 +143,50 @@ impl KernelCryptoInfo {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(target_os = "linux")]
+    fn probe_configs() -> [Self; 3] {
+        [
+            Self::Aes128Gcm(TlsCryptoInfoAesGcm128::zeroed(TLS_CIPHER_AES_GCM_128)),
+            Self::Aes256Gcm(TlsCryptoInfoAesGcm256::zeroed(TLS_CIPHER_AES_GCM_256)),
+            Self::Chacha20Poly1305(TlsCryptoInfoChacha20Poly1305 {
+                version: TLS_1_3_VERSION,
+                cipher_type: TLS_CIPHER_CHACHA20_POLY1305,
+                iv: [0u8; 12],
+                key: [0u8; 32],
+                rec_seq: [0u8; 8],
+            }),
+        ]
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        match self {
-            Self::Aes128Gcm(info) => {
-                // SAFETY: `TlsCryptoInfoAesGcm128` is `#[repr(C)]` with no padding bytes
-                // (2 + 2 + 8 + 16 + 4 + 8 = 40 bytes, all 1/2-byte aligned).
-                unsafe {
-                    std::slice::from_raw_parts(
-                        (info as *const TlsCryptoInfoAesGcm128).cast::<u8>(),
-                        std::mem::size_of::<TlsCryptoInfoAesGcm128>(),
-                    )
-                }
-            }
-            Self::Aes256Gcm(info) => {
-                // SAFETY: `TlsCryptoInfoAesGcm256` is `#[repr(C)]` with no padding bytes
-                // (2 + 2 + 8 + 32 + 4 + 8 = 56 bytes).
-                unsafe {
-                    std::slice::from_raw_parts(
-                        (info as *const TlsCryptoInfoAesGcm256).cast::<u8>(),
-                        std::mem::size_of::<TlsCryptoInfoAesGcm256>(),
-                    )
-                }
-            }
-            Self::Chacha20Poly1305(info) => {
-                // SAFETY: `TlsCryptoInfoChacha20Poly1305` is `#[repr(C)]` with no padding bytes
-                // (2 + 2 + 12 + 32 + 8 = 56 bytes).
-                unsafe {
-                    std::slice::from_raw_parts(
-                        (info as *const TlsCryptoInfoChacha20Poly1305).cast::<u8>(),
-                        std::mem::size_of::<TlsCryptoInfoChacha20Poly1305>(),
-                    )
-                }
+        // SAFETY: All three structs are `#[repr(C)]` with no padding bytes
+        // (AES-128: 40B, AES-256: 56B, ChaCha20: 56B; verified by unit test).
+        unsafe {
+            match self {
+                Self::Aes128Gcm(info) => pod_as_bytes(info),
+                Self::Aes256Gcm(info) => pod_as_bytes(info),
+                Self::Chacha20Poly1305(info) => pod_as_bytes(info),
             }
         }
     }
+}
+
+/// Returns the exact remaining byte count needed to finish the single partial TLS record
+/// currently buffered in `incoming` (5-byte header first, then exact payload length), so we
+/// never overshoot into subsequent pipelined records during kTLS handoff.
+#[cfg(any(target_os = "linux", test))]
+fn partial_record_remaining(incoming: &[u8]) -> Option<usize> {
+    if incoming.is_empty() {
+        return None;
+    }
+    if incoming.len() < 5 {
+        return Some(5 - incoming.len());
+    }
+    let body_len = u16::from_be_bytes([incoming[3], incoming[4]]) as usize;
+    let total_record_len = 5 + body_len;
+    total_record_len
+        .checked_sub(incoming.len())
+        .filter(|&n| n > 0)
 }
 
 /// Drives a `rustls::server::UnbufferedServerConnection` TLS 1.3 handshake over `stream`
@@ -204,12 +215,13 @@ where
     let mut outgoing = vec![0u8; 8192];
     let mut out_len = 0usize;
     let mut initial_plaintext = Vec::new();
-    let mut sent_bytes = 0usize;
+    let mut draining_partial_record = false;
 
     loop {
         let UnbufferedStatus { discard, state } = conn.process_tls_records(&mut incoming);
         let state = state.context("TLS 1.3 handshake failed")?;
 
+        let mut need_flush = false;
         let mut need_read = false;
         let mut ready_for_ktls = false;
 
@@ -227,21 +239,11 @@ where
                 }
             },
             ConnectionState::TransmitTlsData(tx) => {
-                if out_len > sent_bytes {
-                    stream.write_all(&outgoing[sent_bytes..out_len]).await?;
-                    stream.flush().await?;
-                    sent_bytes = 0;
-                    out_len = 0;
-                }
+                need_flush = true;
                 tx.done();
             }
             ConnectionState::BlockedHandshake => {
-                if out_len > sent_bytes {
-                    stream.write_all(&outgoing[sent_bytes..out_len]).await?;
-                    stream.flush().await?;
-                    sent_bytes = 0;
-                    out_len = 0;
-                }
+                need_flush = true;
                 need_read = true;
             }
             ConnectionState::ReadTraffic(mut reader) => {
@@ -257,24 +259,35 @@ where
                 }
             }
             ConnectionState::WriteTraffic(_) => {
-                if out_len > sent_bytes {
-                    stream.write_all(&outgoing[sent_bytes..out_len]).await?;
-                    stream.flush().await?;
-                    sent_bytes = 0;
-                    out_len = 0;
-                }
+                need_flush = true;
                 if incoming.len() == discard {
                     ready_for_ktls = true;
                 } else {
-                    // A partial encrypted record remains in `incoming`; read until it finishes
-                    // decrypting so kTLS RX starts on an exact TLS 1.3 record boundary.
+                    // A partial encrypted record remains in `incoming`; read ONLY the exact
+                    // remaining bytes of this single TLS record so kTLS RX starts on an exact
+                    // record boundary even when the client pipelines a continuous upload.
+                    draining_partial_record = true;
                     need_read = true;
                 }
             }
-            ConnectionState::PeerClosed | ConnectionState::Closed => {
+            ConnectionState::PeerClosed => {
+                need_flush = true;
+                if conn.negotiated_cipher_suite().is_some() && incoming.len() == discard {
+                    ready_for_ktls = true;
+                } else {
+                    bail!("Peer closed connection during TLS 1.3 handshake");
+                }
+            }
+            ConnectionState::Closed => {
                 bail!("Peer closed connection during TLS 1.3 handshake");
             }
             _ => bail!("Unsupported rustls unbuffered connection state"),
+        }
+
+        if need_flush && out_len > 0 {
+            stream.write_all(&outgoing[..out_len]).await?;
+            stream.flush().await?;
+            out_len = 0;
         }
 
         if discard > 0 {
@@ -301,7 +314,13 @@ where
                 bail!("TLS 1.3 handshake buffer limit exceeded");
             }
             let mut tmp = [0u8; 4096];
-            let max_chunk = (MAX_HANDSHAKE_BUF - incoming.len()).min(tmp.len());
+            let mut max_chunk = (MAX_HANDSHAKE_BUF - incoming.len()).min(tmp.len());
+            if draining_partial_record {
+                match partial_record_remaining(&incoming) {
+                    Some(rem) => max_chunk = max_chunk.min(rem),
+                    None => continue,
+                }
+            }
             let n = stream.read(&mut tmp[..max_chunk]).await?;
             if n == 0 {
                 bail!("Unexpected EOF during TLS 1.3 handshake");
@@ -314,10 +333,7 @@ where
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{
-        KTLS_AVAILABLE, KTLS_OFFLOADED_CONNS, KernelCryptoInfo, TLS_1_3_VERSION,
-        TLS_CIPHER_AES_GCM_128, TLS_CIPHER_AES_GCM_256, TLS_CIPHER_CHACHA20_POLY1305,
-        TlsCryptoInfoAesGcm128, TlsCryptoInfoAesGcm256, TlsCryptoInfoChacha20Poly1305,
-        handshake_and_extract_secrets,
+        KTLS_AVAILABLE, KTLS_OFFLOADED_CONNS, KernelCryptoInfo, handshake_and_extract_secrets,
     };
     use anyhow::{Context, Result};
     use std::io;
@@ -380,32 +396,7 @@ mod imp {
         };
         // Verify TX+RX offload for every TLS 1.3 cipher suite advertised by `build_tls_provider()`
         // so no client handshake can ever fail `setsockopt(SOL_TLS)` due to an older kernel.
-        let probes = [
-            KernelCryptoInfo::Aes128Gcm(TlsCryptoInfoAesGcm128 {
-                version: TLS_1_3_VERSION,
-                cipher_type: TLS_CIPHER_AES_GCM_128,
-                iv: [0u8; 8],
-                key: [0u8; 16],
-                salt: [0u8; 4],
-                rec_seq: [0u8; 8],
-            }),
-            KernelCryptoInfo::Aes256Gcm(TlsCryptoInfoAesGcm256 {
-                version: TLS_1_3_VERSION,
-                cipher_type: TLS_CIPHER_AES_GCM_256,
-                iv: [0u8; 8],
-                key: [0u8; 32],
-                salt: [0u8; 4],
-                rec_seq: [0u8; 8],
-            }),
-            KernelCryptoInfo::Chacha20Poly1305(TlsCryptoInfoChacha20Poly1305 {
-                version: TLS_1_3_VERSION,
-                cipher_type: TLS_CIPHER_CHACHA20_POLY1305,
-                iv: [0u8; 12],
-                key: [0u8; 32],
-                rec_seq: [0u8; 8],
-            }),
-        ];
-        probes
+        KernelCryptoInfo::probe_configs()
             .iter()
             .all(|info| probe_cipher_on_listener(&listener, addr, info))
     }
@@ -654,5 +645,60 @@ mod tests {
         assert!(suite.contains("AES_128_GCM"), "unexpected suite: {suite}");
         // Pipelined bytes (if they arrived with Finished) are preserved intact, never dropped.
         assert!(plaintext.is_empty() || plaintext == b"pipelined-trojan-request");
+    }
+
+    #[tokio::test]
+    async fn unbuffered_tls13_handshake_does_not_trap_continuous_pipelined_upload() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let certs = load_certs(&manifest_dir.join("server.crt")).unwrap();
+        let key = load_key(&manifest_dir.join("server.key")).unwrap();
+        let resolver = Arc::new(PeerAwareCertResolver::new(
+            build_certified_key(certs, key).unwrap(),
+        ));
+        let mut server_cfg = build_tls_server_config(resolver).unwrap();
+        server_cfg.enable_secret_extraction = true;
+        let server_cfg = Arc::new(server_cfg);
+
+        let provider = build_tls_provider();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(TestAcceptAny(provider)))
+                .with_no_client_auth(),
+        );
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        // Large buffer so the client can pipeline odd-sized header + many 16 KiB records at once.
+        let (client_io, mut server_io) = tokio::io::duplex(512 * 1024);
+        let client_task = tokio::spawn(async move {
+            let mut tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), client_io)
+                .await
+                .unwrap();
+            // Odd-length header (75 bytes) followed by 10x 16 KiB records (previously guaranteed
+            // parity mismatch on every 4096-byte read, trapping handshake_and_extract_secrets).
+            tls.write_all(&[0x41u8; 75]).await.unwrap();
+            let bulk = vec![0x5Au8; 16 * 1024 * 10];
+            tls.write_all(&bulk).await.unwrap();
+            tls.flush().await.unwrap();
+            tls
+        });
+
+        let (_secrets, plaintext, _kx, _suite) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handshake_and_extract_secrets(&mut server_io, server_cfg),
+        )
+        .await
+        .expect("kTLS handoff must stop on exact first record boundary without trapping upload")
+        .unwrap();
+        // Must have stopped after at most the header + 1 partial 16 KiB record (never buffering all 160 KiB).
+        assert!(
+            plaintext.len() <= 75 + 16 * 1024 + 64,
+            "buffered too much pipelined upload during kTLS handoff: {} bytes",
+            plaintext.len()
+        );
+        let _client = client_task.await.unwrap();
     }
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::http::{StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
@@ -40,14 +40,15 @@ pub(super) fn build_router(state: MonitorState) -> Router {
         .with_state(state)
 }
 
-async fn prometheus_metrics(State(state): State<MonitorState>) -> Response {
-    let body = render_prometheus_metrics(&state.metrics);
-    let mut resp = (StatusCode::OK, body).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-    );
-    resp
+async fn prometheus_metrics(State(state): State<MonitorState>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        render_prometheus_metrics(&state.metrics),
+    )
 }
 
 #[derive(Serialize)]
@@ -107,24 +108,22 @@ struct SecurityActionResponse {
 }
 
 impl SecurityActionResponse {
-    fn ok(message: impl Into<String>) -> (StatusCode, Json<Self>) {
+    fn reply(status: StatusCode, ok: bool, message: impl Into<String>) -> (StatusCode, Json<Self>) {
         (
-            StatusCode::OK,
+            status,
             Json(Self {
-                ok: true,
+                ok,
                 message: message.into(),
             }),
         )
     }
 
+    fn ok(message: impl Into<String>) -> (StatusCode, Json<Self>) {
+        Self::reply(StatusCode::OK, true, message)
+    }
+
     fn bad_request(message: impl Into<String>) -> (StatusCode, Json<Self>) {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(Self {
-                ok: false,
-                message: message.into(),
-            }),
-        )
+        Self::reply(StatusCode::BAD_REQUEST, false, message)
     }
 }
 

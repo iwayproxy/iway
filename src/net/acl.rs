@@ -14,6 +14,30 @@ pub enum IpCidr {
 }
 
 impl IpCidr {
+    fn from_v4(v4: Ipv4Addr, prefix: u32) -> Self {
+        let mask = if prefix == 0 {
+            0
+        } else {
+            !0u32 << (32 - prefix)
+        };
+        Self::V4 {
+            network: u32::from(v4) & mask,
+            mask,
+        }
+    }
+
+    fn from_v6(v6: Ipv6Addr, prefix: u32) -> Self {
+        let mask = if prefix == 0 {
+            0
+        } else {
+            !0u128 << (128 - prefix)
+        };
+        Self::V6 {
+            network: u128::from(v6) & mask,
+            mask,
+        }
+    }
+
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (*self, ip) {
             (IpCidr::V4 { network, mask }, _) => match ip.to_canonical() {
@@ -24,6 +48,19 @@ impl IpCidr {
             (IpCidr::V6 { .. }, IpAddr::V4(_)) => false,
         }
     }
+}
+
+fn parse_prefix(prefix_opt: Option<&str>, max: u32, raw: &str) -> Result<u32> {
+    let prefix = match prefix_opt {
+        Some(p) => p
+            .parse::<u32>()
+            .with_context(|| format!("Invalid prefix length in '{raw}'"))?,
+        None => max,
+    };
+    if prefix > max {
+        bail!("Prefix length {prefix} exceeds {max} in '{raw}'");
+    }
+    Ok(prefix)
 }
 
 impl FromStr for IpCidr {
@@ -39,61 +76,17 @@ impl FromStr for IpCidr {
             .parse()
             .with_context(|| format!("Invalid IP address in CIDR '{raw}'"))?;
         match ip {
-            IpAddr::V4(v4) => {
-                let prefix: u32 = match prefix_opt {
-                    Some(p) => p
-                        .parse()
-                        .with_context(|| format!("Invalid IPv4 prefix length in '{raw}'"))?,
-                    None => 32,
-                };
-                if prefix > 32 {
-                    bail!("IPv4 prefix length {prefix} exceeds 32 in '{raw}'");
-                }
-                let mask = if prefix == 0 {
-                    0
-                } else {
-                    !0u32 << (32 - prefix)
-                };
-                Ok(IpCidr::V4 {
-                    network: u32::from(v4) & mask,
-                    mask,
-                })
-            }
+            IpAddr::V4(v4) => Ok(Self::from_v4(v4, parse_prefix(prefix_opt, 32, raw)?)),
             IpAddr::V6(v6) => {
-                let prefix: u32 = match prefix_opt {
-                    Some(p) => p
-                        .parse()
-                        .with_context(|| format!("Invalid IPv6 prefix length in '{raw}'"))?,
-                    None => 128,
-                };
-                if prefix > 128 {
-                    bail!("IPv6 prefix length {prefix} exceeds 128 in '{raw}'");
-                }
+                let prefix = parse_prefix(prefix_opt, 128, raw)?;
                 // Canonicalize IPv4-mapped IPv6 CIDRs (e.g. `::ffff:10.0.0.0/104`) into IPv4 CIDRs
                 // so they match `IpAddr::to_canonical()` symmetrically in `contains()`.
                 if prefix >= 96
                     && let Some(v4) = v6.to_ipv4_mapped()
                 {
-                    let v4_prefix = prefix - 96;
-                    let mask = if v4_prefix == 0 {
-                        0
-                    } else {
-                        !0u32 << (32 - v4_prefix)
-                    };
-                    return Ok(IpCidr::V4 {
-                        network: u32::from(v4) & mask,
-                        mask,
-                    });
+                    return Ok(Self::from_v4(v4, prefix - 96));
                 }
-                let mask = if prefix == 0 {
-                    0
-                } else {
-                    !0u128 << (128 - prefix)
-                };
-                Ok(IpCidr::V6 {
-                    network: u128::from(v6) & mask,
-                    mask,
-                })
+                Ok(Self::from_v6(v6, prefix))
             }
         }
     }
@@ -190,50 +183,48 @@ impl OutboundAcl {
     }
 
     #[inline]
+    fn matches_cidr(&self, ip: IpAddr) -> bool {
+        self.blocked_cidrs.iter().any(|cidr| cidr.contains(ip))
+    }
+
+    #[inline]
     pub fn is_blocked(&self, ip: IpAddr) -> bool {
         if self.is_permissive() {
             return false;
         }
-        if self.block_private
-            && (is_private_or_reserved(ip)
-                || crate::net::util::is_local_addr(&SocketAddr::new(ip, 0)))
-        {
+        let canonical = ip.to_canonical();
+        let is_local = crate::net::util::is_local_addr(&SocketAddr::new(ip, 0));
+        if self.block_private && (is_private_or_reserved(canonical) || is_local) {
             return true;
         }
-        if self.blocked_cidrs.iter().any(|cidr| cidr.contains(ip)) {
+        if self.blocked_cidrs.is_empty() {
+            return false;
+        }
+        if self.matches_cidr(ip) {
             return true;
         }
         // On Unix/macOS, connecting to 0.0.0.0 or :: routes to localhost; check loopback
         // targets against blocked CIDRs so unspecified addresses cannot bypass loopback blocks.
-        if !self.blocked_cidrs.is_empty() && ip.to_canonical().is_unspecified() {
-            let loopbacks: &[IpAddr] = match ip.to_canonical() {
+        if canonical.is_unspecified() {
+            let loopbacks: &[IpAddr] = match canonical {
                 IpAddr::V4(_) => &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
                 IpAddr::V6(_) => &[
                     IpAddr::V6(Ipv6Addr::LOCALHOST),
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                 ],
             };
-            if loopbacks
-                .iter()
-                .any(|&lo| self.blocked_cidrs.iter().any(|cidr| cidr.contains(lo)))
-            {
+            if loopbacks.iter().any(|&lo| self.matches_cidr(lo)) {
                 return true;
             }
         }
         // If hairpinning would redirect this host IP to loopback, also check the loopback
         // target against blocked CIDRs so neither host-IP CIDRs nor loopback CIDRs can be bypassed.
-        if !self.blocked_cidrs.is_empty()
-            && crate::net::util::is_local_addr(&SocketAddr::new(ip, 0))
-        {
-            let loopback = match ip.to_canonical() {
+        if is_local {
+            let loopback = match canonical {
                 IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
             };
-            if self
-                .blocked_cidrs
-                .iter()
-                .any(|cidr| cidr.contains(loopback))
-            {
+            if self.matches_cidr(loopback) {
                 return true;
             }
         }
@@ -245,34 +236,36 @@ static GLOBAL_OUTBOUND_ACL: LazyLock<ArcSwap<OutboundAcl>> =
     LazyLock::new(|| ArcSwap::from_pointee(OutboundAcl::default()));
 static ACL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Updates the global outbound ACL policy atomically (lock-free, safe for SIGHUP hot-reload).
-pub fn configure_outbound_acl(block_private: bool, cidrs: &[String]) -> Result<()> {
-    let acl = OutboundAcl::from_raw(block_private, cidrs)?;
+/// Installs an already-validated `OutboundAcl` atomically (lock-free, safe for SIGHUP hot-reload).
+pub fn install_outbound_acl(acl: OutboundAcl) {
     let active = !acl.is_permissive();
     GLOBAL_OUTBOUND_ACL.store(Arc::new(acl));
     ACL_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Updates the global outbound ACL policy atomically (lock-free, safe for SIGHUP hot-reload).
+pub fn configure_outbound_acl(block_private: bool, cidrs: &[String]) -> Result<()> {
+    install_outbound_acl(OutboundAcl::from_raw(block_private, cidrs)?);
     Ok(())
 }
 
-/// Checks whether an outbound connection to `ip` is permitted by the active ACL policy.
 #[inline]
-pub fn is_outbound_allowed(ip: IpAddr) -> bool {
+fn active_acl() -> Option<arc_swap::Guard<Arc<OutboundAcl>>> {
     if !ACL_ACTIVE.load(Ordering::Acquire) {
-        return true;
+        return None;
     }
     let acl = GLOBAL_OUTBOUND_ACL.load();
-    !acl.is_blocked(ip)
+    (!acl.is_permissive()).then_some(acl)
 }
 
 /// Validates `addr` against the active ACL policy before hairpin-normalizing local host IPs
 /// to loopback. Returns `None` if blocked, or `Some(normalized_addr)` if allowed.
 #[inline]
 pub fn allow_and_normalize(addr: SocketAddr) -> Option<SocketAddr> {
-    if ACL_ACTIVE.load(Ordering::Acquire) {
-        let acl = GLOBAL_OUTBOUND_ACL.load();
-        if acl.is_blocked(addr.ip()) {
-            return None;
-        }
+    if let Some(acl) = active_acl()
+        && acl.is_blocked(addr.ip())
+    {
+        return None;
     }
     Some(crate::net::util::normalize_local_addr(addr))
 }
@@ -284,19 +277,12 @@ pub fn filter_allowed_addrs(addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
     if addrs.is_empty() {
         return Ok(addrs);
     }
-    if !ACL_ACTIVE.load(Ordering::Acquire) {
+    let Some(acl) = active_acl() else {
         return Ok(addrs
             .into_iter()
             .map(crate::net::util::normalize_local_addr)
             .collect());
-    }
-    let acl = GLOBAL_OUTBOUND_ACL.load();
-    if acl.is_permissive() {
-        return Ok(addrs
-            .into_iter()
-            .map(crate::net::util::normalize_local_addr)
-            .collect());
-    }
+    };
     let allowed: Vec<SocketAddr> = addrs
         .into_iter()
         .filter(|addr| !acl.is_blocked(addr.ip()))

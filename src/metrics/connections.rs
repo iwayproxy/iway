@@ -4,10 +4,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::Serialize;
 
-use super::{ServerMetrics, truncate_detail};
+use crate::net::util::FxBuildHasher;
+
+use super::{
+    MAX_SNAPSHOT_CONNECTIONS, RECENT_CLOSED_CAPACITY, ServerMetrics, push_bounded_front,
+    truncate_detail,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct IncomingConnectionSnapshot {
@@ -263,5 +269,189 @@ impl Drop for OutgoingConnGuard {
                 .as_secs(),
         };
         self.metrics.push_closed_connection(record);
+    }
+}
+
+fn snapshot_top_by_id<E, S>(
+    map: &DashMap<u64, Arc<E>, FxBuildHasher>,
+    to_snapshot: impl Fn(&E) -> S,
+    id_of: impl Fn(&S) -> u64,
+) -> Vec<S> {
+    let mut items: Vec<S> = map.iter().map(|entry| to_snapshot(entry.value())).collect();
+    items.sort_unstable_by_key(|item| std::cmp::Reverse(id_of(item)));
+    items.truncate(MAX_SNAPSHOT_CONNECTIONS);
+    items
+}
+
+impl ServerMetrics {
+    pub fn track_incoming(
+        self: &Arc<Self>,
+        protocol: &'static str,
+        peer_addr: SocketAddr,
+        initial_state: impl Into<Cow<'static, str>>,
+    ) -> IncomingConnGuard {
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let canonical_ip = peer_addr.ip().to_canonical();
+        let canonical_addr = SocketAddr::new(canonical_ip, peer_addr.port());
+        let entry = Arc::new(IncomingConnEntry {
+            id,
+            protocol,
+            peer_ip: canonical_ip,
+            peer_addr: Arc::from(canonical_addr.to_string()),
+            started_at: Instant::now(),
+            state: RwLock::new(initial_state.into()),
+            active_streams: AtomicUsize::new(0),
+            bytes_tx: Arc::new(AtomicU64::new(0)),
+            bytes_rx: Arc::new(AtomicU64::new(0)),
+        });
+        self.incoming_connections.insert(id, Arc::clone(&entry));
+        IncomingConnGuard {
+            metrics: Arc::clone(self),
+            entry,
+        }
+    }
+
+    pub fn track_outgoing(
+        self: &Arc<Self>,
+        protocol: &'static str,
+        client_addr: impl Into<Arc<str>>,
+        target: impl Into<Cow<'static, str>>,
+        initial_state: impl Into<Cow<'static, str>>,
+        parent: Option<Arc<IncomingConnEntry>>,
+    ) -> OutgoingConnGuard {
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let incoming_id = parent.as_ref().map(|p| {
+            p.active_streams.fetch_add(1, Ordering::Relaxed);
+            p.id
+        });
+        let entry = Arc::new(OutgoingConnEntry {
+            id,
+            incoming_id,
+            protocol,
+            client_addr: client_addr.into(),
+            started_at: Instant::now(),
+            target: RwLock::new(target.into()),
+            resolved_addr: RwLock::new(None),
+            state: RwLock::new(initial_state.into()),
+            failure_reason: RwLock::new(None),
+            bytes_tx: Arc::new(AtomicU64::new(0)),
+            bytes_rx: Arc::new(AtomicU64::new(0)),
+        });
+        self.outgoing_connections.insert(id, Arc::clone(&entry));
+        OutgoingConnGuard {
+            metrics: Arc::clone(self),
+            entry,
+            parent,
+        }
+    }
+
+    pub(super) fn push_closed_connection(&self, record: ClosedConnectionSnapshot) {
+        push_bounded_front(
+            &mut self.recent_closed.write(),
+            RECENT_CLOSED_CAPACITY,
+            record,
+        );
+    }
+
+    pub(super) fn snapshot_connections(
+        &self,
+        now: Instant,
+    ) -> (
+        Vec<IncomingConnectionSnapshot>,
+        Vec<OutgoingConnectionSnapshot>,
+        Vec<ClosedConnectionSnapshot>,
+    ) {
+        let incoming =
+            snapshot_top_by_id(&self.incoming_connections, |e| e.snapshot(now), |s| s.id);
+        let outgoing =
+            snapshot_top_by_id(&self.outgoing_connections, |e| e.snapshot(now), |s| s.id);
+        let recent_closed = self.recent_closed.read().iter().cloned().collect();
+        (incoming, outgoing, recent_closed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incoming_and_outgoing_guards_track_active_and_recent_closed() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let peer: SocketAddr = "192.0.2.10:51234".parse().unwrap();
+        let resolved: SocketAddr = "198.51.100.20:443".parse().unwrap();
+
+        let incoming = metrics.track_incoming("TUIC v5", peer, "Active");
+        {
+            let outgoing = metrics.track_outgoing(
+                "TUIC TCP",
+                peer.to_string(),
+                "example.com:443",
+                "Connecting",
+                Some(incoming.entry()),
+            );
+            outgoing.set_resolved_addr(resolved);
+            outgoing.set_state("Relaying");
+            outgoing.add_tx(1024);
+            outgoing.add_rx(2048);
+
+            let snap = metrics.snapshot();
+            assert_eq!(snap.incoming_connections.len(), 1);
+            assert_eq!(snap.incoming_connections[0].active_streams, 1);
+            assert_eq!(snap.incoming_connections[0].bytes_tx, 1024);
+            assert_eq!(snap.incoming_connections[0].bytes_rx, 2048);
+            assert_eq!(snap.outgoing_connections.len(), 1);
+            assert_eq!(
+                snap.outgoing_connections[0].resolved_addr.as_deref(),
+                Some("198.51.100.20:443")
+            );
+        }
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.incoming_connections[0].active_streams, 0);
+        assert!(snap.outgoing_connections.is_empty());
+        assert_eq!(snap.recent_closed.len(), 1);
+        assert_eq!(snap.recent_closed[0].target, "example.com:443");
+        assert_eq!(snap.recent_closed[0].outcome, "Closed");
+        drop(incoming);
+        assert!(metrics.snapshot().incoming_connections.is_empty());
+    }
+
+    #[test]
+    fn mark_failed_truncates_multibyte_utf8_safely() {
+        let metrics = Arc::new(ServerMetrics::new());
+        {
+            let outgoing = metrics.track_outgoing(
+                "Trojan TCP",
+                "192.0.2.1:1234",
+                "example.com:443",
+                "Connecting",
+                None,
+            );
+            // 100 multi-byte UTF-8 characters would panic with byte-based truncate(93).
+            outgoing.mark_failed("连接超时🚀".repeat(25));
+        }
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.recent_closed.len(), 1);
+        assert!(snap.recent_closed[0].outcome.starts_with("Failed: "));
+        assert!(snap.recent_closed[0].outcome.ends_with("..."));
+
+        for max_len in 0..=32 {
+            for sample in [
+                "",
+                "a",
+                "ab",
+                "abc",
+                "abcd",
+                "🔥中文éテスト🚀",
+                &"x中".repeat(20),
+            ] {
+                let out = truncate_detail(sample.to_string(), max_len);
+                assert!(
+                    out.chars().count() <= max_len,
+                    "truncate_detail({sample:?}, {max_len}) -> {out:?} exceeded max_len"
+                );
+            }
+        }
     }
 }

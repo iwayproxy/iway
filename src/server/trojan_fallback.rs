@@ -7,151 +7,129 @@ use tracing::{debug, warn};
 
 use crate::metrics::{CountingStream, OutgoingConnGuard};
 
-pub struct FallbackHandler;
-
-impl FallbackHandler {
-    pub async fn handle_fallback(
-        client_stream: TcpStream,
-        fallback_addr: SocketAddr,
-        connect_timeout: Duration,
-    ) -> Result<()> {
-        Self::handle_plaintext_fallback_tracked(client_stream, fallback_addr, connect_timeout, None)
-            .await
-    }
-
-    /// Zero-copy (`splice(2)` on Linux, `copy_bidirectional` fallback on non-Linux) TCP
-    /// fallback handler for plaintext probes when both client and upstream are raw `TcpStream`s.
-    pub async fn handle_plaintext_fallback_tracked(
-        mut client_stream: TcpStream,
-        fallback_addr: SocketAddr,
-        connect_timeout: Duration,
-        outgoing: Option<&OutgoingConnGuard>,
-    ) -> Result<()> {
-        match crate::net::tcp::connect_any([fallback_addr], connect_timeout).await {
-            Ok(mut fallback_stream) => {
-                if let Some(guard) = outgoing {
-                    guard.set_resolved_addr(fallback_addr);
-                    guard.set_state("Relaying");
-                }
-                crate::net::io_uring_engine::relay_tcp_zero_copy(
-                    &mut client_stream,
-                    &mut fallback_stream,
-                    |n| {
-                        if let Some(guard) = outgoing {
-                            guard.add_tx(n);
-                        }
-                    },
-                    |n| {
-                        if let Some(guard) = outgoing {
-                            guard.add_rx(n);
-                        }
-                    },
-                )
-                .await?;
-                debug!("[Trojan] Plaintext fallback connection closed");
-                Ok(())
+/// Zero-copy (`splice(2)` on Linux, `copy_bidirectional` fallback on non-Linux) TCP
+/// fallback handler for plaintext probes when both client and upstream are raw `TcpStream`s.
+pub async fn handle_plaintext_fallback_tracked(
+    mut client_stream: TcpStream,
+    fallback_addr: SocketAddr,
+    connect_timeout: Duration,
+    outgoing: Option<&OutgoingConnGuard>,
+) -> Result<()> {
+    let mut fallback_stream =
+        connect_fallback(&mut client_stream, fallback_addr, connect_timeout, outgoing).await?;
+    crate::net::io_uring_engine::relay_tcp_zero_copy(
+        &mut client_stream,
+        &mut fallback_stream,
+        |n| {
+            if let Some(guard) = outgoing {
+                guard.add_tx(n);
             }
-            Err(error) => {
-                send_bad_gateway_and_fail(&mut client_stream, fallback_addr, error, outgoing).await
+        },
+        |n| {
+            if let Some(guard) = outgoing {
+                guard.add_rx(n);
             }
+        },
+    )
+    .await?;
+    debug!("[Trojan] Plaintext fallback connection closed");
+    Ok(())
+}
+
+pub async fn handle_fallback_tracked<S>(
+    mut client_stream: S,
+    prefix: &[u8],
+    fallback_addr: SocketAddr,
+    connect_timeout: Duration,
+    outgoing: Option<&OutgoingConnGuard>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut fallback_stream =
+        connect_fallback(&mut client_stream, fallback_addr, connect_timeout, outgoing).await?;
+    if !prefix.is_empty() {
+        fallback_stream.write_all(prefix).await?;
+        if let Some(guard) = outgoing {
+            guard.add_tx(prefix.len() as u64);
         }
     }
-
-    pub async fn handle_fallback_tracked<S>(
-        mut client_stream: S,
-        prefix: &[u8],
-        fallback_addr: SocketAddr,
-        connect_timeout: Duration,
-        outgoing: Option<&OutgoingConnGuard>,
-    ) -> Result<()>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
-        match crate::net::tcp::connect_any([fallback_addr], connect_timeout).await {
-            Ok(mut fallback_stream) => {
-                if let Some(guard) = outgoing {
-                    guard.set_resolved_addr(fallback_addr);
-                    guard.set_state("Relaying");
-                }
-                if !prefix.is_empty() {
-                    fallback_stream.write_all(prefix).await?;
-                    if let Some(guard) = outgoing {
-                        guard.add_tx(prefix.len() as u64);
-                    }
-                }
-                if let Some(guard) = outgoing {
-                    let mut counted = CountingStream::for_connection(
-                        fallback_stream,
-                        guard.rx_counter(),
-                        guard.tx_counter(),
-                        guard.parent_rx_counter(),
-                        guard.parent_tx_counter(),
-                    );
-                    crate::net::relay::relay_tcp(&mut client_stream, &mut counted, 256 * 1024)
-                        .await?;
-                } else {
-                    crate::net::relay::relay_tcp(
-                        &mut client_stream,
-                        &mut fallback_stream,
-                        256 * 1024,
-                    )
-                    .await?;
-                }
-                debug!("[Trojan] Fallback connection closed");
-                Ok(())
-            }
-            Err(error) => {
-                send_bad_gateway_and_fail(&mut client_stream, fallback_addr, error, outgoing).await
-            }
-        }
+    if let Some(guard) = outgoing {
+        let mut counted = CountingStream::for_connection(
+            fallback_stream,
+            guard.rx_counter(),
+            guard.tx_counter(),
+            guard.parent_rx_counter(),
+            guard.parent_tx_counter(),
+        );
+        crate::net::relay::relay_tcp(&mut client_stream, &mut counted, 256 * 1024).await?;
+    } else {
+        crate::net::relay::relay_tcp(&mut client_stream, &mut fallback_stream, 256 * 1024).await?;
     }
+    debug!("[Trojan] Fallback connection closed");
+    Ok(())
+}
 
-    /// Serves a lightweight built-in HTTP response when no external `fallback_addr` is configured.
-    pub async fn handle_default_response<S>(mut client_stream: S) -> Result<()>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
-        drain_buffered_input(&mut client_stream).await;
-        let _ = client_stream
-            .write_all(
-                b"HTTP/1.1 404 Not Found\r\n\
-                  Content-Type: text/plain\r\n\
-                  Content-Length: 9\r\n\
+/// Serves a lightweight built-in HTTP response when no external `fallback_addr` is configured.
+pub async fn handle_default_response<S>(mut client_stream: S) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    write_http_and_close(
+        &mut client_stream,
+        b"HTTP/1.1 404 Not Found\r\n\
+          Content-Type: text/plain\r\n\
+          Content-Length: 9\r\n\
+          Connection: close\r\n\
+          \r\n\
+          Not Found",
+    )
+    .await;
+    Ok(())
+}
+
+async fn connect_fallback<S: AsyncRead + AsyncWrite + Unpin>(
+    client_stream: &mut S,
+    fallback_addr: SocketAddr,
+    connect_timeout: Duration,
+    outgoing: Option<&OutgoingConnGuard>,
+) -> Result<TcpStream> {
+    match crate::net::tcp::connect_any([fallback_addr], connect_timeout).await {
+        Ok(stream) => {
+            if let Some(guard) = outgoing {
+                guard.set_resolved_addr(fallback_addr);
+                guard.set_state("Relaying");
+            }
+            Ok(stream)
+        }
+        Err(error) => {
+            if let Some(guard) = outgoing {
+                guard.mark_failed(format!("{error:#}"));
+            }
+            warn!(
+                "[Trojan] Failed to connect to fallback server {}: {:#}",
+                fallback_addr, error
+            );
+            write_http_and_close(
+                client_stream,
+                b"HTTP/1.1 502 Bad Gateway\r\n\
+                  Content-Length: 0\r\n\
                   Connection: close\r\n\
-                  \r\n\
-                  Not Found",
+                  \r\n",
             )
             .await;
-        let _ = client_stream.shutdown().await;
-        Ok(())
+            Err(error.context("Fallback server connection failed"))
+        }
     }
 }
 
-async fn send_bad_gateway_and_fail<S: AsyncRead + AsyncWrite + Unpin>(
+async fn write_http_and_close<S: AsyncRead + AsyncWrite + Unpin>(
     client_stream: &mut S,
-    fallback_addr: SocketAddr,
-    error: anyhow::Error,
-    outgoing: Option<&OutgoingConnGuard>,
-) -> Result<()> {
-    if let Some(guard) = outgoing {
-        guard.mark_failed(format!("{error:#}"));
-    }
-    warn!(
-        "[Trojan] Failed to connect to fallback server {}: {:#}",
-        fallback_addr, error
-    );
-
+    response: &[u8],
+) {
     drain_buffered_input(client_stream).await;
-    let _ = client_stream
-        .write_all(
-            b"HTTP/1.1 502 Bad Gateway\r\n\
-              Content-Length: 0\r\n\
-              Connection: close\r\n\
-              \r\n",
-        )
-        .await;
+    let _ = client_stream.write_all(response).await;
     let _ = client_stream.shutdown().await;
-    Err(error.context("Fallback server connection failed"))
 }
 
 /// Non-blocking drain of already-buffered client request bytes (up to 8 KiB) before closing
@@ -218,10 +196,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let (mut client_read, mut client_write) = client.into_split();
-        let relay_task = tokio::spawn(FallbackHandler::handle_fallback(
+        let relay_task = tokio::spawn(handle_plaintext_fallback_tracked(
             proxy_client,
             fallback_addr,
             Duration::from_secs(1),
+            None,
         ));
 
         client_write.write_all(b"probe").await.unwrap();
@@ -250,9 +229,7 @@ mod tests {
     #[tokio::test]
     async fn default_response_returns_clean_404_when_no_fallback_configured() {
         let (mut client, server) = tokio::io::duplex(256);
-        FallbackHandler::handle_default_response(server)
-            .await
-            .unwrap();
+        handle_default_response(server).await.unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"));

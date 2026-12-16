@@ -61,24 +61,14 @@ impl OneShotNotifier {
 
     pub async fn wait_timeout(&self, dur: Duration) -> AuthWaitResult {
         let mut rx = self.tx.subscribe();
-
-        if let Some(v) = *rx.borrow() {
-            return if v {
-                AuthWaitResult::Authenticated
-            } else {
-                AuthWaitResult::Rejected
-            };
-        }
-
-        match timeout(dur, rx.changed()).await {
-            Ok(Ok(())) | Ok(Err(_)) => match *rx.borrow() {
-                Some(true) => AuthWaitResult::Authenticated,
-                Some(false) | None => AuthWaitResult::Rejected,
-            },
-            Err(_) => {
-                debug!("Wait for authentication timeout after {:?}", dur);
-                AuthWaitResult::TimedOut
-            }
+        let timed_out = timeout(dur, rx.wait_for(|v| v.is_some())).await.is_err();
+        if timed_out {
+            debug!("Wait for authentication timeout after {:?}", dur);
+            AuthWaitResult::TimedOut
+        } else if *rx.borrow() == Some(true) {
+            AuthWaitResult::Authenticated
+        } else {
+            AuthWaitResult::Rejected
         }
     }
 }

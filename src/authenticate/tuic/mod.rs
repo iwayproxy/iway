@@ -48,15 +48,21 @@ impl fmt::Debug for TuicAuthenticationManager {
 }
 
 impl TuicAuthenticationManager {
+    fn build_user_map<I>(user_entries: I) -> Arc<HashMap<Uuid, Arc<SecretBytes>, FxBuildHasher>>
+    where
+        I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
+    {
+        let mut users = HashMap::with_hasher(FxBuildHasher);
+        users.extend(user_entries);
+        Arc::new(users)
+    }
+
     pub fn new<I>(user_entries: I) -> Self
     where
         I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
     {
-        let mut users: HashMap<Uuid, Arc<SecretBytes>, FxBuildHasher> =
-            HashMap::with_hasher(FxBuildHasher);
-        users.extend(user_entries);
         TuicAuthenticationManager {
-            users: ArcSwap::from(Arc::new(users)),
+            users: ArcSwap::from(Self::build_user_map(user_entries)),
         }
     }
 
@@ -64,10 +70,7 @@ impl TuicAuthenticationManager {
     where
         I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
     {
-        let mut users: HashMap<Uuid, Arc<SecretBytes>, FxBuildHasher> =
-            HashMap::with_hasher(FxBuildHasher);
-        users.extend(user_entries);
-        self.users.store(Arc::new(users));
+        self.users.store(Self::build_user_map(user_entries));
     }
 
     #[inline]

@@ -18,9 +18,9 @@ use crate::processor::tuic::session::UdpRelayMode;
 use crate::protocol::tuic::command::Command;
 
 pub struct CommandUniprocessor {
-    authenticate_processor: Arc<AuthenticateProcessor>,
-    connect_processor: Arc<ConnectProcessor>,
-    packet_processor: Arc<PacketProcessor>,
+    authenticate_processor: AuthenticateProcessor,
+    connect_processor: ConnectProcessor,
+    packet_processor: PacketProcessor,
 }
 
 impl CommandUniprocessor {
@@ -31,16 +31,12 @@ impl CommandUniprocessor {
         metrics: Arc<ServerMetrics>,
     ) -> Self {
         Self {
-            authenticate_processor: Arc::new(AuthenticateProcessor::new(
+            authenticate_processor: AuthenticateProcessor::new(
                 authentication_manager,
                 Arc::clone(&metrics),
-            )),
-            connect_processor: Arc::new(ConnectProcessor::new(
-                task_slots,
-                connect_timeout,
-                metrics,
-            )),
-            packet_processor: Arc::new(PacketProcessor::new(connect_timeout)),
+            ),
+            connect_processor: ConnectProcessor::new(task_slots, connect_timeout, metrics),
+            packet_processor: PacketProcessor::new(connect_timeout),
         }
     }
 
@@ -63,10 +59,8 @@ impl CommandUniprocessor {
                     .await
             }
             Command::Heartbeat(heartbeat) => {
-                let auth = tokio::select! {
-                    biased;
-                    _ = connection.closed() => return Ok(()),
-                    res = context.wait_for_auth() => res,
+                let Some(auth) = context.wait_for_auth_or_closed(&connection).await else {
+                    return Ok(());
                 };
                 if !auth.is_authenticated() {
                     bail!("Authentication failed or timed out");
@@ -79,10 +73,8 @@ impl CommandUniprocessor {
                 Ok(())
             }
             Command::Dissociate(dissociate) => {
-                let auth = tokio::select! {
-                    biased;
-                    _ = connection.closed() => return Ok(()),
-                    res = context.wait_for_auth() => res,
+                let Some(auth) = context.wait_for_auth_or_closed(&connection).await else {
+                    return Ok(());
                 };
                 if !auth.is_authenticated() {
                     bail!("Authentication failed or timed out");

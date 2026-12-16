@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Error, Result, bail};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use tokio::net::TcpListener;
 use tokio::sync::{
@@ -30,7 +30,7 @@ use routes::build_router;
 struct MonitorState {
     metrics: Arc<ServerMetrics>,
     tx: broadcast::Sender<String>,
-    auth_token: Arc<ArcSwap<Option<Arc<SecretBytes>>>>,
+    auth_token: Arc<ArcSwapOption<SecretBytes>>,
     auth_rate: Arc<AuthRateLimiter>,
     sse_slots: Arc<Semaphore>,
     sse_revocation: Arc<ArcSwap<CancellationToken>>,
@@ -40,7 +40,7 @@ struct MonitorState {
 pub struct MonitorServer {
     name: &'static str,
     listen_addr: SocketAddr,
-    auth_token: Arc<ArcSwap<Option<Arc<SecretBytes>>>>,
+    auth_token: Arc<ArcSwapOption<SecretBytes>>,
     default_theme: Arc<ArcSwap<String>>,
     refresh_interval: Duration,
     refresh_interval_tx: watch::Sender<Duration>,
@@ -69,7 +69,7 @@ impl MonitorServer {
             .with_context(|| "Failed to parse [monitor].listen_addr")?;
 
         let auth_token =
-            Arc::new(ArcSwap::from_pointee(monitor.auth_token().map(|token| {
+            Arc::new(ArcSwapOption::new(monitor.auth_token().map(|token| {
                 Arc::new(SecretBytes::from_slice(token.as_bytes()))
             })));
 
@@ -273,33 +273,16 @@ impl Server for MonitorServer {
         if !config.monitor().enabled() {
             bail!("Cannot disable running Monitor server via hot-reload; restart required");
         }
-        if let Some(token) = config.monitor().raw_auth_token()
-            && token.trim().is_empty()
-        {
-            bail!("[monitor].auth_token must not be empty when set");
-        }
-        if config.monitor().refresh_interval() < Duration::from_millis(100) {
-            bail!("[monitor].refresh_interval_ms must be at least 100");
-        }
-        if !crate::config::VALID_MONITOR_THEMES.contains(&config.monitor().theme()) {
-            bail!(
-                "Invalid [monitor].theme '{}'; expected one of: {}",
-                config.monitor().theme(),
-                crate::config::VALID_MONITOR_THEMES.join(", ")
-            );
-        }
-        Ok(())
+        config.monitor().validate_runtime_fields()
     }
 
     async fn reload_config(&mut self, config: &crate::config::Config) -> Result<(), Error> {
         self.validate_reload(config).await?;
         let monitor = config.monitor();
-        let new_token = Arc::new(
-            monitor
-                .auth_token()
-                .map(|token| Arc::new(SecretBytes::from_slice(token.as_bytes()))),
-        );
-        let prev_token = self.auth_token.swap(Arc::clone(&new_token));
+        let new_token = monitor
+            .auth_token()
+            .map(|token| Arc::new(SecretBytes::from_slice(token.as_bytes())));
+        let prev_token = self.auth_token.swap(new_token.clone());
         let token_changed = match (prev_token.as_deref(), new_token.as_deref()) {
             (Some(a), Some(b)) => a[..] != b[..],
             (None, None) => false,
@@ -331,38 +314,39 @@ impl Server for MonitorServer {
 
 #[cfg(test)]
 mod tests {
-    use super::auth::{MONITOR_AUTH_MAX_FAILURES, verify_authorization_header};
-    use super::dashboard::render_dashboard_html;
+    use super::auth::MONITOR_AUTH_MAX_FAILURES;
     use super::prometheus::render_prometheus_metrics;
     use super::*;
     use crate::metrics::ClientEventKind;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
-    async fn spawn_test_monitor(
-        metrics: Arc<ServerMetrics>,
-        auth_token: Option<&[u8]>,
-        with_connect_info: bool,
-    ) -> (SocketAddr, CancellationToken, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let shutdown = CancellationToken::new();
-        let (tx, _rx) = broadcast::channel(8);
-        let state = MonitorState {
-            metrics,
-            tx,
-            auth_token: Arc::new(ArcSwap::from_pointee(
-                auth_token.map(|t| Arc::new(SecretBytes::from_slice(t))),
-            )),
-            auth_rate: Arc::new(AuthRateLimiter::new()),
-            sse_slots: Arc::new(Semaphore::new(4)),
-            sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
-            default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
-        };
-        let server_shutdown = shutdown.clone();
-        let task = tokio::spawn(async move {
-            let app = build_router(state);
-            if with_connect_info {
+    struct TestMonitor {
+        addr: SocketAddr,
+        shutdown: CancellationToken,
+        task: JoinHandle<()>,
+    }
+
+    impl TestMonitor {
+        async fn spawn(metrics: Arc<ServerMetrics>, auth_token: Option<&[u8]>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let shutdown = CancellationToken::new();
+            let (tx, _rx) = broadcast::channel(8);
+            let state = MonitorState {
+                metrics,
+                tx,
+                auth_token: Arc::new(ArcSwapOption::new(
+                    auth_token.map(|t| Arc::new(SecretBytes::from_slice(t))),
+                )),
+                auth_rate: Arc::new(AuthRateLimiter::new()),
+                sse_slots: Arc::new(Semaphore::new(4)),
+                sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
+                default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
+            };
+            let server_shutdown = shutdown.clone();
+            let task = tokio::spawn(async move {
+                let app = build_router(state);
                 axum::serve(
                     listener,
                     app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -372,77 +356,47 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            } else {
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(async move {
-                        server_shutdown.cancelled().await;
-                    })
-                    .await
-                    .unwrap();
+            });
+            Self {
+                addr,
+                shutdown,
+                task,
             }
-        });
-        (addr, shutdown, task)
-    }
+        }
 
-    async fn send_raw_http(addr: SocketAddr, request: &str) -> String {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut resp = String::new();
-        tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut resp))
+        async fn send(&self, request: &str) -> String {
+            let mut stream = TcpStream::connect(self.addr).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut resp))
+                .await
+                .unwrap()
+                .unwrap();
+            resp
+        }
+
+        async fn get(&self, path: &str, headers: &str) -> String {
+            self.send(&format!(
+                "GET {path} HTTP/1.1\r\n{headers}Connection: close\r\n\r\n"
+            ))
             .await
-            .unwrap()
-            .unwrap();
-        resp
-    }
+        }
 
-    #[test]
-    fn verifies_bearer_and_basic_authorization() {
-        let secret = b"top-secret";
-        assert!(verify_authorization_header("Bearer top-secret", secret));
-        assert!(!verify_authorization_header("Bearer wrong", secret));
-        // base64("admin:top-secret") == "YWRtaW46dG9wLXNlY3JldA=="
-        assert!(verify_authorization_header(
-            "Basic YWRtaW46dG9wLXNlY3JldA==",
-            secret
-        ));
-        assert!(!verify_authorization_header(
-            "Basic YWRtaW46d3Jvbmc=",
-            secret
-        ));
-    }
+        async fn post_json(&self, path: &str, headers: &str, body: &str) -> String {
+            self.send(&format!(
+                "POST {path} HTTP/1.1\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ))
+            .await
+        }
 
-    #[test]
-    fn dashboard_html_escapes_and_renders_metrics() {
-        let metrics = ServerMetrics::new();
-        metrics.register_server("TUIC <v5>", "[::]:443", "Running");
-        metrics.record_client_event(
-            "Trojan",
-            ClientEventKind::AuthFailed,
-            "203.0.113.42:54321".parse().unwrap(),
-            "Invalid Trojan password hash",
-        );
-        let html = render_dashboard_html(&metrics.snapshot(), "nord");
-        assert!(html.contains("iWay Runtime Monitor"));
-        assert!(html.contains("TUIC &lt;v5&gt;"));
-        assert!(html.contains("/api/events"));
-        assert!(html.contains("data-theme=\"nord\""));
-        assert!(html.contains("id=\"theme-select\""));
-        assert!(html.contains("id=\"density-btn\""));
-        assert!(html.contains("id=\"tab-clients\""));
-        assert!(html.contains("id=\"tab-events\""));
-        assert!(html.contains("id=\"failures-only-btn\""));
-        assert!(html.contains("id=\"hold-pill\""));
-        assert!(html.contains("id=\"conn-table\""));
-        assert!(html.contains("id=\"bw-crosshair\""));
-        assert!(html.contains("id=\"conn-crosshair\""));
-        assert!(html.contains("id=\"bw-tip\""));
-        assert!(html.contains("id=\"conn-tip\""));
-        assert!(html.contains("data-range=\"24h\""));
-        assert!(html.contains("data-range=\"7d\""));
-        assert!(html.contains("id=\"export-csv-btn\""));
-        assert!(html.contains("id=\"export-json-btn\""));
-        assert!(html.contains("id=\"health-strip\""));
-        assert!(html.contains("/api/history?range="));
+        async fn stop(self) {
+            self.shutdown.cancel();
+            tokio::time::timeout(Duration::from_secs(2), self.task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -471,14 +425,10 @@ mod tests {
             "198.51.100.99:40002".parse().unwrap(),
             "TLS handshake timed out",
         );
-        let (addr, shutdown, server_task) =
-            spawn_test_monitor(Arc::clone(&metrics), Some(b"secret123"), false).await;
+        let mon = TestMonitor::spawn(Arc::clone(&metrics), Some(b"secret123")).await;
+        let auth = "Host: localhost\r\nAuthorization: Bearer secret123\r\n";
 
-        let unauth_resp = send_raw_http(
-            addr,
-            "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let unauth_resp = mon.get("/api/status", "Host: localhost\r\n").await;
         assert!(unauth_resp.starts_with("HTTP/1.1 401"));
         assert!(
             unauth_resp
@@ -486,19 +436,11 @@ mod tests {
                 .contains("www-authenticate: basic")
         );
 
-        let health_resp = send_raw_http(
-            addr,
-            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let health_resp = mon.get("/healthz", auth).await;
         assert!(health_resp.starts_with("HTTP/1.1 200"));
         assert!(health_resp.contains("\"status\":\"ok\""));
 
-        let ok_resp = send_raw_http(
-            addr,
-            "GET /api/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let ok_resp = mon.get("/api/status", auth).await;
         assert!(ok_resp.starts_with("HTTP/1.1 200"));
         assert!(ok_resp.contains("\"TUIC v5\""));
         assert!(ok_resp.contains("192.0.2.55:50000"));
@@ -509,169 +451,95 @@ mod tests {
         assert!(ok_resp.contains("Invalid authentication token"));
         assert!(ok_resp.contains("TLS handshake timed out"));
 
-        let hist_resp = send_raw_http(
-            addr,
-            "GET /api/history?range=24h HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let hist_resp = mon.get("/api/history?range=24h", auth).await;
         assert!(hist_resp.starts_with("HTTP/1.1 200"));
         assert!(hist_resp.contains("\"range\":\"24h\""));
         assert!(hist_resp.contains("\"window_secs\":86400"));
 
-        let ban_body = r#"{"ip":"198.51.100.99","duration_secs":600}"#;
-        let ban_resp = send_raw_http(
-            addr,
-            &format!(
-                "POST /api/security/ban HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                ban_body.len(),
-                ban_body
-            ),
-        )
-        .await;
+        let ban_resp = mon
+            .post_json(
+                "/api/security/ban",
+                auth,
+                r#"{"ip":"198.51.100.99","duration_secs":600}"#,
+            )
+            .await;
         assert!(ban_resp.starts_with("HTTP/1.1 200"));
         assert!(metrics.is_ip_banned("198.51.100.99".parse().unwrap()));
 
-        let unban_body = r#"{"ip":"198.51.100.99"}"#;
-        let unban_resp = send_raw_http(
-            addr,
-            &format!(
-                "POST /api/security/unban HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                unban_body.len(),
-                unban_body
-            ),
-        )
-        .await;
+        let unban_resp = mon
+            .post_json("/api/security/unban", auth, r#"{"ip":"198.51.100.99"}"#)
+            .await;
         assert!(unban_resp.starts_with("HTTP/1.1 200"));
         assert!(!metrics.is_ip_banned("198.51.100.99".parse().unwrap()));
 
-        let html_resp = send_raw_http(
-            addr,
-            "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let html_resp = mon.get("/", auth).await;
         assert!(html_resp.starts_with("HTTP/1.1 200"));
         assert!(html_resp.contains("iWay Runtime Monitor"));
 
-        shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(2), server_task)
-            .await
-            .unwrap()
-            .unwrap();
+        mon.stop().await;
     }
 
     #[tokio::test]
     async fn monitor_auth_rate_limits_repeated_failures() {
-        let (addr, shutdown, server_task) =
-            spawn_test_monitor(Arc::new(ServerMetrics::new()), Some(b"real-secret"), true).await;
+        let mon = TestMonitor::spawn(Arc::new(ServerMetrics::new()), Some(b"real-secret")).await;
 
         for _ in 0..MONITOR_AUTH_MAX_FAILURES {
-            let resp = send_raw_http(
-                addr,
-                "GET /api/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n",
-            )
-            .await;
+            let resp = mon
+                .get(
+                    "/api/status",
+                    "Host: localhost\r\nAuthorization: Bearer wrong\r\n",
+                )
+                .await;
             assert!(resp.starts_with("HTTP/1.1 401"));
         }
 
-        let resp = send_raw_http(
-            addr,
-            "GET /api/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer real-secret\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let resp = mon
+            .get(
+                "/api/status",
+                "Host: localhost\r\nAuthorization: Bearer real-secret\r\n",
+            )
+            .await;
         assert!(resp.starts_with("HTTP/1.1 429"));
         assert!(resp.to_ascii_lowercase().contains("retry-after:"));
 
-        shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(2), server_task)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-
-    #[test]
-    fn prometheus_metrics_includes_security_acl_and_dns_cache_series() {
-        let metrics = ServerMetrics::new();
-        let peer: SocketAddr = "198.51.100.12:12345".parse().unwrap();
-        metrics.record_acl_block("Trojan", peer, "Blocked TCP target 10.0.0.1:80");
-
-        let body = render_prometheus_metrics(&metrics);
-        assert!(body.contains("iway_security_banned_rejections_total 0"));
-        assert!(body.contains("iway_security_acl_blocks_total 1"));
-        assert!(body.contains("iway_dns_cache_hits_total "));
-        assert!(body.contains("iway_dns_cache_stale_hits_total "));
-        assert!(body.contains("iway_dns_cache_misses_total "));
-        assert!(body.contains("iway_dns_cache_negative_hits_total "));
-        assert!(body.contains("iway_dns_cache_entries "));
-        assert!(body.contains("iway_dns_cache_negative_entries "));
-        assert!(body.contains("iway_io_uring_enabled "));
-        assert!(body.contains("iway_io_uring_ops_total "));
-        assert!(body.contains("iway_io_uring_splice_bytes_total "));
-    }
-
-    #[test]
-    fn basic_auth_base64_rejects_mid_stream_padding_and_malformed_quanta() {
-        assert!(!auth::verify_authorization_header(
-            "Basic QQ==OnNlY3JldA==",
-            b"secret"
-        ));
-        assert!(!auth::verify_authorization_header("Basic ==AA", b""));
-        assert!(!auth::verify_authorization_header("Basic Q=AA", b""));
-        assert!(auth::verify_authorization_header(
-            "Basic dXNlcjpzZWNyZXQ=",
-            b"secret"
-        ));
-        assert!(auth::verify_authorization_header(
-            "bearer secret",
-            b"secret"
-        ));
-        assert!(auth::verify_authorization_header(
-            "basic dXNlcjpzZWNyZXQ=",
-            b"secret"
-        ));
+        mon.stop().await;
     }
 
     #[tokio::test]
     async fn monitor_allows_reverse_proxy_host_and_blocks_cross_origin_post() {
-        let (addr, shutdown, server_task) =
-            spawn_test_monitor(Arc::new(ServerMetrics::new()), None, false).await;
+        let mon = TestMonitor::spawn(Arc::new(ServerMetrics::new()), None).await;
 
-        let r1 = send_raw_http(
-            addr,
-            "GET /api/status HTTP/1.1\r\nHost: monitor.example.com\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r1 = mon
+            .get("/api/status", "Host: monitor.example.com\r\n")
+            .await;
         assert!(r1.starts_with("HTTP/1.1 200"), "expected 200, got {r1}");
 
         let body = r#"{"ip":"198.51.100.1","duration_secs":60}"#;
-        let r2 = send_raw_http(
-            addr,
-            &format!(
-                "POST /api/security/ban HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://monitor.example.com\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                addr.port(),
-                body.len(),
-                body
-            ),
-        )
-        .await;
+        let r2 = mon
+            .post_json(
+                "/api/security/ban",
+                &format!(
+                    "Host: 127.0.0.1:{}\r\nOrigin: https://monitor.example.com\r\nSec-Fetch-Site: same-origin\r\n",
+                    mon.addr.port()
+                ),
+                body,
+            )
+            .await;
         assert!(r2.starts_with("HTTP/1.1 200"), "expected 200, got {r2}");
 
-        let r3 = send_raw_http(
-            addr,
-            &format!(
-                "POST /api/security/ban HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                addr.port(),
-                body.len(),
-                body
-            ),
-        )
-        .await;
+        let r3 = mon
+            .post_json(
+                "/api/security/ban",
+                &format!(
+                    "Host: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n",
+                    mon.addr.port()
+                ),
+                body,
+            )
+            .await;
         assert!(r3.starts_with("HTTP/1.1 403"), "expected 403, got {r3}");
 
-        shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(2), server_task)
-            .await
-            .unwrap()
-            .unwrap();
+        mon.stop().await;
     }
 
     #[tokio::test]

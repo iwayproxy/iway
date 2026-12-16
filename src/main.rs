@@ -7,10 +7,17 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use tokio::sync::watch;
 
-use iway::{config, server::ServerManager};
-use std::path::PathBuf;
+use iway::{
+    config,
+    server::{
+        ServerManager,
+        tls::{TlsCertManager, cert_remaining_days},
+    },
+};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::{cmp::max, env, io::ErrorKind, path::Path, time::Instant};
+use std::time::{Duration, Instant};
+use std::{env, io::ErrorKind};
 use tracing::{error, info};
 
 use chrono::Local;
@@ -31,11 +38,6 @@ fn parse_log_filter(raw: Option<&str>, default_level: LevelFilter) -> Targets {
         .unwrap_or_else(|_| Targets::new().with_default(default_level))
 }
 
-fn parse_env_log_filter(default_level: LevelFilter) -> Targets {
-    let raw = env::var("RUST_LOG").ok();
-    parse_log_filter(raw.as_deref(), default_level)
-}
-
 fn init_logger() -> Option<WorkerGuard> {
     #[derive(Clone, Copy, Default)]
     struct LocalTime;
@@ -52,8 +54,9 @@ fn init_logger() -> Option<WorkerGuard> {
     } else {
         LevelFilter::INFO
     };
-    let console_filter = parse_env_log_filter(default_console_level);
-    let file_filter = parse_env_log_filter(LevelFilter::INFO);
+    let rust_log = env::var("RUST_LOG").ok();
+    let console_filter = parse_log_filter(rust_log.as_deref(), default_console_level);
+    let file_filter = parse_log_filter(rust_log.as_deref(), LevelFilter::INFO);
 
     // Ensure log directory exists. Allow overriding with IWAY_LOG_DIR, otherwise prefer
     // a `logs` folder next to the executable, falling back cleanly if read-only.
@@ -112,13 +115,6 @@ fn init_logger() -> Option<WorkerGuard> {
         .init();
 
     guard
-}
-
-fn recommended_worker_threads(cpu_load_ratio: f64) -> usize {
-    let cpus = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1);
-    max(1, (cpus as f64 * cpu_load_ratio).round() as usize)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -182,51 +178,27 @@ fn format_cert_expiry_status(expires: Option<u64>) -> String {
     let Some(ts) = expires else {
         return "unknown".to_string();
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if ts <= now {
-        format!("{ts} [WARNING: certificate expired]")
-    } else {
-        let days = (ts - now) / 86_400;
-        format!("{ts} ({days}d remaining)")
+    match cert_remaining_days(ts) {
+        None => format!("{ts} [WARNING: certificate expired]"),
+        Some(days) => format!("{ts} ({days}d remaining)"),
     }
-}
-
-fn validate_tls_pair_with_expiry(
-    section: &str,
-    cert_path_str: &str,
-    key_path_str: &str,
-) -> Result<Option<u64>> {
-    let cert_path = Path::new(cert_path_str);
-    let key_path = Path::new(key_path_str);
-    let certs = iway::server::tls::load_certs(cert_path)
-        .with_context(|| format!("[{section}] invalid cert_path {}", cert_path.display()))?;
-    let key = iway::server::tls::load_key(key_path)
-        .with_context(|| format!("[{section}] invalid key_path {}", key_path.display()))?;
-    let expires = certs
-        .first()
-        .and_then(iway::server::tls::parse_cert_not_after_unix);
-    let _ = iway::server::tls::build_certified_key(certs, key)
-        .with_context(|| format!("[{section}] failed to build TLS certified key"))?;
-    Ok(expires)
 }
 
 fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
     let config = config::Config::from_file(path)
         .with_context(|| format!("Failed to validate configuration from {}", path.display()))?;
+    if !config.any_server_enabled() {
+        bail!("Configuration is valid TOML, but no servers (tuic, trojan, monitor) are enabled");
+    }
 
     let mut summary = Vec::new();
-    let mut enabled_servers = 0usize;
 
     if config.tuic().enabled() {
-        enabled_servers += 1;
-        let expires = validate_tls_pair_with_expiry(
-            "tuic",
-            config.tuic().cert_path(),
-            config.tuic().key_path(),
-        )?;
+        let expires = TlsCertManager::validate_pair(
+            Path::new(config.tuic().cert_path()),
+            Path::new(config.tuic().key_path()),
+        )
+        .context("[tuic] invalid TLS certificate/key")?;
         summary.push(format!(
             "TUIC v5: listen={}, users={}, udp_endpoints={}, cert_expires={}",
             config.tuic().server_addr(),
@@ -237,12 +209,11 @@ fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
     }
 
     if config.trojan().enabled() {
-        enabled_servers += 1;
-        let expires = validate_tls_pair_with_expiry(
-            "trojan",
-            config.trojan().cert_path(),
-            config.trojan().key_path(),
-        )?;
+        let expires = TlsCertManager::validate_pair(
+            Path::new(config.trojan().cert_path()),
+            Path::new(config.trojan().key_path()),
+        )
+        .context("[trojan] invalid TLS certificate/key")?;
         summary.push(format!(
             "Trojan: listen={}, users={}, tcp_listeners={}, fallback={}, cert_expires={}",
             config.trojan().server_addr(),
@@ -254,7 +225,6 @@ fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
     }
 
     if config.monitor().enabled() {
-        enabled_servers += 1;
         summary.push(format!(
             "Monitor: listen={}, auth={}, theme={}",
             config.monitor().listen_addr(),
@@ -267,10 +237,6 @@ fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
         ));
     }
 
-    if enabled_servers == 0 {
-        bail!("Configuration is valid TOML, but no servers (tuic, trojan, monitor) are enabled");
-    }
-
     summary.push(format!(
         "Security: auto_ban={}, block_private_outbound={}, blocked_cidrs={}",
         config.security().auto_ban_enabled(),
@@ -279,6 +245,22 @@ fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
     ));
 
     Ok(summary)
+}
+
+fn run_server(config_path: PathBuf) -> Result<()> {
+    let config = Arc::new(load_config(&config_path)?);
+    let num_threads = config.runtime().worker_threads().unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(num_threads)
+        .enable_all()
+        .build()
+        .context("Failed to build tokio runtime")?;
+
+    runtime.block_on(async_main(config, config_path, num_threads))
 }
 
 fn main() -> std::process::ExitCode {
@@ -322,43 +304,50 @@ fn main() -> std::process::ExitCode {
         iway::GIT_COMMIT
     );
 
-    let config = match load_config(&config_path) {
-        Ok(config) => Arc::new(config),
-        Err(error) => {
-            error!("Application error: {}", error);
-            return std::process::ExitCode::FAILURE;
-        }
-    };
-
-    let num_threads = config
-        .runtime()
-        .worker_threads()
-        .unwrap_or_else(|| recommended_worker_threads(1.0));
-    if num_threads == 0 {
-        error!("Runtime worker_threads must be greater than zero");
-        return std::process::ExitCode::FAILURE;
-    }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(num_threads)
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            error!("Failed to build tokio runtime: {}", e);
-            return std::process::ExitCode::FAILURE;
-        }
-    };
-
-    if let Err(e) = runtime.block_on(async_main(config, config_path, num_threads)) {
-        error!("Application error: {}", e);
+    if let Err(e) = run_server(config_path) {
+        error!("Application error: {e:#}");
         return std::process::ExitCode::FAILURE;
     }
 
     std::process::ExitCode::SUCCESS
 }
 
-// #[tokio::main(flavor = "multi_thread", worker_threads = 16)]
+fn make_skip_interval(period: Duration) -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker
+}
+
+/// Periodically checks TLS certificate/key file identities and hot-reloads on renewal.
+fn spawn_cert_watcher(
+    server_manager: Arc<ServerManager>,
+    mut shutdown_rx: watch::Receiver<()>,
+    mut cert_interval_rx: watch::Receiver<Duration>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut current_interval = *cert_interval_rx.borrow();
+        let mut ticker = make_skip_interval(current_interval);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => break,
+                Ok(()) = cert_interval_rx.changed() => {
+                    let updated = *cert_interval_rx.borrow();
+                    if updated != current_interval {
+                        current_interval = updated;
+                        ticker = make_skip_interval(current_interval);
+                        ticker.tick().await;
+                    }
+                }
+                _ = ticker.tick() => {
+                    server_manager.reload_certificates_if_changed().await;
+                }
+            }
+        }
+    })
+}
+
 async fn async_main(
     config: Arc<config::Config>,
     config_path: PathBuf,
@@ -379,76 +368,48 @@ async fn async_main(
         start_time.elapsed()
     );
 
-    if let Err(e) = server_manager.start().await {
-        let _ = shutdown_tx.send(());
-        if let Err(stop_error) = server_manager.stop().await {
-            error!(
-                "Failed to stop servers after startup failure: {}",
-                stop_error
+    let mut cert_watcher = None;
+    let run_result = match server_manager.start().await {
+        Ok(_) => {
+            info!(
+                "ServerManager: Servers started in {:?}",
+                start_time.elapsed()
             );
+            let (cert_interval_tx, cert_interval_rx) =
+                watch::channel(config.security().cert_check_interval());
+            cert_watcher = Some(spawn_cert_watcher(
+                Arc::clone(&server_manager),
+                shutdown_rx,
+                cert_interval_rx,
+            ));
+            run_signal_loop(&server_manager, &config_path, &cert_interval_tx).await
         }
-        return Err(e);
-    }
-    info!(
-        "ServerManager: Servers started in {:?}",
-        start_time.elapsed()
-    );
-
-    // Background TLS certificate watcher: checks file mtimes periodically and hot-reloads on renewal.
-    let (cert_interval_tx, mut cert_interval_rx) =
-        watch::channel(config.security().cert_check_interval());
-    let watcher_manager = Arc::clone(&server_manager);
-    let mut watcher_shutdown = shutdown_rx;
-    let cert_watcher = tokio::spawn(async move {
-        let mut current_interval = *cert_interval_rx.borrow();
-        let mut ticker = tokio::time::interval(current_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                _ = watcher_shutdown.changed() => break,
-                Ok(()) = cert_interval_rx.changed() => {
-                    let updated = *cert_interval_rx.borrow();
-                    if updated != current_interval {
-                        current_interval = updated;
-                        ticker = tokio::time::interval(current_interval);
-                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        ticker.tick().await;
-                    }
-                }
-                _ = ticker.tick() => {
-                    watcher_manager.reload_certificates_if_changed().await;
-                }
-            }
-        }
-    });
-
-    if let Err(error) = run_signal_loop(&server_manager, &config_path, &cert_interval_tx).await {
-        let _ = shutdown_tx.send(());
-        let _ = cert_watcher.await;
-        if let Err(stop_error) = server_manager.stop().await {
-            error!(
-                "Failed to stop servers after signal setup failure: {}",
-                stop_error
-            );
-        }
-        return Err(error);
-    }
+        Err(err) => Err(err),
+    };
 
     let stop_time = Instant::now();
-
     let _ = shutdown_tx.send(());
-    let _ = cert_watcher.await;
+    if let Some(watcher) = cert_watcher {
+        let _ = watcher.await;
+    }
 
-    info!("Received shutdown signal, stopping servers...");
-    server_manager.stop().await?;
+    if run_result.is_ok() {
+        info!("Received shutdown signal, stopping servers...");
+    }
+    let stop_result = server_manager.stop().await;
+
+    if let Err(run_err) = run_result {
+        if let Err(stop_err) = stop_result {
+            error!("Failed to stop servers during cleanup: {stop_err:#}");
+        }
+        return Err(run_err);
+    }
+    stop_result?;
 
     info!(
         "ServerManager: Servers stopped in {:?}",
         stop_time.elapsed()
     );
-
     Ok(())
 }
 

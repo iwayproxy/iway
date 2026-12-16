@@ -1,9 +1,13 @@
-use std::fmt::Write as _;
+use std::borrow::Cow;
+use std::fmt::{self, Write as _};
 
 use crate::metrics::{ProtocolSnapshot, ServerMetrics};
 
-fn escape_prom_label(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn escape_prom_label(input: &str) -> Cow<'_, str> {
+    if !input.bytes().any(|b| matches!(b, b'\\' | b'"' | b'\n')) {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len() + 4);
     for ch in input.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -12,7 +16,7 @@ fn escape_prom_label(input: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn write_metric(out: &mut String, name: &str, kind: &str, help: &str, val: u64) {
@@ -20,6 +24,41 @@ fn write_metric(out: &mut String, name: &str, kind: &str, help: &str, val: u64) 
         out,
         "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {val}"
     );
+}
+
+fn write_prefixed(
+    out: &mut String,
+    prefix: &str,
+    suffix: &str,
+    kind: &str,
+    help: fmt::Arguments<'_>,
+    val: u64,
+) {
+    let _ = writeln!(
+        out,
+        "# HELP iway_{prefix}_{suffix} {help}\n# TYPE iway_{prefix}_{suffix} {kind}\niway_{prefix}_{suffix} {val}"
+    );
+}
+
+fn write_labeled_gauges<'a>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    label_key: &str,
+    entries: impl IntoIterator<Item = (&'a str, u64)>,
+) {
+    let mut iter = entries.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
+    }
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
+    for (label_val, val) in iter {
+        let _ = writeln!(
+            out,
+            "{name}{{{label_key}=\"{}\"}} {val}",
+            escape_prom_label(label_val)
+        );
+    }
 }
 
 struct ProtocolLabels<'a> {
@@ -42,118 +81,108 @@ fn write_protocol_series(
         conn_desc,
         auth_help,
     } = *meta;
-    write_metric(
+
+    write_prefixed(
         out,
-        &format!("iway_{prefix}_active_connections"),
+        prefix,
+        "active_connections",
         "gauge",
-        &format!("Currently active {label} {conn_desc} connections."),
+        format_args!("Currently active {label} {conn_desc} connections."),
         common.active_connections as u64,
     );
-    write_metric(
+    write_prefixed(
         out,
-        &format!("iway_{prefix}_max_connections"),
+        prefix,
+        "max_connections",
         "gauge",
-        &format!("Configured maximum concurrent {label} connections."),
+        format_args!("Configured maximum concurrent {label} connections."),
         common.max_connections as u64,
     );
-    write_metric(
+    write_prefixed(
         out,
-        &format!("iway_{prefix}_connections_total"),
+        prefix,
+        "connections_total",
         "counter",
-        &format!("Total accepted {label} connections."),
+        format_args!("Total accepted {label} connections."),
         common.total_connections,
     );
     for &(suffix, help, val) in extra_after_total {
-        write_metric(
-            out,
-            &format!("iway_{prefix}_{suffix}"),
-            "counter",
-            help,
-            val,
-        );
+        write_prefixed(out, prefix, suffix, "counter", format_args!("{help}"), val);
     }
-    write_metric(
+    write_prefixed(
         out,
-        &format!("iway_{prefix}_auth_successes_total"),
+        prefix,
+        "auth_successes_total",
         "counter",
-        auth_help,
+        format_args!("{auth_help}"),
         common.auth_successes,
     );
     for &(suffix, help, val) in extra_after_auth {
-        write_metric(
-            out,
-            &format!("iway_{prefix}_{suffix}"),
-            "counter",
-            help,
-            val,
-        );
+        write_prefixed(out, prefix, suffix, "counter", format_args!("{help}"), val);
     }
-    write_metric(
-        out,
-        &format!("iway_{prefix}_active_tcp_relays"),
-        "gauge",
-        &format!("Currently active {label} TCP relays."),
-        common.active_tcp_relays as u64,
-    );
-    write_metric(
-        out,
-        &format!("iway_{prefix}_tcp_relays_total"),
-        "counter",
-        &format!("Total {label} TCP relays opened."),
-        common.total_tcp_relays,
-    );
-    write_metric(
-        out,
-        &format!("iway_{prefix}_tcp_dial_failures_total"),
-        "counter",
-        &format!("Total failed outbound {label} TCP dials."),
-        common.tcp_dial_failures,
-    );
-    write_metric(
-        out,
-        &format!("iway_{prefix}_active_udp_sessions"),
-        "gauge",
-        &format!("Currently active {label} UDP associations."),
-        common.active_udp_sessions as u64,
-    );
-    write_metric(
-        out,
-        &format!("iway_{prefix}_udp_sessions_total"),
-        "counter",
-        &format!("Total {label} UDP associations created."),
-        common.total_udp_sessions,
-    );
-    write_metric(
-        out,
-        &format!("iway_{prefix}_udp_packets_tx_total"),
-        "counter",
-        &format!("Total outbound UDP datagrams relayed by {label}."),
-        common.udp_packets_tx,
-    );
-    write_metric(
-        out,
-        &format!("iway_{prefix}_udp_packets_rx_total"),
-        "counter",
-        &format!("Total inbound UDP datagrams relayed by {label}."),
-        common.udp_packets_rx,
-    );
-    write_metric(
-        out,
-        &format!("iway_{prefix}_bytes_tx_total"),
-        "counter",
-        &format!("Total outbound bytes relayed by {label}."),
-        common.bytes_tx,
-    );
-    write_metric(
-        out,
-        &format!("iway_{prefix}_bytes_rx_total"),
-        "counter",
-        &format!("Total inbound bytes relayed by {label}."),
-        common.bytes_rx,
-    );
+
+    let trailing: [(&str, &str, fmt::Arguments<'_>, u64); 9] = [
+        (
+            "active_tcp_relays",
+            "gauge",
+            format_args!("Currently active {label} TCP relays."),
+            common.active_tcp_relays as u64,
+        ),
+        (
+            "tcp_relays_total",
+            "counter",
+            format_args!("Total {label} TCP relays opened."),
+            common.total_tcp_relays,
+        ),
+        (
+            "tcp_dial_failures_total",
+            "counter",
+            format_args!("Total failed outbound {label} TCP dials."),
+            common.tcp_dial_failures,
+        ),
+        (
+            "active_udp_sessions",
+            "gauge",
+            format_args!("Currently active {label} UDP associations."),
+            common.active_udp_sessions as u64,
+        ),
+        (
+            "udp_sessions_total",
+            "counter",
+            format_args!("Total {label} UDP associations created."),
+            common.total_udp_sessions,
+        ),
+        (
+            "udp_packets_tx_total",
+            "counter",
+            format_args!("Total outbound UDP datagrams relayed by {label}."),
+            common.udp_packets_tx,
+        ),
+        (
+            "udp_packets_rx_total",
+            "counter",
+            format_args!("Total inbound UDP datagrams relayed by {label}."),
+            common.udp_packets_rx,
+        ),
+        (
+            "bytes_tx_total",
+            "counter",
+            format_args!("Total outbound bytes relayed by {label}."),
+            common.bytes_tx,
+        ),
+        (
+            "bytes_rx_total",
+            "counter",
+            format_args!("Total inbound bytes relayed by {label}."),
+            common.bytes_rx,
+        ),
+    ];
+    for (suffix, kind, help, val) in trailing {
+        write_prefixed(out, prefix, suffix, kind, help, val);
+    }
 }
 
-pub(crate) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
+pub(super) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
     let snap = metrics.prometheus_snapshot();
     let dns = crate::net::dns::cache_stats();
     let uring = crate::net::io_uring_engine::stats();
@@ -332,21 +361,15 @@ pub(crate) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
         ],
     );
 
-    if !snap.servers.is_empty() {
-        let _ = writeln!(
-            out,
-            "# HELP iway_server_up Whether each configured iWay server subsystem is currently Running (1 or 0)."
-        );
-        let _ = writeln!(out, "# TYPE iway_server_up gauge");
-        for srv in &snap.servers {
-            let up = u64::from(srv.status == "Running");
-            let _ = writeln!(
-                out,
-                "iway_server_up{{server=\"{}\"}} {up}",
-                escape_prom_label(&srv.name)
-            );
-        }
-    }
+    write_labeled_gauges(
+        &mut out,
+        "iway_server_up",
+        "Whether each configured iWay server subsystem is currently Running (1 or 0).",
+        "server",
+        snap.servers
+            .iter()
+            .map(|srv| (srv.name.as_str(), u64::from(srv.status == "Running"))),
+    );
 
     for (name, help, val) in [
         (
@@ -370,25 +393,41 @@ pub(crate) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
         }
     }
 
-    let certs_with_expiry: Vec<_> = snap
-        .certificates
-        .iter()
-        .filter_map(|c| c.expires_at_secs.map(|ts| (&c.protocol, ts)))
-        .collect();
-    if !certs_with_expiry.is_empty() {
-        let _ = writeln!(
-            out,
-            "# HELP iway_tls_cert_expiry_timestamp_seconds Leaf TLS certificate expiration time as Unix epoch seconds."
-        );
-        let _ = writeln!(out, "# TYPE iway_tls_cert_expiry_timestamp_seconds gauge");
-        for (protocol, ts) in certs_with_expiry {
-            let _ = writeln!(
-                out,
-                "iway_tls_cert_expiry_timestamp_seconds{{protocol=\"{}\"}} {ts}",
-                escape_prom_label(protocol)
-            );
-        }
-    }
+    write_labeled_gauges(
+        &mut out,
+        "iway_tls_cert_expiry_timestamp_seconds",
+        "Leaf TLS certificate expiration time as Unix epoch seconds.",
+        "protocol",
+        snap.certificates
+            .iter()
+            .filter_map(|c| c.expires_at_secs.map(|ts| (c.protocol.as_str(), ts))),
+    );
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn prometheus_metrics_includes_security_acl_and_dns_cache_series() {
+        let metrics = ServerMetrics::new();
+        let peer: SocketAddr = "198.51.100.12:12345".parse().unwrap();
+        metrics.record_acl_block("Trojan", peer, "Blocked TCP target 10.0.0.1:80");
+
+        let body = render_prometheus_metrics(&metrics);
+        assert!(body.contains("iway_security_banned_rejections_total 0"));
+        assert!(body.contains("iway_security_acl_blocks_total 1"));
+        assert!(body.contains("iway_dns_cache_hits_total "));
+        assert!(body.contains("iway_dns_cache_stale_hits_total "));
+        assert!(body.contains("iway_dns_cache_misses_total "));
+        assert!(body.contains("iway_dns_cache_negative_hits_total "));
+        assert!(body.contains("iway_dns_cache_entries "));
+        assert!(body.contains("iway_dns_cache_negative_entries "));
+        assert!(body.contains("iway_io_uring_enabled "));
+        assert!(body.contains("iway_io_uring_ops_total "));
+        assert!(body.contains("iway_io_uring_splice_bytes_total "));
+    }
 }

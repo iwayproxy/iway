@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde::Serialize;
 
+use crate::metrics::OutgoingConnGuard;
 use crate::net::util::ShardedCounter;
 
 /// RAII guard that increments an active counter on creation and decrements on drop,
@@ -59,6 +60,34 @@ impl ProtocolMetrics {
     pub fn track_udp_session(&self) -> ActiveGuard {
         self.total_udp_sessions.fetch_add(1, Ordering::Relaxed);
         ActiveGuard::new(&self.active_udp_sessions)
+    }
+
+    /// Records outbound UDP datagrams sent to upstream (`bytes_tx` / `udp_packets_tx`).
+    #[inline]
+    pub fn record_udp_tx(&self, packets: u64, bytes: u64, outgoing: Option<&OutgoingConnGuard>) {
+        if packets > 0 {
+            self.udp_packets_tx.add(packets);
+        }
+        if bytes > 0 {
+            self.bytes_tx.add(bytes);
+            if let Some(guard) = outgoing {
+                guard.add_tx(bytes);
+            }
+        }
+    }
+
+    /// Records inbound UDP datagrams received from upstream (`bytes_rx` / `udp_packets_rx`).
+    #[inline]
+    pub fn record_udp_rx(&self, packets: u64, bytes: u64, outgoing: Option<&OutgoingConnGuard>) {
+        if packets > 0 {
+            self.udp_packets_rx.add(packets);
+        }
+        if bytes > 0 {
+            self.bytes_rx.add(bytes);
+            if let Some(guard) = outgoing {
+                guard.add_rx(bytes);
+            }
+        }
     }
 
     pub fn snapshot(&self) -> ProtocolSnapshot {
@@ -183,5 +212,24 @@ impl Deref for TuicSnapshot {
     #[inline]
     fn deref(&self) -> &Self::Target {
         &self.common
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_guard_tracks_lifecycle_accurately() {
+        let tuic = TuicMetrics::default();
+        assert_eq!(tuic.active_connections.load(Ordering::Relaxed), 0);
+        {
+            let _g1 = tuic.track_connection();
+            let _g2 = tuic.track_connection();
+            assert_eq!(tuic.active_connections.load(Ordering::Relaxed), 2);
+            assert_eq!(tuic.total_connections.load(Ordering::Relaxed), 2);
+        }
+        assert_eq!(tuic.active_connections.load(Ordering::Relaxed), 0);
+        assert_eq!(tuic.total_connections.load(Ordering::Relaxed), 2);
     }
 }

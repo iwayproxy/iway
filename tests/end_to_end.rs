@@ -877,3 +877,91 @@ auth_timeout = 2
     manager.stop().await.unwrap();
     tcp_echo_task.abort();
 }
+
+#[tokio::test]
+async fn tuic_v5_pre_auth_uni_burst_does_not_deadlock_authenticate() {
+    let _acl_read = ACL_TEST_LOCK.read().await;
+    let (cert_path, key_path) = repo_cert_paths();
+    let user_uuid = Uuid::parse_str("e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b").unwrap();
+    let password = "tuic-burst-password";
+
+    let toml_cfg = format!(
+        r#"
+[tuic]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[tuic.users]]
+uuid = "{user_uuid}"
+password = "{password}"
+
+[runtime]
+auth_timeout = 3
+"#
+    );
+    let config: Config = toml::from_str(&toml_cfg).unwrap();
+    let (_tx, rx) = watch::channel(());
+    let manager = ServerManager::new_with_config(Arc::new(config), Some(rx)).unwrap();
+    manager.init().await.unwrap();
+    manager.start().await.unwrap();
+
+    let tuic_addr = bound_addr_for(&manager, "TUIC v5");
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
+
+    let client_tls = build_pq_tls_client_config(vec![b"h3".to_vec()]);
+    let quic_client =
+        quinn::crypto::rustls::QuicClientConfig::try_from((*client_tls).clone()).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
+
+    let conn = endpoint
+        .connect(tuic_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+
+    // Send 8 non-Authenticate uni streams BEFORE Authenticate (exceeding the 4 auth_probe_slots).
+    // Without releasing auth_probe_slots before awaiting auth, this deterministically deadlocks.
+    let mut hb_buf = BytesMut::with_capacity(2);
+    TuicHeader::new(TuicCommandType::Heartbeat).write_to(&mut hb_buf);
+    for _ in 0..8 {
+        let mut uni = conn.open_uni().await.unwrap();
+        uni.write_all(&hb_buf).await.unwrap();
+        uni.finish().unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let mut token = [0u8; 32];
+    conn.export_keying_material(&mut token, user_uuid.as_bytes(), password.as_bytes())
+        .unwrap();
+    let mut auth_buf = BytesMut::with_capacity(50);
+    TuicHeader::new(TuicCommandType::Authenticate).write_to(&mut auth_buf);
+    auth_buf.put_slice(user_uuid.as_bytes());
+    auth_buf.put_slice(&token);
+    let mut auth_uni = conn.open_uni().await.unwrap();
+    auth_uni.write_all(&auth_buf).await.unwrap();
+    auth_uni.finish().unwrap();
+
+    let (mut bi_send, mut bi_recv) = conn.open_bi().await.unwrap();
+    let mut connect_buf = BytesMut::new();
+    TuicHeader::new(TuicCommandType::Connect).write_to(&mut connect_buf);
+    TuicAddress::Socket(tcp_echo_addr).write_to_buf(&mut connect_buf);
+    connect_buf.put_slice(b"no-deadlock");
+    bi_send.write_all(&connect_buf).await.unwrap();
+    bi_send.finish().unwrap();
+
+    let echoed = tokio::time::timeout(Duration::from_secs(2), bi_recv.read_to_end(1024))
+        .await
+        .expect("Authenticate must not deadlock behind pre-auth uni-stream burst")
+        .unwrap();
+    assert_eq!(echoed, b"no-deadlock");
+    assert_eq!(manager.metrics().snapshot().tuic.auth_successes, 1);
+    assert_eq!(manager.metrics().snapshot().tuic.auth_failures, 0);
+
+    conn.close(0u32.into(), b"done");
+    endpoint.wait_idle().await;
+    manager.stop().await.unwrap();
+    tcp_echo_task.abort();
+}

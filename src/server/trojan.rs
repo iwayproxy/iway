@@ -10,7 +10,7 @@ use crate::processor::trojan::{RuntimeContext, TrojanConnectionProcessor};
 use crate::server::tls::{TlsCertManager, build_tls_server_config};
 
 use super::{
-    Server, ServerStatus, drain_connections, join_all_first_error, resolve_reuse_port_shards,
+    Server, ServerStatus, bind_reuse_port_shards, drain_connections, join_all_first_error,
     wait_for_connection_slot, wait_for_shutdown,
 };
 
@@ -144,23 +144,24 @@ impl Server for TrojanServer {
         );
         let tls_config = TrojanTlsConfig::new(server_config);
 
-        let listener_count = resolve_reuse_port_shards(self.tcp_listeners, "Trojan", "listener");
-        let reuse_port = listener_count > 1;
-
-        let mut bind_addr = self.socket_addr;
-        let mut listeners = Vec::with_capacity(listener_count);
-        for idx in 0..listener_count {
-            let listener = crate::net::tcp::bind_tcp_listener_with_reuse_port(
-                bind_addr,
-                crate::net::tcp::DEFAULT_TCP_LISTEN_BACKLOG,
-                reuse_port,
-            )
-            .with_context(|| format!("Failed to bind Trojan TCP listener #{idx} on {bind_addr}"))?;
-            if idx == 0 && bind_addr.port() == 0 {
-                bind_addr = listener.local_addr().unwrap_or(bind_addr);
-            }
-            listeners.push(listener);
-        }
+        let listeners = bind_reuse_port_shards(
+            self.tcp_listeners,
+            self.socket_addr,
+            "Trojan",
+            "listener",
+            |idx, bind_addr, reuse_port, _| {
+                let listener = crate::net::tcp::bind_tcp_listener_with_reuse_port(
+                    bind_addr,
+                    crate::net::tcp::DEFAULT_TCP_LISTEN_BACKLOG,
+                    reuse_port,
+                )
+                .with_context(|| {
+                    format!("Failed to bind Trojan TCP listener #{idx} on {bind_addr}")
+                })?;
+                let resolved = listener.local_addr().ok();
+                Ok((listener, resolved))
+            },
+        )?;
 
         let local_addr = listeners[0].local_addr().unwrap_or(self.socket_addr);
         info!(
@@ -420,6 +421,83 @@ async fn accept_loop(
     Ok(())
 }
 
+async fn await_handshake_step<T, E, Fut>(
+    shutdown: &CancellationToken,
+    deadline: tokio::time::Instant,
+    fut: Fut,
+    ctx: &TrojanAcceptContext,
+    peer_addr: SocketAddr,
+    on_err: impl FnOnce(E) -> (String, String),
+    on_timeout: impl FnOnce(Duration) -> (String, String),
+) -> Option<T>
+where
+    Fut: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    let result = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return None,
+        res = tokio::time::timeout_at(deadline, fut) => res,
+    };
+    match result {
+        Ok(Ok(val)) => Some(val),
+        Ok(Err(err)) => {
+            let (event_detail, log_msg) = on_err(err);
+            record_tls_handshake_failure(&ctx.metrics, peer_addr, event_detail, &log_msg);
+            None
+        }
+        Err(_) => {
+            let (event_detail, log_msg) = on_timeout(ctx.tls_handshake_timeout);
+            record_tls_handshake_failure(&ctx.metrics, peer_addr, event_detail, &log_msg);
+            None
+        }
+    }
+}
+
+async fn handle_plaintext_fallback(
+    tcp_stream: TcpStream,
+    peer_addr: SocketAddr,
+    first_byte: u8,
+    ctx: &TrojanAcceptContext,
+    incoming_guard: &crate::metrics::IncomingConnGuard,
+    shutdown: &CancellationToken,
+) {
+    ctx.metrics
+        .trojan
+        .plaintext_fallbacks
+        .fetch_add(1, Ordering::Relaxed);
+    ctx.metrics.record_client_event(
+        "Trojan",
+        ClientEventKind::PlaintextProbe,
+        peer_addr,
+        format!("Non-TLS first byte 0x{first_byte:02x}"),
+    );
+    incoming_guard.set_state("Fallback (Plaintext)");
+    let Some(fallback_addr) = **ctx.fallback_addr.load() else {
+        let _ = crate::server::trojan_fallback::handle_default_response(tcp_stream).await;
+        return;
+    };
+    let outgoing = ctx.metrics.track_outgoing(
+        "Trojan Fallback",
+        Arc::clone(&incoming_guard.entry().peer_addr),
+        fallback_addr.to_string(),
+        "Connecting",
+        Some(incoming_guard.entry()),
+    );
+    let fallback_res = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Ok(()),
+        res = crate::server::trojan_fallback::handle_plaintext_fallback_tracked(
+            tcp_stream,
+            fallback_addr,
+            ctx.tcp_connect_timeout,
+            Some(&outgoing),
+        ) => res,
+    };
+    if let Err(error) = fallback_res {
+        debug!("[Trojan] Fallback failed for {}: {:#}", peer_addr, error);
+    }
+}
+
 async fn handle_connection(
     tcp_stream: TcpStream,
     peer_addr: SocketAddr,
@@ -435,195 +513,146 @@ async fn handle_connection(
     let handshake_deadline = tokio::time::Instant::now() + ctx.tls_handshake_timeout;
     let mut first_byte = [0u8; 1];
 
-    let peek_result = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => return,
-        res = tokio::time::timeout_at(handshake_deadline, tcp_stream.peek(&mut first_byte)) => res,
+    let Some(peeked) = await_handshake_step(
+        &shutdown,
+        handshake_deadline,
+        tcp_stream.peek(&mut first_byte),
+        &ctx,
+        peer_addr,
+        |error| {
+            (
+                format!("Initial socket read failed: {error}"),
+                format!("Failed to inspect connection from {peer_addr}: {error}"),
+            )
+        },
+        |timeout| {
+            (
+                format!("Timed out waiting for ClientHello ({timeout:?})"),
+                format!("Timed out waiting for a client hello from {peer_addr}"),
+            )
+        },
+    )
+    .await
+    else {
+        return;
     };
 
-    match peek_result {
-        Ok(Ok(0)) => return,
-        Ok(Ok(_)) if first_byte[0] != 0x16 => {
-            ctx.metrics
-                .trojan
-                .plaintext_fallbacks
-                .fetch_add(1, Ordering::Relaxed);
-            ctx.metrics.record_client_event(
-                "Trojan",
-                ClientEventKind::PlaintextProbe,
-                peer_addr,
-                format!("Non-TLS first byte 0x{:02x}", first_byte[0]),
-            );
-            incoming_guard.set_state("Fallback (Plaintext)");
-            if let Some(fallback_addr) = **ctx.fallback_addr.load() {
-                let outgoing = ctx.metrics.track_outgoing(
-                    "Trojan Fallback",
-                    Arc::clone(&incoming_guard.entry().peer_addr),
-                    fallback_addr.to_string(),
-                    "Connecting",
-                    Some(incoming_guard.entry()),
-                );
-                let fallback_res = tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => Ok(()),
-                    res = crate::server::trojan_fallback::FallbackHandler::handle_plaintext_fallback_tracked(
-                        tcp_stream,
-                        fallback_addr,
-                        ctx.tcp_connect_timeout,
-                        Some(&outgoing),
-                    ) => res,
-                };
-                if let Err(error) = fallback_res {
-                    debug!("[Trojan] Fallback failed for {}: {:#}", peer_addr, error);
-                }
-            } else {
-                let _ = crate::server::trojan_fallback::FallbackHandler::handle_default_response(
-                    tcp_stream,
-                )
-                .await;
-            }
-            return;
-        }
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => {
-            record_tls_handshake_failure(
-                &ctx.metrics,
-                peer_addr,
-                format!("Initial socket read failed: {error}"),
-                &format!("Failed to inspect connection from {peer_addr}: {error}"),
-            );
-            return;
-        }
-        Err(_) => {
-            record_tls_handshake_failure(
-                &ctx.metrics,
-                peer_addr,
-                format!(
-                    "Timed out waiting for ClientHello ({:?})",
-                    ctx.tls_handshake_timeout
-                ),
-                &format!("Timed out waiting for a client hello from {peer_addr}"),
-            );
-            return;
-        }
+    if peeked == 0 {
+        return;
     }
+    if first_byte[0] != 0x16 {
+        handle_plaintext_fallback(
+            tcp_stream,
+            peer_addr,
+            first_byte[0],
+            &ctx,
+            &incoming_guard,
+            &shutdown,
+        )
+        .await;
+        return;
+    }
+
+    let tls_timeout_msgs = |timeout: Duration| {
+        (
+            format!("TLS handshake timed out ({timeout:?})"),
+            format!("TLS handshake timed out with {peer_addr} after {timeout:?}"),
+        )
+    };
 
     #[cfg(target_os = "linux")]
     if crate::net::ktls::is_available() {
-        let ktls_result = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return,
-            res = tokio::time::timeout_at(
-                handshake_deadline,
-                crate::net::ktls::accept_ktls(tcp_stream, Arc::clone(&ctx.tls_config.server_config)),
-            ) => res,
-        };
-        match ktls_result {
-            Ok(Ok(ktls)) => {
-                debug!(
-                    "[Trojan] kTLS 1.3 offload active for {} (kx={}, suite={})",
-                    peer_addr, ktls.kx, ktls.suite
-                );
-                incoming_guard.set_state("Authenticating");
-                let context = Arc::new(RuntimeContext::with_incoming(
-                    peer_addr,
-                    incoming_guard.entry(),
-                ));
-                if let Err(e) = ctx
-                    .processor
-                    .process_connection_ktls_with_shutdown(
-                        ktls.stream,
-                        ktls.initial_plaintext,
-                        context,
-                        shutdown,
-                    )
-                    .await
-                {
-                    debug!("[Trojan] kTLS connection processing error: {}", e);
-                }
-            }
-            Ok(Err(e)) => {
-                record_tls_handshake_failure(
-                    &ctx.metrics,
-                    peer_addr,
+        let Some(ktls) = await_handshake_step(
+            &shutdown,
+            handshake_deadline,
+            crate::net::ktls::accept_ktls(tcp_stream, Arc::clone(&ctx.tls_config.server_config)),
+            &ctx,
+            peer_addr,
+            |e| {
+                (
                     format!("kTLS handshake failed: {e}"),
-                    &format!("kTLS handshake failed with client IP: {peer_addr}, Error: {e:#}"),
-                );
-            }
-            Err(_) => {
-                record_tls_handshake_failure(
-                    &ctx.metrics,
-                    peer_addr,
-                    format!("TLS handshake timed out ({:?})", ctx.tls_handshake_timeout),
-                    &format!(
-                        "TLS handshake timed out with {peer_addr} after {:?}",
-                        ctx.tls_handshake_timeout
-                    ),
-                );
-            }
+                    format!("kTLS handshake failed with client IP: {peer_addr}, Error: {e:#}"),
+                )
+            },
+            tls_timeout_msgs,
+        )
+        .await
+        else {
+            return;
+        };
+        debug!(
+            "[Trojan] kTLS 1.3 offload active for {} (kx={}, suite={})",
+            peer_addr, ktls.kx, ktls.suite
+        );
+        incoming_guard.set_state("Authenticating");
+        let context = Arc::new(RuntimeContext::with_incoming(
+            peer_addr,
+            incoming_guard.entry(),
+        ));
+        if let Err(e) = ctx
+            .processor
+            .process_connection_ktls_with_shutdown(
+                ktls.stream,
+                ktls.initial_plaintext,
+                context,
+                shutdown,
+            )
+            .await
+        {
+            debug!("[Trojan] kTLS connection processing error: {}", e);
         }
         return;
     }
 
-    let tls_result = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => return,
-        res = tokio::time::timeout_at(handshake_deadline, ctx.tls_config.acceptor.accept(tcp_stream)) => res,
+    let Some(mut tls_stream) = await_handshake_step(
+        &shutdown,
+        handshake_deadline,
+        ctx.tls_config.acceptor.accept(tcp_stream),
+        &ctx,
+        peer_addr,
+        |e| {
+            (
+                format!("TLS handshake failed: {e}"),
+                format!("TLS handshake failed with client IP: {peer_addr}, Error: {e}"),
+            )
+        },
+        tls_timeout_msgs,
+    )
+    .await
+    else {
+        return;
     };
 
-    match tls_result {
-        Ok(Ok(mut tls_stream)) => {
-            // Raise rustls's internal ciphertext buffer from the 64 KiB default to 1 MiB so
-            // bulk downloads encrypt and flush up to 64 x 16 KiB records in one `writev(2)`.
-            tls_stream.get_mut().1.set_buffer_limit(Some(1024 * 1024));
-            {
-                let conn = tls_stream.get_ref().1;
-                let kx = conn
-                    .negotiated_key_exchange_group()
-                    .map(|g| format!("{:?}", g.name()))
-                    .unwrap_or_else(|| "-".to_string());
-                let suite = conn
-                    .negotiated_cipher_suite()
-                    .map(|s| format!("{:?}", s.suite()))
-                    .unwrap_or_else(|| "-".to_string());
-                debug!(
-                    "[Trojan] TLS handshake completed with {} (kx={}, suite={})",
-                    peer_addr, kx, suite
-                );
-            }
-            incoming_guard.set_state("Authenticating");
-            let context = Arc::new(RuntimeContext::with_incoming(
-                peer_addr,
-                incoming_guard.entry(),
-            ));
+    // Raise rustls's internal ciphertext buffer from the 64 KiB default to 1 MiB so
+    // bulk downloads encrypt and flush up to 64 x 16 KiB records in one `writev(2)`.
+    tls_stream.get_mut().1.set_buffer_limit(Some(1024 * 1024));
+    {
+        let conn = tls_stream.get_ref().1;
+        let kx = conn
+            .negotiated_key_exchange_group()
+            .map(|g| format!("{:?}", g.name()))
+            .unwrap_or_else(|| "-".to_string());
+        let suite = conn
+            .negotiated_cipher_suite()
+            .map(|s| format!("{:?}", s.suite()))
+            .unwrap_or_else(|| "-".to_string());
+        debug!(
+            "[Trojan] TLS handshake completed with {} (kx={}, suite={})",
+            peer_addr, kx, suite
+        );
+    }
+    incoming_guard.set_state("Authenticating");
+    let context = Arc::new(RuntimeContext::with_incoming(
+        peer_addr,
+        incoming_guard.entry(),
+    ));
 
-            if let Err(e) = ctx
-                .processor
-                .process_connection_tls_with_shutdown(tls_stream, context, shutdown)
-                .await
-            {
-                debug!("[Trojan] Connection processing error: {}", e);
-            }
-        }
-        Ok(Err(e)) => {
-            record_tls_handshake_failure(
-                &ctx.metrics,
-                peer_addr,
-                format!("TLS handshake failed: {e}"),
-                &format!("TLS handshake failed with client IP: {peer_addr}, Error: {e}"),
-            );
-        }
-        Err(_) => {
-            record_tls_handshake_failure(
-                &ctx.metrics,
-                peer_addr,
-                format!("TLS handshake timed out ({:?})", ctx.tls_handshake_timeout),
-                &format!(
-                    "TLS handshake timed out with {peer_addr} after {:?}",
-                    ctx.tls_handshake_timeout
-                ),
-            );
-        }
+    if let Err(e) = ctx
+        .processor
+        .process_connection_tls_with_shutdown(tls_stream, context, shutdown)
+        .await
+    {
+        debug!("[Trojan] Connection processing error: {}", e);
     }
 }
 

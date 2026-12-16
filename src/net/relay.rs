@@ -5,7 +5,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
 
 /// Maximum idle time (with zero bytes transferred) to wait for the sibling direction
 /// to close once one half of a bidirectional relay has reached EOF.
@@ -126,6 +127,7 @@ struct AdaptiveCopyBuf {
     read_done: bool,
     pending_read_err: Option<io::Error>,
     need_flush: bool,
+    flushing: bool,
     shutdown_done: bool,
 }
 
@@ -149,6 +151,7 @@ impl AdaptiveCopyBuf {
             read_done: false,
             pending_read_err: None,
             need_flush: false,
+            flushing: false,
             shutdown_done: false,
         }
     }
@@ -163,6 +166,7 @@ impl AdaptiveCopyBuf {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        self.flushing = false;
         loop {
             if self.pos == self.cap && !self.read_done {
                 if let Some(err) = self.pending_read_err.take() {
@@ -217,7 +221,10 @@ impl AdaptiveCopyBuf {
                                     match Pin::new(&mut *writer).poll_flush(cx) {
                                         Poll::Ready(Ok(())) => self.need_flush = false,
                                         Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                                        Poll::Pending => return Poll::Pending,
+                                        Poll::Pending => {
+                                            self.flushing = true;
+                                            return Poll::Pending;
+                                        }
                                     }
                                 }
                                 return Poll::Pending;
@@ -251,7 +258,10 @@ impl AdaptiveCopyBuf {
                     match Pin::new(&mut *writer).poll_flush(cx) {
                         Poll::Ready(Ok(())) => self.need_flush = false,
                         Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => {
+                            self.flushing = true;
+                            return Poll::Pending;
+                        }
                     }
                 }
                 match Pin::new(&mut *writer).poll_shutdown(cx) {
@@ -294,6 +304,7 @@ async fn relay_tcp_with_half_close_timeout(
         let before = left_to_right
             .bytes_copied
             .wrapping_add(right_to_left.bytes_copied);
+        let was_flushing = left_to_right.flushing || right_to_left.flushing;
         if !left_to_right.shutdown_done
             && let Poll::Ready(Err(err)) = left_to_right.poll_copy(cx, &mut left, &mut right)
         {
@@ -329,6 +340,11 @@ async fn relay_tcp_with_half_close_timeout(
                     } else {
                         return Poll::Ready(Ok(()));
                     }
+                } else if was_flushing {
+                    // Woken by writer readiness before the half-close deadline while flushing a
+                    // buffered writer (e.g. rustls's 1 MiB ciphertext buffer): count as progress
+                    // so actively draining slow downloads are not truncated prematurely.
+                    progress_since_half_close_check = true;
                 }
             } else {
                 let mut sleep = Box::pin(tokio::time::sleep(half_close_timeout));
@@ -344,10 +360,369 @@ async fn relay_tcp_with_half_close_timeout(
     Ok(())
 }
 
+async fn copy_one_way<F>(
+    reader: &mut tokio::net::tcp::ReadHalf<'_>,
+    writer: &mut tokio::net::tcp::WriteHalf<'_>,
+    progress: &AtomicBool,
+    on_bytes: F,
+) -> io::Result<()>
+where
+    F: Fn(u64),
+{
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            let _ = writer.shutdown().await;
+            return Ok(());
+        }
+        progress.store(true, Ordering::Relaxed);
+        writer.write_all(&buf[..n]).await?;
+        progress.store(true, Ordering::Relaxed);
+        on_bytes(n as u64);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod splice_imp {
+    use super::copy_one_way;
+    use crate::net::util::retry_eintr;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use tokio::io::{AsyncWriteExt, Interest};
+
+    const SPLICE_CHUNK_BYTES: usize = 512 * 1024;
+    const PIPE_BUF_BYTES: libc::c_int = 512 * 1024;
+    const SOL_TLS: libc::c_int = 282;
+    const TLS_GET_RECORD_TYPE: libc::c_int = 1;
+    const TLS_RECORD_TYPE_ALERT: u8 = 21;
+    const TLS_RECORD_TYPE_DATA: u8 = 23;
+
+    static SPLICE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    enum KtlsReadOutcome {
+        Eof,
+        Data(usize),
+        NonKtls(usize),
+    }
+
+    /// Probes a socket after `splice()` returns `EINVAL` using `recvmsg(2)` with a `SOL_TLS`
+    /// control-message buffer so kTLS control records (such as TLS `close_notify` alerts) are
+    /// handled as clean half-close EOFs rather than returning `-EIO` from plain `read(2)`.
+    fn recv_ktls_or_plain(fd: RawFd, buf: &mut [u8]) -> io::Result<KtlsReadOutcome> {
+        #[repr(C, align(8))]
+        struct CmsgBuf([u8; 64]);
+
+        let mut cmsg_buf = CmsgBuf([0u8; 64]);
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        // SAFETY: `msghdr` is a POD C struct; zeroing handles musl padding fields safely.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1 as _;
+        msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+        msg.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
+
+        let n = retry_eintr(|| {
+            // SAFETY: `msg` points to valid stack `iov` and `cmsg_buf` for the duration of `recvmsg`.
+            unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) }
+        })?;
+        if n == 0 {
+            return Ok(KtlsReadOutcome::Eof);
+        }
+
+        // Inspect control messages for Linux kTLS `TLS_GET_RECORD_TYPE`.
+        let mut record_type: Option<u8> = None;
+        // SAFETY: `msg` was populated by `recvmsg` using our aligned `CmsgBuf`.
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == SOL_TLS
+                    && (*cmsg).cmsg_type == TLS_GET_RECORD_TYPE
+                    && ((*cmsg).cmsg_len as usize) >= (libc::CMSG_LEN(1) as usize)
+                {
+                    record_type = Some(*libc::CMSG_DATA(cmsg));
+                    break;
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+
+        match record_type {
+            None => Ok(KtlsReadOutcome::NonKtls(n)),
+            Some(TLS_RECORD_TYPE_DATA) => Ok(KtlsReadOutcome::Data(n)),
+            Some(TLS_RECORD_TYPE_ALERT) => Ok(KtlsReadOutcome::Eof),
+            Some(other) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported kTLS control record type {other}"),
+            )),
+        }
+    }
+
+    #[inline]
+    pub(super) fn total_bytes() -> u64 {
+        SPLICE_BYTES.load(Ordering::Relaxed)
+    }
+
+    struct KernelPipe {
+        read_fd: OwnedFd,
+        write_fd: OwnedFd,
+    }
+
+    impl KernelPipe {
+        fn new() -> io::Result<Self> {
+            let mut fds = [0 as RawFd; 2];
+            // SAFETY: `pipe2` initializes both elements of `fds` on success.
+            let ret = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Best-effort pipe capacity bump to 512 KiB for high-BDP zero-copy splice.
+            // SAFETY: `fds[1]` is a valid pipe fd.
+            let _ = unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, PIPE_BUF_BYTES) };
+            Ok(Self {
+                // SAFETY: Both fds were freshly created by `pipe2`.
+                read_fd: unsafe { OwnedFd::from_raw_fd(fds[0]) },
+                write_fd: unsafe { OwnedFd::from_raw_fd(fds[1]) },
+            })
+        }
+    }
+
+    fn is_splice_unsupported(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+        )
+    }
+
+    #[inline]
+    fn splice_nonblocking(
+        fd_in: RawFd,
+        fd_out: RawFd,
+        len: usize,
+        flags: libc::c_uint,
+    ) -> io::Result<usize> {
+        retry_eintr(|| {
+            // SAFETY: Caller passes valid open non-blocking socket/pipe fds.
+            unsafe {
+                libc::splice(
+                    fd_in,
+                    std::ptr::null_mut(),
+                    fd_out,
+                    std::ptr::null_mut(),
+                    len,
+                    flags,
+                )
+            }
+        })
+    }
+
+    async fn drain_pipe_to_writer<F>(
+        pipe_read_fd: RawFd,
+        mut buffered: usize,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        progress: &AtomicBool,
+        on_bytes: &F,
+    ) -> io::Result<()>
+    where
+        F: Fn(u64),
+    {
+        let mut buf = vec![0u8; buffered.min(256 * 1024)];
+        while buffered > 0 {
+            let want = buffered.min(buf.len());
+            // SAFETY: `pipe_read_fd` is a valid open non-blocking pipe fd holding `buffered` bytes.
+            let n =
+                retry_eintr(|| unsafe { libc::read(pipe_read_fd, buf.as_mut_ptr().cast(), want) })?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n]).await?;
+            buffered -= n;
+            progress.store(true, Ordering::Relaxed);
+            on_bytes(n as u64);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn relay_one_way<F>(
+        reader: &mut tokio::net::tcp::ReadHalf<'_>,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        progress: &AtomicBool,
+        on_bytes: F,
+    ) -> io::Result<()>
+    where
+        F: Fn(u64),
+    {
+        let pipe = KernelPipe::new()?;
+        let mut buffered: usize = 0;
+        let mut eof = false;
+
+        loop {
+            if buffered == 0 && !eof {
+                let r_sock = reader.as_ref();
+                r_sock.readable().await?;
+                match r_sock.try_io(Interest::READABLE, || {
+                    splice_nonblocking(
+                        r_sock.as_raw_fd(),
+                        pipe.write_fd.as_raw_fd(),
+                        SPLICE_CHUNK_BYTES,
+                        libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+                    )
+                }) {
+                    Ok(0) => eof = true,
+                    Ok(n) => {
+                        buffered += n;
+                        progress.store(true, Ordering::Relaxed);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(err) if is_splice_unsupported(&err) => {
+                        let mut probe_buf = vec![0u8; 16 * 1024];
+                        match r_sock.try_io(Interest::READABLE, || {
+                            recv_ktls_or_plain(r_sock.as_raw_fd(), &mut probe_buf)
+                        }) {
+                            Ok(KtlsReadOutcome::Eof) => eof = true,
+                            Ok(KtlsReadOutcome::Data(n)) => {
+                                writer.write_all(&probe_buf[..n]).await?;
+                                progress.store(true, Ordering::Relaxed);
+                                on_bytes(n as u64);
+                            }
+                            Ok(KtlsReadOutcome::NonKtls(n)) => {
+                                drop(pipe);
+                                writer.write_all(&probe_buf[..n]).await?;
+                                progress.store(true, Ordering::Relaxed);
+                                on_bytes(n as u64);
+                                return copy_one_way(reader, writer, progress, on_bytes).await;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            while buffered > 0 {
+                let w_sock = writer.as_ref();
+                w_sock.writable().await?;
+                // Never pass `SPLICE_F_MORE` here: Linux `tls_sw` (`ctx->open_rec`) has no
+                // flush timer, so `MSG_MORE` on the final byte of a >16 KiB non-multiple message
+                // permanently deadlocks keep-alive connections. Within a single `splice(2)` call
+                // of `buffered` bytes, the kernel already packs full 16 KiB TLS records cleanly.
+                let splice_flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
+                match w_sock.try_io(Interest::WRITABLE, || {
+                    splice_nonblocking(
+                        pipe.read_fd.as_raw_fd(),
+                        w_sock.as_raw_fd(),
+                        buffered,
+                        splice_flags,
+                    )
+                }) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "zero-copy splice wrote 0 bytes",
+                        ));
+                    }
+                    Ok(n) => {
+                        buffered -= n;
+                        progress.store(true, Ordering::Relaxed);
+                        let delta = n as u64;
+                        SPLICE_BYTES.fetch_add(delta, Ordering::Relaxed);
+                        on_bytes(delta);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(err) if is_splice_unsupported(&err) => {
+                        drain_pipe_to_writer(
+                            pipe.read_fd.as_raw_fd(),
+                            buffered,
+                            writer,
+                            progress,
+                            &on_bytes,
+                        )
+                        .await?;
+                        drop(pipe);
+                        if eof {
+                            let _ = writer.shutdown().await;
+                            return Ok(());
+                        }
+                        return copy_one_way(reader, writer, progress, on_bytes).await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            if eof {
+                let _ = writer.shutdown().await;
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod splice_imp {
+    use super::copy_one_way;
+    use std::io;
+    use std::sync::atomic::AtomicBool;
+
+    #[inline]
+    pub(super) fn total_bytes() -> u64 {
+        0
+    }
+
+    pub(super) async fn relay_one_way<F>(
+        reader: &mut tokio::net::tcp::ReadHalf<'_>,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        progress: &AtomicBool,
+        on_bytes: F,
+    ) -> io::Result<()>
+    where
+        F: Fn(u64),
+    {
+        copy_one_way(reader, writer, progress, on_bytes).await
+    }
+}
+
+/// Total bytes transferred via Linux kernel `splice(2)` zero-copy TCP relays.
+#[inline]
+pub fn splice_bytes_total() -> u64 {
+    splice_imp::total_bytes()
+}
+
+/// Zero-copy bidirectional TCP relay (`splice(2)` on Linux, `copy_one_way` fallback on
+/// non-Linux) for raw `TcpStream` pairs such as Trojan plaintext fallback and kTLS offload.
+pub async fn relay_tcp_zero_copy<FL, FR>(
+    left: &mut TcpStream,
+    right: &mut TcpStream,
+    on_left_to_right: FL,
+    on_right_to_left: FR,
+) -> io::Result<()>
+where
+    FL: Fn(u64),
+    FR: Fn(u64),
+{
+    let (mut left_r, mut left_w) = left.split();
+    let (mut right_r, mut right_w) = right.split();
+    let l2r_progress = AtomicBool::new(false);
+    let r2l_progress = AtomicBool::new(false);
+    relay_bidirectional_half_close(
+        splice_imp::relay_one_way(&mut left_r, &mut right_w, &l2r_progress, on_left_to_right),
+        &l2r_progress,
+        splice_imp::relay_one_way(&mut right_r, &mut left_w, &r2l_progress, on_right_to_left),
+        &r2l_progress,
+        DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
     use tokio::time::timeout;
 
     #[tokio::test]
@@ -549,5 +924,108 @@ mod tests {
 
         let result = drain_with_idle_timeout(fut, &progress, Duration::from_millis(200)).await;
         assert!(matches!(result, Some(Err(_))));
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_zero_copy_preserves_half_close_and_counts_bytes() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            sock.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"hello zero copy");
+            sock.write_all(b"world response").await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let client_task = tokio::spawn(async move {
+            let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+            client.write_all(b"hello zero copy").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            resp
+        });
+
+        let (mut left, _) = proxy_listener.accept().await.unwrap();
+        let mut right = TcpStream::connect(upstream_addr).await.unwrap();
+
+        let l2r = std::sync::atomic::AtomicU64::new(0);
+        let r2l = std::sync::atomic::AtomicU64::new(0);
+        timeout(
+            Duration::from_secs(2),
+            relay_tcp_zero_copy(
+                &mut left,
+                &mut right,
+                |n| {
+                    l2r.fetch_add(n, Ordering::Relaxed);
+                },
+                |n| {
+                    r2l.fetch_add(n, Ordering::Relaxed);
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let resp = client_task.await.unwrap();
+        upstream_task.await.unwrap();
+        assert_eq!(resp, b"world response");
+        assert_eq!(l2r.load(Ordering::Relaxed), 15);
+        assert_eq!(r2l.load(Ordering::Relaxed), 14);
+    }
+
+    #[tokio::test]
+    async fn buffered_writer_slow_flush_survives_half_close_idle_timeout() {
+        // Simulate `TlsStream`'s 1 MiB write buffer: a 64 KiB `BufWriter` over a tiny 512 B
+        // duplex accepts the entire 4 KiB upstream response synchronously in `poll_write`, then
+        // drains solely inside `poll_flush` over ~240ms (> 100ms half_close_timeout).
+        let (mut client, proxy_left_raw) = tokio::io::duplex(512);
+        let proxy_left = tokio::io::BufWriter::with_capacity(64 * 1024, proxy_left_raw);
+        let (proxy_right, mut upstream) = tokio::io::duplex(8 * 1024);
+
+        let relay = tokio::spawn(relay_tcp_with_half_close_timeout(
+            proxy_left,
+            proxy_right,
+            8 * 1024,
+            Duration::from_millis(100),
+        ));
+
+        client.write_all(b"GET /slow").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut req = Vec::new();
+        upstream.read_to_end(&mut req).await.unwrap();
+        assert_eq!(req, b"GET /slow");
+
+        let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        upstream.write_all(&payload).await.unwrap();
+        upstream.shutdown().await.unwrap();
+
+        let mut received = Vec::with_capacity(payload.len());
+        let mut chunk = [0u8; 512];
+        loop {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let n = timeout(Duration::from_secs(2), client.read(&mut chunk))
+                .await
+                .unwrap()
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..n]);
+        }
+
+        assert_eq!(received, payload);
+        timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

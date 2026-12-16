@@ -125,7 +125,7 @@ fn check_auth_and_origin(state: &MonitorState, request: &Request) -> Result<(), 
     }
 
     let token_guard = state.auth_token.load();
-    let Some(expected) = token_guard.as_ref().as_deref() else {
+    let Some(expected) = token_guard.as_deref() else {
         return Ok(());
     };
 
@@ -138,15 +138,12 @@ fn check_auth_and_origin(state: &MonitorState, request: &Request) -> Result<(), 
     if let Some(ip) = client_ip
         && let Some(retry_after) = state.auth_rate.locked_retry_after(ip, now)
     {
-        let mut resp = (
+        return Err((
             StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, retry_after.to_string())],
             "Too many failed authentication attempts",
         )
-            .into_response();
-        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
-            resp.headers_mut().insert(header::RETRY_AFTER, val);
-        }
-        return Err(resp);
+            .into_response());
     }
 
     let authorized = request
@@ -159,12 +156,12 @@ fn check_auth_and_origin(state: &MonitorState, request: &Request) -> Result<(), 
         if let Some(ip) = client_ip {
             state.auth_rate.record_failure(ip, now);
         }
-        let mut resp = (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
-        resp.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static("Basic realm=\"iWay Monitor\""),
-        );
-        return Err(resp);
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Basic realm=\"iWay Monitor\"")],
+            "Unauthorized",
+        )
+            .into_response());
     }
 
     if let Some(ip) = client_ip {
@@ -223,7 +220,7 @@ fn passes_same_origin_check(headers: &axum::http::HeaderMap) -> bool {
     true
 }
 
-pub(super) fn verify_authorization_header(header_value: &str, expected: &[u8]) -> bool {
+fn verify_authorization_header(header_value: &str, expected: &[u8]) -> bool {
     let Some((scheme, rest)) = header_value.trim_start().split_once(' ') else {
         return false;
     };
@@ -305,6 +302,41 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn verifies_bearer_and_basic_authorization() {
+        let secret = b"top-secret";
+        assert!(verify_authorization_header("Bearer top-secret", secret));
+        assert!(!verify_authorization_header("Bearer wrong", secret));
+        // base64("admin:top-secret") == "YWRtaW46dG9wLXNlY3JldA=="
+        assert!(verify_authorization_header(
+            "Basic YWRtaW46dG9wLXNlY3JldA==",
+            secret
+        ));
+        assert!(!verify_authorization_header(
+            "Basic YWRtaW46d3Jvbmc=",
+            secret
+        ));
+    }
+
+    #[test]
+    fn basic_auth_base64_rejects_mid_stream_padding_and_malformed_quanta() {
+        assert!(!verify_authorization_header(
+            "Basic QQ==OnNlY3JldA==",
+            b"secret"
+        ));
+        assert!(!verify_authorization_header("Basic ==AA", b""));
+        assert!(!verify_authorization_header("Basic Q=AA", b""));
+        assert!(verify_authorization_header(
+            "Basic dXNlcjpzZWNyZXQ=",
+            b"secret"
+        ));
+        assert!(verify_authorization_header("bearer secret", b"secret"));
+        assert!(verify_authorization_header(
+            "basic dXNlcjpzZWNyZXQ=",
+            b"secret"
+        ));
+    }
 
     #[test]
     fn auth_rate_limiter_bounds_table_preserves_locks_and_throttles_prunes() {

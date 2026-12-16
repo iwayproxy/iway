@@ -1,6 +1,7 @@
-use crate::metrics::{ClientEventKind, IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
+use crate::metrics::{
+    BatchedByteCounter, ClientEventKind, IncomingConnEntry, OutgoingConnGuard, ServerMetrics,
+};
 use crate::net::relay::{DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT, drain_with_idle_timeout};
-use crate::net::util::ShardedCounter;
 use crate::processor::outbound::{
     OutboundTarget, TcpDialContext, dial_outbound_tcp, outgoing_client_addr,
 };
@@ -8,15 +9,13 @@ use anyhow::{Context as AnyhowContext, Result, bail};
 use bytes::{Buf, Bytes, BytesMut};
 use quinn::{Connection, RecvStream, SendStream};
 use std::io::IoSlice;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::debug;
 
-use crate::processor::tuic::context::{
-    RuntimeContext, acquire_connection_permits, log_join_result,
-};
+use crate::processor::tuic::context::{RuntimeContext, TaskGroup};
 use crate::processor::tuic::notifier::AuthWaitResult;
 use crate::protocol::tuic::command::Command;
 
@@ -50,9 +49,7 @@ impl ConnectProcessor {
             metrics,
         }
     }
-}
 
-impl ConnectProcessor {
     async fn wait_for_authenticated_connection(
         &self,
         context: &RuntimeContext,
@@ -68,30 +65,19 @@ impl ConnectProcessor {
                 bail!("Authentication rejected");
             }
             AuthWaitResult::TimedOut => {
-                context.auth_done(false).await;
-                if context.mark_auth_recorded() {
-                    self.metrics
-                        .tuic
-                        .auth_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                    let detail = match context.handshake_meta() {
-                        Some(meta) => format!(
-                            "Authentication timed out after {:?} [{meta}]",
-                            context.auth_timeout()
-                        ),
-                        None => format!(
+                context
+                    .fail_auth_once(
+                        connection,
+                        &self.metrics,
+                        ClientEventKind::RequestTimeout,
+                        true,
+                        format!(
                             "Authentication timed out after {:?}",
                             context.auth_timeout()
                         ),
-                    };
-                    self.metrics.record_client_event(
-                        "TUIC v5",
-                        ClientEventKind::RequestTimeout,
-                        connection.remote_address(),
-                        detail,
-                    );
-                }
-                connection.close(0u32.into(), b"authentication timeout");
+                        b"authentication timeout",
+                    )
+                    .await;
                 bail!("Authentication timed out");
             }
         }
@@ -102,7 +88,6 @@ impl ConnectProcessor {
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
     ) -> Result<()> {
-        const LABEL: &str = "TUIC TCP relay";
         if !self
             .wait_for_authenticated_connection(&context, &connection)
             .await?
@@ -112,8 +97,9 @@ impl ConnectProcessor {
 
         let conn_task_slots = context.task_slots();
         let incoming = context.incoming();
-        let mut relay_tasks = tokio::task::JoinSet::new();
+        let mut relay_tasks = TaskGroup::new("TUIC TCP relay");
         loop {
+            relay_tasks.reap_ready();
             // Reap finished relays first and accept incoming streams WITHOUT hoarding permits
             // while idle so idle connections never starve `max_tasks_per_connection` or the
             // global `connection_tasks` pool.
@@ -121,7 +107,7 @@ impl ConnectProcessor {
                 biased;
                 _ = connection.closed() => break,
                 Some(result) = relay_tasks.join_next(), if !relay_tasks.is_empty() => {
-                    log_join_result(LABEL, result);
+                    relay_tasks.log_result(result);
                     continue;
                 }
                 accepted = connection.accept_bi() => match accepted {
@@ -130,89 +116,71 @@ impl ConnectProcessor {
                 },
             };
 
-            let Some((conn_permit, permit)) = acquire_connection_permits(
-                &connection,
-                &self.task_slots,
-                &conn_task_slots,
-                &mut relay_tasks,
-                LABEL,
-            )
-            .await?
+            let Some((conn_permit, permit)) = relay_tasks
+                .acquire_connection_permits(&connection, &self.task_slots, &conn_task_slots)
+                .await?
             else {
                 reset_quic_stream_pair(&mut send, &mut recv);
                 break;
             };
 
-            relay_tasks.spawn(handle_connect_stream(
-                send,
-                recv,
-                conn_permit,
-                permit,
-                Arc::clone(&connection),
-                self.connect_timeout,
-                Arc::clone(&self.metrics),
-                incoming.clone(),
-            ));
+            let cfg = ConnectStreamConfig {
+                connection: Arc::clone(&connection),
+                connect_timeout: self.connect_timeout,
+                metrics: Arc::clone(&self.metrics),
+                incoming: incoming.clone(),
+            };
+            relay_tasks.spawn(async move {
+                let _permits = (conn_permit, permit);
+                handle_connect_stream(send, recv, cfg).await
+            });
         }
 
         // The QUIC connection has closed; abort lingering TCP relay tasks promptly.
-        relay_tasks.abort_all();
-        while relay_tasks.join_next().await.is_some() {}
-
+        relay_tasks.abort_and_drain().await;
         Ok(())
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_connect_stream(
-    mut send: SendStream,
-    mut recv: RecvStream,
-    _conn_permit: tokio::sync::OwnedSemaphorePermit,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+struct ConnectStreamConfig {
     connection: Arc<Connection>,
     connect_timeout: Duration,
     metrics: Arc<ServerMetrics>,
     incoming: Option<Arc<IncomingConnEntry>>,
-) -> Result<()> {
-    let connect = match tokio::time::timeout(connect_timeout, Command::read_from(&mut recv)).await {
+}
+
+async fn setup_connect_upstream(
+    recv: &mut RecvStream,
+    cfg: &ConnectStreamConfig,
+) -> Result<Option<(TcpStream, OutgoingConnGuard)>> {
+    let remote = cfg.connection.remote_address();
+    let connect = match tokio::time::timeout(cfg.connect_timeout, Command::read_from(recv)).await {
         Ok(Ok(Command::Connect(connect))) => connect,
         Ok(Ok(command)) => {
-            reset_quic_stream_pair(&mut send, &mut recv);
-            bail!(
-                "Expected Connect command from client {} but received {}",
-                connection.remote_address(),
-                command
-            );
+            bail!("Expected Connect command from client {remote} but received {command}");
         }
         Ok(Err(error)) => {
-            reset_quic_stream_pair(&mut send, &mut recv);
-            return Err(error).context(format!(
-                "Failed to parse Connect command from {}",
-                connection.remote_address()
-            ));
+            return Err(error).context(format!("Failed to parse Connect command from {remote}"));
         }
         Err(_) => {
-            reset_quic_stream_pair(&mut send, &mut recv);
             bail!(
-                "Timed out reading Connect command from {} after {:?}",
-                connection.remote_address(),
-                connect_timeout
+                "Timed out reading Connect command from {remote} after {:?}",
+                cfg.connect_timeout
             );
         }
     };
 
-    let client_addr = outgoing_client_addr(incoming.as_ref(), connection.remote_address());
-    let outgoing = metrics.track_outgoing(
+    let client_addr = outgoing_client_addr(cfg.incoming.as_ref(), remote);
+    let outgoing = cfg.metrics.track_outgoing(
         "TUIC TCP",
         client_addr,
         connect.address().to_string(),
         "Connecting",
-        incoming,
+        cfg.incoming.clone(),
     );
 
     let Some(target) = OutboundTarget::from_tuic(connect.address()) else {
-        reset_quic_stream_pair(&mut send, &mut recv);
-        metrics
+        cfg.metrics
             .tuic
             .tcp_dial_failures
             .fetch_add(1, Ordering::Relaxed);
@@ -222,28 +190,42 @@ async fn handle_connect_stream(
 
     let dial_ctx = TcpDialContext {
         protocol_label: "TUIC v5",
-        client_addr: connection.remote_address(),
-        timeout: connect_timeout,
-        metrics: &metrics,
-        dial_failures: &metrics.tuic.tcp_dial_failures,
+        client_addr: remote,
+        timeout: cfg.connect_timeout,
+        metrics: &cfg.metrics,
+        dial_failures: &cfg.metrics.tuic.tcp_dial_failures,
         outgoing: &outgoing,
         shutdown: None,
     };
-    let tcp_stream = match dial_outbound_tcp(target, &dial_ctx).await {
-        Ok(Some(stream)) => stream,
+    match dial_outbound_tcp(target, &dial_ctx).await {
+        Ok(Some(stream)) => Ok(Some((stream, outgoing))),
+        Ok(None) => Ok(None),
+        Err(error) => {
+            debug!("Failed to connect to {}, error:{:#}", target, error);
+            Err(error)
+        }
+    }
+}
+
+async fn handle_connect_stream(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    cfg: ConnectStreamConfig,
+) -> Result<()> {
+    let (tcp_stream, outgoing) = match setup_connect_upstream(&mut recv, &cfg).await {
+        Ok(Some(pair)) => pair,
         Ok(None) => {
             reset_quic_stream_pair(&mut send, &mut recv);
             return Ok(());
         }
         Err(error) => {
             reset_quic_stream_pair(&mut send, &mut recv);
-            debug!("Failed to connect to {}, error:{:#}", target, error);
             return Err(error);
         }
     };
 
-    let _relay_guard = metrics.tuic.track_tcp_relay();
-    relay_quic_tcp(send, recv, tcp_stream, &metrics, &outgoing).await;
+    let _relay_guard = cfg.metrics.tuic.track_tcp_relay();
+    relay_quic_tcp(send, recv, tcp_stream, &cfg.metrics, &outgoing).await;
     Ok(())
 }
 
@@ -258,20 +240,27 @@ async fn relay_quic_tcp(
     let quic_to_tcp_progress = AtomicBool::new(false);
     let tcp_to_quic_progress = AtomicBool::new(false);
 
-    let mut quic_to_tcp = Box::pin(copy_quic_to_tcp_counted(
-        &mut quic_recv,
-        &mut tcp_write,
+    let tx_counters = BatchedByteCounter::with_sharded_and_connection(
         Arc::clone(&metrics.tuic.bytes_tx),
         outgoing.tx_counter(),
         outgoing.parent_tx_counter(),
+    );
+    let rx_counters = BatchedByteCounter::with_sharded_and_connection(
+        Arc::clone(&metrics.tuic.bytes_rx),
+        outgoing.rx_counter(),
+        outgoing.parent_rx_counter(),
+    );
+
+    let mut quic_to_tcp = Box::pin(copy_quic_to_tcp_counted(
+        &mut quic_recv,
+        &mut tcp_write,
+        tx_counters,
         &quic_to_tcp_progress,
     ));
     let mut tcp_to_quic = Box::pin(copy_tcp_to_quic_counted(
         &mut tcp_read,
         &mut quic_send,
-        Arc::clone(&metrics.tuic.bytes_rx),
-        outgoing.rx_counter(),
-        outgoing.parent_rx_counter(),
+        rx_counters,
         &tcp_to_quic_progress,
     ));
 
@@ -359,21 +348,11 @@ async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
         }
         // Single-chunk fast path avoids IoSlice array setup on interactive/small reads.
         if idx + 1 == chunks.len() {
-            let written = writer.write(&chunks[idx]).await?;
-            if written == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "failed to write whole buffer",
-                ));
-            }
-            total += written;
-            if written >= chunks[idx].len() {
-                chunks[idx] = Bytes::new();
-                idx += 1;
-            } else {
-                chunks[idx].advance(written);
-            }
-            continue;
+            let len = chunks[idx].len();
+            writer.write_all(&chunks[idx]).await?;
+            chunks[idx] = Bytes::new();
+            total += len;
+            break;
         }
         let mut slices = [IoSlice::new(&[]); QUIC_READ_CHUNK_BATCH];
         let mut count = 0;
@@ -417,69 +396,13 @@ async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
     Ok(total)
 }
 
-const COUNTER_FLUSH_THRESHOLD: u64 = 256 * 1024;
-const INTERACTIVE_CHUNK_THRESHOLD: u64 = 8 * 1024;
-
-struct BatchedCounters {
-    global: Arc<ShardedCounter>,
-    conn: Arc<AtomicU64>,
-    parent: Option<Arc<AtomicU64>>,
-    pending: u64,
-}
-
-impl BatchedCounters {
-    fn new(
-        global: Arc<ShardedCounter>,
-        conn: Arc<AtomicU64>,
-        parent: Option<Arc<AtomicU64>>,
-    ) -> Self {
-        Self {
-            global,
-            conn,
-            parent,
-            pending: 0,
-        }
-    }
-
-    #[inline]
-    fn record(&mut self, delta: u64) {
-        self.pending += delta;
-        if self.pending >= COUNTER_FLUSH_THRESHOLD || delta < INTERACTIVE_CHUNK_THRESHOLD {
-            self.flush();
-        }
-    }
-
-    #[inline]
-    fn flush(&mut self) {
-        let pending = self.pending;
-        if pending == 0 {
-            return;
-        }
-        self.pending = 0;
-        self.global.add(pending);
-        self.conn.fetch_add(pending, Ordering::Relaxed);
-        if let Some(parent) = &self.parent {
-            parent.fetch_add(pending, Ordering::Relaxed);
-        }
-    }
-}
-
-impl Drop for BatchedCounters {
-    fn drop(&mut self) {
-        self.flush();
-    }
-}
-
 async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
     quic_recv: &mut RecvStream,
     tcp_write: &mut W,
-    global_counter: Arc<ShardedCounter>,
-    conn_counter: Arc<AtomicU64>,
-    parent_counter: Option<Arc<AtomicU64>>,
+    mut counters: BatchedByteCounter,
     progress: &AtomicBool,
 ) -> Result<u64> {
     let mut chunks = [const { Bytes::new() }; QUIC_READ_CHUNK_BATCH];
-    let mut counters = BatchedCounters::new(global_counter, conn_counter, parent_counter);
     let mut total = 0u64;
 
     loop {
@@ -505,9 +428,7 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
 async fn copy_tcp_to_quic_counted<R: AsyncReadExt + Unpin>(
     tcp_read: &mut R,
     quic_send: &mut SendStream,
-    global_counter: Arc<ShardedCounter>,
-    conn_counter: Arc<AtomicU64>,
-    parent_counter: Option<Arc<AtomicU64>>,
+    mut counters: BatchedByteCounter,
     progress: &AtomicBool,
 ) -> Result<u64> {
     const INITIAL_SLAB_CAPACITY: usize = 256 * 1024;
@@ -518,7 +439,6 @@ async fn copy_tcp_to_quic_counted<R: AsyncReadExt + Unpin>(
     let mut slab_capacity = INITIAL_SLAB_CAPACITY;
     let mut min_read_capacity = MIN_READ_CAPACITY;
     let mut buf = BytesMut::with_capacity(slab_capacity);
-    let mut counters = BatchedCounters::new(global_counter, conn_counter, parent_counter);
     let mut total = 0u64;
 
     loop {

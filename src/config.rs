@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use zeroize::Zeroize;
+use zeroize::ZeroizeOnDrop;
 
 use crate::authenticate::tuic::SecretBytes;
 
@@ -34,7 +34,7 @@ pub const DEFAULT_SECURITY_BAN_DURATION_SECS: u64 = 900;
 pub const DEFAULT_CERT_CHECK_INTERVAL_SECS: u64 = 60;
 
 /// String wrapper that redacts itself in `Debug` output and zeroizes its heap buffer on drop.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(transparent)]
 struct SecretString(String);
 
@@ -51,21 +51,9 @@ impl From<&str> for SecretString {
     }
 }
 
-impl From<String> for SecretString {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
 impl fmt::Debug for SecretString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("\"[REDACTED]\"")
-    }
-}
-
-impl Drop for SecretString {
-    fn drop(&mut self) {
-        self.0.zeroize();
     }
 }
 
@@ -78,6 +66,13 @@ fn trimmed_nonempty(opt: Option<&str>) -> Option<&str> {
 fn ensure_nonzero(name: &str, value: u64) -> Result<()> {
     if value == 0 {
         bail!("{name} must be greater than zero");
+    }
+    Ok(())
+}
+
+fn ensure_all_nonzero(fields: &[(&str, u64)]) -> Result<()> {
+    for &(name, value) in fields {
+        ensure_nonzero(name, value)?;
     }
     Ok(())
 }
@@ -296,8 +291,8 @@ impl TuicConfig {
 pub struct UdpSessionConfig {
     session_timeout: u64,
     socket_timeout: u64,
-    max_sessions: Option<usize>,
-    max_reassembly_bytes_per_session: Option<usize>,
+    max_sessions: usize,
+    max_reassembly_bytes_per_session: usize,
 }
 
 impl Default for UdpSessionConfig {
@@ -305,8 +300,8 @@ impl Default for UdpSessionConfig {
         Self {
             session_timeout: 30,
             socket_timeout: 10,
-            max_sessions: None,
-            max_reassembly_bytes_per_session: None,
+            max_sessions: DEFAULT_MAX_UDP_SESSIONS,
+            max_reassembly_bytes_per_session: DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION,
         }
     }
 }
@@ -315,26 +310,20 @@ impl UdpSessionConfig {
     config_getters! {
         secs session_timeout -> Duration;
         secs socket_timeout -> Duration;
-    }
-
-    pub fn max_reassembly_bytes_per_session(&self) -> usize {
-        self.max_reassembly_bytes_per_session
-            .unwrap_or(DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION)
-    }
-
-    pub fn max_sessions(&self) -> usize {
-        self.max_sessions.unwrap_or(DEFAULT_MAX_UDP_SESSIONS)
+        copy max_sessions -> usize;
+        copy max_reassembly_bytes_per_session -> usize;
     }
 
     fn validate(&self) -> Result<()> {
-        ensure_nonzero("[udp_session].session_timeout", self.session_timeout)?;
-        ensure_nonzero("[udp_session].socket_timeout", self.socket_timeout)?;
-        ensure_nonzero("[udp_session].max_sessions", self.max_sessions() as u64)?;
-        ensure_nonzero(
-            "[udp_session].max_reassembly_bytes_per_session",
-            self.max_reassembly_bytes_per_session() as u64,
-        )?;
-        Ok(())
+        ensure_all_nonzero(&[
+            ("[udp_session].session_timeout", self.session_timeout),
+            ("[udp_session].socket_timeout", self.socket_timeout),
+            ("[udp_session].max_sessions", self.max_sessions as u64),
+            (
+                "[udp_session].max_reassembly_bytes_per_session",
+                self.max_reassembly_bytes_per_session as u64,
+            ),
+        ])
     }
 }
 
@@ -395,32 +384,34 @@ impl RuntimeConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure_nonzero(
-            "[runtime].max_connection_tasks",
-            self.max_connection_tasks as u64,
-        )?;
-        ensure_nonzero(
-            "[runtime].max_tasks_per_connection",
-            self.max_tasks_per_connection as u64,
-        )?;
-        ensure_nonzero(
-            "[runtime].max_datagrams_per_connection",
-            self.max_datagrams_per_connection as u64,
-        )?;
-        ensure_nonzero(
-            "[runtime].max_tuic_connections",
-            self.max_tuic_connections as u64,
-        )?;
-        ensure_nonzero("[runtime].tcp_connect_timeout", self.tcp_connect_timeout)?;
-        ensure_nonzero(
-            "[runtime].tls_handshake_timeout",
-            self.tls_handshake_timeout,
-        )?;
-        ensure_nonzero("[runtime].auth_timeout", self.auth_timeout)?;
-        ensure_nonzero(
-            "[runtime].shutdown_grace_period",
-            self.shutdown_grace_period,
-        )?;
+        ensure_all_nonzero(&[
+            (
+                "[runtime].max_connection_tasks",
+                self.max_connection_tasks as u64,
+            ),
+            (
+                "[runtime].max_tasks_per_connection",
+                self.max_tasks_per_connection as u64,
+            ),
+            (
+                "[runtime].max_datagrams_per_connection",
+                self.max_datagrams_per_connection as u64,
+            ),
+            (
+                "[runtime].max_tuic_connections",
+                self.max_tuic_connections as u64,
+            ),
+            ("[runtime].tcp_connect_timeout", self.tcp_connect_timeout),
+            (
+                "[runtime].tls_handshake_timeout",
+                self.tls_handshake_timeout,
+            ),
+            ("[runtime].auth_timeout", self.auth_timeout),
+            (
+                "[runtime].shutdown_grace_period",
+                self.shutdown_grace_period,
+            ),
+        ])?;
         if let Some(worker_threads) = self.worker_threads {
             ensure_nonzero("[runtime].worker_threads", worker_threads as u64)?;
         }
@@ -464,12 +455,32 @@ impl MonitorConfig {
         trimmed_nonempty(self.raw_auth_token())
     }
 
-    pub fn raw_auth_token(&self) -> Option<&str> {
+    fn raw_auth_token(&self) -> Option<&str> {
         self.auth_token.as_ref().map(SecretString::as_str)
     }
 
     pub fn refresh_interval(&self) -> Duration {
         Duration::from_millis(self.refresh_interval_ms)
+    }
+
+    /// Validates hot-reloadable monitor settings (`auth_token`, `refresh_interval_ms`, `theme`).
+    pub(crate) fn validate_runtime_fields(&self) -> Result<()> {
+        if let Some(token) = self.raw_auth_token()
+            && token.trim().is_empty()
+        {
+            bail!("[monitor].auth_token must not be empty when set");
+        }
+        if self.refresh_interval_ms < 100 {
+            bail!("[monitor].refresh_interval_ms must be at least 100");
+        }
+        if !VALID_MONITOR_THEMES.contains(&self.theme.as_str()) {
+            bail!(
+                "Invalid [monitor].theme '{}'; expected one of: {}",
+                self.theme,
+                VALID_MONITOR_THEMES.join(", ")
+            );
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -479,23 +490,8 @@ impl MonitorConfig {
         self.listen_addr
             .parse::<SocketAddr>()
             .context("Invalid [monitor].listen_addr")?;
-        if let Some(token) = self.raw_auth_token()
-            && token.trim().is_empty()
-        {
-            bail!("[monitor].auth_token must not be empty when set");
-        }
-        if self.refresh_interval_ms < 100 {
-            bail!("[monitor].refresh_interval_ms must be at least 100");
-        }
         ensure_nonzero("[monitor].max_clients", self.max_clients as u64)?;
-        if !VALID_MONITOR_THEMES.contains(&self.theme.as_str()) {
-            bail!(
-                "Invalid [monitor].theme '{}'; expected one of: {}",
-                self.theme,
-                VALID_MONITOR_THEMES.join(", ")
-            );
-        }
-        Ok(())
+        self.validate_runtime_fields()
     }
 }
 
@@ -543,13 +539,15 @@ impl SecurityConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure_nonzero("[security].max_failures", self.max_failures)?;
-        ensure_nonzero("[security].window_secs", self.window_secs)?;
-        ensure_nonzero("[security].ban_duration_secs", self.ban_duration_secs)?;
-        ensure_nonzero(
-            "[security].cert_check_interval_secs",
-            self.cert_check_interval_secs,
-        )?;
+        ensure_all_nonzero(&[
+            ("[security].max_failures", self.max_failures),
+            ("[security].window_secs", self.window_secs),
+            ("[security].ban_duration_secs", self.ban_duration_secs),
+            (
+                "[security].cert_check_interval_secs",
+                self.cert_check_interval_secs,
+            ),
+        ])?;
         for ip in &self.whitelist {
             ip.parse::<IpAddr>()
                 .with_context(|| format!("Invalid IP in [security].whitelist: {ip}"))?;
@@ -597,6 +595,10 @@ impl Config {
         Ok(())
     }
 
+    pub fn any_server_enabled(&self) -> bool {
+        self.tuic.enabled || self.trojan.enabled || self.monitor.enabled
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.trojan.validate()?;
         self.tuic.validate()?;
@@ -615,7 +617,7 @@ mod tests {
     #[test]
     fn rejects_zero_udp_limits() {
         let mut config = Config::default();
-        config.udp_session.max_sessions = Some(0);
+        config.udp_session.max_sessions = 0;
 
         let error = config.validate().unwrap_err();
         assert!(error.to_string().contains("[udp_session].max_sessions"));

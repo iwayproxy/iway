@@ -1,3 +1,4 @@
+mod clients;
 mod connections;
 mod history;
 mod process;
@@ -5,17 +6,17 @@ mod protocol;
 mod security;
 mod stream;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::Serialize;
 
+pub use clients::{ClientEventKind, ClientEventSnapshot, ClientProfileSnapshot};
 pub use connections::{
     ClosedConnectionSnapshot, IncomingConnEntry, IncomingConnGuard, IncomingConnectionSnapshot,
     OutgoingConnEntry, OutgoingConnGuard, OutgoingConnectionSnapshot,
@@ -29,16 +30,15 @@ pub use protocol::{
     ActiveGuard, ProtocolMetrics, ProtocolSnapshot, TrojanMetrics, TrojanSnapshot, TuicMetrics,
     TuicSnapshot,
 };
-pub use security::{
-    BannedIpSnapshot, CertInfoSnapshot, ClientEventKind, ClientEventSnapshot,
-    ClientProfileSnapshot, SecuritySnapshot,
-};
+pub use security::{BannedIpSnapshot, SecuritySnapshot};
+pub(crate) use stream::BatchedByteCounter;
 pub use stream::CountingStream;
 
 use crate::net::util::FxBuildHasher;
+use clients::ClientProfile;
 use history::HistoryState;
-use process::{CachedProcessHealth, collect_process_health};
-use security::{BanEntry, CertRecord, ClientProfile, SecurityPolicy};
+use process::ProcessHealthCache;
+use security::{BanEntry, SecurityPolicy};
 
 pub const RECENT_CLOSED_CAPACITY: usize = 100;
 pub const RECENT_CLIENT_EVENTS_CAPACITY: usize = 200;
@@ -52,7 +52,7 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn push_bounded_front<T>(ring: &mut VecDeque<T>, capacity: usize, item: T) {
+pub(super) fn push_bounded_front<T>(ring: &mut VecDeque<T>, capacity: usize, item: T) {
     if ring.len() == capacity {
         ring.pop_back();
     }
@@ -60,13 +60,13 @@ fn push_bounded_front<T>(ring: &mut VecDeque<T>, capacity: usize, item: T) {
 }
 
 pub(super) fn truncate_detail(mut msg: String, max_len: usize) -> String {
-    if msg.chars().count() > max_len {
+    if let Some((cut, _)) = msg.char_indices().nth(max_len) {
         if max_len <= 3 {
-            msg = msg.chars().take(max_len).collect();
+            msg.truncate(cut);
         } else {
-            let mut truncated: String = msg.chars().take(max_len - 3).collect();
-            truncated.push_str("...");
-            msg = truncated;
+            let body_cut = msg.char_indices().nth(max_len - 3).map_or(0, |(i, _)| i);
+            msg.truncate(body_cut);
+            msg.push_str("...");
         }
     }
     msg
@@ -77,6 +77,21 @@ pub struct ServerStateInfo {
     pub name: String,
     pub status: String,
     pub listen_addr: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CertInfoSnapshot {
+    pub protocol: String,
+    pub path: String,
+    pub expires_at_secs: Option<u64>,
+    pub days_remaining: Option<i64>,
+    pub last_reloaded_secs: u64,
+}
+
+struct CertRecord {
+    path: String,
+    expires_at_secs: Option<u64>,
+    last_reloaded_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,7 +163,7 @@ pub struct ServerMetrics {
     active_bans: AtomicUsize,
     banned_rejections: AtomicU64,
     acl_blocks: AtomicU64,
-    process_health: RwLock<Option<CachedProcessHealth>>,
+    process_health: ProcessHealthCache,
     incoming_connections: DashMap<u64, Arc<IncomingConnEntry>, FxBuildHasher>,
     outgoing_connections: DashMap<u64, Arc<OutgoingConnEntry>, FxBuildHasher>,
     recent_closed: RwLock<VecDeque<ClosedConnectionSnapshot>>,
@@ -185,7 +200,7 @@ impl ServerMetrics {
             active_bans: AtomicUsize::new(0),
             banned_rejections: AtomicU64::new(0),
             acl_blocks: AtomicU64::new(0),
-            process_health: RwLock::new(None),
+            process_health: ProcessHealthCache::new(),
             incoming_connections: DashMap::with_hasher(FxBuildHasher),
             outgoing_connections: DashMap::with_hasher(FxBuildHasher),
             recent_closed: RwLock::new(VecDeque::with_capacity(RECENT_CLOSED_CAPACITY)),
@@ -200,121 +215,9 @@ impl ServerMetrics {
     }
 
     #[inline]
-    fn fast_unix_secs(&self) -> u64 {
+    pub(super) fn fast_unix_secs(&self) -> u64 {
         self.started_unix_secs
             .saturating_add(self.started_at.elapsed().as_secs())
-    }
-
-    pub fn track_incoming(
-        self: &Arc<Self>,
-        protocol: &'static str,
-        peer_addr: SocketAddr,
-        initial_state: impl Into<Cow<'static, str>>,
-    ) -> IncomingConnGuard {
-        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        let canonical_ip = peer_addr.ip().to_canonical();
-        let canonical_addr = SocketAddr::new(canonical_ip, peer_addr.port());
-        let entry = Arc::new(IncomingConnEntry {
-            id,
-            protocol,
-            peer_ip: canonical_ip,
-            peer_addr: Arc::from(canonical_addr.to_string()),
-            started_at: Instant::now(),
-            state: RwLock::new(initial_state.into()),
-            active_streams: AtomicUsize::new(0),
-            bytes_tx: Arc::new(AtomicU64::new(0)),
-            bytes_rx: Arc::new(AtomicU64::new(0)),
-        });
-        self.incoming_connections.insert(id, Arc::clone(&entry));
-        IncomingConnGuard {
-            metrics: Arc::clone(self),
-            entry,
-        }
-    }
-
-    pub fn track_outgoing(
-        self: &Arc<Self>,
-        protocol: &'static str,
-        client_addr: impl Into<Arc<str>>,
-        target: impl Into<Cow<'static, str>>,
-        initial_state: impl Into<Cow<'static, str>>,
-        parent: Option<Arc<IncomingConnEntry>>,
-    ) -> OutgoingConnGuard {
-        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        let incoming_id = parent.as_ref().map(|p| {
-            p.active_streams.fetch_add(1, Ordering::Relaxed);
-            p.id
-        });
-        let entry = Arc::new(OutgoingConnEntry {
-            id,
-            incoming_id,
-            protocol,
-            client_addr: client_addr.into(),
-            started_at: Instant::now(),
-            target: RwLock::new(target.into()),
-            resolved_addr: RwLock::new(None),
-            state: RwLock::new(initial_state.into()),
-            failure_reason: RwLock::new(None),
-            bytes_tx: Arc::new(AtomicU64::new(0)),
-            bytes_rx: Arc::new(AtomicU64::new(0)),
-        });
-        self.outgoing_connections.insert(id, Arc::clone(&entry));
-        OutgoingConnGuard {
-            metrics: Arc::clone(self),
-            entry,
-            parent,
-        }
-    }
-
-    pub(super) fn push_closed_connection(&self, record: ClosedConnectionSnapshot) {
-        push_bounded_front(
-            &mut self.recent_closed.write(),
-            RECENT_CLOSED_CAPACITY,
-            record,
-        );
-    }
-
-    fn process_health_snapshot(&self, now: Instant) -> ProcessHealthSnapshot {
-        const REFRESH_TTL: Duration = Duration::from_secs(10);
-        if let Some(cached) = self.process_health.read().as_ref()
-            && now.saturating_duration_since(cached.sampled_at) < REFRESH_TTL
-        {
-            return cached.snapshot.clone();
-        }
-        let snapshot = collect_process_health();
-        *self.process_health.write() = Some(CachedProcessHealth {
-            sampled_at: now,
-            snapshot: snapshot.clone(),
-        });
-        snapshot
-    }
-
-    fn snapshot_connections(
-        &self,
-        now: Instant,
-    ) -> (
-        Vec<IncomingConnectionSnapshot>,
-        Vec<OutgoingConnectionSnapshot>,
-        Vec<ClosedConnectionSnapshot>,
-    ) {
-        let mut incoming: Vec<_> = self
-            .incoming_connections
-            .iter()
-            .map(|entry| entry.value().snapshot(now))
-            .collect();
-        incoming.sort_unstable_by_key(|a| std::cmp::Reverse(a.id));
-        incoming.truncate(MAX_SNAPSHOT_CONNECTIONS);
-
-        let mut outgoing: Vec<_> = self
-            .outgoing_connections
-            .iter()
-            .map(|entry| entry.value().snapshot(now))
-            .collect();
-        outgoing.sort_unstable_by_key(|a| std::cmp::Reverse(a.id));
-        outgoing.truncate(MAX_SNAPSHOT_CONNECTIONS);
-
-        let recent_closed = self.recent_closed.read().iter().cloned().collect();
-        (incoming, outgoing, recent_closed)
     }
 
     pub fn set_worker_threads(&self, threads: usize) {
@@ -336,6 +239,43 @@ impl ServerMetrics {
         if let Some(entry) = self.servers.write().get_mut(name) {
             entry.status = status.to_string();
         }
+    }
+
+    pub fn register_certificate(
+        &self,
+        protocol: impl Into<String>,
+        path: impl Into<String>,
+        expires_at_secs: Option<u64>,
+    ) {
+        self.certificates.write().insert(
+            protocol.into(),
+            CertRecord {
+                path: path.into(),
+                expires_at_secs,
+                last_reloaded_secs: unix_now_secs(),
+            },
+        );
+    }
+
+    pub(super) fn snapshot_certificates(&self, now_secs: u64) -> Vec<CertInfoSnapshot> {
+        self.certificates
+            .read()
+            .iter()
+            .map(|(protocol, rec)| {
+                let days_remaining = rec.expires_at_secs.map(|exp| {
+                    // Euclidean division maps `[0, 86399]` -> `0` (<1d left) and
+                    // `[-86400, -1]` -> `-1` (expired), avoiding false "Expired" on the final day.
+                    ((exp as i128) - (now_secs as i128)).div_euclid(86_400) as i64
+                });
+                CertInfoSnapshot {
+                    protocol: protocol.clone(),
+                    path: rec.path.clone(),
+                    expires_at_secs: rec.expires_at_secs,
+                    days_remaining,
+                    last_reloaded_secs: rec.last_reloaded_secs,
+                }
+            })
+            .collect()
     }
 
     /// Zero-allocation atomic-only history tick for idle background sampling when no
@@ -360,36 +300,16 @@ impl ServerMetrics {
             + self.tuic.active_udp_sessions.load(Ordering::Relaxed);
         let uptime_secs = now.saturating_duration_since(self.started_at).as_secs();
 
-        let mut history = self.history.write();
-        let elapsed = now
-            .saturating_duration_since(history.last_sampled)
-            .as_secs_f64();
-        let (tx_bps, rx_bps) = if elapsed > 0.05 {
-            let d_tx = total_tx.saturating_sub(history.last_tx);
-            let d_rx = total_rx.saturating_sub(history.last_rx);
-            let tx_rate = (d_tx as f64 / elapsed).round() as u64;
-            let rx_rate = (d_rx as f64 / elapsed).round() as u64;
-            history.last_tx = total_tx;
-            history.last_rx = total_rx;
-            history.last_sampled = now;
-            history.last_tx_bps = tx_rate;
-            history.last_rx_bps = rx_rate;
-            (tx_rate, rx_rate)
-        } else {
-            (history.last_tx_bps, history.last_rx_bps)
-        };
-
-        history.record_point(HistoryPoint {
-            timestamp_secs: unix_now_secs(),
+        self.history.write().record_sample(
+            now,
+            unix_now_secs(),
             uptime_secs,
-            active_connections: total_active_connections,
-            active_relays: total_active_relays,
-            active_udp_sessions: total_active_udp_sessions,
-            tx_bps,
-            rx_bps,
-            samples: 1,
-        });
-        (tx_bps, rx_bps)
+            total_tx,
+            total_rx,
+            total_active_connections,
+            total_active_relays,
+            total_active_udp_sessions,
+        )
     }
 
     /// Samples current counters, updates rolling throughput (`tx_bps` / `rx_bps`),
@@ -397,6 +317,10 @@ impl ServerMetrics {
     pub fn sample(&self) -> MetricsSnapshot {
         self.record_history_sample();
         self.snapshot()
+    }
+
+    fn snapshot_servers(&self) -> Vec<ServerStateInfo> {
+        self.servers.read().values().cloned().collect()
     }
 
     /// Fast scalar-only snapshot for Prometheus `/metrics` scrapes: avoids locking or
@@ -407,17 +331,13 @@ impl ServerMetrics {
         if self.active_bans.load(Ordering::Acquire) > 0 {
             self.prune_expired_bans(now);
         }
-        let (tx_bps, rx_bps) = {
-            let history = self.history.read();
-            (history.last_tx_bps, history.last_rx_bps)
-        };
-        let servers = self.servers.read().values().cloned().collect();
+        let (tx_bps, rx_bps) = self.history.read().last_bps();
         PrometheusSnapshot {
             version: crate::VERSION,
             git_commit: crate::GIT_COMMIT,
             uptime_secs: now.saturating_duration_since(self.started_at).as_secs(),
             worker_threads: self.worker_threads.load(Ordering::Relaxed),
-            servers,
+            servers: self.snapshot_servers(),
             tx_bps,
             rx_bps,
             active_bans: self.active_bans.load(Ordering::Acquire),
@@ -425,7 +345,7 @@ impl ServerMetrics {
             acl_blocks: self.acl_blocks.load(Ordering::Relaxed),
             trojan: self.trojan.snapshot(),
             tuic: self.tuic.snapshot(),
-            process: self.process_health_snapshot(now),
+            process: self.process_health.snapshot(now),
             certificates: self.snapshot_certificates(now_secs),
         }
     }
@@ -435,13 +355,7 @@ impl ServerMetrics {
         let now_secs = unix_now_secs();
         let trojan = self.trojan.snapshot();
         let tuic = self.tuic.snapshot();
-        let (tx_bps, rx_bps) = {
-            let history = self.history.read();
-            (history.last_tx_bps, history.last_rx_bps)
-        };
-        let servers = self.servers.read().values().cloned().collect();
-        let process = self.process_health_snapshot(now);
-        let certificates = self.snapshot_certificates(now_secs);
+        let (tx_bps, rx_bps) = self.history.read().last_bps();
         let (security, banned_ips) = self.snapshot_security(now, now_secs);
         let (incoming_connections, outgoing_connections, recent_closed) =
             self.snapshot_connections(now);
@@ -452,10 +366,10 @@ impl ServerMetrics {
             git_commit_full: crate::GIT_COMMIT_FULL,
             uptime_secs: now.saturating_duration_since(self.started_at).as_secs(),
             worker_threads: self.worker_threads.load(Ordering::Relaxed),
-            servers,
-            process,
+            servers: self.snapshot_servers(),
+            process: self.process_health.snapshot(now),
             dns: crate::net::dns::cache_stats(),
-            certificates,
+            certificates: self.snapshot_certificates(now_secs),
             security,
             banned_ips,
             total_active_connections: trojan.active_connections + tuic.active_connections,
@@ -477,7 +391,7 @@ impl ServerMetrics {
 
     pub fn status_payload(&self) -> StatusPayload {
         let snapshot = self.snapshot();
-        let history = self.history.read().points.iter().copied().collect();
+        let history = self.history.read().points_vec();
         StatusPayload { snapshot, history }
     }
 
@@ -498,365 +412,7 @@ impl ServerMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[test]
-    fn active_guard_tracks_lifecycle_accurately() {
-        let metrics = ServerMetrics::new();
-        assert_eq!(metrics.tuic.active_connections.load(Ordering::Relaxed), 0);
-        {
-            let _g1 = metrics.tuic.track_connection();
-            let _g2 = metrics.tuic.track_connection();
-            assert_eq!(metrics.tuic.active_connections.load(Ordering::Relaxed), 2);
-            assert_eq!(metrics.tuic.total_connections.load(Ordering::Relaxed), 2);
-        }
-        assert_eq!(metrics.tuic.active_connections.load(Ordering::Relaxed), 0);
-        assert_eq!(metrics.tuic.total_connections.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn history_ring_buffer_caps_at_capacity() {
-        let metrics = ServerMetrics::new();
-        for _ in 0..(HISTORY_CAPACITY + 25) {
-            metrics.sample();
-        }
-        let payload = metrics.status_payload();
-        assert_eq!(payload.history.len(), HISTORY_CAPACITY);
-    }
-
-    #[test]
-    fn tiered_history_aggregates_and_serves_long_ranges() {
-        let metrics = ServerMetrics::new();
-        {
-            let mut h = metrics.history.write();
-            // Simulate 8 hours (28_800s) sampled every 10 seconds (2,880 samples).
-            let base_ts = 1_700_000_000u64;
-            for i in 0..=2_880u64 {
-                let uptime_secs = i * 10;
-                h.record_point(HistoryPoint {
-                    timestamp_secs: base_ts + uptime_secs,
-                    uptime_secs,
-                    active_connections: (i % 20) as usize,
-                    active_relays: (i % 30) as usize,
-                    active_udp_sessions: (i % 5) as usize,
-                    tx_bps: 1_000 + (i % 500),
-                    rx_bps: 2_000 + (i % 700),
-                    samples: 1,
-                });
-            }
-        }
-
-        let r5m = metrics.history_payload(HistoryRange::FiveMin);
-        assert_eq!(r5m.range, "5m");
-        assert_eq!(r5m.bucket_secs, 1);
-        assert_eq!(r5m.points.len(), 31); // 0..=300s at 10s step
-
-        let r1h = metrics.history_payload(HistoryRange::OneHour);
-        assert_eq!(r1h.range, "1h");
-        assert_eq!(r1h.bucket_secs, 10);
-        assert_eq!(r1h.points.len(), HISTORY_10S_CAPACITY);
-
-        let r6h = metrics.history_payload(HistoryRange::SixHours);
-        assert_eq!(r6h.range, "6h");
-        assert_eq!(r6h.bucket_secs, 60);
-        assert_eq!(r6h.points.len(), 361); // 360m inclusive window
-
-        let r24h = metrics.history_payload(HistoryRange::TwentyFourHours);
-        assert_eq!(r24h.range, "24h");
-        assert_eq!(r24h.bucket_secs, 240);
-        assert!(r24h.points.len() <= 360);
-        assert!(r24h.points.len() >= 100);
-
-        let r7d = metrics.history_payload(HistoryRange::SevenDays);
-        assert_eq!(r7d.range, "7d");
-        assert_eq!(r7d.bucket_secs, 900);
-        assert_eq!(r7d.points.len(), 33); // 8h = 32 intervals + bucket 0
-    }
-
-    #[tokio::test]
-    async fn counting_stream_tracks_read_and_write_bytes() {
-        let (mut peer, local) = tokio::io::duplex(128);
-        let read_bytes = Arc::new(AtomicU64::new(0));
-        let write_bytes = Arc::new(AtomicU64::new(0));
-        let mut counted =
-            CountingStream::new(local, Arc::clone(&read_bytes), Arc::clone(&write_bytes));
-
-        peer.write_all(b"hello").await.unwrap();
-        let mut buf = [0u8; 5];
-        counted.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"hello");
-
-        counted.write_all(b"world!").await.unwrap();
-        let mut reply = [0u8; 6];
-        peer.read_exact(&mut reply).await.unwrap();
-        assert_eq!(&reply, b"world!");
-
-        assert_eq!(read_bytes.load(Ordering::Relaxed), 5);
-        assert_eq!(write_bytes.load(Ordering::Relaxed), 6);
-    }
-
-    #[test]
-    fn incoming_and_outgoing_guards_track_active_and_recent_closed() {
-        let metrics = Arc::new(ServerMetrics::new());
-        let peer: SocketAddr = "192.0.2.10:51234".parse().unwrap();
-        let resolved: SocketAddr = "198.51.100.20:443".parse().unwrap();
-
-        let incoming = metrics.track_incoming("TUIC v5", peer, "Active");
-        {
-            let outgoing = metrics.track_outgoing(
-                "TUIC TCP",
-                peer.to_string(),
-                "example.com:443",
-                "Connecting",
-                Some(incoming.entry()),
-            );
-            outgoing.set_resolved_addr(resolved);
-            outgoing.set_state("Relaying");
-            outgoing.add_tx(1024);
-            outgoing.add_rx(2048);
-
-            let snap = metrics.snapshot();
-            assert_eq!(snap.incoming_connections.len(), 1);
-            assert_eq!(snap.incoming_connections[0].active_streams, 1);
-            assert_eq!(snap.incoming_connections[0].bytes_tx, 1024);
-            assert_eq!(snap.incoming_connections[0].bytes_rx, 2048);
-            assert_eq!(snap.outgoing_connections.len(), 1);
-            assert_eq!(
-                snap.outgoing_connections[0].resolved_addr.as_deref(),
-                Some("198.51.100.20:443")
-            );
-        }
-
-        let snap = metrics.snapshot();
-        assert_eq!(snap.incoming_connections[0].active_streams, 0);
-        assert!(snap.outgoing_connections.is_empty());
-        assert_eq!(snap.recent_closed.len(), 1);
-        assert_eq!(snap.recent_closed[0].target, "example.com:443");
-        assert_eq!(snap.recent_closed[0].outcome, "Closed");
-        drop(incoming);
-        assert!(metrics.snapshot().incoming_connections.is_empty());
-    }
-
-    #[test]
-    fn records_client_profiles_and_security_events() {
-        let metrics = ServerMetrics::new();
-        let attacker: SocketAddr = "203.0.113.42:49152".parse().unwrap();
-        let legit: SocketAddr = "198.51.100.7:55000".parse().unwrap();
-
-        metrics.record_client_connection(attacker.ip(), "TUIC v5");
-        metrics.record_client_event(
-            "TUIC v5",
-            ClientEventKind::HandshakeFailed,
-            attacker,
-            "QUIC handshake timed out",
-        );
-        metrics.record_client_event(
-            "TUIC v5",
-            ClientEventKind::AuthFailed,
-            attacker,
-            "Unknown UUID",
-        );
-        metrics.record_client_connection(legit.ip(), "Trojan");
-        metrics.record_client_auth_success(legit.ip(), "Trojan");
-
-        let snap = metrics.snapshot();
-        assert_eq!(snap.clients.len(), 2);
-        assert_eq!(snap.recent_client_events.len(), 2);
-        assert_eq!(snap.recent_client_events[0].event_type, "Auth Failed");
-        assert_eq!(snap.recent_client_events[1].event_type, "Handshake Failed");
-
-        let attacker_profile = snap
-            .clients
-            .iter()
-            .find(|c| c.ip == "203.0.113.42")
-            .unwrap();
-        assert_eq!(attacker_profile.handshake_failures, 1);
-        assert_eq!(attacker_profile.auth_failures, 1);
-        assert_eq!(attacker_profile.auth_successes, 0);
-        assert_eq!(attacker_profile.protocols, vec!["TUIC v5"]);
-    }
-
-    #[test]
-    fn auto_ban_triggers_and_manual_unban_clears() {
-        let metrics = ServerMetrics::new();
-        {
-            let mut policy = metrics.security_policy.write();
-            policy.auto_ban_enabled = true;
-            policy.max_failures = 3;
-            policy.window_secs = 60;
-            policy.ban_duration_secs = 300;
-        }
-        let bad_peer: SocketAddr = "203.0.113.77:12345".parse().unwrap();
-        for _ in 0..3 {
-            metrics.record_client_event(
-                "Trojan",
-                ClientEventKind::AuthFailed,
-                bad_peer,
-                "Invalid Trojan password hash",
-            );
-        }
-
-        assert!(metrics.is_ip_banned(bad_peer.ip()));
-        assert!(metrics.check_and_count_banned(bad_peer.ip()));
-
-        let snap = metrics.snapshot();
-        assert_eq!(snap.security.active_bans, 1);
-        assert_eq!(snap.security.banned_rejections, 1);
-        assert_eq!(snap.banned_ips[0].ip, "203.0.113.77");
-        assert!(
-            snap.clients
-                .iter()
-                .find(|c| c.ip == "203.0.113.77")
-                .unwrap()
-                .is_banned
-        );
-
-        assert!(metrics.unban_ip(bad_peer.ip()));
-        assert!(!metrics.is_ip_banned(bad_peer.ip()));
-    }
-
-    #[test]
-    fn network_errors_never_trigger_auto_ban_and_auth_success_resets_window() {
-        let metrics = ServerMetrics::new();
-        {
-            let mut policy = metrics.security_policy.write();
-            policy.auto_ban_enabled = true;
-            policy.max_failures = 3;
-            policy.window_secs = 60;
-            policy.ban_duration_secs = 300;
-        }
-        let user_peer: SocketAddr = "198.51.100.55:44000".parse().unwrap();
-        for _ in 0..10 {
-            metrics.record_client_event(
-                "TUIC v5",
-                ClientEventKind::HandshakeFailed,
-                user_peer,
-                "QUIC handshake timed out",
-            );
-            metrics.record_client_event(
-                "Trojan",
-                ClientEventKind::RequestTimeout,
-                user_peer,
-                "Request read timed out",
-            );
-        }
-        assert!(!metrics.is_ip_banned(user_peer.ip()));
-
-        // Two auth failures followed by a valid auth should clear the window.
-        for _ in 0..2 {
-            metrics.record_client_event(
-                "TUIC v5",
-                ClientEventKind::AuthFailed,
-                user_peer,
-                "Invalid authentication token",
-            );
-        }
-        metrics.record_client_auth_success(user_peer.ip(), "TUIC v5");
-        metrics.record_client_event(
-            "TUIC v5",
-            ClientEventKind::AuthFailed,
-            user_peer,
-            "Invalid authentication token",
-        );
-        assert!(!metrics.is_ip_banned(user_peer.ip()));
-    }
-
-    #[test]
-    fn client_profile_tracks_live_and_closed_bandwidth() {
-        let metrics = Arc::new(ServerMetrics::new());
-        let peer: SocketAddr = "198.51.100.88:44444".parse().unwrap();
-        metrics.record_client_connection(peer.ip(), "Trojan");
-        {
-            let guard = metrics.track_incoming("Trojan", peer, "Active");
-            guard.entry().add_tx(1500);
-            guard.entry().add_rx(3200);
-            let live = metrics.snapshot();
-            let cli = live
-                .clients
-                .iter()
-                .find(|c| c.ip == "198.51.100.88")
-                .unwrap();
-            assert_eq!(cli.bytes_tx, 1500);
-            assert_eq!(cli.bytes_rx, 3200);
-        }
-        let after = metrics.snapshot();
-        let cli = after
-            .clients
-            .iter()
-            .find(|c| c.ip == "198.51.100.88")
-            .unwrap();
-        assert_eq!(cli.bytes_tx, 1500);
-        assert_eq!(cli.bytes_rx, 3200);
-    }
-
-    #[test]
-    fn mark_failed_truncates_multibyte_utf8_safely() {
-        let metrics = Arc::new(ServerMetrics::new());
-        {
-            let outgoing = metrics.track_outgoing(
-                "Trojan TCP",
-                "192.0.2.1:1234",
-                "example.com:443",
-                "Connecting",
-                None,
-            );
-            // 100 multi-byte UTF-8 characters would panic with byte-based truncate(93).
-            outgoing.mark_failed("连接超时🚀".repeat(25));
-        }
-
-        let snap = metrics.snapshot();
-        assert_eq!(snap.recent_closed.len(), 1);
-        assert!(snap.recent_closed[0].outcome.starts_with("Failed: "));
-        assert!(snap.recent_closed[0].outcome.ends_with("..."));
-
-        // Counterexample #7 regression: chars().count() <= max_len must hold even for max_len <= 3.
-        for max_len in 0..=32 {
-            for sample in [
-                "",
-                "a",
-                "ab",
-                "abc",
-                "abcd",
-                "🔥中文éテスト🚀",
-                &"x中".repeat(20),
-            ] {
-                let out = truncate_detail(sample.to_string(), max_len);
-                assert!(
-                    out.chars().count() <= max_len,
-                    "truncate_detail({sample:?}, {max_len}) -> {out:?} exceeded max_len"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn acl_blocks_are_metered_and_never_trigger_auto_ban() {
-        let metrics = ServerMetrics::new();
-        let cfg: crate::config::Config = toml::from_str(
-            r#"
-[security]
-auto_ban_enabled = true
-max_failures = 2
-window_secs = 60
-ban_duration_secs = 300
-"#,
-        )
-        .unwrap();
-        metrics.configure_security(cfg.security());
-
-        let peer: SocketAddr = "198.51.100.77:54321".parse().unwrap();
-        for _ in 0..5 {
-            metrics.record_acl_block("TUIC v5", peer, "Blocked TCP target 169.254.169.254:80");
-        }
-
-        let snap = metrics.snapshot();
-        assert_eq!(snap.security.acl_blocks, 5);
-        assert!(
-            !metrics.is_ip_banned(peer.ip()),
-            "ACL blocks must be audit-only and never auto-ban legitimate clients"
-        );
-        assert_eq!(snap.recent_client_events[0].event_type, "ACL Blocked");
-    }
+    use std::net::SocketAddr;
 
     #[test]
     fn prometheus_snapshot_matches_full_snapshot_and_client_batch_eviction_bounds_size() {
@@ -895,148 +451,5 @@ ban_duration_secs = 300
             metrics.clients.len()
         );
         drop(guards);
-    }
-
-    #[test]
-    fn whitelist_reload_unbans_and_cert_days_remaining_distinguishes_final_day() {
-        let metrics = ServerMetrics::new();
-        let ip: IpAddr = "203.0.113.88".parse().unwrap();
-        metrics.ban_ip(ip, 600, "manual-unseen", false);
-        assert!(metrics.is_ip_banned(ip));
-        // Unseen manually banned IP must still appear in dashboard `clients` snapshot.
-        let snap = metrics.snapshot();
-        assert!(
-            snap.clients
-                .iter()
-                .any(|c| c.ip == "203.0.113.88" && c.is_banned),
-            "manually banned unseen IP must be visible in snapshot.clients"
-        );
-
-        let cfg: crate::config::Config = toml::from_str(
-            r#"
-[security]
-whitelist = ["203.0.113.88"]
-"#,
-        )
-        .unwrap();
-        metrics.configure_security(cfg.security());
-        assert!(
-            !metrics.is_ip_banned(ip),
-            "newly whitelisted IP must be unbanned immediately on reload"
-        );
-
-        let now = unix_now_secs();
-        metrics.register_certificate("TUIC v5", "/tmp/soon.pem", Some(now + 3_600));
-        metrics.register_certificate("Trojan", "/tmp/expired.pem", Some(now - 3_600));
-        let certs = metrics.snapshot_certificates(now);
-        let soon = certs.iter().find(|c| c.protocol == "TUIC v5").unwrap();
-        let expired = certs.iter().find(|c| c.protocol == "Trojan").unwrap();
-        assert_eq!(soon.days_remaining, Some(0));
-        assert_eq!(expired.days_remaining, Some(-1));
-    }
-
-    #[test]
-    fn monotonic_ban_expiry_and_failure_window_slide_accurately() {
-        let metrics = ServerMetrics::new();
-        let ip: IpAddr = "203.0.113.99".parse().unwrap();
-        {
-            let mut policy = metrics.security_policy.write();
-            policy.auto_ban_enabled = true;
-            policy.max_failures = 3;
-            policy.window_secs = 10;
-            policy.ban_duration_secs = 60;
-        }
-
-        // Two failures at t0, then a third failure after the 10s monotonic window expires
-        // must evict the stale failures and NOT trigger a ban.
-        let t0 = Instant::now();
-        metrics.maybe_trigger_auto_ban(ip, t0, "TUIC v5");
-        metrics.maybe_trigger_auto_ban(ip, t0 + Duration::from_secs(1), "TUIC v5");
-        metrics.maybe_trigger_auto_ban(ip, t0 + Duration::from_secs(15), "TUIC v5");
-        assert!(!metrics.is_ip_banned(ip));
-
-        // Two more failures within 10s of the third (3 total in window) must trigger the ban.
-        metrics.maybe_trigger_auto_ban(ip, t0 + Duration::from_secs(16), "TUIC v5");
-        metrics.maybe_trigger_auto_ban(ip, t0 + Duration::from_secs(17), "TUIC v5");
-        assert!(metrics.is_ip_banned(ip));
-        assert_eq!(metrics.active_bans.load(Ordering::Acquire), 1);
-
-        // Simulate an expired monotonic deadline and verify `is_ip_banned` reaps it and decrements active_bans.
-        if let Some(mut entry) = metrics.banned_ips.get_mut(&ip) {
-            entry.expires_at = metrics.started_at;
-        }
-        assert!(!metrics.is_ip_banned(ip));
-        assert_eq!(metrics.active_bans.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn rollup_grouping_aligns_buckets_and_weights_partial_buckets_by_samples() {
-        let metrics = ServerMetrics::new();
-        {
-            let mut h = metrics.history.write();
-            let base_ts = 1_700_000_000u64;
-            // Populate 364 1-minute buckets (`bucket_id` 0..364) with 10 samples each at tx=100,
-            // then add a single partial-minute bucket (`bucket_id` 364) with 1 sample at tx=1_100
-            // and 1 sample in `bucket_id` 365 at tx=100. Wait: buckets 364..368 share aligned 4m
-            // group `364 / 4 = 91`. Put 10 samples at tx=100 in bucket 364 and 1 sample at tx=1_200
-            // in bucket 365 so exact sample-weighted average is (10*100 + 1*1200) / 11 = 200,
-            // whereas naive unweighted average of buckets would be (100 + 1200) / 2 = 650.
-            for minute in 0..364u64 {
-                for s in 0..10u64 {
-                    let uptime_secs = minute * 60 + s;
-                    h.record_point(HistoryPoint {
-                        timestamp_secs: base_ts + uptime_secs,
-                        uptime_secs,
-                        active_connections: 1,
-                        active_relays: 1,
-                        active_udp_sessions: 0,
-                        tx_bps: 100,
-                        rx_bps: 50,
-                        samples: 1,
-                    });
-                }
-            }
-            for s in 0..10u64 {
-                let uptime_secs = 364 * 60 + s;
-                h.record_point(HistoryPoint {
-                    timestamp_secs: base_ts + uptime_secs,
-                    uptime_secs,
-                    active_connections: 2,
-                    active_relays: 2,
-                    active_udp_sessions: 0,
-                    tx_bps: 100,
-                    rx_bps: 50,
-                    samples: 1,
-                });
-            }
-            let last_uptime = 365 * 60;
-            h.record_point(HistoryPoint {
-                timestamp_secs: base_ts + last_uptime,
-                uptime_secs: last_uptime,
-                active_connections: 3,
-                active_relays: 4,
-                active_udp_sessions: 1,
-                tx_bps: 1_200,
-                rx_bps: 50,
-                samples: 1,
-            });
-        }
-
-        let r24h = metrics.history_payload(HistoryRange::TwentyFourHours);
-        assert_eq!(r24h.bucket_secs, 240);
-        // Bucket 364 and 365 both belong to aligned group 91 (`364 / 4 == 365 / 4 == 91`),
-        // so the last point combines 10 + 1 = 11 samples with exact weighted tx_bps = 200.
-        let last = r24h.points.last().unwrap();
-        assert_eq!(last.uptime_secs / r24h.bucket_secs, 91);
-        assert_eq!(last.samples, 11);
-        assert_eq!(last.tx_bps, 200);
-        assert_eq!(last.active_connections, 3);
-        assert_eq!(last.active_relays, 4);
-        // Every grouped bucket must have strictly increasing aligned bucket indices.
-        for pair in r24h.points.windows(2) {
-            assert!(
-                pair[0].uptime_secs / r24h.bucket_secs < pair[1].uptime_secs / r24h.bucket_secs
-            );
-        }
     }
 }

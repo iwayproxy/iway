@@ -75,6 +75,13 @@ struct FragmentedPacket {
     address: Option<Address>,
 }
 
+impl FragmentedPacket {
+    #[inline]
+    fn is_complete(&self) -> bool {
+        self.received_bitmap.count_ones() as u8 == self.fragment_count
+    }
+}
+
 impl FragmentStore {
     pub(super) fn expire_if_needed(&mut self, now: Instant, timeout: Duration) {
         if let Some(oldest) = self.oldest_created_at
@@ -142,42 +149,39 @@ impl FragmentStore {
             Entry::Occupied(mut occupied) => {
                 let existing = occupied.get_mut();
                 let frag_count = existing.fragment_count as usize;
-                if existing.fragment_count != packet.frag_total {
+                let mismatch_err = if existing.fragment_count != packet.frag_total {
+                    Some(format!(
+                        "Inconsistent fragment count for TUIC packet {packet_id}"
+                    ))
+                } else {
+                    if existing.address.is_none()
+                        && let Some(address) = packet_address
+                    {
+                        existing.address = Some(address);
+                    }
+                    if existing.received.as_slice(frag_count)[fragment_index].is_some() {
+                        return Ok(existing.is_complete().then_some(packet_id));
+                    }
+                    if existing.received_bytes.saturating_add(payload_size) > MAX_UDP_PACKET_SIZE {
+                        Some("Reassembled TUIC UDP payload exceeds the maximum size".into())
+                    } else if current_bytes.saturating_add(payload_size) > max_reassembly_bytes {
+                        Some("TUIC reassembly byte limit exceeded".into())
+                    } else if current_total_frags >= MAX_TOTAL_FRAGMENTS_PER_SESSION {
+                        Some("TUIC reassembly fragment count limit exceeded".into())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(reason) = mismatch_err {
                     let removed = occupied.remove();
                     self.on_removed(&removed);
-                    anyhow::bail!("Inconsistent fragment count for TUIC packet {packet_id}");
-                }
-                if existing.address.is_none()
-                    && let Some(address) = packet_address
-                {
-                    existing.address = Some(address);
-                }
-                if existing.received.as_slice(frag_count)[fragment_index].is_some() {
-                    let is_complete =
-                        existing.received_bitmap.count_ones() as u8 == existing.fragment_count;
-                    return Ok(is_complete.then_some(packet_id));
-                }
-                if existing.received_bytes.saturating_add(payload_size) > MAX_UDP_PACKET_SIZE {
-                    let removed = occupied.remove();
-                    self.on_removed(&removed);
-                    anyhow::bail!("Reassembled TUIC UDP payload exceeds the maximum size");
-                }
-                if current_bytes.saturating_add(payload_size) > max_reassembly_bytes {
-                    let removed = occupied.remove();
-                    self.on_removed(&removed);
-                    anyhow::bail!("TUIC reassembly byte limit exceeded");
-                }
-                if current_total_frags >= MAX_TOTAL_FRAGMENTS_PER_SESSION {
-                    let removed = occupied.remove();
-                    self.on_removed(&removed);
-                    anyhow::bail!("TUIC reassembly fragment count limit exceeded");
+                    anyhow::bail!("{reason}");
                 }
 
                 existing.received.as_mut_slice(frag_count)[fragment_index] = Some(detached_payload);
                 existing.received_bitmap |= 1u128 << packet.frag_id;
                 existing.received_bytes += payload_size;
-                let completed =
-                    existing.received_bitmap.count_ones() as u8 == existing.fragment_count;
+                let completed = existing.is_complete();
                 self.bytes += payload_size;
                 self.total_fragments += 1;
                 Ok(completed.then_some(packet_id))
@@ -216,22 +220,14 @@ impl FragmentStore {
 
     pub(super) fn take(&mut self, pkt_id: u16) -> Option<(Bytes, Option<Address>)> {
         let mut frag_pkt = self.remove_packet(pkt_id)?;
-        let address = frag_pkt.address;
         let count = frag_pkt.fragment_count as usize;
-        if count == 0 {
-            return None;
-        }
-        if count == 1 {
-            let slot = frag_pkt.received.as_mut_slice(1)[0].take();
-            return slot.map(|bytes| (bytes, address));
-        }
         let mut assembled = BytesMut::with_capacity(frag_pkt.received_bytes);
         for slot in frag_pkt.received.as_mut_slice(count) {
             if let Some(bytes) = slot.take() {
                 assembled.extend_from_slice(&bytes);
             }
         }
-        Some((assembled.freeze(), address))
+        Some((assembled.freeze(), frag_pkt.address))
     }
 
     pub(super) fn expire(&mut self, now: Instant, timeout: Duration) {

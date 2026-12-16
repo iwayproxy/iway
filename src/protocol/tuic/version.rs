@@ -1,11 +1,8 @@
 use std::convert::TryFrom;
 use std::fmt;
 
-use anyhow::{Context, Result};
-use thiserror::Error;
-
 use bytes::BufMut;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use thiserror::Error;
 
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
 #[repr(u8)]
@@ -14,20 +11,6 @@ pub enum Version {
 }
 
 impl Version {
-    pub async fn read_from<R>(r: &mut R) -> Result<Self>
-    where
-        R: AsyncRead + Unpin,
-    {
-        let version_value = r
-            .read_u8()
-            .await
-            .context("Failed to read version from stream")?;
-        Version::try_from(version_value).context(format!(
-            "Failed to parse version from value: 0x{:02X}",
-            version_value
-        ))
-    }
-
     pub fn write_to<W: BufMut>(&self, w: &mut W) {
         w.put_u8((*self).into());
     }

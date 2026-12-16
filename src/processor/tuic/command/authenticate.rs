@@ -18,6 +18,16 @@ pub struct AuthenticateProcessor {
 }
 
 impl AuthenticateProcessor {
+    pub fn new(
+        authenticate_manager: Arc<TuicAuthenticationManager>,
+        metrics: Arc<ServerMetrics>,
+    ) -> Self {
+        Self {
+            authenticate_manager,
+            metrics,
+        }
+    }
+
     pub async fn process(
         &self,
         context: Arc<RuntimeContext>,
@@ -59,20 +69,16 @@ impl AuthenticateProcessor {
         );
         if let Err(e) = export_res {
             buff.zeroize();
-            context.auth_done(false).await;
-            if context.mark_auth_recorded() {
-                self.metrics
-                    .tuic
-                    .auth_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                self.metrics.record_client_event(
-                    "TUIC v5",
+            context
+                .fail_auth_once(
+                    &connection,
+                    &self.metrics,
                     ClientEventKind::AuthFailed,
-                    peer_addr,
+                    true,
                     format!("Keying export failed (UUID {})", authenticate.uuid()),
-                );
-            }
-            connection.close(0u32.into(), b"authentication failed");
+                    b"authentication failed",
+                )
+                .await;
             bail!(
                 "Failed to export keying material for uuid={} from={} err={:?}",
                 authenticate.uuid(),
@@ -84,8 +90,7 @@ impl AuthenticateProcessor {
         let verified = authenticate.verify_token(&buff);
         buff.zeroize();
 
-        let is_valid = password_opt.is_some() && matches!(verified, Ok(true));
-        if is_valid {
+        if password_opt.is_some() && matches!(verified, Ok(true)) {
             if context.auth_done(true).await {
                 if context.mark_auth_recorded() {
                     self.metrics
@@ -101,42 +106,26 @@ impl AuthenticateProcessor {
             }
             Ok(())
         } else {
-            context.auth_done(false).await;
             let detail = if password_opt.is_none() {
                 format!("Unknown UUID {}", authenticate.uuid())
             } else {
                 format!("Invalid token (UUID {})", authenticate.uuid())
             };
-            if context.mark_auth_recorded() {
-                self.metrics
-                    .tuic
-                    .auth_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                self.metrics.record_client_event(
-                    "TUIC v5",
+            context
+                .fail_auth_once(
+                    &connection,
+                    &self.metrics,
                     ClientEventKind::AuthFailed,
-                    peer_addr,
+                    true,
                     detail,
-                );
-            }
-            connection.close(0u32.into(), b"authentication failed");
+                    b"authentication failed",
+                )
+                .await;
             bail!(
                 "Failed to authenticate client: {}, uuid: {}",
                 peer_addr,
                 authenticate.uuid()
             )
-        }
-    }
-}
-
-impl AuthenticateProcessor {
-    pub fn new(
-        authenticate_manager: Arc<TuicAuthenticationManager>,
-        metrics: Arc<ServerMetrics>,
-    ) -> Self {
-        Self {
-            authenticate_manager,
-            metrics,
         }
     }
 }

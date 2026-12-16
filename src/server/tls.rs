@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
@@ -9,7 +9,6 @@ use rustls::crypto;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
-use tokio_rustls::TlsAcceptor;
 
 use crate::metrics::ServerMetrics;
 use crate::server::resolver::PeerAwareCertResolver;
@@ -57,21 +56,15 @@ impl TlsCertManager {
         let (cert_key, expires_at) = Self::load_certified_key(&self.cert_path, &self.key_path)?;
         let resolver = Arc::new(PeerAwareCertResolver::new(cert_key));
         self.resolver = Some(Arc::clone(&resolver));
-        self.identities = identities;
-        metrics.register_certificate(
-            self.protocol,
-            self.cert_path.display().to_string(),
-            expires_at,
-        );
-        warn_if_cert_expiring(self.protocol, &self.cert_path, expires_at);
+        self.record_loaded(identities, expires_at, metrics);
         Ok(resolver)
     }
 
     /// Validates that a candidate certificate/key pair exists, parses cleanly, and matches
-    /// without mutating active resolver state (used for two-phase atomic hot-reloads).
-    pub fn validate_pair(cert_path: &Path, key_path: &Path) -> Result<()> {
-        Self::load_certified_key(cert_path, key_path)?;
-        Ok(())
+    /// without mutating active resolver state, returning its leaf `notAfter` Unix timestamp.
+    pub fn validate_pair(cert_path: &Path, key_path: &Path) -> Result<Option<u64>> {
+        let (_, expires_at) = Self::load_certified_key(cert_path, key_path)?;
+        Ok(expires_at)
     }
 
     /// Atomically loads and validates a certificate/key pair from candidate paths before
@@ -87,16 +80,25 @@ impl TlsCertManager {
         if let Some(resolver) = &self.resolver {
             resolver.update(cert_key);
         }
-        self.identities = identities;
         self.cert_path = cert_path;
         self.key_path = key_path;
+        self.record_loaded(identities, expires_at, metrics);
+        Ok(())
+    }
+
+    fn record_loaded(
+        &mut self,
+        identities: (Option<FileIdentity>, Option<FileIdentity>),
+        expires_at: Option<u64>,
+        metrics: &ServerMetrics,
+    ) {
+        self.identities = identities;
         metrics.register_certificate(
             self.protocol,
             self.cert_path.display().to_string(),
             expires_at,
         );
         warn_if_cert_expiring(self.protocol, &self.cert_path, expires_at);
-        Ok(())
     }
 
     /// Reloads the certificate/key from disk when either file's identity (mtime, size, or Unix dev/ino)
@@ -137,31 +139,33 @@ impl TlsCertManager {
 
 const CERT_EXPIRY_WARN_DAYS: u64 = 14;
 
-fn warn_if_cert_expiring(protocol: &str, cert_path: &Path, expires_at: Option<u64>) {
-    let Some(exp) = expires_at else {
-        return;
-    };
+/// Returns whole days remaining until `expires_at` (Unix seconds), or `None` if already expired.
+pub fn cert_remaining_days(expires_at: u64) -> Option<u64> {
     let now = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if exp <= now {
-        tracing::warn!(
+    (expires_at > now).then(|| (expires_at - now) / 86_400)
+}
+
+fn warn_if_cert_expiring(protocol: &str, cert_path: &Path, expires_at: Option<u64>) {
+    let Some(exp) = expires_at else {
+        return;
+    };
+    match cert_remaining_days(exp) {
+        None => tracing::warn!(
             "[{}] TLS certificate {} has EXPIRED (notAfter={}); renew immediately",
             protocol,
             cert_path.display(),
             exp
-        );
-    } else {
-        let remaining_days = (exp - now) / 86_400;
-        if remaining_days <= CERT_EXPIRY_WARN_DAYS {
-            tracing::warn!(
-                "[{}] TLS certificate {} expires in {} day(s); schedule renewal soon",
-                protocol,
-                cert_path.display(),
-                remaining_days
-            );
-        }
+        ),
+        Some(days) if days <= CERT_EXPIRY_WARN_DAYS => tracing::warn!(
+            "[{}] TLS certificate {} expires in {} day(s); schedule renewal soon",
+            protocol,
+            cert_path.display(),
+            days
+        ),
+        Some(_) => {}
     }
 }
 
@@ -202,30 +206,29 @@ pub fn file_identity(path: &Path) -> Option<FileIdentity> {
     })
 }
 
-pub fn file_mtime(path: &Path) -> Option<SystemTime> {
-    file_identity(path).and_then(|id| id.modified)
-}
-
-/// Builds the TLS 1.3 crypto provider backed by `aws-lc-rs` with hybrid post-quantum
+/// Returns the process-wide TLS 1.3 crypto provider backed by `aws-lc-rs` with hybrid post-quantum
 /// key exchange groups (`X25519MLKEM768`, `SECP256R1MLKEM768`) preferred ahead of
 /// classical ECDHE fallbacks, and hardware-optimal `TLS13_AES_128_GCM_SHA256` (10 rounds)
 /// prioritized ahead of `TLS13_AES_256_GCM_SHA384` (14 rounds) while retaining the full
 /// mandatory TLS 1.3 AEAD suite set.
 pub fn build_tls_provider() -> Arc<crypto::CryptoProvider> {
-    let mut provider = crypto::aws_lc_rs::default_provider();
-    provider.cipher_suites = vec![
-        crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
-        crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-        crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-    ];
-    provider.kx_groups = vec![
-        crypto::aws_lc_rs::kx_group::X25519MLKEM768,
-        crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
-        crypto::aws_lc_rs::kx_group::X25519,
-        crypto::aws_lc_rs::kx_group::SECP256R1,
-        crypto::aws_lc_rs::kx_group::SECP384R1,
-    ];
-    Arc::new(provider)
+    static TLS_PROVIDER: OnceLock<Arc<crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(TLS_PROVIDER.get_or_init(|| {
+        let mut provider = crypto::aws_lc_rs::default_provider();
+        provider.cipher_suites = vec![
+            crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ];
+        provider.kx_groups = vec![
+            crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
+            crypto::aws_lc_rs::kx_group::X25519,
+            crypto::aws_lc_rs::kx_group::SECP256R1,
+            crypto::aws_lc_rs::kx_group::SECP384R1,
+        ];
+        Arc::new(provider)
+    }))
 }
 
 pub fn build_certified_key(
@@ -245,20 +248,12 @@ pub fn build_certified_key(
 }
 
 fn build_base_tls_server_config(resolver: Arc<PeerAwareCertResolver>) -> Result<ServerConfig> {
-    ServerConfig::builder_with_provider(build_tls_provider())
+    Ok(ServerConfig::builder_with_provider(build_tls_provider())
         .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
         .with_context(|| "Failed to set TLS protocol versions")?
         .with_no_client_auth()
-        .with_cert_resolver(resolver as Arc<dyn rustls::server::ResolvesServerCert>)
-        .pipe_ok()
+        .with_cert_resolver(resolver as Arc<dyn rustls::server::ResolvesServerCert>))
 }
-
-trait PipeOk: Sized {
-    fn pipe_ok<E>(self) -> std::result::Result<Self, E> {
-        Ok(self)
-    }
-}
-impl PipeOk for ServerConfig {}
 
 /// Builds a TLS 1.3-only `ServerConfig` backed by the post-quantum `aws-lc-rs` provider
 /// and stateless rotating RFC 5077 session tickets (for TCP TLS servers like Trojan where
@@ -283,13 +278,6 @@ pub fn build_quic_tls_server_config(resolver: Arc<PeerAwareCertResolver>) -> Res
     config.max_early_data_size = u32::MAX;
     config.send_half_rtt_data = true;
     Ok(config)
-}
-
-pub fn build_tls_acceptor_from_resolver(
-    resolver: Arc<PeerAwareCertResolver>,
-) -> Result<TlsAcceptor> {
-    let config = build_tls_server_config(resolver)?;
-    Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
 /// Extracts the X.509 leaf certificate's `notAfter` timestamp (Unix seconds, UTC).

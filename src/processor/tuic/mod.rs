@@ -6,7 +6,6 @@ mod reassembly;
 pub mod session;
 
 use anyhow::Result;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -16,12 +15,11 @@ use tracing::debug;
 
 use crate::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
 use crate::metrics::{ClientEventKind, ServerMetrics};
-use crate::processor::outbound::{OutboundTarget, lookup_allowed_v4_fallback};
+use crate::processor::outbound::{OutboundTarget, allow_udp_target, lookup_allowed_v4_fallback};
 use crate::processor::tuic::command::CommandUniprocessor;
-use crate::processor::tuic::context::{
-    RuntimeContext, acquire_connection_permits, log_join_result,
-};
+use crate::processor::tuic::context::{RuntimeContext, TaskGroup};
 use crate::processor::tuic::session::UdpRelayMode;
+use crate::protocol::tuic::address::AddressType as TuicAddressType;
 use crate::protocol::tuic::command::{Command, CommandType};
 use crate::protocol::tuic::header::Header;
 
@@ -48,45 +46,11 @@ fn parse_fast_datagram_packet(bytes: &[u8]) -> Option<FastDatagramPacket<'_>> {
         return None;
     }
     let addr_slice = &bytes[10..];
-    let (target, addr_len) = match *addr_slice.first()? {
-        // IPv4
-        0x01 => {
-            if addr_slice.len() < 7 {
-                return None;
-            }
-            let ip = Ipv4Addr::new(addr_slice[1], addr_slice[2], addr_slice[3], addr_slice[4]);
-            let port = u16::from_be_bytes([addr_slice[5], addr_slice[6]]);
-            (
-                OutboundTarget::Socket(SocketAddr::new(IpAddr::V4(ip), port)),
-                7,
-            )
-        }
-        // IPv6
-        0x02 => {
-            if addr_slice.len() < 19 {
-                return None;
-            }
-            let octets: [u8; 16] = addr_slice[1..17].try_into().ok()?;
-            let port = u16::from_be_bytes([addr_slice[17], addr_slice[18]]);
-            (
-                OutboundTarget::Socket(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port)),
-                19,
-            )
-        }
-        // Domain
-        0x00 => {
-            let len = *addr_slice.get(1)? as usize;
-            if len == 0 || addr_slice.len() < 2 + len + 2 {
-                return None;
-            }
-            let domain = std::str::from_utf8(&addr_slice[2..2 + len]).ok()?;
-            let port = u16::from_be_bytes([addr_slice[2 + len], addr_slice[3 + len]]);
-            (OutboundTarget::Domain(domain, port), 2 + len + 2)
-        }
-        _ => return None,
-    };
-
-    let payload_start = 10 + addr_len;
+    let addr_kind = TuicAddressType::try_from(*addr_slice.first()?)
+        .ok()?
+        .wire_kind()?;
+    let (target, body_len) = OutboundTarget::parse_wire_body(addr_kind, &addr_slice[1..])?;
+    let payload_start = 10 + 1 + body_len;
     let payload_end = payload_start.checked_add(size)?;
     if payload_end != bytes.len() {
         return None;
@@ -113,20 +77,25 @@ impl TuicConnectionProcessor {
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
     ) -> Result<()> {
-        const LABEL: &str = "TUIC unidirectional command";
         let conn_task_slots = context.task_slots();
+        let uni_ctx = Arc::new(UniStreamContext {
+            command_read_timeout: self.command_read_timeout,
+            context: Arc::clone(&context),
+            command_processor: Arc::clone(&self.command_processor),
+            connection: Arc::clone(&connection),
+            metrics: Arc::clone(&self.metrics),
+            global_slots: Arc::clone(&self.connection_tasks),
+            pre_auth_wait_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+        });
         let auth_probe_slots = Arc::new(tokio::sync::Semaphore::new(4));
-        let command_read_timeout = self.command_read_timeout;
-        let mut command_tasks = tokio::task::JoinSet::new();
+        let mut command_tasks = TaskGroup::new("TUIC unidirectional command");
         loop {
-            while let Some(result) = command_tasks.try_join_next() {
-                log_join_result(LABEL, result);
-            }
+            command_tasks.reap_ready();
             tokio::select! {
                 biased;
                 _ = connection.closed() => break,
                 Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
-                    log_join_result(LABEL, result);
+                    command_tasks.log_result(result);
                 }
                 accepted = connection.accept_uni() => {
                     let recv_stream = match accepted {
@@ -138,32 +107,28 @@ impl TuicConnectionProcessor {
                             break;
                         }
                     };
-                    // Strictly isolate pre-auth uni-streams to `auth_probe_slots` (4 slots per
-                    // connection) so unauthenticated peers can NEVER exhaust global
+                    // Strictly isolate pre-auth uni-streams to `auth_probe_slots` (4 header-read
+                    // slots per connection) so unauthenticated peers can NEVER exhaust global
                     // `connection_tasks` or allocate 64 KiB packet buffers before auth succeeds,
                     // while valid `Authenticate` commands remain immune to global saturation.
                     let (conn_permit, global_permit, pre_auth) = if context.is_authenticated() {
-                        let Some((cp, gp)) = acquire_connection_permits(
-                            &connection,
-                            &self.connection_tasks,
-                            &conn_task_slots,
-                            &mut command_tasks,
-                            LABEL,
-                        )
-                        .await?
+                        let Some((cp, gp)) = command_tasks
+                            .acquire_connection_permits(
+                                &connection,
+                                &self.connection_tasks,
+                                &conn_task_slots,
+                            )
+                            .await?
                         else {
                             break;
                         };
                         (cp, Some(gp), false)
                     } else {
-                        let probe_permit = tokio::select! {
-                            biased;
-                            _ = connection.closed() => break,
-                            Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
-                                log_join_result(LABEL, result);
-                                continue;
-                            }
-                            permit = Arc::clone(&auth_probe_slots).acquire_owned() => permit?,
+                        let Some(probe_permit) = command_tasks
+                            .acquire_one_permit(&connection, &auth_probe_slots)
+                            .await?
+                        else {
+                            break;
                         };
                         (probe_permit, None, true)
                     };
@@ -172,20 +137,13 @@ impl TuicConnectionProcessor {
                         conn_permit,
                         global_permit,
                         pre_auth,
-                        command_read_timeout,
-                        Arc::clone(&context),
-                        Arc::clone(&self.command_processor),
-                        Arc::clone(&connection),
-                        Arc::clone(&self.metrics),
-                        Arc::clone(&conn_task_slots),
-                        Arc::clone(&self.connection_tasks),
+                        Arc::clone(&uni_ctx),
                     ));
                 }
             }
         }
 
-        command_tasks.abort_all();
-        while command_tasks.join_next().await.is_some() {}
+        command_tasks.abort_and_drain().await;
         Ok(())
     }
 
@@ -204,7 +162,6 @@ impl TuicConnectionProcessor {
         context: Arc<RuntimeContext>,
         connection: Arc<Connection>,
     ) -> Result<()> {
-        const LABEL: &str = "TUIC datagram command";
         // Wait for the QUIC/TLS handshake and authentication before processing datagrams so
         // pre-auth datagrams cannot starve Authenticate or trigger premature timeouts.
         let Some(auth_result) = context.wait_for_handshake_and_auth(&connection).await else {
@@ -219,17 +176,15 @@ impl TuicConnectionProcessor {
         ));
         let conn_task_slots = context.task_slots();
         let connection_tasks = Arc::clone(&self.connection_tasks);
-        let mut command_tasks = tokio::task::JoinSet::new();
+        let mut command_tasks = TaskGroup::new("TUIC datagram command");
 
         loop {
-            while let Some(result) = command_tasks.try_join_next() {
-                log_join_result(LABEL, result);
-            }
+            command_tasks.reap_ready();
             tokio::select! {
                 biased;
                 _ = connection.closed() => break,
                 Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
-                    log_join_result(LABEL, result);
+                    command_tasks.log_result(result);
                 }
                 received = connection.read_datagram() => {
                     let bytes = match received {
@@ -246,9 +201,7 @@ impl TuicConnectionProcessor {
                     };
                     match command {
                         Command::Heartbeat(_) => {
-                            if tracing::enabled!(tracing::Level::DEBUG) {
-                                debug!("Processing heartbeat from {}", connection.remote_address());
-                            }
+                            debug!("Processing heartbeat from {}", connection.remote_address());
                         }
                         Command::Dissociate(dissociate) => {
                             context.remove_session(dissociate.assoc_id());
@@ -277,9 +230,7 @@ impl TuicConnectionProcessor {
                             let command_processor = Arc::clone(&self.command_processor);
                             let connection = Arc::clone(&connection);
                             command_tasks.spawn(async move {
-                                let _permit = permit;
-                                let _conn_permit = conn_permit;
-                                let _task_permit = task_permit;
+                                let _permits = (permit, conn_permit, task_permit);
                                 command_processor
                                     .process(
                                         context,
@@ -295,8 +246,7 @@ impl TuicConnectionProcessor {
             }
         }
 
-        command_tasks.abort_all();
-        while command_tasks.join_next().await.is_some() {}
+        command_tasks.abort_and_drain().await;
         Ok(())
     }
 
@@ -316,12 +266,12 @@ impl TuicConnectionProcessor {
         let Some(raw_addr) = fast.target.resolve_cached() else {
             return false;
         };
-        let Some(remote_addr) = crate::net::acl::allow_and_normalize(raw_addr) else {
-            self.metrics.record_acl_block(
-                "TUIC v5",
-                connection.remote_address(),
-                format!("Blocked UDP target {raw_addr}"),
-            );
+        let Some(remote_addr) = allow_udp_target(
+            raw_addr,
+            "TUIC v5",
+            connection.remote_address(),
+            Some(&self.metrics),
+        ) else {
             debug!("Blocked TUIC fast-path UDP destination {}", raw_addr);
             return true;
         };
@@ -408,57 +358,88 @@ impl TuicConnectionProcessor {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_uni_stream(
-    mut recv_stream: quinn::RecvStream,
-    conn_permit: tokio::sync::OwnedSemaphorePermit,
-    global_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    pre_auth: bool,
+async fn read_uni_with_timeout<T>(
+    timeout: Duration,
+    label: &str,
+    context: &RuntimeContext,
+    connection: &Connection,
+    metrics: &ServerMetrics,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Option<T> {
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(val)) => Some(val),
+        Ok(Err(error)) => {
+            handle_pre_auth_read_error(context, connection, metrics, error).await;
+            None
+        }
+        Err(_) => {
+            debug!("Timed out reading unidirectional {label} after {timeout:?}");
+            None
+        }
+    }
+}
+
+struct UniStreamContext {
     command_read_timeout: Duration,
     context: Arc<RuntimeContext>,
     command_processor: Arc<CommandUniprocessor>,
     connection: Arc<Connection>,
     metrics: Arc<ServerMetrics>,
-    conn_slots_for_task: Arc<tokio::sync::Semaphore>,
-    global_slots_for_task: Arc<tokio::sync::Semaphore>,
+    global_slots: Arc<tokio::sync::Semaphore>,
+    pre_auth_wait_slots: Arc<tokio::sync::Semaphore>,
+}
+
+async fn handle_uni_stream(
+    mut recv_stream: quinn::RecvStream,
+    conn_permit: tokio::sync::OwnedSemaphorePermit,
+    global_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    pre_auth: bool,
+    uni_ctx: Arc<UniStreamContext>,
 ) -> Result<()> {
     let mut _conn_permit = conn_permit;
     let mut _global_permit = global_permit;
 
-    let header =
-        match tokio::time::timeout(command_read_timeout, Header::read_from(&mut recv_stream)).await
-        {
-            Ok(Ok(header)) => header,
-            Ok(Err(error)) => {
-                handle_pre_auth_read_error(&context, &connection, &metrics, error).await;
-                return Ok(());
-            }
-            Err(_) => {
-                debug!(
-                    "Timed out reading unidirectional header after {:?}",
-                    command_read_timeout
-                );
-                return Ok(());
-            }
-        };
+    let Some(header) = read_uni_with_timeout(
+        uni_ctx.command_read_timeout,
+        "header",
+        &uni_ctx.context,
+        &uni_ctx.connection,
+        &uni_ctx.metrics,
+        Header::read_from(&mut recv_stream),
+    )
+    .await
+    else {
+        return Ok(());
+    };
 
     // For non-Authenticate commands arriving before auth completes (e.g., 0-RTT early streams),
     // wait for authentication BEFORE reading the command body or touching normal task pools so
     // unauthenticated peers cannot trigger 64 KiB Packet allocations or exhaust global task permits.
     if pre_auth && !matches!(header.command_type(), CommandType::Authenticate) {
-        let auth = tokio::select! {
-            biased;
-            _ = connection.closed() => return Ok(()),
-            res = context.wait_for_auth() => res,
+        // Release the `auth_probe_slots` permit BEFORE awaiting auth by transferring onto
+        // `pre_auth_wait_slots` so 4+ pipelined/reordered pre-auth streams can never deadlock
+        // `process_uni` waiting for `Authenticate`.
+        let Ok(wait_permit) = Arc::clone(&uni_ctx.pre_auth_wait_slots).try_acquire_owned() else {
+            debug!("Dropped excess pre-auth non-Authenticate uni stream");
+            return Ok(());
+        };
+        _conn_permit = wait_permit;
+
+        let Some(auth) = uni_ctx
+            .context
+            .wait_for_auth_or_closed(&uni_ctx.connection)
+            .await
+        else {
+            return Ok(());
         };
         if !auth.is_authenticated() {
             return Ok(());
         }
-        let Ok(gp) = global_slots_for_task.try_acquire_owned() else {
+        let Ok(gp) = Arc::clone(&uni_ctx.global_slots).try_acquire_owned() else {
             debug!("Dropped pre-auth 0-RTT uni command while global task slots are full");
             return Ok(());
         };
-        let Ok(cp) = conn_slots_for_task.try_acquire_owned() else {
+        let Ok(cp) = uni_ctx.context.task_slots().try_acquire_owned() else {
             debug!("Dropped pre-auth 0-RTT uni command while connection task slots are full");
             return Ok(());
         };
@@ -466,27 +447,26 @@ async fn handle_uni_stream(
         _global_permit = Some(gp);
     }
 
-    let command = match tokio::time::timeout(
-        command_read_timeout,
+    let Some(command) = read_uni_with_timeout(
+        uni_ctx.command_read_timeout,
+        "command",
+        &uni_ctx.context,
+        &uni_ctx.connection,
+        &uni_ctx.metrics,
         Command::read_body_from(header, recv_stream),
     )
     .await
-    {
-        Ok(Ok(command)) => command,
-        Ok(Err(error)) => {
-            handle_pre_auth_read_error(&context, &connection, &metrics, error).await;
-            return Ok(());
-        }
-        Err(_) => {
-            debug!(
-                "Timed out reading unidirectional command after {:?}",
-                command_read_timeout
-            );
-            return Ok(());
-        }
+    else {
+        return Ok(());
     };
-    command_processor
-        .process(context, connection, command, UdpRelayMode::Quic)
+    uni_ctx
+        .command_processor
+        .process(
+            Arc::clone(&uni_ctx.context),
+            Arc::clone(&uni_ctx.connection),
+            command,
+            UdpRelayMode::Quic,
+        )
         .await
 }
 
@@ -502,20 +482,16 @@ async fn handle_pre_auth_read_error(
             || cause.downcast_ref::<quinn::ReadError>().is_some()
     });
     if !is_transport_abort && !context.is_authenticated() && connection.close_reason().is_none() {
-        if context.mark_auth_recorded() {
-            let detail = match context.handshake_meta() {
-                Some(meta) => format!("Invalid pre-auth TUIC stream: {error} [{meta}]"),
-                None => format!("Invalid pre-auth TUIC stream: {error}"),
-            };
-            metrics.record_client_event(
-                "TUIC v5",
+        context
+            .fail_auth_once(
+                connection,
+                metrics,
                 ClientEventKind::TlsFallback,
-                connection.remote_address(),
-                detail,
-            );
-        }
-        context.auth_done(false).await;
-        connection.close(0u32.into(), b"invalid command");
+                false,
+                format!("Invalid pre-auth TUIC stream: {error}"),
+                b"invalid command",
+            )
+            .await;
     }
 }
 
@@ -523,6 +499,7 @@ async fn handle_pre_auth_read_error(
 mod tests {
     use super::*;
     use bytes::BytesMut;
+    use std::net::SocketAddr;
 
     #[test]
     fn fast_datagram_parser_handles_ip_and_domain_and_rejects_fragments() {

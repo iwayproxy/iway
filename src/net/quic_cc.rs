@@ -97,16 +97,17 @@ impl WindowedMax {
         self.subwin_update(round, sample);
     }
 
+    fn shift_left(&mut self, sample: (u64, u64)) {
+        self.samples.rotate_left(1);
+        self.samples[2] = sample;
+    }
+
     fn subwin_update(&mut self, round: u64, sample: (u64, u64)) {
         let dt = round.saturating_sub(self.samples[0].0);
         if dt > self.window_rounds {
-            self.samples[0] = self.samples[1];
-            self.samples[1] = self.samples[2];
-            self.samples[2] = sample;
+            self.shift_left(sample);
             if round.saturating_sub(self.samples[0].0) > self.window_rounds {
-                self.samples[0] = self.samples[1];
-                self.samples[1] = self.samples[2];
-                self.samples[2] = sample;
+                self.shift_left(sample);
             }
         } else if self.samples[1].0 == self.samples[0].0 && dt > self.window_rounds / 4 {
             self.samples[1] = sample;
@@ -236,12 +237,7 @@ impl TuicBbrController {
 
     #[inline]
     fn bdp_bytes(&self) -> u64 {
-        let bw = self.btl_bw.get();
-        if bw == 0 {
-            return 0;
-        }
-        let rtt_ns = self.effective_rtt().as_nanos();
-        ((u128::from(bw) * rtt_ns) / 1_000_000_000) as u64
+        bytes_in_duration(self.btl_bw.get(), self.effective_rtt())
     }
 
     #[inline]
@@ -301,7 +297,7 @@ impl TuicBbrController {
             return;
         }
         let elapsed = now.saturating_duration_since(self.ack_agg_epoch_start);
-        let expected = ((u128::from(bw) * elapsed.as_nanos()) / 1_000_000_000) as u64;
+        let expected = bytes_in_duration(bw, elapsed);
         if self.ack_agg_epoch_acked <= expected || elapsed > Duration::from_secs(1) {
             self.ack_agg_epoch_start = now;
             self.ack_agg_epoch_acked = bytes_acked;
@@ -337,10 +333,11 @@ impl TuicBbrController {
             // rather than CUBIC's repeated 0.7x exponential collapse.
             let basis = in_flight.max(self.bdp_bytes()).max(self.min_cwnd);
             let next_hi = ((basis as f64) * INFLIGHT_HI_BETA) as u64;
-            self.inflight_hi = Some(match self.inflight_hi {
-                Some(prev) => prev.min(next_hi).max(self.min_cwnd),
-                None => next_hi.max(self.min_cwnd),
-            });
+            self.inflight_hi = Some(
+                self.inflight_hi
+                    .map_or(next_hi, |prev| prev.min(next_hi))
+                    .max(self.min_cwnd),
+            );
             self.clean_rounds_since_loss = 0;
         } else {
             self.clean_rounds_since_loss = self.clean_rounds_since_loss.saturating_add(1);
@@ -374,20 +371,119 @@ impl TuicBbrController {
         self.round_acked = self.round_acked.saturating_add(bytes);
         self.update_bw_sample(now, bytes, app_limited);
 
-        if !sample_rtt.is_zero() {
-            match self.min_rtt {
-                None => {
-                    self.min_rtt = Some(sample_rtt);
+        if !sample_rtt.is_zero() && self.min_rtt.is_none_or(|prev| sample_rtt <= prev) {
+            self.min_rtt = Some(sample_rtt);
+            self.min_rtt_stamp = now;
+        }
+    }
+
+    fn advance_mode(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        is_round_start: bool,
+    ) {
+        match self.mode {
+            Mode::Startup => {
+                if is_round_start && !app_limited {
+                    let bw = self.btl_bw.get();
+                    if bw as f64 >= self.startup_best_bw as f64 * STARTUP_GROWTH_TARGET {
+                        self.startup_best_bw = bw;
+                        self.startup_rounds_wo_growth = 0;
+                    } else if bw > 0 {
+                        self.startup_rounds_wo_growth += 1;
+                        if self.startup_rounds_wo_growth >= STARTUP_ROUNDS_WITHOUT_GROWTH {
+                            self.drain_rounds = 0;
+                            self.mode = Mode::Drain;
+                        }
+                    }
+                }
+            }
+            Mode::Drain => {
+                if is_round_start {
+                    self.drain_rounds = self.drain_rounds.saturating_add(1);
+                }
+                if in_flight <= self.target_cwnd(1.0) || self.drain_rounds >= 2 {
+                    self.enter_probe_bw(now);
+                }
+            }
+            Mode::ProbeBw => {
+                let cycle_period = self.effective_rtt().max(Duration::from_millis(20));
+                if now.saturating_duration_since(self.cycle_stamp) >= cycle_period {
+                    self.cycle_index = (self.cycle_index + 1) % PROBE_BW_CWND_GAINS.len();
+                    self.cycle_stamp = now;
+                }
+                // Enter a brief, shallow ProbeRtt only if min_rtt has aged >10s during active traffic.
+                if self.min_rtt.is_some()
+                    && !app_limited
+                    && now.saturating_duration_since(self.min_rtt_stamp) > MIN_RTT_FILTER_WINDOW
+                {
+                    self.mode = Mode::ProbeRtt;
+                    self.probe_rtt_done_at = Some(now + PROBE_RTT_DURATION);
                     self.min_rtt_stamp = now;
                 }
-                Some(prev) if sample_rtt <= prev => {
-                    self.min_rtt = Some(sample_rtt);
-                    self.min_rtt_stamp = now;
+            }
+            Mode::ProbeRtt => {
+                if self.probe_rtt_done_at.is_some_and(|done| now >= done) {
+                    self.probe_rtt_done_at = None;
+                    self.enter_probe_bw(now);
                 }
-                Some(_) => {}
             }
         }
     }
+
+    fn update_cwnd(&mut self, acked: u64) {
+        match self.mode {
+            Mode::Startup => {
+                let target = self.target_cwnd(STARTUP_CWND_GAIN);
+                self.cwnd = self
+                    .cwnd
+                    .saturating_add(acked)
+                    .min(target.max(self.cwnd))
+                    .clamp(self.min_cwnd, MAX_CWND_BYTES);
+            }
+            Mode::Drain => {
+                self.cwnd = self.target_cwnd(1.0).clamp(self.min_cwnd, MAX_CWND_BYTES);
+            }
+            Mode::ProbeBw => {
+                let gain = PROBE_BW_CWND_GAINS[self.cycle_index];
+                let mut target = self.target_cwnd(gain);
+                if let Some(hi) = self.inflight_hi {
+                    // During upward probe (gain > 2.0), allow probing slightly above `inflight_hi`
+                    // so transient congestion doesn't permanently pin speed down.
+                    let cap = if gain > 2.0 {
+                        hi.saturating_add(hi / 8)
+                    } else {
+                        hi
+                    };
+                    target = target.min(cap.max(self.min_cwnd));
+                }
+                if target > self.cwnd {
+                    self.cwnd = self.cwnd.saturating_add(acked).min(target);
+                } else {
+                    // Smooth downward adjustment avoids sudden stalls.
+                    let step = (self.cwnd - target).min(acked.max(self.current_mtu));
+                    self.cwnd = self.cwnd.saturating_sub(step).max(target);
+                }
+                self.cwnd = self.cwnd.clamp(self.min_cwnd, MAX_CWND_BYTES);
+            }
+            Mode::ProbeRtt => {
+                // BBRv2 moderate ProbeRtt floor (0.75 * BDP) probes queue drain briefly without
+                // noticeable speed dips or 4-packet collapses.
+                let shallow = ((self.bdp_bytes() * 3) / 4).max(self.min_cwnd);
+                self.cwnd = shallow.min(self.cwnd).max(self.min_cwnd);
+            }
+        }
+    }
+}
+
+#[inline]
+fn bytes_in_duration(bytes_per_sec: u64, dur: Duration) -> u64 {
+    if bytes_per_sec == 0 {
+        return 0;
+    }
+    ((u128::from(bytes_per_sec) * dur.as_nanos()) / 1_000_000_000) as u64
 }
 
 #[inline]
@@ -443,99 +539,8 @@ impl Controller for TuicBbrController {
             self.evaluate_round_loss(in_flight);
         }
 
-        // Mode transitions.
-        match self.mode {
-            Mode::Startup => {
-                if is_round_start && !app_limited {
-                    let bw = self.btl_bw.get();
-                    if bw as f64 >= self.startup_best_bw as f64 * STARTUP_GROWTH_TARGET {
-                        self.startup_best_bw = bw;
-                        self.startup_rounds_wo_growth = 0;
-                    } else if bw > 0 {
-                        self.startup_rounds_wo_growth += 1;
-                        if self.startup_rounds_wo_growth >= STARTUP_ROUNDS_WITHOUT_GROWTH {
-                            self.drain_rounds = 0;
-                            self.mode = Mode::Drain;
-                        }
-                    }
-                }
-            }
-            Mode::Drain => {
-                if is_round_start {
-                    self.drain_rounds = self.drain_rounds.saturating_add(1);
-                }
-                let drain_target = self.target_cwnd(1.0);
-                if in_flight <= drain_target || self.drain_rounds >= 2 {
-                    self.enter_probe_bw(now);
-                }
-            }
-            Mode::ProbeBw => {
-                let cycle_period = self.effective_rtt().max(Duration::from_millis(20));
-                if now.saturating_duration_since(self.cycle_stamp) >= cycle_period {
-                    self.cycle_index = (self.cycle_index + 1) % PROBE_BW_CWND_GAINS.len();
-                    self.cycle_stamp = now;
-                }
-                // Enter a brief, shallow ProbeRtt only if min_rtt has aged >10s during active traffic.
-                if self.min_rtt.is_some()
-                    && !app_limited
-                    && now.saturating_duration_since(self.min_rtt_stamp) > MIN_RTT_FILTER_WINDOW
-                {
-                    self.mode = Mode::ProbeRtt;
-                    self.probe_rtt_done_at = Some(now + PROBE_RTT_DURATION);
-                    self.min_rtt_stamp = now;
-                }
-            }
-            Mode::ProbeRtt => {
-                if self.probe_rtt_done_at.is_some_and(|done| now >= done) {
-                    self.probe_rtt_done_at = None;
-                    self.enter_probe_bw(now);
-                }
-            }
-        }
-
-        // Update congestion window smoothly according to current mode.
-        match self.mode {
-            Mode::Startup => {
-                let target = self.target_cwnd(STARTUP_CWND_GAIN);
-                self.cwnd = self
-                    .cwnd
-                    .saturating_add(acked)
-                    .min(target.max(self.cwnd))
-                    .clamp(self.min_cwnd, MAX_CWND_BYTES);
-            }
-            Mode::Drain => {
-                let target = self.target_cwnd(1.0);
-                self.cwnd = target.clamp(self.min_cwnd, MAX_CWND_BYTES);
-            }
-            Mode::ProbeBw => {
-                let gain = PROBE_BW_CWND_GAINS[self.cycle_index];
-                let mut target = self.target_cwnd(gain);
-                if let Some(hi) = self.inflight_hi {
-                    // During upward probe (gain > 2.0), allow probing slightly above `inflight_hi`
-                    // so transient congestion doesn't permanently pin speed down.
-                    let cap = if gain > 2.0 {
-                        hi.saturating_add(hi / 8)
-                    } else {
-                        hi
-                    };
-                    target = target.min(cap.max(self.min_cwnd));
-                }
-                if target > self.cwnd {
-                    self.cwnd = self.cwnd.saturating_add(acked).min(target);
-                } else {
-                    // Smooth downward adjustment avoids sudden stalls.
-                    let step = (self.cwnd - target).min(acked.max(self.current_mtu));
-                    self.cwnd = self.cwnd.saturating_sub(step).max(target);
-                }
-                self.cwnd = self.cwnd.clamp(self.min_cwnd, MAX_CWND_BYTES);
-            }
-            Mode::ProbeRtt => {
-                // BBRv2 moderate ProbeRtt floor (0.75 * BDP) probes queue drain briefly without
-                // noticeable speed dips or 4-packet collapses.
-                let shallow = ((self.bdp_bytes() * 3) / 4).max(self.min_cwnd);
-                self.cwnd = shallow.min(self.cwnd).max(self.min_cwnd);
-            }
-        }
+        self.advance_mode(now, in_flight, app_limited, is_round_start);
+        self.update_cwnd(acked);
     }
 
     fn on_congestion_event(
@@ -595,47 +600,77 @@ impl Controller for TuicBbrController {
 mod tests {
     use super::*;
 
+    struct SimLink {
+        bbr: TuicBbrController,
+        rtt: Duration,
+        mtu: u64,
+        now: Instant,
+        pn: u64,
+    }
+
+    impl SimLink {
+        fn new(rtt_ms: u64) -> Self {
+            let start = Instant::now();
+            let mtu = 1452u16;
+            Self {
+                bbr: TuicBbrController::new(Arc::new(TuicBbrConfig::default()), start, mtu),
+                rtt: Duration::from_millis(rtt_ms),
+                mtu: u64::from(mtu),
+                now: start,
+                pn: 0,
+            }
+        }
+
+        fn step_packets(&mut self, cap_bytes: u64, mut is_lost: impl FnMut(u64) -> bool) -> u64 {
+            self.now += self.rtt;
+            let sent_at = self.now - self.rtt;
+            let delivered = self.bbr.window().min(cap_bytes);
+            let pkts = (delivered / self.mtu).max(1);
+            let (mut lost, mut acked) = (0u64, 0u64);
+            for i in 0..pkts {
+                self.pn += 1;
+                self.bbr.on_sent(sent_at, self.mtu, self.pn);
+                if is_lost(i) {
+                    lost += self.mtu;
+                } else {
+                    acked += self.mtu;
+                }
+            }
+            if lost > 0 {
+                self.bbr.on_congestion_event(self.now, sent_at, false, lost);
+            }
+            self.bbr
+                .on_ack_with_min_rtt(self.now, acked, false, self.rtt);
+            self.bbr
+                .on_end_acks(self.now, delivered, false, Some(self.pn));
+            delivered
+        }
+
+        fn step_bulk(&mut self, in_flight: u64, lost: u64, pkts: u64) {
+            self.now += self.rtt;
+            let sent_at = self.now - self.rtt;
+            self.pn += pkts;
+            self.bbr.on_sent(sent_at, in_flight, self.pn);
+            if lost > 0 {
+                self.bbr.on_congestion_event(self.now, sent_at, false, lost);
+            }
+            self.bbr
+                .on_ack_with_min_rtt(self.now, in_flight - lost, false, self.rtt);
+            self.bbr
+                .on_end_acks(self.now, in_flight, false, Some(self.pn));
+        }
+    }
+
     #[test]
     fn tuic_bbr_maintains_stable_high_cwnd_under_random_wan_loss() {
         // Simulate a 200 Mbps, 100 ms RTT WAN (BDP = 2.5 MiB) with 1% random packet loss over
         // 40 RTTs (4 seconds). TuicBbr must stay flat near BDP instead of collapsing on random loss.
-        let rtt_dur = Duration::from_millis(100);
-        let start = Instant::now();
-        let mtu = 1452u16;
-        let mut bbr = TuicBbrController::new(Arc::new(TuicBbrConfig::default()), start, mtu);
-
-        let mut now = start;
-        let mut pn = 0u64;
-        // 200 Mbps = 25 MB/s -> ~2.5 MB delivered per 100 ms RTT.
-        let max_delivery_per_rtt: u64 = 2_500_000;
-
+        let mut sim = SimLink::new(100);
         for round in 0..40u64 {
-            now += rtt_dur;
-            let sent_at = now - rtt_dur;
-
-            let cwnd = bbr.window();
-            let delivered = cwnd.min(max_delivery_per_rtt);
-            let pkts = (delivered / u64::from(mtu)).max(1);
-            let mut lost_bytes = 0u64;
-            let mut acked_bytes = 0u64;
-            for i in 0..pkts {
-                pn += 1;
-                bbr.on_sent(sent_at, u64::from(mtu), pn);
-                // 1% deterministic random-like packet loss after round 3.
-                if round >= 3 && (round * 131 + i) % 100 == 0 {
-                    lost_bytes += u64::from(mtu);
-                } else {
-                    acked_bytes += u64::from(mtu);
-                }
-            }
-            if lost_bytes > 0 {
-                bbr.on_congestion_event(now, sent_at, false, lost_bytes);
-            }
-            bbr.on_ack_with_min_rtt(now, acked_bytes, false, rtt_dur);
-            bbr.on_end_acks(now, delivered, false, Some(pn));
+            sim.step_packets(2_500_000, |i| round >= 3 && (round * 131 + i) % 100 == 0);
         }
 
-        let bbr_final = bbr.window();
+        let bbr_final = sim.bbr.window();
         assert!(
             bbr_final >= 2_500_000,
             "TuicBbr must sustain >= BDP cwnd under 1% WAN loss (got {bbr_final} B)"
@@ -644,40 +679,22 @@ mod tests {
 
     #[test]
     fn tuic_bbr_backs_off_on_heavy_congestion_and_recovers_when_loss_clears() {
-        let rtt_dur = Duration::from_millis(80);
-        let start = Instant::now();
-        let mtu = 1452u16;
-        let mut bbr = TuicBbrController::new(Arc::new(TuicBbrConfig::default()), start, mtu);
-
-        let mut now = start;
-        let mut pn = 0u64;
+        let mut sim = SimLink::new(80);
         // Phase 1: 15 lossless rounds at 100 Mbps (BDP = 1 MB).
         for _ in 0..15 {
-            now += rtt_dur;
-            let sent_at = now - rtt_dur;
-            let delivered = bbr.window().min(1_000_000);
-            pn += (delivered / u64::from(mtu)).max(1);
-            bbr.on_sent(sent_at, delivered, pn);
-            bbr.on_ack_with_min_rtt(now, delivered, false, rtt_dur);
-            bbr.on_end_acks(now, delivered, false, Some(pn));
+            let delivered = sim.bbr.window().min(1_000_000);
+            let pkts = (delivered / sim.mtu).max(1);
+            sim.step_bulk(delivered, 0, pkts);
         }
-        let peak_cwnd = bbr.window();
+        let peak_cwnd = sim.bbr.window();
         assert!(peak_cwnd >= 1_000_000, "expected ramp-up, got {peak_cwnd}");
 
         // Phase 2: 4 heavy-congestion rounds (10% packet loss) -> gentle inflight_hi backoff.
         for _ in 0..4 {
-            now += rtt_dur;
-            let sent_at = now - rtt_dur;
-            let cwnd = bbr.window();
-            let lost = cwnd / 10;
-            let acked = cwnd - lost;
-            pn += 20;
-            bbr.on_sent(sent_at, cwnd, pn);
-            bbr.on_congestion_event(now, sent_at, false, lost);
-            bbr.on_ack_with_min_rtt(now, acked, false, rtt_dur);
-            bbr.on_end_acks(now, cwnd, false, Some(pn));
+            let cwnd = sim.bbr.window();
+            sim.step_bulk(cwnd, cwnd / 10, 20);
         }
-        let congested_cwnd = bbr.window();
+        let congested_cwnd = sim.bbr.window();
         assert!(
             congested_cwnd < peak_cwnd,
             "expected backoff under 10% loss: congested={congested_cwnd} >= peak={peak_cwnd}"
@@ -685,15 +702,11 @@ mod tests {
 
         // Phase 3: Congestion clears (25 clean rounds) -> cwnd recovers cleanly.
         for _ in 0..25 {
-            now += rtt_dur;
-            let sent_at = now - rtt_dur;
-            let delivered = bbr.window().min(1_000_000);
-            pn += (delivered / u64::from(mtu)).max(1);
-            bbr.on_sent(sent_at, delivered, pn);
-            bbr.on_ack_with_min_rtt(now, delivered, false, rtt_dur);
-            bbr.on_end_acks(now, delivered, false, Some(pn));
+            let delivered = sim.bbr.window().min(1_000_000);
+            let pkts = (delivered / sim.mtu).max(1);
+            sim.step_bulk(delivered, 0, pkts);
         }
-        let recovered_cwnd = bbr.window();
+        let recovered_cwnd = sim.bbr.window();
         assert!(
             recovered_cwnd >= 1_000_000,
             "expected full recovery once loss clears: recovered={recovered_cwnd}"
@@ -702,59 +715,28 @@ mod tests {
 
     #[test]
     fn tuic_bbr_has_no_startup_probe_rtt_collapse_on_first_ack() {
-        let rtt_dur = Duration::from_millis(50);
-        let start = Instant::now();
-        let mut bbr = TuicBbrController::new(Arc::new(TuicBbrConfig::default()), start, 1452);
-        let initial = bbr.window();
-
-        let now = start + rtt_dur;
-        bbr.on_sent(start, 14520, 10);
-        bbr.on_ack_with_min_rtt(now, 14520, false, rtt_dur);
-        bbr.on_end_acks(now, 14520, false, Some(10));
+        let mut sim = SimLink::new(50);
+        let initial = sim.bbr.window();
+        sim.step_bulk(14520, 0, 10);
 
         assert!(
-            bbr.window() >= initial,
+            sim.bbr.window() >= initial,
             "first ACK must never collapse cwnd into ProbeRtt: got {} < {}",
-            bbr.window(),
+            sim.bbr.window(),
             initial
         );
     }
 
     #[test]
     fn tuic_bbr_never_decays_over_long_200_round_sustained_transfer() {
-        let rtt_dur = Duration::from_millis(100);
-        let start = Instant::now();
-        let mtu = 1452u16;
-        let mut bbr = TuicBbrController::new(Arc::new(TuicBbrConfig::default()), start, mtu);
-
-        let mut now = start;
-        let mut pn = 0u64;
         // 300 Mbps, 100 ms RTT -> BDP = 3.75 MB/RTT, with 0.8% random WAN loss over 20 seconds.
+        let mut sim = SimLink::new(100);
         let link_cap: u64 = 3_750_000;
         let mut samples_after_warmup = Vec::new();
 
         for round in 0..200u64 {
-            now += rtt_dur;
-            let sent_at = now - rtt_dur;
-            let cwnd = bbr.window();
-            let delivered = cwnd.min(link_cap);
-            let pkts = (delivered / u64::from(mtu)).max(1);
-            let mut lost = 0u64;
-            let mut acked = 0u64;
-            for i in 0..pkts {
-                pn += 1;
-                bbr.on_sent(sent_at, u64::from(mtu), pn);
-                if round >= 5 && (round * 97 + i) % 125 == 0 {
-                    lost += u64::from(mtu);
-                } else {
-                    acked += u64::from(mtu);
-                }
-            }
-            if lost > 0 {
-                bbr.on_congestion_event(now, sent_at, false, lost);
-            }
-            bbr.on_ack_with_min_rtt(now, acked, false, rtt_dur);
-            bbr.on_end_acks(now, delivered, false, Some(pn));
+            let delivered =
+                sim.step_packets(link_cap, |i| round >= 5 && (round * 97 + i) % 125 == 0);
             if round >= 20 {
                 samples_after_warmup.push(delivered);
             }

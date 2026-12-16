@@ -51,14 +51,10 @@ enum CacheLookup<T> {
 
 type InFlightOutcome = Option<std::result::Result<Arc<[IpAddr]>, String>>;
 
-struct InFlightEntry {
-    rx: watch::Receiver<InFlightOutcome>,
-}
-
 struct DnsCache {
     entries: DashMap<String, CacheEntry, FxBuildHasher>,
     negative_entries: DashMap<String, NegativeEntry, FxBuildHasher>,
-    in_flight: DashMap<String, InFlightEntry, FxBuildHasher>,
+    in_flight: DashMap<String, watch::Receiver<InFlightOutcome>, FxBuildHasher>,
     ttl: Duration,
     stale_ttl: Duration,
     negative_ttl: Duration,
@@ -171,6 +167,39 @@ fn dedup_ips(raw_ips: Vec<IpAddr>) -> Arc<[IpAddr]> {
         }
     }
     Arc::from(deduped.as_slice())
+}
+
+fn evict_if_full<V>(
+    map: &DashMap<String, V, FxBuildHasher>,
+    key: &str,
+    max_entries: usize,
+    now: Instant,
+    expires_at: impl Fn(&V) -> Instant,
+) {
+    if map.len() >= max_entries && !map.contains_key(key) {
+        map.retain(|_, entry| now < expires_at(entry));
+        if map.len() >= max_entries {
+            // Amortized O(1) batch eviction: remove the soonest-expiring ~5% (at least 1)
+            // so unique-domain churn doesn't pay O(N) full scans on every insert.
+            crate::net::util::evict_batch_by_key(map, max_entries, &expires_at);
+        }
+    }
+}
+
+fn reorder_ips_by_family(ips: &[IpAddr], preferred: Option<IpAddr>, want_v4: bool) -> Vec<IpAddr> {
+    let mut reordered = Vec::with_capacity(ips.len());
+    if let Some(pref) = preferred
+        && ips.contains(&pref)
+    {
+        reordered.push(pref);
+    }
+    reordered.extend(
+        ips.iter()
+            .copied()
+            .filter(|ip| Some(*ip) != preferred && ip.is_ipv4() == want_v4),
+    );
+    reordered.extend(ips.iter().copied().filter(|ip| ip.is_ipv4() != want_v4));
+    reordered
 }
 
 impl DnsCache {
@@ -302,16 +331,9 @@ impl DnsCache {
 
     fn insert(&self, key: String, ips: Arc<[IpAddr]>, now: Instant) {
         self.negative_entries.remove(&key);
-        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
-            self.entries.retain(|_, entry| now < entry.stale_until);
-            if self.entries.len() >= self.max_entries {
-                // Amortized O(1) batch eviction: remove the soonest-expiring ~5% (at least 1)
-                // so unique-domain churn doesn't pay O(N) full scans on every insert.
-                crate::net::util::evict_batch_by_key(&self.entries, self.max_entries, |entry| {
-                    entry.stale_until
-                });
-            }
-        }
+        evict_if_full(&self.entries, &key, self.max_entries, now, |entry| {
+            entry.stale_until
+        });
         let fresh_until = now + self.ttl;
         let stale_until = fresh_until + self.stale_ttl;
         self.entries.insert(
@@ -342,19 +364,13 @@ impl DnsCache {
         {
             return;
         }
-        if self.negative_entries.len() >= self.max_negative_entries
-            && !self.negative_entries.contains_key(&key)
-        {
-            self.negative_entries
-                .retain(|_, entry| now < entry.expires_at);
-            if self.negative_entries.len() >= self.max_negative_entries {
-                crate::net::util::evict_batch_by_key(
-                    &self.negative_entries,
-                    self.max_negative_entries,
-                    |entry| entry.expires_at,
-                );
-            }
-        }
+        evict_if_full(
+            &self.negative_entries,
+            &key,
+            self.max_negative_entries,
+            now,
+            |entry| entry.expires_at,
+        );
         self.negative_entries.insert(
             key,
             NegativeEntry {
@@ -362,6 +378,25 @@ impl DnsCache {
                 expires_at: now + self.negative_ttl,
             },
         );
+    }
+
+    fn claim_in_flight(
+        &self,
+        key: String,
+    ) -> std::result::Result<InFlightGuard<'_>, watch::Receiver<InFlightOutcome>> {
+        match self.in_flight.entry(key.clone()) {
+            Entry::Occupied(entry) => Err(entry.get().clone()),
+            Entry::Vacant(slot) => {
+                let (tx, rx) = watch::channel(None);
+                slot.insert(rx);
+                Ok(InFlightGuard {
+                    cache: self,
+                    key,
+                    tx,
+                    completed: false,
+                })
+            }
+        }
     }
 
     /// Spawns a deduplicated background refresh for a stale entry if none is already in flight.
@@ -373,18 +408,8 @@ impl DnsCache {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return false;
         };
-        let guard = match self.in_flight.entry(key.clone()) {
-            Entry::Occupied(_) => return false,
-            Entry::Vacant(slot) => {
-                let (tx, rx) = watch::channel(None);
-                slot.insert(InFlightEntry { rx });
-                InFlightGuard {
-                    cache: self,
-                    key,
-                    tx,
-                    completed: false,
-                }
-            }
+        let Ok(guard) = self.claim_in_flight(key) else {
+            return false;
         };
         handle.spawn(async move {
             match tokio::time::timeout(BACKGROUND_REFRESH_TIMEOUT, lookup()).await {
@@ -430,26 +455,10 @@ impl DnsCache {
                 return Err(anyhow!("Failed to resolve {host}:{port}: {neg_err}"));
             }
 
-            let key_owned = key.as_ref().to_owned();
-            let leader_or_waiter = match self.in_flight.entry(key_owned.clone()) {
-                Entry::Occupied(entry) => Err(entry.get().rx.clone()),
-                Entry::Vacant(slot) => {
-                    let (tx, rx) = watch::channel(None);
-                    slot.insert(InFlightEntry { rx });
-                    Ok(InFlightGuard {
-                        cache: self,
-                        key: key_owned,
-                        tx,
-                        completed: false,
-                    })
-                }
-            };
-
-            match leader_or_waiter {
+            match self.claim_in_flight(key.as_ref().to_owned()) {
                 Ok(guard) => {
                     self.misses.inc();
-                    let result = lookup().await;
-                    match result {
+                    match lookup().await {
                         Ok(raw_ips) => {
                             let cached = dedup_ips(raw_ips);
                             if cached.is_empty() {
@@ -477,15 +486,9 @@ impl DnsCache {
                 }
                 Err(mut rx) => {
                     // Wait for the in-flight leader; if the leader is cancelled before sending,
-                    // `changed()` returns Err and we loop to retry or elect a new leader.
-                    let outcome = loop {
-                        if let Some(outcome) = rx.borrow().clone() {
-                            break Some(outcome);
-                        }
-                        if rx.changed().await.is_err() {
-                            break rx.borrow().clone();
-                        }
-                    };
+                    // `wait_for` returns Err and we loop to retry or elect a new leader.
+                    let _ = rx.wait_for(|v| v.is_some()).await;
+                    let outcome = rx.borrow().clone();
                     match outcome {
                         Some(Ok(ips)) => return Ok(ips),
                         Some(Err(msg)) => {
@@ -561,25 +564,7 @@ pub fn record_tcp_winner(host: &str, winning_ip: IpAddr) {
     if entry.ips.len() <= 1 || entry.ips.first() == Some(&winning_ip) {
         return;
     }
-    let want_v4 = winning_ip.is_ipv4();
-    let mut reordered = Vec::with_capacity(entry.ips.len());
-    if entry.ips.contains(&winning_ip) {
-        reordered.push(winning_ip);
-    }
-    reordered.extend(
-        entry
-            .ips
-            .iter()
-            .copied()
-            .filter(|ip| *ip != winning_ip && ip.is_ipv4() == want_v4),
-    );
-    reordered.extend(
-        entry
-            .ips
-            .iter()
-            .copied()
-            .filter(|ip| ip.is_ipv4() != want_v4),
-    );
+    let reordered = reorder_ips_by_family(&entry.ips, Some(winning_ip), winning_ip.is_ipv4());
     if reordered.as_slice() != entry.ips.as_ref() {
         entry.ips = Arc::from(reordered.as_slice());
     }
@@ -600,12 +585,27 @@ pub fn lookup_cached_v4(host: &str, port: u16) -> Option<SocketAddr> {
     }
     let v4_ip = entry.ips.iter().copied().find(IpAddr::is_ipv4)?;
     if entry.ips.first().is_some_and(IpAddr::is_ipv6) {
-        let mut reordered = Vec::with_capacity(entry.ips.len());
-        reordered.extend(entry.ips.iter().copied().filter(IpAddr::is_ipv4));
-        reordered.extend(entry.ips.iter().copied().filter(IpAddr::is_ipv6));
+        let reordered = reorder_ips_by_family(&entry.ips, None, true);
         entry.ips = Arc::from(reordered.as_slice());
     }
     Some(SocketAddr::new(v4_ip, port))
+}
+
+#[inline]
+fn lookup_global_swr<T>(
+    host: &str,
+    port: u16,
+    lookup_fn: impl FnOnce(&str, Instant) -> CacheLookup<T>,
+) -> Option<T> {
+    let key = normalize_host_key(host);
+    match lookup_fn(key.as_ref(), Instant::now()) {
+        CacheLookup::Fresh(val) => Some(val),
+        CacheLookup::Stale(val) => {
+            spawn_global_refresh(host, key.into_owned(), port);
+            Some(val)
+        }
+        CacheLookup::Miss => None,
+    }
 }
 
 /// Zero-allocation synchronous lookup for IP literals and cached hostnames.
@@ -616,15 +616,10 @@ pub fn lookup_cached(host: &str, port: u16) -> Option<SocketAddr> {
     if let Some(ip) = parse_ip_literal_fast(host) {
         return Some(SocketAddr::new(ip, port));
     }
-    let key = normalize_host_key(host);
-    match GLOBAL_DNS_CACHE.lookup_first_ip(key.as_ref(), Instant::now()) {
-        CacheLookup::Fresh(ip) => Some(SocketAddr::new(ip, port)),
-        CacheLookup::Stale(ip) => {
-            spawn_global_refresh(host, key.into_owned(), port);
-            Some(SocketAddr::new(ip, port))
-        }
-        CacheLookup::Miss => None,
-    }
+    lookup_global_swr(host, port, |key, now| {
+        GLOBAL_DNS_CACHE.lookup_first_ip(key, now)
+    })
+    .map(|ip| SocketAddr::new(ip, port))
 }
 
 /// Synchronous lookup returning all cached pre-normalized `SocketAddr`s for Happy Eyeballs
@@ -634,34 +629,17 @@ pub fn lookup_cached_all(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     if let Some(ip) = parse_ip_literal_fast(host) {
         return Some(vec![SocketAddr::new(ip, port)]);
     }
-    let key = normalize_host_key(host);
-    match GLOBAL_DNS_CACHE.lookup_socket_addrs(key.as_ref(), port, Instant::now()) {
-        CacheLookup::Fresh(addrs) => Some(addrs),
-        CacheLookup::Stale(addrs) => {
-            spawn_global_refresh(host, key.into_owned(), port);
-            Some(addrs)
-        }
-        CacheLookup::Miss => None,
-    }
+    lookup_global_swr(host, port, |key, now| {
+        GLOBAL_DNS_CACHE.lookup_socket_addrs(key, port, now)
+    })
 }
 
 /// Resolves a hostname and port using a short-TTL bounded in-memory DNS cache
 /// with stale-while-revalidate, negative caching, and singleflight deduplication,
 /// normalizing local host addresses to loopback.
 pub async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    if let Some(ip) = parse_ip_literal_fast(host) {
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-
-    let key = normalize_host_key(host);
-    let now = Instant::now();
-    match GLOBAL_DNS_CACHE.lookup_socket_addrs(key.as_ref(), port, now) {
-        CacheLookup::Fresh(addrs) => return Ok(addrs),
-        CacheLookup::Stale(addrs) => {
-            spawn_global_refresh(host, key.into_owned(), port);
-            return Ok(addrs);
-        }
-        CacheLookup::Miss => {}
+    if let Some(addrs) = lookup_cached_all(host, port) {
+        return Ok(addrs);
     }
 
     let ips = GLOBAL_DNS_CACHE
