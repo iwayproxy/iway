@@ -41,12 +41,13 @@ const INFLIGHT_HI_BETA: f64 = 0.85;
 /// and drains to 1.5x to keep router queues bounded.
 const PROBE_BW_CWND_GAINS: [f64; 8] = [2.25, 1.50, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0];
 /// Floor used for BDP math on ultra-low-RTT loopback/LAN links so `cwnd` never collapses to tiny
-/// values when `min_rtt` is tens of microseconds.
-const MIN_EFFECTIVE_RTT: Duration = Duration::from_micros(500);
+/// values when `min_rtt` is tens of microseconds, without overflowing shared OS UDP RX buffers
+/// under multi-connection fan-in.
+const MIN_EFFECTIVE_RTT: Duration = Duration::from_micros(600);
 /// Floor for bandwidth sampling intervals so batched GSO/`sendmsg_x` bursts are averaged cleanly.
 const MIN_BW_SAMPLE_WINDOW: Duration = Duration::from_millis(2);
-const DEFAULT_INITIAL_WINDOW: u64 = 256 * 1024;
-const MAX_CWND_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_INITIAL_WINDOW: u64 = 512 * 1024;
+const MAX_CWND_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -155,7 +156,7 @@ pub struct TuicBbrController {
     inflight_hi: Option<u64>,
     /// Windowed bottleneck bandwidth estimate in bytes/second.
     btl_bw: WindowedMax,
-    /// Minimum observed RTT and timestamp of last refresh.
+    /// Minimum observed RTT and timestamp of last `min_rtt` refresh.
     min_rtt: Option<Duration>,
     min_rtt_stamp: Instant,
     probe_rtt_done_at: Option<Instant>,
@@ -231,7 +232,7 @@ impl TuicBbrController {
     #[inline]
     fn effective_rtt(&self) -> Duration {
         self.min_rtt
-            .unwrap_or(Duration::from_millis(50))
+            .unwrap_or(Duration::from_millis(25))
             .max(MIN_EFFECTIVE_RTT)
     }
 

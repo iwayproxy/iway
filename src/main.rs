@@ -7,13 +7,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use tokio::sync::watch;
 
-use iway::{
-    config,
-    server::{
-        ServerManager,
-        tls::{TlsCertManager, cert_remaining_days},
-    },
-};
+use iway::{common::run_dynamic_interval, config, server::ServerManager};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -174,77 +168,8 @@ fn print_help() {
     );
 }
 
-fn format_cert_expiry_status(expires: Option<u64>) -> String {
-    let Some(ts) = expires else {
-        return "unknown".to_string();
-    };
-    match cert_remaining_days(ts) {
-        None => format!("{ts} [WARNING: certificate expired]"),
-        Some(days) => format!("{ts} ({days}d remaining)"),
-    }
-}
-
 fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
-    let config = config::Config::from_file(path)
-        .with_context(|| format!("Failed to validate configuration from {}", path.display()))?;
-    if !config.any_server_enabled() {
-        bail!("Configuration is valid TOML, but no servers (tuic, trojan, monitor) are enabled");
-    }
-
-    let mut summary = Vec::new();
-
-    if config.tuic().enabled() {
-        let expires = TlsCertManager::validate_pair(
-            Path::new(config.tuic().cert_path()),
-            Path::new(config.tuic().key_path()),
-        )
-        .context("[tuic] invalid TLS certificate/key")?;
-        summary.push(format!(
-            "TUIC v5: listen={}, users={}, udp_endpoints={}, cert_expires={}",
-            config.tuic().server_addr(),
-            config.tuic().users().len(),
-            config.tuic().udp_endpoints(),
-            format_cert_expiry_status(expires)
-        ));
-    }
-
-    if config.trojan().enabled() {
-        let expires = TlsCertManager::validate_pair(
-            Path::new(config.trojan().cert_path()),
-            Path::new(config.trojan().key_path()),
-        )
-        .context("[trojan] invalid TLS certificate/key")?;
-        summary.push(format!(
-            "Trojan: listen={}, users={}, tcp_listeners={}, fallback={}, cert_expires={}",
-            config.trojan().server_addr(),
-            config.trojan().users().len(),
-            config.trojan().tcp_listeners(),
-            config.trojan().fallback_addr().unwrap_or("none"),
-            format_cert_expiry_status(expires)
-        ));
-    }
-
-    if config.monitor().enabled() {
-        summary.push(format!(
-            "Monitor: listen={}, auth={}, theme={}",
-            config.monitor().listen_addr(),
-            if config.monitor().auth_token().is_some() {
-                "enabled"
-            } else {
-                "disabled"
-            },
-            config.monitor().theme()
-        ));
-    }
-
-    summary.push(format!(
-        "Security: auto_ban={}, block_private_outbound={}, blocked_cidrs={}",
-        config.security().auto_ban_enabled(),
-        config.security().block_private_outbound(),
-        config.security().blocked_outbound_cidrs().len()
-    ));
-
-    Ok(summary)
+    ServerManager::validate_config_and_certs(path)
 }
 
 fn run_server(config_path: PathBuf) -> Result<()> {
@@ -312,39 +237,20 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-fn make_skip_interval(period: Duration) -> tokio::time::Interval {
-    let mut ticker = tokio::time::interval(period);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    ticker
-}
-
 /// Periodically checks TLS certificate/key file identities and hot-reloads on renewal.
 fn spawn_cert_watcher(
     server_manager: Arc<ServerManager>,
-    mut shutdown_rx: watch::Receiver<()>,
-    mut cert_interval_rx: watch::Receiver<Duration>,
+    cert_interval_rx: watch::Receiver<Duration>,
 ) -> tokio::task::JoinHandle<()> {
+    let shutdown = server_manager.shutdown_token();
     tokio::spawn(async move {
-        let mut current_interval = *cert_interval_rx.borrow();
-        let mut ticker = make_skip_interval(current_interval);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown_rx.changed() => break,
-                Ok(()) = cert_interval_rx.changed() => {
-                    let updated = *cert_interval_rx.borrow();
-                    if updated != current_interval {
-                        current_interval = updated;
-                        ticker = make_skip_interval(current_interval);
-                        ticker.tick().await;
-                    }
-                }
-                _ = ticker.tick() => {
-                    server_manager.reload_certificates_if_changed().await;
-                }
+        run_dynamic_interval(cert_interval_rx, shutdown, || {
+            let mgr = Arc::clone(&server_manager);
+            async move {
+                mgr.reload_certificates_if_changed().await;
             }
-        }
+        })
+        .await;
     })
 }
 
@@ -358,7 +264,7 @@ async fn async_main(
     let (shutdown_tx, shutdown_rx) = watch::channel(());
     let server_manager = Arc::new(ServerManager::new_with_config(
         Arc::clone(&config),
-        Some(shutdown_rx.clone()),
+        Some(shutdown_rx),
     )?);
     server_manager.metrics().set_worker_threads(worker_threads);
 
@@ -379,7 +285,6 @@ async fn async_main(
                 watch::channel(config.security().cert_check_interval());
             cert_watcher = Some(spawn_cert_watcher(
                 Arc::clone(&server_manager),
-                shutdown_rx,
                 cert_interval_rx,
             ));
             run_signal_loop(&server_manager, &config_path, &cert_interval_tx).await
@@ -389,6 +294,7 @@ async fn async_main(
 
     let stop_time = Instant::now();
     let _ = shutdown_tx.send(());
+    server_manager.shutdown_token().cancel();
     if let Some(watcher) = cert_watcher {
         let _ = watcher.await;
     }
@@ -470,7 +376,11 @@ async fn run_signal_loop(
                 }
                 _ = sighup.recv() => {
                     info!("Received SIGHUP signal, reloading configuration from {}", config_path.display());
-                    match config::Config::from_file(config_path) {
+                    let path = config_path.to_path_buf();
+                    let load_res = tokio::task::spawn_blocking(move || config::Config::from_file(&path))
+                        .await
+                        .context("SIGHUP config reload task panicked")?;
+                    match load_res {
                         Ok(new_config) => {
                             if let Err(err) = server_manager.reload_config(&new_config).await {
                                 warn!("Hot-reload failed (keeping previous configuration): {}", err);

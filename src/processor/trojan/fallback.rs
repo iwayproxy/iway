@@ -9,7 +9,7 @@ use crate::metrics::{CountingStream, OutgoingConnGuard};
 
 /// Zero-copy (`splice(2)` on Linux, `copy_bidirectional` fallback on non-Linux) TCP
 /// fallback handler for plaintext probes when both client and upstream are raw `TcpStream`s.
-pub async fn handle_plaintext_fallback_tracked(
+pub(crate) async fn handle_plaintext_fallback_tracked(
     mut client_stream: TcpStream,
     fallback_addr: SocketAddr,
     connect_timeout: Duration,
@@ -17,7 +17,7 @@ pub async fn handle_plaintext_fallback_tracked(
 ) -> Result<()> {
     let mut fallback_stream =
         connect_fallback(&mut client_stream, fallback_addr, connect_timeout, outgoing).await?;
-    crate::net::io_uring_engine::relay_tcp_zero_copy(
+    crate::net::relay::relay_tcp_zero_copy(
         &mut client_stream,
         &mut fallback_stream,
         |n| {
@@ -36,7 +36,7 @@ pub async fn handle_plaintext_fallback_tracked(
     Ok(())
 }
 
-pub async fn handle_fallback_tracked<S>(
+pub(crate) async fn handle_fallback_tracked<S>(
     mut client_stream: S,
     prefix: &[u8],
     fallback_addr: SocketAddr,
@@ -55,13 +55,7 @@ where
         }
     }
     if let Some(guard) = outgoing {
-        let mut counted = CountingStream::for_connection(
-            fallback_stream,
-            guard.rx_counter(),
-            guard.tx_counter(),
-            guard.parent_rx_counter(),
-            guard.parent_tx_counter(),
-        );
+        let mut counted = CountingStream::for_outgoing(fallback_stream, guard);
         crate::net::relay::relay_tcp(&mut client_stream, &mut counted, 256 * 1024).await?;
     } else {
         crate::net::relay::relay_tcp(&mut client_stream, &mut fallback_stream, 256 * 1024).await?;
@@ -71,7 +65,7 @@ where
 }
 
 /// Serves a lightweight built-in HTTP response when no external `fallback_addr` is configured.
-pub async fn handle_default_response<S>(mut client_stream: S) -> Result<()>
+pub(crate) async fn handle_default_response<S>(mut client_stream: S) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {

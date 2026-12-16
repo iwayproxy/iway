@@ -16,11 +16,12 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
+use crate::common::ActivityTracker;
 use crate::config::DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION;
 use crate::metrics::{ActiveGuard, IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
 use crate::net::udp_batch::{RecvBatchControl, UdpRecvBatch};
 use crate::net::util::{
-    ActivityTracker, ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets,
+    ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets,
     is_transient_udp_recv_error, unmap_ipv4_mapped,
 };
 use crate::processor::tuic::reassembly::FragmentStore;
@@ -42,7 +43,7 @@ pub struct UdpSession {
     inner: Arc<UdpSessionInner>,
 }
 
-pub struct UdpSessionInner {
+struct UdpSessionInner {
     fragments: RwLock<FragmentStore>,
     max_reassembly_bytes: usize,
     reassembly_timeout: Duration,

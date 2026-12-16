@@ -7,20 +7,36 @@ use parking_lot::Mutex;
 use tokio::sync::{Semaphore, watch};
 use tracing::{debug, warn};
 
-use crate::config::DEFAULT_MAX_TASKS_PER_CONNECTION;
+use crate::config::UdpSessionConfig;
 use crate::metrics::{ClientEventKind, IncomingConnEntry, ServerMetrics};
 use crate::processor::tuic::{
     notifier::{AuthWaitResult, OneShotNotifier},
     session::UdpSession,
 };
 
-pub struct RuntimeContext {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UdpSessionSettings {
+    pub max_reassembly_bytes: usize,
+    pub session_timeout: Duration,
+    pub socket_timeout: Duration,
+    pub max_sessions: usize,
+}
+
+impl UdpSessionSettings {
+    pub(crate) fn from_config(cfg: &UdpSessionConfig) -> Self {
+        Self {
+            max_reassembly_bytes: cfg.max_reassembly_bytes_per_session(),
+            session_timeout: cfg.session_timeout(),
+            socket_timeout: cfg.socket_timeout(),
+            max_sessions: cfg.max_sessions(),
+        }
+    }
+}
+
+pub(crate) struct RuntimeContext {
     notifier: OneShotNotifier,
     udp_sessions: Arc<DashMap<u16, UdpSession>>,
-    max_reassembly_bytes: usize,
-    reassembly_timeout: Duration,
-    socket_timeout: Duration,
-    max_sessions: usize,
+    udp: UdpSessionSettings,
     task_slots: Arc<Semaphore>,
     metrics: Option<Arc<ServerMetrics>>,
     incoming: Option<Arc<IncomingConnEntry>>,
@@ -31,32 +47,9 @@ pub struct RuntimeContext {
 }
 
 impl RuntimeContext {
-    pub fn new(
+    pub(crate) fn new(
         notifier: OneShotNotifier,
-        max_reassembly_bytes: usize,
-        reassembly_timeout: Duration,
-        socket_timeout: Duration,
-        max_sessions: usize,
-    ) -> Self {
-        Self::with_task_limit(
-            notifier,
-            max_reassembly_bytes,
-            reassembly_timeout,
-            socket_timeout,
-            max_sessions,
-            DEFAULT_MAX_TASKS_PER_CONNECTION,
-            None,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_task_limit(
-        notifier: OneShotNotifier,
-        max_reassembly_bytes: usize,
-        reassembly_timeout: Duration,
-        socket_timeout: Duration,
-        max_sessions: usize,
+        udp: UdpSessionSettings,
         max_tasks_per_connection: usize,
         metrics: Option<Arc<ServerMetrics>>,
         incoming: Option<Arc<IncomingConnEntry>>,
@@ -64,10 +57,7 @@ impl RuntimeContext {
         Self {
             notifier,
             udp_sessions: Arc::new(DashMap::new()),
-            max_reassembly_bytes,
-            reassembly_timeout,
-            socket_timeout,
-            max_sessions,
+            udp,
             task_slots: Arc::new(Semaphore::new(max_tasks_per_connection.max(1))),
             metrics,
             incoming,
@@ -76,6 +66,10 @@ impl RuntimeContext {
             auth_recorded: AtomicBool::new(false),
             session_gate: Mutex::new(()),
         }
+    }
+
+    pub(crate) fn socket_timeout(&self) -> Duration {
+        self.udp.socket_timeout
     }
 
     pub fn with_handshake_done(mut self, rx: watch::Receiver<Option<bool>>) -> Self {
@@ -192,7 +186,7 @@ impl RuntimeContext {
 
     pub fn get_session(&self, associate_id: u16) -> anyhow::Result<UdpSession> {
         if let Some(session) = self.udp_sessions.get(&associate_id)
-            && session.touch_if_active(Instant::now(), self.reassembly_timeout)
+            && session.touch_if_active(Instant::now(), self.udp.session_timeout)
         {
             return Ok(session.clone());
         }
@@ -202,7 +196,7 @@ impl RuntimeContext {
         let existing_session = self.udp_sessions.get(&associate_id).map(|session| {
             (
                 session.clone(),
-                session.touch_if_active(now, self.reassembly_timeout),
+                session.touch_if_active(now, self.udp.session_timeout),
             )
         });
         match existing_session {
@@ -216,9 +210,9 @@ impl RuntimeContext {
 
         // Reap expired sessions (including uninitialized fragment-only sessions that never
         // spawned a recv loop) whenever the table grows beyond a small floor or hits its cap.
-        if self.udp_sessions.len() >= self.max_sessions || self.udp_sessions.len() >= 16 {
+        if self.udp_sessions.len() >= self.udp.max_sessions || self.udp_sessions.len() >= 16 {
             self.udp_sessions.retain(|_, session| {
-                if session.is_expired(now, self.reassembly_timeout) {
+                if session.is_expired(now, self.udp.session_timeout) {
                     session.close();
                     false
                 } else {
@@ -227,19 +221,19 @@ impl RuntimeContext {
             });
         }
 
-        if self.udp_sessions.len() >= self.max_sessions {
+        if self.udp_sessions.len() >= self.udp.max_sessions {
             warn!(
                 associate_id,
-                max_sessions = self.max_sessions,
+                max_sessions = self.udp.max_sessions,
                 "TUIC UDP association session limit reached"
             );
             anyhow::bail!("TUIC UDP association session limit reached");
         }
 
         let session = UdpSession::with_metrics(
-            self.max_reassembly_bytes,
-            self.reassembly_timeout,
-            self.socket_timeout,
+            self.udp.max_reassembly_bytes,
+            self.udp.session_timeout,
+            self.udp.socket_timeout,
             self.metrics.clone(),
             associate_id,
             self.incoming.clone(),
@@ -398,10 +392,15 @@ mod tests {
     fn context(timeout: Duration, max_sessions: usize) -> RuntimeContext {
         RuntimeContext::new(
             OneShotNotifier::default(),
-            1024,
-            timeout,
-            Duration::from_secs(3),
-            max_sessions,
+            UdpSessionSettings {
+                max_reassembly_bytes: 1024,
+                session_timeout: timeout,
+                socket_timeout: Duration::from_secs(3),
+                max_sessions,
+            },
+            crate::config::DEFAULT_MAX_TASKS_PER_CONNECTION,
+            None,
+            None,
         )
     }
 

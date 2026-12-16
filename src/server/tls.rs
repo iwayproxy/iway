@@ -10,8 +10,25 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 
-use crate::metrics::ServerMetrics;
 use crate::server::resolver::PeerAwareCertResolver;
+
+pub use crate::net::fast_tls::{FastTlsAcceptor, FastTlsStream};
+
+/// Metadata snapshot of a loaded TLS certificate for observability reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertSnapshot {
+    pub path: String,
+    pub expires_at: Option<u64>,
+}
+
+/// Validated, pre-parsed TLS certificate/key pair ready for infallible atomic commit.
+pub struct StagedTlsReload {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    identities: (Option<FileIdentity>, Option<FileIdentity>),
+    cert_key: Arc<CertifiedKey>,
+    expires_at: Option<u64>,
+}
 
 /// Snapshot of file metadata used to detect certificate/key renewals reliably across
 /// atomic renames, symlink rotations (Certbot/ACME/Kubernetes), and 1s-mtime filesystems.
@@ -47,17 +64,14 @@ impl TlsCertManager {
     }
 
     /// Loads the initial certificate and key, creates the `PeerAwareCertResolver`,
-    /// records file identities (captured before reading to avoid TOCTOU misses), and reports expiry.
-    pub fn init(&mut self, metrics: &ServerMetrics) -> Result<Arc<PeerAwareCertResolver>> {
-        let identities = (
-            file_identity(&self.cert_path),
-            file_identity(&self.key_path),
-        );
-        let (cert_key, expires_at) = Self::load_certified_key(&self.cert_path, &self.key_path)?;
-        let resolver = Arc::new(PeerAwareCertResolver::new(cert_key));
+    /// records file identities (captured before reading to avoid TOCTOU misses), and returns
+    /// certificate metadata for metrics reporting.
+    pub fn init(&mut self) -> Result<(Arc<PeerAwareCertResolver>, CertSnapshot)> {
+        let staged = Self::stage_reload(self.cert_path.clone(), self.key_path.clone())?;
+        let resolver = Arc::new(PeerAwareCertResolver::new(Arc::clone(&staged.cert_key)));
         self.resolver = Some(Arc::clone(&resolver));
-        self.record_loaded(identities, expires_at, metrics);
-        Ok(resolver)
+        let snapshot = self.finish_commit(staged);
+        Ok((resolver, snapshot))
     }
 
     /// Validates that a candidate certificate/key pair exists, parses cleanly, and matches
@@ -67,57 +81,75 @@ impl TlsCertManager {
         Ok(expires_at)
     }
 
-    /// Atomically loads and validates a certificate/key pair from candidate paths before
-    /// updating the active resolver, stored paths, identities, and metrics.
-    pub fn reload_from(
-        &mut self,
-        cert_path: PathBuf,
-        key_path: PathBuf,
-        metrics: &ServerMetrics,
-    ) -> Result<()> {
+    /// Reads, parses, and validates a candidate certificate/key pair from disk **once**,
+    /// capturing file identities beforehand to eliminate TOCTOU races between validation
+    /// and commit. Safe to run inside `tokio::task::spawn_blocking`.
+    pub fn stage_reload(cert_path: PathBuf, key_path: PathBuf) -> Result<StagedTlsReload> {
         let identities = (file_identity(&cert_path), file_identity(&key_path));
         let (cert_key, expires_at) = Self::load_certified_key(&cert_path, &key_path)?;
-        if let Some(resolver) = &self.resolver {
-            resolver.update(cert_key);
-        }
-        self.cert_path = cert_path;
-        self.key_path = key_path;
-        self.record_loaded(identities, expires_at, metrics);
-        Ok(())
-    }
-
-    fn record_loaded(
-        &mut self,
-        identities: (Option<FileIdentity>, Option<FileIdentity>),
-        expires_at: Option<u64>,
-        metrics: &ServerMetrics,
-    ) {
-        self.identities = identities;
-        metrics.register_certificate(
-            self.protocol,
-            self.cert_path.display().to_string(),
+        Ok(StagedTlsReload {
+            cert_path,
+            key_path,
+            identities,
+            cert_key,
             expires_at,
-        );
-        warn_if_cert_expiring(self.protocol, &self.cert_path, expires_at);
+        })
     }
 
-    /// Reloads the certificate/key from disk when either file's identity (mtime, size, or Unix dev/ino)
-    /// changed — catching symlink swaps (Certbot/ACME) and same-second atomic replacements.
-    pub fn reload_if_changed(&mut self, metrics: &ServerMetrics) -> Result<bool> {
-        if self.resolver.is_none() {
-            return Ok(false);
+    /// Infallibly swaps a previously staged certificate/key pair into the active resolver,
+    /// updates tracked paths and file identities, and returns the certificate snapshot.
+    pub fn commit_reload(&mut self, staged: StagedTlsReload) -> CertSnapshot {
+        if let Some(resolver) = &self.resolver {
+            resolver.update(Arc::clone(&staged.cert_key));
         }
+        self.finish_commit(staged)
+    }
+
+    fn finish_commit(&mut self, staged: StagedTlsReload) -> CertSnapshot {
+        self.cert_path = staged.cert_path;
+        self.key_path = staged.key_path;
+        self.identities = staged.identities;
+        warn_if_cert_expiring(self.protocol, &self.cert_path, staged.expires_at);
+        CertSnapshot {
+            path: self.cert_path.display().to_string(),
+            expires_at: staged.expires_at,
+        }
+    }
+
+    /// Returns `(cert_path, key_path)` if the resolver is initialized and either file's
+    /// identity (mtime, size, or Unix dev/ino) has changed on disk.
+    pub fn changed_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        self.resolver.as_ref()?;
         let current = (
             file_identity(&self.cert_path),
             file_identity(&self.key_path),
         );
         if current == self.identities || current.0.is_none() || current.1.is_none() {
-            return Ok(false);
+            return None;
         }
-        let cert_path = self.cert_path.clone();
-        let key_path = self.key_path.clone();
-        self.reload_from(cert_path, key_path, metrics)?;
-        Ok(true)
+        Some((self.cert_path.clone(), self.key_path.clone()))
+    }
+
+    /// Reloads the certificate/key from disk when either file's identity (mtime, size, or Unix dev/ino)
+    /// changed — catching symlink swaps (Certbot/ACME) and same-second atomic replacements.
+    pub fn reload_if_changed(&mut self) -> Result<Option<CertSnapshot>> {
+        let Some((cert_path, key_path)) = self.changed_paths() else {
+            return Ok(None);
+        };
+        let staged = Self::stage_reload(cert_path, key_path)?;
+        Ok(Some(self.commit_reload(staged)))
+    }
+
+    /// Async helper that checks file identities and, if changed, offloads PEM parsing and
+    /// key verification to a blocking worker thread before atomically committing the update.
+    pub async fn reload_if_changed_async(&mut self) -> Result<Option<CertSnapshot>> {
+        let Some((cert_path, key_path)) = self.changed_paths() else {
+            return Ok(None);
+        };
+        let staged = tokio::task::spawn_blocking(move || Self::stage_reload(cert_path, key_path))
+            .await
+            .context("Certificate reload task panicked")??;
+        Ok(Some(self.commit_reload(staged)))
     }
 
     #[cfg(test)]
@@ -696,11 +728,11 @@ mod tests {
         std::fs::write(&cert_path, &cert_bytes).unwrap();
         std::fs::write(&key_path, &key_bytes).unwrap();
 
-        let metrics = ServerMetrics::new();
         let mut mgr = TlsCertManager::new("TUIC v5", cert_path.clone(), key_path.clone());
-        let _resolver = mgr.init(&metrics).unwrap();
+        let (_resolver, snap) = mgr.init().unwrap();
+        assert_eq!(snap.path, cert_path.display().to_string());
         // Unchanged files must not trigger reload.
-        assert!(!mgr.reload_if_changed(&metrics).unwrap());
+        assert!(mgr.reload_if_changed().unwrap().is_none());
 
         // Append a trailing newline so length changes (and on Unix, atomic rename also changes inode)
         // even if the filesystem has coarse mtime granularity.
@@ -718,10 +750,10 @@ mod tests {
         }
 
         assert!(
-            mgr.reload_if_changed(&metrics).unwrap(),
+            mgr.reload_if_changed().unwrap().is_some(),
             "atomic cert replacement must be detected by FileIdentity"
         );
-        assert!(!mgr.reload_if_changed(&metrics).unwrap());
+        assert!(mgr.reload_if_changed().unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

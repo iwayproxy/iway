@@ -240,16 +240,10 @@ async fn relay_quic_tcp(
     let quic_to_tcp_progress = AtomicBool::new(false);
     let tcp_to_quic_progress = AtomicBool::new(false);
 
-    let tx_counters = BatchedByteCounter::with_sharded_and_connection(
-        Arc::clone(&metrics.tuic.bytes_tx),
-        outgoing.tx_counter(),
-        outgoing.parent_tx_counter(),
-    );
-    let rx_counters = BatchedByteCounter::with_sharded_and_connection(
-        Arc::clone(&metrics.tuic.bytes_rx),
-        outgoing.rx_counter(),
-        outgoing.parent_rx_counter(),
-    );
+    let tx_counters =
+        BatchedByteCounter::with_sharded_tx(Arc::clone(&metrics.tuic.bytes_tx), outgoing);
+    let rx_counters =
+        BatchedByteCounter::with_sharded_rx(Arc::clone(&metrics.tuic.bytes_rx), outgoing);
 
     let mut quic_to_tcp = Box::pin(copy_quic_to_tcp_counted(
         &mut quic_recv,
@@ -425,16 +419,17 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
     Ok(total)
 }
 
-async fn copy_tcp_to_quic_counted<R: AsyncReadExt + Unpin>(
-    tcp_read: &mut R,
+async fn copy_tcp_to_quic_counted(
+    tcp_read: &mut tokio::net::tcp::OwnedReadHalf,
     quic_send: &mut SendStream,
     mut counters: BatchedByteCounter,
     progress: &AtomicBool,
 ) -> Result<u64> {
     const INITIAL_SLAB_CAPACITY: usize = 256 * 1024;
-    const MAX_SLAB_CAPACITY: usize = 1024 * 1024;
+    const MAX_SLAB_CAPACITY: usize = 2 * 1024 * 1024;
     const MIN_READ_CAPACITY: usize = 64 * 1024;
-    const MAX_READ_CAPACITY: usize = 256 * 1024;
+    const MAX_READ_CAPACITY: usize = 512 * 1024;
+    const COALESCE_TARGET: usize = 256 * 1024;
 
     let mut slab_capacity = INITIAL_SLAB_CAPACITY;
     let mut min_read_capacity = MIN_READ_CAPACITY;
@@ -449,14 +444,25 @@ async fn copy_tcp_to_quic_counted<R: AsyncReadExt + Unpin>(
         if n == 0 {
             break;
         }
-        if n >= min_read_capacity {
+        // Coalesce any immediately-buffered kernel TCP bytes without blocking so bulk
+        // downloads submit larger `Bytes` slabs and minimize QUIC connection-mutex wakeups.
+        while buf.len() < COALESCE_TARGET && buf.capacity() - buf.len() >= 16 * 1024 {
+            match tcp_read.try_read_buf(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let chunk_len = buf.len();
+        if chunk_len >= min_read_capacity {
             slab_capacity = (slab_capacity * 2).min(MAX_SLAB_CAPACITY);
             min_read_capacity = (min_read_capacity * 2).min(MAX_READ_CAPACITY);
         }
         let chunk = buf.split().freeze();
         quic_send.write_chunk(chunk).await?;
         progress.store(true, Ordering::Relaxed);
-        let delta = n as u64;
+        let delta = chunk_len as u64;
         counters.record(delta);
         total += delta;
     }

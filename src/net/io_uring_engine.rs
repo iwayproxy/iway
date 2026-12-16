@@ -17,8 +17,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tokio::net::UdpSocket;
 
-pub use crate::net::relay::relay_tcp_zero_copy;
-
 async fn send_owned_via_udp_batch(
     socket: &UdpSocket,
     packets: &[(SocketAddr, Bytes)],
@@ -390,14 +388,16 @@ mod imp {
     }
 
     pub fn init(enabled: bool) -> bool {
+        let _init_guard = INIT_LOCK.lock();
         if !enabled {
+            IO_URING_ACTIVE.store(false, Ordering::Release);
             return false;
         }
         if IO_URING_ACTIVE.load(Ordering::Acquire) {
             return true;
         }
-        let _init_guard = INIT_LOCK.lock();
-        if IO_URING_ACTIVE.load(Ordering::Acquire) {
+        if ENGINE.get().is_some() {
+            IO_URING_ACTIVE.store(true, Ordering::Release);
             return true;
         }
         match start_driver() {
@@ -435,6 +435,7 @@ mod imp {
         packets: &[(SocketAddr, Bytes)],
     ) -> io::Result<usize> {
         if packets.len() >= 2
+            && IO_URING_ACTIVE.load(Ordering::Acquire)
             && let Some(engine) = ENGINE.get()
             && let Ok(outcome) = engine.send_batch(socket, packets).await
         {

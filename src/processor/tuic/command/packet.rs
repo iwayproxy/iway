@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Result, bail};
 use quinn::Connection;
@@ -10,13 +9,11 @@ use crate::processor::tuic::context::RuntimeContext;
 use crate::processor::tuic::session::UdpRelayMode;
 use crate::protocol::tuic::command::packet::Packet;
 
-pub struct PacketProcessor {
-    resolve_timeout: Duration,
-}
+pub struct PacketProcessor;
 
 impl PacketProcessor {
-    pub fn new(resolve_timeout: Duration) -> Self {
-        Self { resolve_timeout }
+    pub fn new() -> Self {
+        Self
     }
 
     pub async fn process(
@@ -64,7 +61,7 @@ impl PacketProcessor {
         };
         let remote_addr = resolve_udp_target(
             target,
-            self.resolve_timeout,
+            context.socket_timeout(),
             "TUIC v5",
             connection.remote_address(),
             context.metrics().map(Arc::as_ref),
@@ -90,7 +87,11 @@ impl PacketProcessor {
             // On IPv4-only hosts where DNS returned IPv6 first, fall back to a cached IPv4
             // address for the same domain when the kernel reports IPv6 unreachable.
             if crate::net::util::is_udp_unreachable_error(&err)
-                && let Some(v4_addr) = lookup_allowed_v4_fallback(target, remote_addr)
+                && let Some(v4_addr) = lookup_allowed_v4_fallback(
+                    target,
+                    remote_addr,
+                    context.metrics().map(Arc::as_ref),
+                )
             {
                 session.set_last_target_resolved(&address, v4_addr);
                 session

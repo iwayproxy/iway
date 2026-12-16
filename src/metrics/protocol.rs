@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde::Serialize;
 
+use crate::common::ShardedCounter;
 use crate::metrics::OutgoingConnGuard;
-use crate::net::util::ShardedCounter;
 
 /// RAII guard that increments an active counter on creation and decrements on drop,
 /// preventing drift on early returns, cancellations, or panics.

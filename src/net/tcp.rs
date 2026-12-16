@@ -7,12 +7,6 @@ use tokio::task::JoinSet;
 /// Default TCP listen backlog sized to absorb connection bursts cleanly.
 pub const DEFAULT_TCP_LISTEN_BACKLOG: i32 = 1024;
 
-/// Binds a non-blocking TCP listener with `SO_REUSEADDR`, dual-stack `IPV6_V6ONLY = false`
-/// for unspecified IPv6 addresses (`[::]`), and a tuned listen backlog.
-pub fn bind_tcp_listener(addr: SocketAddr, backlog: i32) -> std::io::Result<TcpListener> {
-    bind_tcp_listener_with_reuse_port(addr, backlog, false)
-}
-
 /// Binds a non-blocking TCP listener with `SO_REUSEADDR`, dual-stack `IPV6_V6ONLY = false`,
 /// a tuned listen backlog, and optional `SO_REUSEPORT` (Unix) for multi-acceptor sharding.
 pub fn bind_tcp_listener_with_reuse_port(
@@ -281,8 +275,12 @@ mod tests {
 
     #[tokio::test]
     async fn bind_tcp_listener_accepts_loopback_connections() {
-        let listener =
-            bind_tcp_listener("127.0.0.1:0".parse().unwrap(), DEFAULT_TCP_LISTEN_BACKLOG).unwrap();
+        let listener = bind_tcp_listener_with_reuse_port(
+            "127.0.0.1:0".parse().unwrap(),
+            DEFAULT_TCP_LISTEN_BACKLOG,
+            false,
+        )
+        .unwrap();
         let addr = listener.local_addr().unwrap();
 
         let client = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });

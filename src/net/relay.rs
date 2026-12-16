@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 pub const DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 const RELAY_BUF_POOL_MAX_PER_THREAD: usize = 8;
-const RELAY_BUF_POOL_MAX_CAP: usize = 256 * 1024;
+const RELAY_BUF_POOL_MAX_CAP: usize = 512 * 1024;
 const TLS_RECORD_MAX_PLAINTEXT: usize = 16 * 1024;
 
 /// Polls `fut` until completion or until `idle_timeout` elapses with no forward progress
@@ -668,11 +668,6 @@ mod splice_imp {
     use std::io;
     use std::sync::atomic::AtomicBool;
 
-    #[inline]
-    pub(super) fn total_bytes() -> u64 {
-        0
-    }
-
     pub(super) async fn relay_one_way<F>(
         reader: &mut tokio::net::tcp::ReadHalf<'_>,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
@@ -687,6 +682,7 @@ mod splice_imp {
 }
 
 /// Total bytes transferred via Linux kernel `splice(2)` zero-copy TCP relays.
+#[cfg(target_os = "linux")]
 #[inline]
 pub fn splice_bytes_total() -> u64 {
     splice_imp::total_bytes()

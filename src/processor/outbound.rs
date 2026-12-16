@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::metrics::{IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
-use crate::net::acl::{allow_and_normalize, filter_allowed_addrs};
+use crate::net::acl::allow_and_normalize as global_allow_and_normalize;
 use crate::net::dns::{
     invalidate_host, lookup_cached, lookup_cached_all, lookup_cached_v4, record_tcp_winner,
     resolve_host,
@@ -131,6 +131,7 @@ pub(crate) fn outgoing_client_addr(
 pub(crate) fn lookup_allowed_v4_fallback(
     target: OutboundTarget<'_>,
     failed_target: SocketAddr,
+    metrics: Option<&ServerMetrics>,
 ) -> Option<SocketAddr> {
     if !failed_target.is_ipv6() {
         return None;
@@ -138,7 +139,11 @@ pub(crate) fn lookup_allowed_v4_fallback(
     let OutboundTarget::Domain(host, port) = target else {
         return None;
     };
-    allow_and_normalize(lookup_cached_v4(host, port)?)
+    let candidate = lookup_cached_v4(host, port)?;
+    match metrics {
+        Some(m) => m.allow_and_normalize(candidate),
+        None => global_allow_and_normalize(candidate),
+    }
 }
 
 /// Validates a resolved UDP target against the active ACL policy, recording an ACL block
@@ -150,7 +155,10 @@ pub(crate) fn allow_udp_target(
     client_addr: SocketAddr,
     metrics: Option<&ServerMetrics>,
 ) -> Option<SocketAddr> {
-    let allowed = allow_and_normalize(raw_addr);
+    let allowed = match metrics {
+        Some(m) => m.allow_and_normalize(raw_addr),
+        None => global_allow_and_normalize(raw_addr),
+    };
     if allowed.is_none()
         && let Some(metrics) = metrics
     {
@@ -246,7 +254,7 @@ async fn retry_with_fresh_dns(
     let Ok(Ok(fresh_addrs)) = fresh else {
         return None;
     };
-    let Ok(allowed) = filter_allowed_addrs(fresh_addrs) else {
+    let Ok(allowed) = ctx.metrics.filter_allowed_addrs(fresh_addrs) else {
         return None;
     };
     if allowed == previous_addrs {
@@ -293,7 +301,7 @@ pub(crate) async fn dial_outbound_tcp(
         }
     };
 
-    let target_addrs = match filter_allowed_addrs(target_addrs) {
+    let target_addrs = match ctx.metrics.filter_allowed_addrs(target_addrs) {
         Ok(addrs) => addrs,
         Err(err) => {
             ctx.metrics.record_acl_block(

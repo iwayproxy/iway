@@ -31,8 +31,8 @@ use iway::protocol::tuic::command::Command as TuicCommand;
 use iway::protocol::tuic::command::packet::Packet as TuicPacket;
 use iway::server::resolver::PeerAwareCertResolver;
 use iway::server::tls::{
-    TLS_PROTOCOL_VERSIONS, build_certified_key, build_tls_provider, build_tls_server_config,
-    load_certs, load_key,
+    FastTlsAcceptor, TLS_PROTOCOL_VERSIONS, build_certified_key, build_tls_provider,
+    build_tls_server_config, load_certs, load_key,
 };
 use iway::server::{
     build_tuic_endpoint_config, build_tuic_transport_config, wrap_fast_quic_udp_socket,
@@ -424,7 +424,7 @@ fn bench_relay_throughput(c: &mut Criterion) {
     const TLS_TRANSFER_BYTES: usize = 4 * 1024 * 1024;
     let tls_payload = Arc::new(vec![0x3Cu8; TLS_TRANSFER_BYTES]);
     let server_tls_cfg = Arc::new(build_tls_server_config(load_bench_resolver()).unwrap());
-    let tls_acceptor = tokio_rustls::TlsAcceptor::from(server_tls_cfg);
+    let tls_acceptor = FastTlsAcceptor::new(server_tls_cfg);
     let client_provider = build_tls_provider();
     let client_tls_cfg = Arc::new(
         rustls::ClientConfig::builder_with_provider(Arc::clone(&client_provider))
@@ -465,8 +465,7 @@ fn bench_relay_throughput(c: &mut Criterion) {
                 let proxy_task = tokio::spawn(async move {
                     let (client_tcp, _) = proxy_listener.accept().await.unwrap();
                     let _ = client_tcp.set_nodelay(true);
-                    let mut tls_stream = acceptor.accept(client_tcp).await.unwrap();
-                    tls_stream.get_mut().1.set_buffer_limit(Some(1024 * 1024));
+                    let tls_stream = acceptor.accept(client_tcp).await.unwrap();
                     let upstream_tcp = tokio::net::TcpStream::connect(upstream_addr).await.unwrap();
                     let _ = upstream_tcp.set_nodelay(true);
                     let rx_counter = Arc::new(iway::net::util::ShardedCounter::new());
@@ -519,8 +518,7 @@ fn bench_relay_throughput(c: &mut Criterion) {
                 let proxy_task = tokio::spawn(async move {
                     let (client_tcp, _) = proxy_listener.accept().await.unwrap();
                     let _ = client_tcp.set_nodelay(true);
-                    let mut tls_stream = acceptor.accept(client_tcp).await.unwrap();
-                    tls_stream.get_mut().1.set_buffer_limit(Some(1024 * 1024));
+                    let tls_stream = acceptor.accept(client_tcp).await.unwrap();
                     let upstream_tcp = tokio::net::TcpStream::connect(upstream_addr).await.unwrap();
                     let _ = upstream_tcp.set_nodelay(true);
                     let rx_counter = Arc::new(iway::net::util::ShardedCounter::new());
@@ -616,8 +614,7 @@ fn bench_relay_throughput(c: &mut Criterion) {
                             let rx = Arc::clone(&rx_counter);
                             let tx = Arc::clone(&tx_counter);
                             handles.push(tokio::spawn(async move {
-                                let mut tls_stream = acc.accept(client_tcp).await.unwrap();
-                                tls_stream.get_mut().1.set_buffer_limit(Some(1024 * 1024));
+                                let tls_stream = acc.accept(client_tcp).await.unwrap();
                                 let upstream_tcp =
                                     tokio::net::TcpStream::connect(upstream_addr).await.unwrap();
                                 let _ = upstream_tcp.set_nodelay(true);

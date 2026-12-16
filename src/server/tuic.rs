@@ -1,29 +1,30 @@
+use std::any::Any;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crate::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
+use crate::authenticate::tuic::TuicAuthenticationManager;
+use crate::common::SecretBytes;
 use crate::metrics::{ClientEventKind, ServerMetrics};
 use crate::net::quic_cc::TuicBbrConfig;
 use crate::net::quic_udp::wrap_fast_quic_udp_socket;
 use crate::net::util::bind_tuned_udp_socket_with_reuse_port;
 use crate::processor::tuic::TuicConnectionProcessor;
-use crate::processor::tuic::context::RuntimeContext;
+use crate::processor::tuic::context::{RuntimeContext, UdpSessionSettings};
 use crate::processor::tuic::notifier::OneShotNotifier;
-use crate::server::tls::{TlsCertManager, build_quic_tls_server_config};
+use crate::server::tls::{StagedTlsReload, TlsCertManager, build_quic_tls_server_config};
 
 use super::{
     Server, ServerStatus, bind_reuse_port_shards, drain_connections, join_all_first_error,
-    wait_for_connection_slot, wait_for_shutdown,
+    wait_for_connection_slot,
 };
 
 use anyhow::{Context, Error, Result, bail};
 use async_trait::async_trait;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig, VarInt};
-use tokio::sync::watch::Receiver;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
@@ -37,14 +38,13 @@ pub struct TuicServer {
     auth: Arc<TuicAuthenticationManager>,
     status: ServerStatus,
     accept_ctx: Arc<TuicAcceptContext>,
-    shutdown_rx: Option<Receiver<()>>,
     accept_tasks: Vec<JoinHandle<Result<(), Error>>>,
 }
 
 impl TuicServer {
     pub fn new_with_config(
         config: Arc<crate::config::Config>,
-        shutdown_rx: Option<Receiver<()>>,
+        shutdown: CancellationToken,
         metrics: Arc<ServerMetrics>,
     ) -> Result<Self, Error> {
         let socket: SocketAddr = config
@@ -74,18 +74,13 @@ impl TuicServer {
 
         let accept_ctx = Arc::new(TuicAcceptContext {
             processor,
-            max_reassembly_bytes_per_session: config
-                .udp_session()
-                .max_reassembly_bytes_per_session(),
-            max_udp_sessions: config.udp_session().max_sessions(),
-            session_timeout: config.udp_session().session_timeout(),
-            socket_timeout: config.udp_session().socket_timeout(),
+            udp: UdpSessionSettings::from_config(config.udp_session()),
             connection_slots: Arc::new(tokio::sync::Semaphore::new(max_connections)),
             max_tasks_per_connection: config.runtime().max_tasks_per_connection(),
             connection_handshake_timeout: config.runtime().tls_handshake_timeout(),
             auth_timeout: config.runtime().auth_timeout(),
             shutdown_grace_period: config.runtime().shutdown_grace_period(),
-            shutdown: CancellationToken::new(),
+            shutdown,
             metrics,
         });
 
@@ -102,7 +97,6 @@ impl TuicServer {
             auth,
             status: ServerStatus::Initializing(Instant::now()),
             accept_ctx,
-            shutdown_rx,
             accept_tasks: Vec::new(),
         })
     }
@@ -133,10 +127,7 @@ fn record_handshake_failure(
 
 struct TuicAcceptContext {
     processor: Arc<TuicConnectionProcessor>,
-    max_reassembly_bytes_per_session: usize,
-    max_udp_sessions: usize,
-    session_timeout: Duration,
-    socket_timeout: Duration,
+    udp: UdpSessionSettings,
     connection_slots: Arc<tokio::sync::Semaphore>,
     max_tasks_per_connection: usize,
     connection_handshake_timeout: Duration,
@@ -146,11 +137,7 @@ struct TuicAcceptContext {
     metrics: Arc<ServerMetrics>,
 }
 
-async fn run_accept_loop(
-    endpoint: Endpoint,
-    ctx: Arc<TuicAcceptContext>,
-    mut shutdown_rx: Option<Receiver<()>>,
-) -> Result<(), Error> {
+async fn run_accept_loop(endpoint: Endpoint, ctx: Arc<TuicAcceptContext>) -> Result<(), Error> {
     let mut connections = JoinSet::new();
 
     loop {
@@ -158,7 +145,6 @@ async fn run_accept_loop(
             &ctx.connection_slots,
             &mut connections,
             &ctx.shutdown,
-            &mut shutdown_rx,
             "TUIC v5",
         )
         .await
@@ -169,11 +155,6 @@ async fn run_accept_loop(
         let incoming = tokio::select! {
             biased;
             _ = ctx.shutdown.cancelled() => break,
-            _ = wait_for_shutdown(&mut shutdown_rx) => {
-                info!("TUIC server received shutdown signal");
-                ctx.shutdown.cancel();
-                break;
-            }
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result {
                     debug!("TUIC connection task failed: {}", error);
@@ -377,12 +358,9 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
             Some(true)
         });
     let context = Arc::new(
-        RuntimeContext::with_task_limit(
+        RuntimeContext::new(
             OneShotNotifier::with_timeout(ctx.auth_timeout),
-            ctx.max_reassembly_bytes_per_session,
-            ctx.session_timeout,
-            ctx.socket_timeout,
-            ctx.max_udp_sessions,
+            ctx.udp,
             ctx.max_tasks_per_connection,
             Some(Arc::clone(&ctx.metrics)),
             Some(incoming_guard.entry()),
@@ -392,6 +370,16 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
     );
     let connection = Arc::new(connection);
     debug!("New TUIC connection (ID: {})", connection.stable_id());
+
+    let shutdown_watcher = async {
+        tokio::select! {
+            biased;
+            _ = connection.closed() => {}
+            _ = ctx.shutdown.cancelled() => {
+                connection.close(0u32.into(), b"Server shutdown");
+            }
+        }
+    };
 
     let handshake_monitor = async {
         if let Some(zero_rtt) = zero_rtt_accepted {
@@ -408,7 +396,8 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
         }
     };
 
-    let ((), uni_result, bidi_result, datagram_result) = tokio::join!(
+    let ((), (), uni_result, bidi_result, datagram_result) = tokio::join!(
+        shutdown_watcher,
         handshake_monitor,
         ctx.processor
             .process_uni(Arc::clone(&context), Arc::clone(&connection)),
@@ -456,26 +445,27 @@ pub fn build_tuic_transport_config() -> Result<TransportConfig, Error> {
         .black_hole_cooldown(Duration::from_secs(60));
 
     let mut bbr = TuicBbrConfig::default();
-    // Loss-tolerant BBRv2-style congestion control with a 256 KiB initial window:
-    // avoids CUBIC's gradual collapse under random WAN packet loss (0.2-2%) and fixes Quinn's
-    // experimental BBR startup ProbeRtt stall, keeping WAN speed flat and high over long flows.
-    bbr.initial_window(256 * 1024);
+    // Loss-tolerant BBRv2-style congestion control with a 512 KiB initial window:
+    // avoids CUBIC's gradual collapse under random WAN packet loss (0.2-2%), eliminates
+    // pacer starvation on jittery/low-RTT links, and ramps up 2x faster on WAN BDP paths
+    // without overflowing shared OS UDP RX buffers under multi-connection fan-in.
+    bbr.initial_window(512 * 1024);
 
     // Keep `initial_mtu` at the RFC 9000 §14.1 safe floor (1200 B UDP payload) so large
     // post-quantum TLS 1.3 handshake flights never black-hole on constrained-MTU paths.
-    // Leave `ack_frequency_config` at `None` (RFC default) so clients with a 25 ms `min_ack_delay`
-    // never stall waiting for batched ACKs or delay loss recovery on WAN paths.
+    // Leave `ack_frequency_config` at `None` (RFC default = ACK every 2 packets) so tail
+    // bursts at the end of a stream/request never incur a `max_ack_delay` wait.
     // Keep `send_fairness(true)` (Quinn default) so a sustained bulk download on one stream
     // never starves sibling TCP streams or QUIC-mode UDP replies sharing the TUIC connection.
     tc.max_concurrent_bidi_streams(1024u32.into())
         .max_concurrent_uni_streams(1024u32.into())
-        .stream_receive_window(VarInt::from_u32(16 * 1024 * 1024))
-        .receive_window(VarInt::from_u32(32 * 1024 * 1024))
-        .send_window(32 * 1024 * 1024)
+        .stream_receive_window(VarInt::from_u32(32 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(64 * 1024 * 1024))
+        .send_window(64 * 1024 * 1024)
         .packet_threshold(5)
-        .datagram_receive_buffer_size(Some(4 * 1024 * 1024))
-        .datagram_send_buffer_size(4 * 1024 * 1024)
-        .initial_rtt(Duration::from_millis(100))
+        .datagram_receive_buffer_size(Some(8 * 1024 * 1024))
+        .datagram_send_buffer_size(8 * 1024 * 1024)
+        .initial_rtt(Duration::from_millis(25))
         .initial_mtu(1200)
         .min_mtu(1200)
         .mtu_discovery_config(Some(mtu_discovery))
@@ -496,7 +486,12 @@ impl Server for TuicServer {
     }
 
     async fn init(&mut self) -> Result<Instant, Error> {
-        let cert_resolver = self.certs.init(&self.accept_ctx.metrics)?;
+        let (cert_resolver, cert_snap) = self.certs.init()?;
+        self.accept_ctx.metrics.register_certificate(
+            self.name,
+            cert_snap.path,
+            cert_snap.expires_at,
+        );
 
         let mut rustls_config = build_quic_tls_server_config(cert_resolver)?;
 
@@ -578,7 +573,6 @@ impl Server for TuicServer {
             self.accept_tasks.push(tokio::spawn(run_accept_loop(
                 ep.clone(),
                 Arc::clone(&self.accept_ctx),
-                self.shutdown_rx.clone(),
             )));
         }
 
@@ -591,76 +585,84 @@ impl Server for TuicServer {
     }
 
     async fn stop(&mut self) -> Result<Instant, Error> {
-        match self.status {
-            ServerStatus::Running(_) | ServerStatus::Initialized(_) => {
-                info!("Stopping TUIC server");
-                self.status = ServerStatus::Stopped(Instant::now());
-                self.accept_ctx
-                    .metrics
-                    .set_server_status(self.name, "Stopped");
-                self.accept_ctx.shutdown.cancel();
-
-                for ep in &self.eps {
-                    ep.close(0u32.into(), b"Server shutdown");
-                }
-                if !self.eps.is_empty() {
-                    info!("TUIC endpoint(s) closed");
-                }
-                self.eps.clear();
-                join_all_first_error(self.accept_tasks.drain(..), "TUIC accept loop task failed")
-                    .await?;
-                Ok(Instant::now())
-            }
-            ServerStatus::Initializing(_) => bail!("Cannot stop: server is still initializing"),
-            ServerStatus::Stopped(instant) => bail!("Server is already stopped at {:?}", instant),
+        let instant = Instant::now();
+        if matches!(self.status, ServerStatus::Stopped(_)) {
+            return Ok(instant);
         }
+
+        info!("Stopping TUIC server");
+        self.status = ServerStatus::Stopped(instant);
+        self.accept_ctx
+            .metrics
+            .set_server_status(self.name, "Stopped");
+        self.accept_ctx.shutdown.cancel();
+
+        for ep in &self.eps {
+            ep.close(0u32.into(), b"Server shutdown");
+        }
+        if !self.eps.is_empty() {
+            info!("TUIC endpoint(s) closed");
+        }
+        self.eps.clear();
+        join_all_first_error(self.accept_tasks.drain(..), "TUIC accept loop task failed").await?;
+        Ok(Instant::now())
     }
 
     fn status(&self) -> &ServerStatus {
         &self.status
     }
 
-    async fn validate_reload(&self, config: &crate::config::Config) -> Result<(), Error> {
-        let plan = prepare_reload(config)?;
-        TlsCertManager::validate_pair(&plan.cert_path, &plan.key_path)?;
-        Ok(())
+    async fn prepare_reload(
+        &self,
+        config: &crate::config::Config,
+    ) -> Result<Box<dyn Any + Send>, Error> {
+        if !config.tuic().enabled() {
+            bail!("Cannot disable running TUIC server via hot-reload; restart required");
+        }
+        let users = config.tuic().parse_users()?;
+        let cert_path = PathBuf::from(config.tuic().cert_path());
+        let key_path = PathBuf::from(config.tuic().key_path());
+        let staged_tls =
+            tokio::task::spawn_blocking(move || TlsCertManager::stage_reload(cert_path, key_path))
+                .await
+                .context("TUIC TLS reload task panicked")??;
+        Ok(Box::new(StagedTuicReload { users, staged_tls }))
     }
 
-    async fn reload_config(&mut self, config: &crate::config::Config) -> Result<(), Error> {
-        let plan = prepare_reload(config)?;
-        let user_count = plan.users.len();
-
-        // Load and validate the new TLS certificate before mutating auth or stored paths.
-        self.certs
-            .reload_from(plan.cert_path, plan.key_path, &self.accept_ctx.metrics)?;
-        self.auth.update_users(plan.users);
+    fn commit_reload(&mut self, staged: Box<dyn Any + Send>) {
+        let Ok(staged) = staged.downcast::<StagedTuicReload>() else {
+            return;
+        };
+        let user_count = staged.users.len();
+        let cert_snap = self.certs.commit_reload(staged.staged_tls);
+        self.accept_ctx.metrics.register_certificate(
+            self.name,
+            cert_snap.path,
+            cert_snap.expires_at,
+        );
+        self.auth.update_users(staged.users);
         info!(
             "[TUIC v5] Hot-reloaded TLS certificate and {} user(s)",
             user_count
         );
-        Ok(())
     }
 
     async fn reload_cert_if_changed(&mut self) -> Result<bool, Error> {
-        self.certs.reload_if_changed(&self.accept_ctx.metrics)
+        let Some(cert_snap) = self.certs.reload_if_changed_async().await? else {
+            return Ok(false);
+        };
+        self.accept_ctx.metrics.register_certificate(
+            self.name,
+            cert_snap.path,
+            cert_snap.expires_at,
+        );
+        Ok(true)
     }
 }
 
-struct TuicReloadPlan {
+struct StagedTuicReload {
     users: Vec<(uuid::Uuid, Arc<SecretBytes>)>,
-    cert_path: PathBuf,
-    key_path: PathBuf,
-}
-
-fn prepare_reload(config: &crate::config::Config) -> Result<TuicReloadPlan, Error> {
-    if !config.tuic().enabled() {
-        bail!("Cannot disable running TUIC server via hot-reload; restart required");
-    }
-    Ok(TuicReloadPlan {
-        users: config.tuic().parse_users()?,
-        cert_path: PathBuf::from(config.tuic().cert_path()),
-        key_path: PathBuf::from(config.tuic().key_path()),
-    })
+    staged_tls: StagedTlsReload,
 }
 
 #[cfg(test)]
@@ -685,7 +687,7 @@ mod tests {
         );
         assert!(
             debug_repr.contains("ack_frequency_config: None"),
-            "ack_frequency_config should stay None so WAN clients never stall on min_ack_delay: {debug_repr}"
+            "ack_frequency_config should stay None so tail bursts never incur max_ack_delay waits: {debug_repr}"
         );
         assert!(
             debug_repr.contains("send_fairness: true"),

@@ -1,5 +1,7 @@
 use std::{
+    any::Any,
     net::SocketAddr,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -10,28 +12,20 @@ use monitor::MonitorServer;
 use tokio::sync::{Mutex, Semaphore, watch::Receiver};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use trojan::TrojanServer;
 use tuic::TuicServer;
 
 use crate::metrics::ServerMetrics;
+use crate::server::tls::{TlsCertManager, cert_remaining_days};
 
 mod monitor;
 pub mod resolver;
 pub mod tls;
 mod trojan;
-pub mod trojan_fallback;
 mod tuic;
 pub use crate::net::quic_udp::wrap_fast_quic_udp_socket;
 pub use tuic::{build_tuic_endpoint_config, build_tuic_transport_config};
-
-pub(super) async fn wait_for_shutdown(shutdown_rx: &mut Option<Receiver<()>>) {
-    if let Some(rx) = shutdown_rx {
-        let _ = rx.changed().await;
-    } else {
-        std::future::pending::<()>().await;
-    }
-}
 
 /// Resolves the active `SO_REUSEPORT` shard count: uses `requested.max(1)` on Linux where the
 /// kernel balances traffic across shards by 4-tuple hash, and falls back to `1` on other OSes.
@@ -89,17 +83,12 @@ pub(super) async fn wait_for_connection_slot(
     slots: &Semaphore,
     connections: &mut JoinSet<()>,
     shutdown: &CancellationToken,
-    shutdown_rx: &mut Option<Receiver<()>>,
     server_label: &str,
 ) -> bool {
     while slots.available_permits() == 0 {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => return false,
-            _ = wait_for_shutdown(shutdown_rx) => {
-                shutdown.cancel();
-                return false;
-            }
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result {
                     debug!("[{server_label}] Connection task failed: {error}");
@@ -157,7 +146,7 @@ pub(super) async fn join_all_first_error<T>(
 }
 
 #[async_trait]
-pub trait Server: Send + Sync {
+pub(crate) trait Server: Send + Sync {
     fn name(&self) -> &'static str;
 
     async fn init(&mut self) -> Result<Instant, Error>;
@@ -166,15 +155,20 @@ pub trait Server: Send + Sync {
 
     async fn stop(&mut self) -> Result<Instant, Error>;
 
+    #[allow(dead_code)]
     fn status(&self) -> &ServerStatus;
 
-    async fn validate_reload(&self, _config: &crate::config::Config) -> Result<(), Error> {
-        Ok(())
+    /// Phase 1 of atomic hot-reload: validates config and pre-loads any external resources
+    /// (such as TLS certificates) once, returning an opaque staged update for `commit_reload`.
+    async fn prepare_reload(
+        &self,
+        _config: &crate::config::Config,
+    ) -> Result<Box<dyn Any + Send>, Error> {
+        Ok(Box::new(()))
     }
 
-    async fn reload_config(&mut self, _config: &crate::config::Config) -> Result<(), Error> {
-        Ok(())
-    }
+    /// Phase 2 of atomic hot-reload: infallibly applies the staged state from `prepare_reload`.
+    fn commit_reload(&mut self, _staged: Box<dyn Any + Send>) {}
 
     async fn reload_cert_if_changed(&mut self) -> Result<bool, Error> {
         Ok(false)
@@ -184,28 +178,115 @@ pub trait Server: Send + Sync {
 pub struct ServerManager {
     servers: Vec<Arc<Mutex<dyn Server>>>,
     metrics: Arc<ServerMetrics>,
+    active_config: parking_lot::RwLock<Arc<crate::config::Config>>,
+    control_lock: Mutex<()>,
+    shutdown: CancellationToken,
+    shutdown_rx: Mutex<Option<Receiver<()>>>,
+    shutdown_bridge: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn format_cert_expiry_status(expires: Option<u64>) -> String {
+    let Some(ts) = expires else {
+        return "unknown".to_string();
+    };
+    match cert_remaining_days(ts) {
+        None => format!("{ts} [WARNING: certificate expired]"),
+        Some(days) => format!("{ts} ({days}d remaining)"),
+    }
 }
 
 impl ServerManager {
+    /// Preflight check: parses and validates the config file, ensures at least one server is
+    /// enabled, verifies TLS certificate/key pairs for enabled TLS servers, and returns a
+    /// human-readable summary of each enabled subsystem.
+    pub fn validate_config_and_certs(path: &Path) -> Result<Vec<String>> {
+        let config = crate::config::Config::from_file(path)
+            .with_context(|| format!("Failed to validate configuration from {}", path.display()))?;
+        if !config.any_server_enabled() {
+            bail!(
+                "Configuration is valid TOML, but no servers (tuic, trojan, monitor) are enabled"
+            );
+        }
+
+        let mut summary = Vec::new();
+
+        if config.tuic().enabled() {
+            let expires = TlsCertManager::validate_pair(
+                Path::new(config.tuic().cert_path()),
+                Path::new(config.tuic().key_path()),
+            )
+            .context("[tuic] invalid TLS certificate/key")?;
+            summary.push(format!(
+                "TUIC v5: listen={}, users={}, udp_endpoints={}, cert_expires={}",
+                config.tuic().server_addr(),
+                config.tuic().users().len(),
+                config.tuic().udp_endpoints(),
+                format_cert_expiry_status(expires)
+            ));
+        }
+
+        if config.trojan().enabled() {
+            let expires = TlsCertManager::validate_pair(
+                Path::new(config.trojan().cert_path()),
+                Path::new(config.trojan().key_path()),
+            )
+            .context("[trojan] invalid TLS certificate/key")?;
+            summary.push(format!(
+                "Trojan: listen={}, users={}, tcp_listeners={}, fallback={}, cert_expires={}",
+                config.trojan().server_addr(),
+                config.trojan().users().len(),
+                config.trojan().tcp_listeners(),
+                config.trojan().fallback_addr().unwrap_or("none"),
+                format_cert_expiry_status(expires)
+            ));
+        }
+
+        if config.monitor().enabled() {
+            summary.push(format!(
+                "Monitor: listen={}, auth={}, theme={}",
+                config.monitor().listen_addr(),
+                if config.monitor().auth_token().is_some() {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                config.monitor().theme()
+            ));
+        }
+
+        summary.push(format!(
+            "Security: auto_ban={}, block_private_outbound={}, blocked_cidrs={}",
+            config.security().auto_ban_enabled(),
+            config.security().block_private_outbound(),
+            config.security().blocked_outbound_cidrs().len()
+        ));
+
+        Ok(summary)
+    }
+
     pub fn new_with_config(
         config: Arc<crate::config::Config>,
         shutdown_rx: Option<Receiver<()>>,
     ) -> Result<Self, Error> {
-        let mut servers: Vec<Arc<Mutex<dyn Server>>> = Vec::new();
-        let metrics = Arc::new(ServerMetrics::new());
-        metrics.configure_security(config.security());
-        crate::net::io_uring_engine::init(config.runtime().io_uring());
-        crate::net::ktls::init(config.runtime().ktls());
-        crate::net::acl::configure_outbound_acl(
+        config.validate().context("Invalid configuration")?;
+        if !config.any_server_enabled() {
+            bail!("No servers are enabled");
+        }
+
+        let acl = crate::net::acl::OutboundAcl::from_raw(
             config.security().block_private_outbound(),
             config.security().blocked_outbound_cidrs(),
         )
         .context("Failed to configure outbound ACL")?;
 
+        let shutdown = CancellationToken::new();
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut servers: Vec<Arc<Mutex<dyn Server>>> = Vec::new();
+
         if config.tuic().enabled() {
             let server = TuicServer::new_with_config(
                 Arc::clone(&config),
-                shutdown_rx.clone(),
+                shutdown.child_token(),
                 Arc::clone(&metrics),
             )
             .context("Failed to create TUIC server")?;
@@ -215,7 +296,7 @@ impl ServerManager {
         if config.trojan().enabled() {
             let server = TrojanServer::new_with_config(
                 Arc::clone(&config),
-                shutdown_rx.clone(),
+                shutdown.child_token(),
                 Arc::clone(&metrics),
             )
             .context("Failed to create Trojan server")?;
@@ -225,65 +306,83 @@ impl ServerManager {
         if config.monitor().enabled() {
             let server = MonitorServer::new_with_config(
                 Arc::clone(&config),
-                shutdown_rx,
+                shutdown.child_token(),
                 Arc::clone(&metrics),
             )
             .context("Failed to create Monitor server")?;
             servers.push(Arc::new(Mutex::new(server)));
         }
 
-        if servers.is_empty() {
-            bail!("No servers are enabled");
-        }
+        // Only install runtime/security subsystems after every server has been constructed cleanly.
+        metrics.configure_security(config.security());
+        metrics.install_outbound_acl(acl);
+        crate::net::io_uring_engine::init(config.runtime().io_uring());
+        crate::net::ktls::init(config.runtime().ktls());
 
-        Ok(Self { servers, metrics })
+        Ok(Self {
+            servers,
+            metrics,
+            active_config: parking_lot::RwLock::new(config),
+            control_lock: Mutex::new(()),
+            shutdown,
+            shutdown_rx: Mutex::new(shutdown_rx),
+            shutdown_bridge: Mutex::new(None),
+        })
     }
 
     pub fn metrics(&self) -> Arc<ServerMetrics> {
         Arc::clone(&self.metrics)
     }
 
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
     pub async fn reload_config(&self, config: &crate::config::Config) -> Result<(), Error> {
-        // Phase 1: Validate every candidate subsystem (ACL + all running servers) before
-        // mutating any live state so partial failures leave the previous configuration intact.
+        let _control_guard = self.control_lock.lock().await;
+        config.validate().context("Invalid reload configuration")?;
+
+        // Phase 1: Validate every candidate subsystem (ACL + all running servers) and stage
+        // all external resources (certs/keys) once before mutating any live state.
         let acl = crate::net::acl::OutboundAcl::from_raw(
             config.security().block_private_outbound(),
             config.security().blocked_outbound_cidrs(),
         )
         .context("Failed to validate outbound ACL")?;
 
+        let mut staged_updates = Vec::with_capacity(self.servers.len());
         for server in &self.servers {
             let server = server.lock().await;
             let name = server.name();
-            server
-                .validate_reload(config)
+            let staged = server
+                .prepare_reload(config)
                 .await
-                .with_context(|| format!("Failed to validate reload for server {name}"))?;
+                .with_context(|| format!("Failed to prepare reload for server {name}"))?;
+            staged_updates.push(staged);
         }
 
-        // Phase 2: Commit validated changes atomically across ACL, security policy, and servers.
-        crate::net::acl::install_outbound_acl(acl);
+        let restart_diffs = self.active_config.read().restart_required_changes(config);
+        if !restart_diffs.is_empty() {
+            warn!(
+                "Hot-reload ignored restart-only config change(s): {} (restart iWay to apply)",
+                restart_diffs.join(", ")
+            );
+        }
+
+        // Phase 2: Infallibly commit validated changes atomically across ACL, security policy,
+        // and all servers.
+        self.metrics.install_outbound_acl(acl);
         self.metrics.configure_security(config.security());
-        let mut first_error = None;
-        for server in &self.servers {
+        for (server, staged) in self.servers.iter().zip(staged_updates) {
             let mut server = server.lock().await;
-            let name = server.name();
-            if let Err(err) = server
-                .reload_config(config)
-                .await
-                .with_context(|| format!("Failed to reload server {name}"))
-                && first_error.is_none()
-            {
-                first_error = Some(err);
-            }
+            server.commit_reload(staged);
         }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
+        *self.active_config.write() = Arc::new(config.clone());
         Ok(())
     }
 
     pub async fn reload_certificates_if_changed(&self) {
+        let _control_guard = self.control_lock.lock().await;
         for server in &self.servers {
             let mut server = server.lock().await;
             let name = server.name();
@@ -291,7 +390,7 @@ impl ServerManager {
                 Ok(true) => info!("Hot-reloaded TLS certificate for {name}"),
                 Ok(false) => {}
                 Err(err) => {
-                    tracing::warn!("Failed to hot-reload TLS certificate for {name}: {err}");
+                    warn!("Failed to hot-reload TLS certificate for {name}: {err}");
                 }
             }
         }
@@ -311,6 +410,19 @@ impl ServerManager {
     }
 
     pub async fn start(&self) -> Result<Instant, Error> {
+        if let Some(mut rx) = self.shutdown_rx.lock().await.take() {
+            let token = self.shutdown.clone();
+            *self.shutdown_bridge.lock().await = Some(tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {}
+                    _ = rx.changed() => {
+                        token.cancel();
+                    }
+                }
+            }));
+        }
+
         // Spawn start tasks for each server and wait for them to complete
         let handles: Vec<_> = self
             .servers
@@ -333,6 +445,12 @@ impl ServerManager {
     }
 
     pub async fn stop(&self) -> Result<Instant, Error> {
+        self.shutdown.cancel();
+        if let Some(bridge) = self.shutdown_bridge.lock().await.take() {
+            bridge.abort();
+            let _ = bridge.await;
+        }
+
         // Stop all servers concurrently so total shutdown latency is bounded by one
         // `shutdown_grace_period` instead of the sum across enabled servers.
         let handles: Vec<_> = self
@@ -361,7 +479,7 @@ impl ServerManager {
 }
 
 #[derive(Debug, PartialEq)]
-pub enum ServerStatus {
+pub(crate) enum ServerStatus {
     Initializing(Instant),
     Initialized(Instant),
     Running(Instant),
@@ -425,11 +543,20 @@ mod tests {
         }
     }
 
-    fn manager_with(server: TestServer) -> ServerManager {
+    fn manager_with_servers(servers: Vec<Arc<Mutex<dyn Server>>>) -> ServerManager {
         ServerManager {
-            servers: vec![Arc::new(Mutex::new(server))],
+            servers,
             metrics: Arc::new(ServerMetrics::new()),
+            active_config: parking_lot::RwLock::new(Arc::new(crate::config::Config::default())),
+            control_lock: Mutex::new(()),
+            shutdown: CancellationToken::new(),
+            shutdown_rx: Mutex::new(None),
+            shutdown_bridge: Mutex::new(None),
         }
+    }
+
+    fn manager_with(server: TestServer) -> ServerManager {
+        manager_with_servers(vec![Arc::new(Mutex::new(server))])
     }
 
     fn test_server(fail_init: bool, fail_start: bool, fail_stop: bool) -> TestServer {
@@ -520,10 +647,7 @@ mod tests {
                 })) as Arc<Mutex<dyn Server>>
             })
             .collect();
-        let manager = ServerManager {
-            servers,
-            metrics: Arc::new(ServerMetrics::new()),
-        };
+        let manager = manager_with_servers(servers);
 
         let started = Instant::now();
         manager.stop().await.unwrap();
@@ -532,5 +656,86 @@ mod tests {
             elapsed < std::time::Duration::from_millis(200),
             "expected concurrent stop of 3x80ms servers to finish in <200ms, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn server_managers_isolate_outbound_acl_instances() {
+        let strict_cfg: crate::config::Config = toml::from_str(
+            r#"
+[monitor]
+enabled = true
+listen_addr = "127.0.0.1:0"
+
+[security]
+block_private_outbound = true
+"#,
+        )
+        .unwrap();
+        let open_cfg: crate::config::Config = toml::from_str(
+            r#"
+[monitor]
+enabled = true
+listen_addr = "127.0.0.1:0"
+
+[security]
+block_private_outbound = false
+"#,
+        )
+        .unwrap();
+
+        let strict_mgr = ServerManager::new_with_config(Arc::new(strict_cfg), None).unwrap();
+        let open_mgr = ServerManager::new_with_config(Arc::new(open_cfg), None).unwrap();
+
+        let private_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        assert!(
+            strict_mgr
+                .metrics()
+                .allow_and_normalize(private_addr)
+                .is_none()
+        );
+        assert!(
+            open_mgr
+                .metrics()
+                .allow_and_normalize(private_addr)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn construction_validates_config_before_creating_servers() {
+        let invalid_cfg: crate::config::Config = toml::from_str(
+            r#"
+[monitor]
+enabled = true
+listen_addr = "127.0.0.1:0"
+
+[runtime]
+max_tuic_connections = 0
+"#,
+        )
+        .unwrap();
+
+        let err = ServerManager::new_with_config(Arc::new(invalid_cfg), None)
+            .err()
+            .expect("invalid runtime config must be rejected");
+        assert!(format!("{err:#}").contains("[runtime].max_tuic_connections"));
+    }
+
+    #[tokio::test]
+    async fn tuic_stop_is_idempotent_before_start_and_when_called_twice() {
+        let cfg: crate::config::Config = toml::from_str(
+            r#"
+[tuic]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "server.crt"
+key_path = "server.key"
+"#,
+        )
+        .unwrap();
+        let manager = ServerManager::new_with_config(Arc::new(cfg), None).unwrap();
+        // Stopping before init/start (e.g. cleanup after partial failure) must succeed cleanly.
+        manager.stop().await.unwrap();
+        manager.stop().await.unwrap();
     }
 }

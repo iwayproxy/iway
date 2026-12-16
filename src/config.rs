@@ -9,29 +9,30 @@ use std::sync::Arc;
 use std::time::Duration;
 use zeroize::ZeroizeOnDrop;
 
-use crate::authenticate::tuic::SecretBytes;
+use crate::common::SecretBytes;
 
 const DEFAULT_SERVER_ADDR: &str = "[::]:443";
 const DEFAULT_CERT_PATH: &str = "server.crt";
 const DEFAULT_KEY_PATH: &str = "server.key";
 
-pub const DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION: usize = 1024 * 1024;
-pub const DEFAULT_MAX_UDP_SESSIONS: usize = 1024;
-pub const DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS: usize = 4096;
-pub const DEFAULT_MAX_TASKS_PER_CONNECTION: usize = 512;
-pub const DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION: usize = 512;
-pub const DEFAULT_MAX_TUIC_CONNECTIONS: usize = 1024;
+pub(crate) const DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION: usize = 1024 * 1024;
+pub(crate) const DEFAULT_MAX_UDP_SESSIONS: usize = 1024;
+pub(crate) const DEFAULT_MAX_CONCURRENT_CONNECTION_TASKS: usize = 4096;
+pub(crate) const DEFAULT_MAX_TASKS_PER_CONNECTION: usize = 512;
+pub(crate) const DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION: usize = 512;
+pub(crate) const DEFAULT_MAX_TUIC_CONNECTIONS: usize = 1024;
 
-pub const DEFAULT_MONITOR_LISTEN_ADDR: &str = "127.0.0.1:9090";
-pub const DEFAULT_MONITOR_REFRESH_INTERVAL_MS: u64 = 1000;
-pub const DEFAULT_MONITOR_MAX_CLIENTS: usize = 16;
-pub const DEFAULT_MONITOR_THEME: &str = "midnight";
-pub const VALID_MONITOR_THEMES: &[&str] = &["midnight", "obsidian", "terminal", "daylight", "nord"];
+pub(crate) const DEFAULT_MONITOR_LISTEN_ADDR: &str = "127.0.0.1:9090";
+pub(crate) const DEFAULT_MONITOR_REFRESH_INTERVAL_MS: u64 = 1000;
+pub(crate) const DEFAULT_MONITOR_MAX_CLIENTS: usize = 16;
+pub(crate) const DEFAULT_MONITOR_THEME: &str = "midnight";
+pub(crate) const VALID_MONITOR_THEMES: &[&str] =
+    &["midnight", "obsidian", "terminal", "daylight", "nord"];
 
-pub const DEFAULT_SECURITY_MAX_FAILURES: u64 = 20;
-pub const DEFAULT_SECURITY_WINDOW_SECS: u64 = 300;
-pub const DEFAULT_SECURITY_BAN_DURATION_SECS: u64 = 900;
-pub const DEFAULT_CERT_CHECK_INTERVAL_SECS: u64 = 60;
+pub(crate) const DEFAULT_SECURITY_MAX_FAILURES: u64 = 20;
+pub(crate) const DEFAULT_SECURITY_WINDOW_SECS: u64 = 300;
+pub(crate) const DEFAULT_SECURITY_BAN_DURATION_SECS: u64 = 900;
+pub(crate) const DEFAULT_CERT_CHECK_INTERVAL_SECS: u64 = 60;
 
 /// String wrapper that redacts itself in `Debug` output and zeroizes its heap buffer on drop.
 #[derive(Clone, Default, Serialize, Deserialize, ZeroizeOnDrop)]
@@ -608,6 +609,112 @@ impl Config {
         self.runtime.validate()?;
         Ok(())
     }
+
+    /// Returns config keys that changed between `self` and `next` but require a full
+    /// process restart to take effect (so SIGHUP hot-reload can warn operators explicitly).
+    pub fn restart_required_changes(&self, next: &Self) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        let mut check = |diff: bool, key: &'static str| {
+            if diff {
+                changed.push(key);
+            }
+        };
+
+        check(self.tuic.enabled != next.tuic.enabled, "tuic.enabled");
+        check(
+            self.tuic.server_addr != next.tuic.server_addr,
+            "tuic.server_addr",
+        );
+        check(
+            self.tuic.udp_endpoints != next.tuic.udp_endpoints,
+            "tuic.udp_endpoints",
+        );
+
+        check(self.trojan.enabled != next.trojan.enabled, "trojan.enabled");
+        check(
+            self.trojan.server_addr != next.trojan.server_addr,
+            "trojan.server_addr",
+        );
+        check(
+            self.trojan.tcp_listeners != next.trojan.tcp_listeners,
+            "trojan.tcp_listeners",
+        );
+
+        check(
+            self.monitor.enabled != next.monitor.enabled,
+            "monitor.enabled",
+        );
+        check(
+            self.monitor.listen_addr != next.monitor.listen_addr,
+            "monitor.listen_addr",
+        );
+        check(
+            self.monitor.max_clients != next.monitor.max_clients,
+            "monitor.max_clients",
+        );
+
+        check(
+            self.udp_session.session_timeout != next.udp_session.session_timeout,
+            "udp_session.session_timeout",
+        );
+        check(
+            self.udp_session.socket_timeout != next.udp_session.socket_timeout,
+            "udp_session.socket_timeout",
+        );
+        check(
+            self.udp_session.max_sessions != next.udp_session.max_sessions,
+            "udp_session.max_sessions",
+        );
+        check(
+            self.udp_session.max_reassembly_bytes_per_session
+                != next.udp_session.max_reassembly_bytes_per_session,
+            "udp_session.max_reassembly_bytes_per_session",
+        );
+
+        check(
+            self.runtime.worker_threads != next.runtime.worker_threads,
+            "runtime.worker_threads",
+        );
+        check(
+            self.runtime.max_connection_tasks != next.runtime.max_connection_tasks,
+            "runtime.max_connection_tasks",
+        );
+        check(
+            self.runtime.max_tasks_per_connection != next.runtime.max_tasks_per_connection,
+            "runtime.max_tasks_per_connection",
+        );
+        check(
+            self.runtime.max_datagrams_per_connection != next.runtime.max_datagrams_per_connection,
+            "runtime.max_datagrams_per_connection",
+        );
+        check(
+            self.runtime.max_tuic_connections != next.runtime.max_tuic_connections,
+            "runtime.max_tuic_connections",
+        );
+        check(
+            self.runtime.tcp_connect_timeout != next.runtime.tcp_connect_timeout,
+            "runtime.tcp_connect_timeout",
+        );
+        check(
+            self.runtime.tls_handshake_timeout != next.runtime.tls_handshake_timeout,
+            "runtime.tls_handshake_timeout",
+        );
+        check(
+            self.runtime.auth_timeout != next.runtime.auth_timeout,
+            "runtime.auth_timeout",
+        );
+        check(
+            self.runtime.shutdown_grace_period != next.runtime.shutdown_grace_period,
+            "runtime.shutdown_grace_period",
+        );
+        check(
+            self.runtime.io_uring != next.runtime.io_uring,
+            "runtime.io_uring",
+        );
+        check(self.runtime.ktls != next.runtime.ktls, "runtime.ktls");
+
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -812,5 +919,34 @@ mod tests {
 
         config.trojan.tcp_listeners = 4;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn restart_required_changes_detects_static_fields_and_ignores_hot_reloadable_fields() {
+        let base = Config::default();
+
+        let mut hot_only = base.clone();
+        hot_only.trojan.fallback_addr = Some("127.0.0.1:8080".to_string());
+        hot_only.monitor.theme = "daylight".to_string();
+        hot_only.monitor.refresh_interval_ms = 2000;
+        hot_only.security.max_failures = 5;
+        hot_only.security.block_private_outbound = true;
+        assert!(base.restart_required_changes(&hot_only).is_empty());
+
+        let mut static_changed = base.clone();
+        static_changed.tuic.enabled = true;
+        static_changed.trojan.server_addr = "127.0.0.1:8443".to_string();
+        static_changed.runtime.ktls = true;
+        static_changed.udp_session.max_sessions = 2048;
+        let diffs = base.restart_required_changes(&static_changed);
+        assert_eq!(
+            diffs,
+            vec![
+                "tuic.enabled",
+                "trojan.server_addr",
+                "udp_session.max_sessions",
+                "runtime.ktls",
+            ]
+        );
     }
 }

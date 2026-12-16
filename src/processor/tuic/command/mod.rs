@@ -36,7 +36,7 @@ impl CommandUniprocessor {
                 Arc::clone(&metrics),
             ),
             connect_processor: ConnectProcessor::new(task_slots, connect_timeout, metrics),
-            packet_processor: PacketProcessor::new(connect_timeout),
+            packet_processor: PacketProcessor::new(),
         }
     }
 

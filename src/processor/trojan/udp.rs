@@ -10,11 +10,12 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::common::ActivityTracker;
 use crate::metrics::{IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
 use crate::net::io_uring_engine::send_udp_batch_owned;
 use crate::net::udp_batch::{RecvBatchControl, UDP_BATCH_SIZE, UdpRecvBatch};
 use crate::net::util::{
-    ActivityTracker, ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets,
+    ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets,
     is_transient_udp_recv_error, is_udp_unreachable_io_error, map_for_dual_stack,
     unmap_ipv4_mapped,
 };
@@ -267,8 +268,11 @@ impl UdpSendContext {
             Err(error)
                 if is_udp_unreachable_io_error(&error)
                     && let Some(dst) = last_dst
-                    && let Some(v4_addr) =
-                        lookup_allowed_v4_fallback(OutboundTarget::from_trojan(dst), target) =>
+                    && let Some(v4_addr) = lookup_allowed_v4_fallback(
+                        OutboundTarget::from_trojan(dst),
+                        target,
+                        Some(&self.state.metrics),
+                    ) =>
             {
                 let v4_dest = map_for_dual_stack(v4_addr);
                 for (dest, _) in send_batch.iter_mut() {
@@ -307,8 +311,11 @@ impl UdpSendContext {
             Err(error)
                 if is_udp_unreachable_io_error(&error)
                     && let Some(dst) = last_dst
-                    && let Some(v4_addr) =
-                        lookup_allowed_v4_fallback(OutboundTarget::from_trojan(dst), target) =>
+                    && let Some(v4_addr) = lookup_allowed_v4_fallback(
+                        OutboundTarget::from_trojan(dst),
+                        target,
+                        Some(&self.state.metrics),
+                    ) =>
             {
                 match self.sockets.send_to(payload, v4_addr).await {
                     Ok(sent) => {

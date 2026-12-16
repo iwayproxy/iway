@@ -1,6 +1,6 @@
-pub mod command;
+pub(crate) mod command;
 
-pub mod context;
+pub(crate) mod context;
 pub mod notifier;
 mod reassembly;
 pub mod session;
@@ -8,12 +8,11 @@ pub mod session;
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
-use uuid::Uuid;
 
 use quinn::Connection;
 use tracing::debug;
 
-use crate::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
+use crate::authenticate::tuic::TuicAuthenticationManager;
 use crate::metrics::{ClientEventKind, ServerMetrics};
 use crate::processor::outbound::{OutboundTarget, allow_udp_target, lookup_allowed_v4_fallback};
 use crate::processor::tuic::command::CommandUniprocessor;
@@ -63,7 +62,7 @@ fn parse_fast_datagram_packet(bytes: &[u8]) -> Option<FastDatagramPacket<'_>> {
     })
 }
 
-pub struct TuicConnectionProcessor {
+pub(crate) struct TuicConnectionProcessor {
     command_processor: Arc<CommandUniprocessor>,
     connection_tasks: Arc<tokio::sync::Semaphore>,
     max_datagrams_per_connection: usize,
@@ -288,7 +287,8 @@ impl TuicConnectionProcessor {
             Ok(false) => false,
             Err(error) => {
                 if crate::net::util::is_udp_unreachable_error(&error)
-                    && let Some(v4_addr) = lookup_allowed_v4_fallback(fast.target, remote_addr)
+                    && let Some(v4_addr) =
+                        lookup_allowed_v4_fallback(fast.target, remote_addr, Some(&self.metrics))
                 {
                     session.set_last_target_if_changed(v4_addr, || fast.target.to_string());
                     match session.try_send_packet_fast(v4_addr, fast.payload) {
@@ -333,28 +333,6 @@ impl TuicConnectionProcessor {
             command_read_timeout,
             metrics,
         }
-    }
-
-    pub fn new<I>(
-        user_entries: I,
-        max_connection_tasks: usize,
-        max_datagrams_per_connection: usize,
-        tcp_connect_timeout: Duration,
-        command_read_timeout: Duration,
-        metrics: Arc<ServerMetrics>,
-    ) -> Self
-    where
-        I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
-    {
-        let authentication_manager = Arc::new(TuicAuthenticationManager::new(user_entries));
-        Self::with_auth(
-            authentication_manager,
-            max_connection_tasks,
-            max_datagrams_per_connection,
-            tcp_connect_timeout,
-            command_read_timeout,
-            metrics,
-        )
     }
 }
 

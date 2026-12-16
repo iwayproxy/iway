@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,33 +8,33 @@ use std::time::{Duration, Instant};
 use crate::authenticate::trojan::TrojanAuthenticationManager;
 use crate::metrics::{ClientEventKind, ServerMetrics};
 use crate::processor::trojan::{RuntimeContext, TrojanConnectionProcessor};
-use crate::server::tls::{TlsCertManager, build_tls_server_config};
+use crate::server::tls::{
+    FastTlsAcceptor, StagedTlsReload, TlsCertManager, build_tls_server_config,
+};
 
 use super::{
     Server, ServerStatus, bind_reuse_port_shards, drain_connections, join_all_first_error,
-    wait_for_connection_slot, wait_for_shutdown,
+    wait_for_connection_slot,
 };
 
 use anyhow::{Context, Error, Result, bail};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch::Receiver;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
 #[derive(Clone)]
 struct TrojanTlsConfig {
-    acceptor: TlsAcceptor,
+    acceptor: FastTlsAcceptor,
     #[cfg(target_os = "linux")]
     server_config: Arc<rustls::ServerConfig>,
 }
 
 impl TrojanTlsConfig {
     fn new(config: Arc<rustls::ServerConfig>) -> Self {
-        let acceptor = TlsAcceptor::from(Arc::clone(&config));
+        let acceptor = FastTlsAcceptor::new(Arc::clone(&config));
         Self {
             acceptor,
             #[cfg(target_os = "linux")]
@@ -53,7 +54,6 @@ pub struct TrojanServer {
     status: ServerStatus,
     processor: Arc<TrojanConnectionProcessor>,
     fallback_addr: Arc<ArcSwap<Option<SocketAddr>>>,
-    shutdown_rx: Option<Receiver<()>>,
     max_connection_tasks: usize,
     tcp_connect_timeout: Duration,
     tls_handshake_timeout: Duration,
@@ -66,7 +66,7 @@ pub struct TrojanServer {
 impl TrojanServer {
     pub fn new_with_config(
         config: Arc<crate::config::Config>,
-        shutdown_rx: Option<Receiver<()>>,
+        shutdown: CancellationToken,
         metrics: Arc<ServerMetrics>,
     ) -> Result<Self, Error> {
         let socket: SocketAddr = config
@@ -89,14 +89,16 @@ impl TrojanServer {
         metrics.register_server("Trojan", &socket.to_string(), "Initializing");
 
         let processor = Arc::new(
-            TrojanConnectionProcessor::new(Arc::clone(&auth))
+            TrojanConnectionProcessor::new(Arc::clone(&auth), Arc::clone(&metrics))
                 .with_shared_fallback_addr(Arc::clone(&fallback_addr))
                 .with_timeouts(
                     config.runtime().tcp_connect_timeout(),
-                    config.runtime().tls_handshake_timeout(),
+                    config.runtime().auth_timeout(),
                 )
-                .with_udp_idle_timeout(config.udp_session().session_timeout())
-                .with_metrics(Arc::clone(&metrics)),
+                .with_udp_timeouts(
+                    config.udp_session().session_timeout(),
+                    config.udp_session().socket_timeout(),
+                ),
         );
 
         Ok(Self {
@@ -114,12 +116,11 @@ impl TrojanServer {
             status: ServerStatus::Initializing(Instant::now()),
             processor,
             fallback_addr,
-            shutdown_rx,
             max_connection_tasks,
             tcp_connect_timeout: config.runtime().tcp_connect_timeout(),
             tls_handshake_timeout: config.runtime().tls_handshake_timeout(),
             shutdown_grace_period: config.runtime().shutdown_grace_period(),
-            shutdown: CancellationToken::new(),
+            shutdown,
             metrics,
             accept_tasks: Vec::new(),
         })
@@ -137,7 +138,9 @@ impl Server for TrojanServer {
 
         info!("[Trojan] Initializing server at {}", self.socket_addr);
 
-        let resolver = self.certs.init(&self.metrics)?;
+        let (resolver, cert_snap) = self.certs.init()?;
+        self.metrics
+            .register_certificate(self.name, cert_snap.path, cert_snap.expires_at);
         let server_config = Arc::new(
             build_tls_server_config(resolver)
                 .with_context(|| "Failed to build TLS server config")?,
@@ -194,9 +197,10 @@ impl Server for TrojanServer {
             .take()
             .context("Trojan TLS config not initialized; call init() first")?;
 
+        let local_addr = self.listeners[0].local_addr().unwrap_or(self.socket_addr);
         info!(
             "[Trojan] Starting server on {} ({} TCP listener(s), ktls={})",
-            self.socket_addr,
+            local_addr,
             self.listeners.len(),
             if crate::net::ktls::is_available() {
                 "enabled"
@@ -219,11 +223,8 @@ impl Server for TrojanServer {
         let listeners = std::mem::take(&mut self.listeners);
         self.accept_tasks.clear();
         for listener in listeners {
-            self.accept_tasks.push(tokio::spawn(accept_loop(
-                listener,
-                Arc::clone(&accept_ctx),
-                self.shutdown_rx.clone(),
-            )));
+            self.accept_tasks
+                .push(tokio::spawn(accept_loop(listener, Arc::clone(&accept_ctx))));
         }
 
         self.status = ServerStatus::Running(instant);
@@ -261,19 +262,38 @@ impl Server for TrojanServer {
         &self.status
     }
 
-    async fn validate_reload(&self, config: &crate::config::Config) -> Result<(), Error> {
-        let (_, _, cert_path, key_path) = prepare_reload(config)?;
-        TlsCertManager::validate_pair(&cert_path, &key_path)?;
-        Ok(())
+    async fn prepare_reload(
+        &self,
+        config: &crate::config::Config,
+    ) -> Result<Box<dyn Any + Send>, Error> {
+        if !config.trojan().enabled() {
+            bail!("Cannot disable running Trojan server via hot-reload; restart required");
+        }
+        let passwords = config.trojan().parse_passwords()?;
+        let next_fallback = config.trojan().parse_fallback_addr()?;
+        let cert_path = PathBuf::from(config.trojan().cert_path());
+        let key_path = PathBuf::from(config.trojan().key_path());
+        let staged_tls =
+            tokio::task::spawn_blocking(move || TlsCertManager::stage_reload(cert_path, key_path))
+                .await
+                .context("Trojan TLS reload task panicked")??;
+        Ok(Box::new(StagedTrojanReload {
+            passwords,
+            next_fallback,
+            staged_tls,
+        }))
     }
 
-    async fn reload_config(&mut self, config: &crate::config::Config) -> Result<(), Error> {
-        let (passwords, next_fallback, cert_path, key_path) = prepare_reload(config)?;
-        let user_count = passwords.len();
-
-        // Load and validate the new TLS certificate before mutating auth, fallback, or stored paths.
-        self.certs.reload_from(cert_path, key_path, &self.metrics)?;
-        self.auth.update_passwords(passwords);
+    fn commit_reload(&mut self, staged: Box<dyn Any + Send>) {
+        let Ok(staged) = staged.downcast::<StagedTrojanReload>() else {
+            return;
+        };
+        let user_count = staged.passwords.len();
+        let next_fallback = staged.next_fallback;
+        let cert_snap = self.certs.commit_reload(staged.staged_tls);
+        self.metrics
+            .register_certificate(self.name, cert_snap.path, cert_snap.expires_at);
+        self.auth.update_passwords(staged.passwords);
         self.fallback_addr.store(Arc::new(next_fallback));
         info!(
             "[Trojan] Hot-reloaded TLS certificate, {} user(s), fallback={}",
@@ -282,28 +302,22 @@ impl Server for TrojanServer {
                 .map(|addr| addr.to_string())
                 .unwrap_or_else(|| "none".to_string())
         );
-        Ok(())
     }
 
     async fn reload_cert_if_changed(&mut self) -> Result<bool, Error> {
-        self.certs.reload_if_changed(&self.metrics)
+        let Some(cert_snap) = self.certs.reload_if_changed_async().await? else {
+            return Ok(false);
+        };
+        self.metrics
+            .register_certificate(self.name, cert_snap.path, cert_snap.expires_at);
+        Ok(true)
     }
 }
 
-fn prepare_reload(
-    config: &crate::config::Config,
-) -> Result<(Vec<String>, Option<SocketAddr>, PathBuf, PathBuf), Error> {
-    if !config.trojan().enabled() {
-        bail!("Cannot disable running Trojan server via hot-reload; restart required");
-    }
-    let passwords = config.trojan().parse_passwords()?;
-    let next_fallback = config.trojan().parse_fallback_addr()?;
-    Ok((
-        passwords,
-        next_fallback,
-        PathBuf::from(config.trojan().cert_path()),
-        PathBuf::from(config.trojan().key_path()),
-    ))
+struct StagedTrojanReload {
+    passwords: Vec<String>,
+    next_fallback: Option<SocketAddr>,
+    staged_tls: StagedTlsReload,
 }
 
 struct TrojanAcceptContext {
@@ -337,18 +351,13 @@ fn record_tls_handshake_failure(
     debug!("[Trojan] {log_msg}");
 }
 
-async fn accept_loop(
-    listener: TcpListener,
-    ctx: Arc<TrojanAcceptContext>,
-    mut shutdown_rx: Option<Receiver<()>>,
-) -> Result<(), Error> {
+async fn accept_loop(listener: TcpListener, ctx: Arc<TrojanAcceptContext>) -> Result<(), Error> {
     let mut connections = JoinSet::new();
     loop {
         if !wait_for_connection_slot(
             &ctx.connection_slots,
             &mut connections,
             &ctx.shutdown,
-            &mut shutdown_rx,
             "Trojan",
         )
         .await
@@ -359,10 +368,6 @@ async fn accept_loop(
         let accepted = tokio::select! {
             biased;
             _ = ctx.shutdown.cancelled() => None,
-            _ = wait_for_shutdown(&mut shutdown_rx) => {
-                ctx.shutdown.cancel();
-                None
-            }
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result {
                     error!("[Trojan] Connection task failed: {}", error);
@@ -382,10 +387,6 @@ async fn accept_loop(
                 tokio::select! {
                     biased;
                     _ = ctx.shutdown.cancelled() => break,
-                    _ = wait_for_shutdown(&mut shutdown_rx) => {
-                        ctx.shutdown.cancel();
-                        break;
-                    }
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                 }
                 continue;
@@ -473,7 +474,7 @@ async fn handle_plaintext_fallback(
     );
     incoming_guard.set_state("Fallback (Plaintext)");
     let Some(fallback_addr) = **ctx.fallback_addr.load() else {
-        let _ = crate::server::trojan_fallback::handle_default_response(tcp_stream).await;
+        let _ = crate::processor::trojan::fallback::handle_default_response(tcp_stream).await;
         return;
     };
     let outgoing = ctx.metrics.track_outgoing(
@@ -486,7 +487,7 @@ async fn handle_plaintext_fallback(
     let fallback_res = tokio::select! {
         biased;
         _ = shutdown.cancelled() => Ok(()),
-        res = crate::server::trojan_fallback::handle_plaintext_fallback_tracked(
+        res = crate::processor::trojan::fallback::handle_plaintext_fallback_tracked(
             tcp_stream,
             fallback_addr,
             ctx.tcp_connect_timeout,
@@ -604,7 +605,7 @@ async fn handle_connection(
         return;
     }
 
-    let Some(mut tls_stream) = await_handshake_step(
+    let Some(tls_stream) = await_handshake_step(
         &shutdown,
         handshake_deadline,
         ctx.tls_config.acceptor.accept(tcp_stream),
@@ -623,24 +624,12 @@ async fn handle_connection(
         return;
     };
 
-    // Raise rustls's internal ciphertext buffer from the 64 KiB default to 1 MiB so
-    // bulk downloads encrypt and flush up to 64 x 16 KiB records in one `writev(2)`.
-    tls_stream.get_mut().1.set_buffer_limit(Some(1024 * 1024));
-    {
-        let conn = tls_stream.get_ref().1;
-        let kx = conn
-            .negotiated_key_exchange_group()
-            .map(|g| format!("{:?}", g.name()))
-            .unwrap_or_else(|| "-".to_string());
-        let suite = conn
-            .negotiated_cipher_suite()
-            .map(|s| format!("{:?}", s.suite()))
-            .unwrap_or_else(|| "-".to_string());
-        debug!(
-            "[Trojan] TLS handshake completed with {} (kx={}, suite={})",
-            peer_addr, kx, suite
-        );
-    }
+    debug!(
+        "[Trojan] TLS handshake completed with {} (kx={}, suite={})",
+        peer_addr,
+        tls_stream.negotiated_kx_name(),
+        tls_stream.negotiated_cipher_name()
+    );
     incoming_guard.set_state("Authenticating");
     let context = Arc::new(RuntimeContext::with_incoming(
         peer_addr,
@@ -649,7 +638,7 @@ async fn handle_connection(
 
     if let Err(e) = ctx
         .processor
-        .process_connection_tls_with_shutdown(tls_stream, context, shutdown)
+        .process_stream(tls_stream, context, shutdown)
         .await
     {
         debug!("[Trojan] Connection processing error: {}", e);
@@ -703,22 +692,23 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = listener.local_addr().unwrap();
         let shutdown = CancellationToken::new();
+        let metrics = Arc::new(ServerMetrics::new());
         let accept_task = tokio::spawn(accept_loop(
             listener,
             Arc::new(TrojanAcceptContext {
                 tls_config: test_tls_config(),
-                processor: Arc::new(TrojanConnectionProcessor::new(Arc::new(
-                    crate::authenticate::trojan::TrojanAuthenticationManager::new(vec![]),
-                ))),
+                processor: Arc::new(TrojanConnectionProcessor::new(
+                    Arc::new(crate::authenticate::trojan::TrojanAuthenticationManager::new(vec![])),
+                    Arc::clone(&metrics),
+                )),
                 connection_slots: Arc::new(tokio::sync::Semaphore::new(1)),
                 fallback_addr: Arc::new(ArcSwap::from_pointee(Some(fallback_addr))),
                 tcp_connect_timeout: Duration::from_secs(1),
                 tls_handshake_timeout: Duration::from_secs(1),
                 shutdown_grace_period: Duration::from_secs(1),
                 shutdown: shutdown.clone(),
-                metrics: Arc::new(ServerMetrics::new()),
+                metrics,
             }),
-            None,
         ));
 
         let mut client = TcpStream::connect(proxy_addr).await.unwrap();
@@ -761,9 +751,9 @@ uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "original-password"
 "#;
         let initial_cfg: crate::config::Config = toml::from_str(initial_toml).unwrap();
-        let mut server = TrojanServer::new_with_config(
+        let server = TrojanServer::new_with_config(
             Arc::new(initial_cfg),
-            None,
+            CancellationToken::new(),
             Arc::new(ServerMetrics::new()),
         )
         .unwrap();
@@ -781,7 +771,7 @@ uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "new-password"
 "#;
         let bad_cfg: crate::config::Config = toml::from_str(bad_toml).unwrap();
-        assert!(server.reload_config(&bad_cfg).await.is_err());
+        assert!(server.prepare_reload(&bad_cfg).await.is_err());
 
         let mut hasher = Sha224::new();
         hasher.update(b"original-password");
@@ -817,7 +807,7 @@ password = "initial-password"
         let initial_cfg: crate::config::Config = toml::from_str(initial_toml).unwrap();
         let mut server = TrojanServer::new_with_config(
             Arc::new(initial_cfg),
-            None,
+            CancellationToken::new(),
             Arc::new(ServerMetrics::new()),
         )
         .unwrap();
@@ -836,8 +826,7 @@ uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "initial-password"
 "#;
         let bad_fallback_cfg: crate::config::Config = toml::from_str(bad_fallback_toml).unwrap();
-        assert!(server.validate_reload(&bad_fallback_cfg).await.is_err());
-        assert!(server.reload_config(&bad_fallback_cfg).await.is_err());
+        assert!(server.prepare_reload(&bad_fallback_cfg).await.is_err());
         assert_eq!(
             **server.fallback_addr.load(),
             Some("127.0.0.1:8080".parse().unwrap())
@@ -856,8 +845,8 @@ uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "updated-password"
 "#;
         let updated_cfg: crate::config::Config = toml::from_str(updated_toml).unwrap();
-        server.validate_reload(&updated_cfg).await.unwrap();
-        server.reload_config(&updated_cfg).await.unwrap();
+        let staged = server.prepare_reload(&updated_cfg).await.unwrap();
+        server.commit_reload(staged);
         assert_eq!(
             **server.fallback_addr.load(),
             Some("127.0.0.1:8443".parse().unwrap())
@@ -876,7 +865,8 @@ uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "updated-password"
 "#;
         let cleared_cfg: crate::config::Config = toml::from_str(cleared_toml).unwrap();
-        server.reload_config(&cleared_cfg).await.unwrap();
+        let staged = server.prepare_reload(&cleared_cfg).await.unwrap();
+        server.commit_reload(staged);
         assert_eq!(**server.fallback_addr.load(), None);
     }
 }

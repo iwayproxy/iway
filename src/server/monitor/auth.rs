@@ -72,7 +72,7 @@ impl AuthRateLimiter {
             // If still at capacity under an IP-flood attack, batch-evict the ~5% oldest unlocked
             // entries with the fewest failures instead of failing open for new brute-force IPs.
             if self.entries.len() >= MAX_TRACKED_AUTH_IPS {
-                crate::net::util::evict_batch_by_key(&self.entries, MAX_TRACKED_AUTH_IPS, |st| {
+                crate::common::evict_batch_by_key(&self.entries, MAX_TRACKED_AUTH_IPS, |st| {
                     let is_locked = st.locked_until.is_some_and(|u| u > now);
                     (is_locked, st.failures.len(), st.failures.back().copied())
                 });

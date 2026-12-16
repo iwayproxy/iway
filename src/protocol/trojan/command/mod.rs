@@ -106,10 +106,16 @@ impl TrojanRequest {
     /// Reads a Trojan request using an uninitialized stack buffer to avoid upfront heap
     /// allocation and stack zero-fill while buffering any non-Trojan prefix for seamless
     /// HTTPS fallback and preserving trailing payload bytes delivered in the initial read.
-    pub async fn read_from_with_fallback<R: AsyncRead + Unpin>(
+    ///
+    /// Decoupled from concrete authentication stores via the `verify_hash` predicate.
+    pub async fn read_from_with_verifier<R, F>(
         reader: &mut R,
-        auth_manager: &TrojanAuthenticationManager,
-    ) -> Result<ReadTrojanRequest> {
+        verify_hash: F,
+    ) -> Result<ReadTrojanRequest>
+    where
+        R: AsyncRead + Unpin,
+        F: FnOnce(&[u8]) -> bool,
+    {
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); INITIAL_STACK_BUF];
 
         let mut filled = read_into_uninit(reader, &mut buf)
@@ -147,7 +153,7 @@ impl TrojanRequest {
         {
             let data = initialized_slice(&buf, filled);
             if &data[PASSWORD_HASH_LENGTH..PASSWORD_HASH_LENGTH + CRLF.len()] != CRLF
-                || !auth_manager.verify_password_hash_bytes(&data[..PASSWORD_HASH_LENGTH])
+                || !verify_hash(&data[..PASSWORD_HASH_LENGTH])
             {
                 return Ok(ReadTrojanRequest::Fallback(data.to_vec()));
             }
@@ -208,6 +214,16 @@ impl TrojanRequest {
             request: TrojanRequest { command, address },
             initial_payload,
         })
+    }
+
+    /// Reads a Trojan request verified against `auth_manager`, returning any non-Trojan
+    /// prefix for seamless HTTPS fallback.
+    pub async fn read_from_with_fallback<R: AsyncRead + Unpin>(
+        reader: &mut R,
+        auth_manager: &TrojanAuthenticationManager,
+    ) -> Result<ReadTrojanRequest> {
+        Self::read_from_with_verifier(reader, |hash| auth_manager.verify_password_hash_bytes(hash))
+            .await
     }
 }
 

@@ -1,3 +1,4 @@
+pub(crate) mod fallback;
 mod udp;
 
 use crate::authenticate::trojan::TrojanAuthenticationManager;
@@ -9,32 +10,33 @@ use crate::processor::outbound::{
     OutboundTarget, TcpDialContext, dial_outbound_tcp, outgoing_client_addr, run_cancellable,
 };
 use crate::protocol::trojan::command::{CommandType, ReadTrojanRequest, TrojanRequest};
-use crate::server::trojan_fallback;
 use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+#[cfg(any(target_os = "linux", test))]
+use tokio::io::ReadBuf;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
-pub struct RuntimeContext {
-    pub client_addr: SocketAddr,
-    pub incoming: Option<Arc<IncomingConnEntry>>,
+pub(crate) struct RuntimeContext {
+    pub(crate) client_addr: SocketAddr,
+    pub(crate) incoming: Option<Arc<IncomingConnEntry>>,
 }
 
 impl RuntimeContext {
-    pub fn new(client_addr: SocketAddr) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(client_addr: SocketAddr) -> Self {
         Self {
             client_addr,
             incoming: None,
         }
     }
 
-    pub fn with_incoming(client_addr: SocketAddr, incoming: Arc<IncomingConnEntry>) -> Self {
+    pub(crate) fn with_incoming(client_addr: SocketAddr, incoming: Arc<IncomingConnEntry>) -> Self {
         Self {
             client_addr,
             incoming: Some(incoming),
@@ -42,28 +44,30 @@ impl RuntimeContext {
     }
 }
 
-pub struct TrojanConnectionProcessor {
+pub(crate) struct TrojanConnectionProcessor {
     auth: Arc<TrojanAuthenticationManager>,
     fallback_addr: Arc<ArcSwap<Option<SocketAddr>>>,
     connect_timeout: Duration,
     request_timeout: Duration,
     udp_idle_timeout: Duration,
+    udp_socket_timeout: Duration,
     metrics: Arc<ServerMetrics>,
 }
 
 impl TrojanConnectionProcessor {
-    pub fn new(auth: Arc<TrojanAuthenticationManager>) -> Self {
+    pub(crate) fn new(auth: Arc<TrojanAuthenticationManager>, metrics: Arc<ServerMetrics>) -> Self {
         Self {
             auth,
             fallback_addr: Arc::new(ArcSwap::from_pointee(None)),
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(10),
             udp_idle_timeout: Duration::from_secs(30),
-            metrics: Arc::new(ServerMetrics::new()),
+            udp_socket_timeout: Duration::from_secs(10),
+            metrics,
         }
     }
 
-    pub fn with_shared_fallback_addr(
+    pub(crate) fn with_shared_fallback_addr(
         mut self,
         fallback_addr: Arc<ArcSwap<Option<SocketAddr>>>,
     ) -> Self {
@@ -71,37 +75,30 @@ impl TrojanConnectionProcessor {
         self
     }
 
-    pub fn with_timeouts(mut self, connect_timeout: Duration, request_timeout: Duration) -> Self {
+    pub(crate) fn with_timeouts(
+        mut self,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Self {
         self.connect_timeout = connect_timeout;
         self.request_timeout = request_timeout;
         self
     }
 
-    pub fn with_udp_idle_timeout(mut self, udp_idle_timeout: Duration) -> Self {
+    pub(crate) fn with_udp_timeouts(
+        mut self,
+        udp_idle_timeout: Duration,
+        udp_socket_timeout: Duration,
+    ) -> Self {
         self.udp_idle_timeout = udp_idle_timeout;
+        self.udp_socket_timeout = udp_socket_timeout;
         self
-    }
-
-    pub fn with_metrics(mut self, metrics: Arc<ServerMetrics>) -> Self {
-        self.metrics = metrics;
-        self
-    }
-
-    pub async fn process_connection_tls_with_shutdown<S>(
-        &self,
-        tls_stream: TlsStream<S>,
-        context: Arc<RuntimeContext>,
-        shutdown: CancellationToken,
-    ) -> Result<()>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        self.process_stream(tls_stream, context, shutdown).await
     }
 
     /// Processes a Trojan connection whose TLS 1.3 layer has been offloaded to Linux kTLS
     /// (`SOL_TLS` TX+RX), forwarding TCP `CONNECT` payloads via zero-copy kernel `splice(2)`.
-    pub async fn process_connection_ktls_with_shutdown(
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) async fn process_connection_ktls_with_shutdown(
         &self,
         tcp_stream: TcpStream,
         initial_plaintext: Vec<u8>,
@@ -130,7 +127,7 @@ impl TrojanConnectionProcessor {
                     &context,
                     &shutdown,
                     |mut server_stream, outgoing| async move {
-                        crate::net::io_uring_engine::relay_tcp_zero_copy(
+                        crate::net::relay::relay_tcp_zero_copy(
                             &mut client_tcp,
                             &mut server_stream,
                             |n| {
@@ -183,12 +180,7 @@ impl TrojanConnectionProcessor {
                     |server_stream, outgoing| async move {
                         let counted_upstream =
                             CountingStream::with_sharded(server_stream, bytes_rx, bytes_tx)
-                                .with_connection_counters(
-                                    outgoing.rx_counter(),
-                                    outgoing.tx_counter(),
-                                    outgoing.parent_rx_counter(),
-                                    outgoing.parent_tx_counter(),
-                                );
+                                .with_outgoing(&outgoing);
                         relay_tcp(stream, counted_upstream, 256 * 1024).await
                     },
                 )
@@ -215,7 +207,7 @@ impl TrojanConnectionProcessor {
             stream,
             initial_payload,
             udp::UdpAssociateConfig {
-                dns_timeout: self.connect_timeout,
+                dns_timeout: self.udp_socket_timeout,
                 idle_timeout: self.udp_idle_timeout,
                 shutdown,
                 metrics: Arc::clone(&self.metrics),
@@ -325,7 +317,7 @@ impl TrojanConnectionProcessor {
                 "[Trojan] Serving default fallback response to {} (no fallback_addr configured)",
                 context.client_addr
             );
-            return trojan_fallback::handle_default_response(stream).await;
+            return fallback::handle_default_response(stream).await;
         };
         let client_addr = outgoing_client_addr(context.incoming.as_ref(), context.client_addr);
         let outgoing = self.metrics.track_outgoing(
@@ -342,7 +334,7 @@ impl TrojanConnectionProcessor {
         );
         run_cancellable(
             Some(shutdown),
-            trojan_fallback::handle_fallback_tracked(
+            fallback::handle_fallback_tracked(
                 stream,
                 prefix,
                 fallback_addr,
@@ -424,12 +416,14 @@ impl TrojanConnectionProcessor {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 struct PrefixedStream<S> {
     prefix: Vec<u8>,
     pos: usize,
     inner: S,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl<S> PrefixedStream<S> {
     fn new(prefix: Vec<u8>, inner: S) -> Self {
         Self {
@@ -449,6 +443,7 @@ impl<S> PrefixedStream<S> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
@@ -466,6 +461,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
@@ -559,7 +555,7 @@ mod tests {
             "ktls-secret".to_string(),
         ]));
         let metrics = Arc::new(ServerMetrics::new());
-        let processor = TrojanConnectionProcessor::new(auth).with_metrics(Arc::clone(&metrics));
+        let processor = TrojanConnectionProcessor::new(auth, Arc::clone(&metrics));
 
         let mut hasher = Sha224::new();
         hasher.update(b"ktls-secret");

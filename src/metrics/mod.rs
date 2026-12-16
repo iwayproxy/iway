@@ -34,11 +34,12 @@ pub use security::{BannedIpSnapshot, SecuritySnapshot};
 pub(crate) use stream::BatchedByteCounter;
 pub use stream::CountingStream;
 
-use crate::net::util::FxBuildHasher;
+use crate::common::FxBuildHasher;
 use clients::ClientProfile;
+use connections::ClosedConnectionRecord;
 use history::HistoryState;
 use process::ProcessHealthCache;
-use security::{BanEntry, SecurityPolicy};
+use security::SecurityState;
 
 pub const RECENT_CLOSED_CAPACITY: usize = 100;
 pub const RECENT_CLIENT_EVENTS_CAPACITY: usize = 200;
@@ -157,16 +158,11 @@ pub struct ServerMetrics {
     next_event_id: AtomicU64,
     servers: RwLock<BTreeMap<String, ServerStateInfo>>,
     certificates: RwLock<BTreeMap<String, CertRecord>>,
-    security_policy: RwLock<SecurityPolicy>,
-    failure_windows: DashMap<IpAddr, VecDeque<Instant>, FxBuildHasher>,
-    banned_ips: DashMap<IpAddr, BanEntry, FxBuildHasher>,
-    active_bans: AtomicUsize,
-    banned_rejections: AtomicU64,
-    acl_blocks: AtomicU64,
+    security: SecurityState,
     process_health: ProcessHealthCache,
     incoming_connections: DashMap<u64, Arc<IncomingConnEntry>, FxBuildHasher>,
     outgoing_connections: DashMap<u64, Arc<OutgoingConnEntry>, FxBuildHasher>,
-    recent_closed: RwLock<VecDeque<ClosedConnectionSnapshot>>,
+    recent_closed: RwLock<VecDeque<ClosedConnectionRecord>>,
     clients: DashMap<IpAddr, ClientProfile, FxBuildHasher>,
     recent_client_events: RwLock<VecDeque<ClientEventSnapshot>>,
     pub trojan: TrojanMetrics,
@@ -194,12 +190,7 @@ impl ServerMetrics {
             next_event_id: AtomicU64::new(1),
             servers: RwLock::new(BTreeMap::new()),
             certificates: RwLock::new(BTreeMap::new()),
-            security_policy: RwLock::new(SecurityPolicy::default()),
-            failure_windows: DashMap::with_hasher(FxBuildHasher),
-            banned_ips: DashMap::with_hasher(FxBuildHasher),
-            active_bans: AtomicUsize::new(0),
-            banned_rejections: AtomicU64::new(0),
-            acl_blocks: AtomicU64::new(0),
+            security: SecurityState::new(),
             process_health: ProcessHealthCache::new(),
             incoming_connections: DashMap::with_hasher(FxBuildHasher),
             outgoing_connections: DashMap::with_hasher(FxBuildHasher),
@@ -328,7 +319,7 @@ impl ServerMetrics {
     pub fn prometheus_snapshot(&self) -> PrometheusSnapshot {
         let now = Instant::now();
         let now_secs = unix_now_secs();
-        if self.active_bans.load(Ordering::Acquire) > 0 {
+        if self.security.has_active_bans() {
             self.prune_expired_bans(now);
         }
         let (tx_bps, rx_bps) = self.history.read().last_bps();
@@ -340,9 +331,9 @@ impl ServerMetrics {
             servers: self.snapshot_servers(),
             tx_bps,
             rx_bps,
-            active_bans: self.active_bans.load(Ordering::Acquire),
-            banned_rejections: self.banned_rejections.load(Ordering::Relaxed),
-            acl_blocks: self.acl_blocks.load(Ordering::Relaxed),
+            active_bans: self.security.active_bans.load(Ordering::Acquire),
+            banned_rejections: self.security.banned_rejections.load(Ordering::Relaxed),
+            acl_blocks: self.security.acl_blocks.load(Ordering::Relaxed),
             trojan: self.trojan.snapshot(),
             tuic: self.tuic.snapshot(),
             process: self.process_health.snapshot(now),

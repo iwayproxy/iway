@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::net::util::evict_batch_by_key;
+use crate::common::evict_batch_by_key;
 
 use super::{
     MAX_SNAPSHOT_CONNECTIONS, MAX_TRACKED_CLIENTS, RECENT_CLIENT_EVENTS_CAPACITY, ServerMetrics,
@@ -252,9 +252,7 @@ impl ServerMetrics {
         let ip = ip.to_canonical();
         let now_secs = self.fast_unix_secs();
         // Valid authentication proves the client has legitimate credentials; clear any prior auth failure window.
-        if !self.failure_windows.is_empty() {
-            self.failure_windows.remove(&ip);
-        }
+        self.security.clear_failure_window(ip);
         self.with_client_mut(
             ip,
             now_secs,
@@ -338,7 +336,7 @@ impl ServerMetrics {
             totals.1 = totals.1.saturating_add(rx);
         }
 
-        let has_active_bans = self.active_bans.load(Ordering::Acquire) > 0;
+        let has_active_bans = self.security.has_active_bans();
         let mut clients: Vec<_> = self
             .clients
             .iter()
@@ -346,9 +344,7 @@ impl ServerMetrics {
                 let ip = *entry.key();
                 let (active_tx, active_rx) = active_bytes_by_ip.get(&ip).copied().unwrap_or((0, 0));
                 let ban_expires_secs = if has_active_bans {
-                    self.banned_ips
-                        .get(&ip)
-                        .and_then(|b| b.expires_at_unix(now, now_secs))
+                    self.security.ban_expires_unix(ip, now, now_secs)
                 } else {
                     None
                 };

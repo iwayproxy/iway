@@ -1,12 +1,16 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
+use dashmap::DashMap;
+use parking_lot::RwLock;
 use serde::Serialize;
 
-use crate::net::util::evict_batch_by_key;
+use crate::common::{FxBuildHasher, evict_batch_by_key};
+use crate::net::acl::{OutboundAcl, OutboundAclSlot};
 
 use super::clients::{ClientEventKind, ClientEventSnapshot};
 use super::{MAX_TRACKED_CLIENTS, ServerMetrics, truncate_detail, unix_now_secs};
@@ -72,13 +76,71 @@ impl Default for SecurityPolicy {
     }
 }
 
+/// Encapsulates active security enforcement state (auto-ban policy, failure windows, active
+/// IP bans, and per-instance outbound ACL) separately from passive metrics telemetry.
+pub(super) struct SecurityState {
+    pub(super) policy: RwLock<SecurityPolicy>,
+    pub(super) failure_windows: DashMap<IpAddr, VecDeque<Instant>, FxBuildHasher>,
+    pub(super) banned_ips: DashMap<IpAddr, BanEntry, FxBuildHasher>,
+    pub(super) active_bans: AtomicUsize,
+    pub(super) banned_rejections: AtomicU64,
+    pub(super) acl_blocks: AtomicU64,
+    pub(super) outbound_acl: OutboundAclSlot,
+}
+
+impl SecurityState {
+    pub(super) fn new() -> Self {
+        Self {
+            policy: RwLock::new(SecurityPolicy::default()),
+            failure_windows: DashMap::with_hasher(FxBuildHasher),
+            banned_ips: DashMap::with_hasher(FxBuildHasher),
+            active_bans: AtomicUsize::new(0),
+            banned_rejections: AtomicU64::new(0),
+            acl_blocks: AtomicU64::new(0),
+            outbound_acl: OutboundAclSlot::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_failure_window(&self, ip: IpAddr) {
+        if !self.failure_windows.is_empty() {
+            self.failure_windows.remove(&ip);
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_active_bans(&self) -> bool {
+        self.active_bans.load(Ordering::Acquire) > 0
+    }
+
+    #[inline]
+    pub(super) fn ban_expires_unix(&self, ip: IpAddr, now: Instant, now_secs: u64) -> Option<u64> {
+        self.banned_ips
+            .get(&ip)
+            .and_then(|b| b.expires_at_unix(now, now_secs))
+    }
+}
+
 impl ServerMetrics {
+    pub(crate) fn install_outbound_acl(&self, acl: OutboundAcl) {
+        self.security.outbound_acl.install(acl);
+    }
+
+    #[inline]
+    pub(crate) fn allow_and_normalize(&self, addr: SocketAddr) -> Option<SocketAddr> {
+        self.security.outbound_acl.allow_and_normalize(addr)
+    }
+
+    pub(crate) fn filter_allowed_addrs(&self, addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
+        self.security.outbound_acl.filter_allowed_addrs(addrs)
+    }
+
     pub(super) fn prune_expired_bans(&self, now: Instant) {
-        self.banned_ips.retain(|_, entry| {
+        self.security.banned_ips.retain(|_, entry| {
             if entry.expires_at > now {
                 true
             } else {
-                self.active_bans.fetch_sub(1, Ordering::AcqRel);
+                self.security.active_bans.fetch_sub(1, Ordering::AcqRel);
                 false
             }
         });
@@ -92,7 +154,7 @@ impl ServerMetrics {
             .collect();
         let whitelist: HashSet<IpAddr> = whitelist_ips.iter().copied().collect();
         {
-            let mut policy = self.security_policy.write();
+            let mut policy = self.security.policy.write();
             policy.auto_ban_enabled = cfg.auto_ban_enabled();
             policy.max_failures = cfg.max_failures();
             policy.window_secs = cfg.window_secs();
@@ -107,23 +169,24 @@ impl ServerMetrics {
 
     #[inline]
     pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
-        if self.active_bans.load(Ordering::Acquire) == 0 {
+        if !self.security.has_active_bans() {
             return false;
         }
         let ip = ip.to_canonical();
         let now = Instant::now();
-        if let Some(entry) = self.banned_ips.get(&ip) {
+        if let Some(entry) = self.security.banned_ips.get(&ip) {
             if entry.expires_at > now {
                 return true;
             }
             drop(entry);
             // Atomic conditional removal prevents deleting a concurrently inserted fresh ban.
             if self
+                .security
                 .banned_ips
                 .remove_if(&ip, |_, e| e.expires_at <= now)
                 .is_some()
             {
-                self.active_bans.fetch_sub(1, Ordering::AcqRel);
+                self.security.active_bans.fetch_sub(1, Ordering::AcqRel);
             }
         }
         false
@@ -132,7 +195,9 @@ impl ServerMetrics {
     #[inline]
     pub fn check_and_count_banned(&self, ip: IpAddr) -> bool {
         if self.is_ip_banned(ip) {
-            self.banned_rejections.fetch_add(1, Ordering::Relaxed);
+            self.security
+                .banned_rejections
+                .fetch_add(1, Ordering::Relaxed);
             true
         } else {
             false
@@ -149,23 +214,26 @@ impl ServerMetrics {
             .checked_add(Duration::from_secs(duration_secs))
             .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86_400));
 
-        if self.banned_ips.len() >= MAX_TRACKED_CLIENTS && !self.banned_ips.contains_key(&ip) {
+        if self.security.banned_ips.len() >= MAX_TRACKED_CLIENTS
+            && !self.security.banned_ips.contains_key(&ip)
+        {
             self.prune_expired_bans(now);
-            if self.banned_ips.len() >= MAX_TRACKED_CLIENTS {
+            if self.security.banned_ips.len() >= MAX_TRACKED_CLIENTS {
                 let victim = self
+                    .security
                     .banned_ips
                     .iter()
                     .filter(|entry| !auto || entry.value().auto)
                     .min_by_key(|entry| entry.value().expires_at)
                     .map(|entry| *entry.key());
                 if let Some(soonest) = victim {
-                    if self.banned_ips.remove(&soonest).is_some() {
-                        self.active_bans.fetch_sub(1, Ordering::AcqRel);
+                    if self.security.banned_ips.remove(&soonest).is_some() {
+                        self.security.active_bans.fetch_sub(1, Ordering::AcqRel);
                     }
                 } else {
                     // Table is 100% full of manual bans; still clear failure_windows so the
                     // per-IP VecDeque cannot grow without bound.
-                    self.failure_windows.remove(&ip);
+                    self.security.failure_windows.remove(&ip);
                     return;
                 }
             }
@@ -179,16 +247,16 @@ impl ServerMetrics {
         };
         // Increment `active_bans` while holding the DashMap shard write lock BEFORE the entry
         // becomes visible so no concurrent `unban_ip`/expiry can `fetch_sub` before `fetch_add`.
-        match self.banned_ips.entry(ip) {
+        match self.security.banned_ips.entry(ip) {
             dashmap::mapref::entry::Entry::Occupied(mut slot) => {
                 slot.insert(new_entry);
             }
             dashmap::mapref::entry::Entry::Vacant(slot) => {
-                self.active_bans.fetch_add(1, Ordering::AcqRel);
+                self.security.active_bans.fetch_add(1, Ordering::AcqRel);
                 slot.insert(new_entry);
             }
         }
-        self.failure_windows.remove(&ip);
+        self.security.failure_windows.remove(&ip);
 
         let ban_event: Cow<'static, str> = Cow::Owned(format!("IP Banned: {reason}"));
         if !auto {
@@ -216,10 +284,10 @@ impl ServerMetrics {
 
     pub fn unban_ip(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
-        self.failure_windows.remove(&ip);
-        let removed = self.banned_ips.remove(&ip).is_some();
+        self.security.failure_windows.remove(&ip);
+        let removed = self.security.banned_ips.remove(&ip).is_some();
         if removed {
-            self.active_bans.fetch_sub(1, Ordering::AcqRel);
+            self.security.active_bans.fetch_sub(1, Ordering::AcqRel);
             if let Some(mut entry) = self.clients.get_mut(&ip) {
                 entry
                     .last_seen_secs
@@ -236,7 +304,7 @@ impl ServerMetrics {
             return;
         }
         let (enabled, max_failures, window_secs, ban_duration_secs, whitelisted) = {
-            let policy = self.security_policy.read();
+            let policy = self.security.policy.read();
             (
                 policy.auto_ban_enabled,
                 policy.max_failures,
@@ -252,15 +320,15 @@ impl ServerMetrics {
         let window_dur = Duration::from_secs(window_secs);
         // Prevent unbounded tracking table under DDoS from spoofed/random IPs without failing
         // open: prune expired windows first, then batch-evict the oldest ~5% lowest-count entries.
-        if self.failure_windows.len() >= MAX_TRACKED_CLIENTS
-            && !self.failure_windows.contains_key(&ip)
+        if self.security.failure_windows.len() >= MAX_TRACKED_CLIENTS
+            && !self.security.failure_windows.contains_key(&ip)
         {
-            self.failure_windows.retain(|_, q| {
+            self.security.failure_windows.retain(|_, q| {
                 q.back()
                     .is_some_and(|&ts| now.saturating_duration_since(ts) <= window_dur)
             });
-            if self.failure_windows.len() >= MAX_TRACKED_CLIENTS {
-                evict_batch_by_key(&self.failure_windows, MAX_TRACKED_CLIENTS, |q| {
+            if self.security.failure_windows.len() >= MAX_TRACKED_CLIENTS {
+                evict_batch_by_key(&self.security.failure_windows, MAX_TRACKED_CLIENTS, |q| {
                     (q.len(), q.back().copied())
                 });
             }
@@ -268,7 +336,7 @@ impl ServerMetrics {
 
         let cap = (max_failures as usize).max(1);
         let failure_count = {
-            let mut window = self.failure_windows.entry(ip).or_default();
+            let mut window = self.security.failure_windows.entry(ip).or_default();
             while window
                 .front()
                 .is_some_and(|&ts| now.saturating_duration_since(ts) > window_dur)
@@ -300,7 +368,7 @@ impl ServerMetrics {
         peer_addr: SocketAddr,
         detail: impl Into<String>,
     ) {
-        self.acl_blocks.fetch_add(1, Ordering::Relaxed);
+        self.security.acl_blocks.fetch_add(1, Ordering::Relaxed);
         self.record_client_event(protocol, ClientEventKind::AclBlocked, peer_addr, detail);
     }
 
@@ -311,6 +379,7 @@ impl ServerMetrics {
     ) -> (SecuritySnapshot, Vec<BannedIpSnapshot>) {
         self.prune_expired_bans(now);
         let mut banned: Vec<BannedIpSnapshot> = self
+            .security
             .banned_ips
             .iter()
             .filter_map(|entry| {
@@ -327,14 +396,14 @@ impl ServerMetrics {
             .collect();
         banned.sort_unstable_by_key(|b| std::cmp::Reverse(b.banned_at_secs));
 
-        let policy = self.security_policy.read();
+        let policy = self.security.policy.read();
         let security = SecuritySnapshot {
             auto_ban_enabled: policy.auto_ban_enabled,
             max_failures: policy.max_failures,
             window_secs: policy.window_secs,
             ban_duration_secs: policy.ban_duration_secs,
-            banned_rejections: self.banned_rejections.load(Ordering::Relaxed),
-            acl_blocks: self.acl_blocks.load(Ordering::Relaxed),
+            banned_rejections: self.security.banned_rejections.load(Ordering::Relaxed),
+            acl_blocks: self.security.acl_blocks.load(Ordering::Relaxed),
             active_bans: banned.len(),
         };
         (security, banned)
@@ -351,7 +420,7 @@ mod tests {
         ban_duration_secs: u64,
     ) -> ServerMetrics {
         let metrics = ServerMetrics::new();
-        let mut policy = metrics.security_policy.write();
+        let mut policy = metrics.security.policy.write();
         policy.auto_ban_enabled = true;
         policy.max_failures = max_failures;
         policy.window_secs = window_secs;
@@ -510,12 +579,12 @@ whitelist = ["203.0.113.88"]
         metrics.maybe_trigger_auto_ban(ip, t0 + Duration::from_secs(16), "TUIC v5");
         metrics.maybe_trigger_auto_ban(ip, t0 + Duration::from_secs(17), "TUIC v5");
         assert!(metrics.is_ip_banned(ip));
-        assert_eq!(metrics.active_bans.load(Ordering::Acquire), 1);
+        assert_eq!(metrics.security.active_bans.load(Ordering::Acquire), 1);
 
-        if let Some(mut entry) = metrics.banned_ips.get_mut(&ip) {
+        if let Some(mut entry) = metrics.security.banned_ips.get_mut(&ip) {
             entry.expires_at = metrics.started_at;
         }
         assert!(!metrics.is_ip_banned(ip));
-        assert_eq!(metrics.active_bans.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.security.active_bans.load(Ordering::Acquire), 0);
     }
 }

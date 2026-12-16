@@ -1,39 +1,11 @@
-use std::{collections::HashMap, fmt, ops::Deref, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
 use uuid::Uuid;
-use zeroize::Zeroize;
 
-pub struct SecretBytes(Box<[u8]>);
-
-impl SecretBytes {
-    pub fn from_slice(bytes: &[u8]) -> Self {
-        Self(bytes.to_vec().into_boxed_slice())
-    }
-}
-
-impl Deref for SecretBytes {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl fmt::Debug for SecretBytes {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
-    }
-}
-
-impl Drop for SecretBytes {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
-
-use crate::net::util::FxBuildHasher;
+use crate::common::FxBuildHasher;
+pub use crate::common::SecretBytes;
 
 pub struct TuicAuthenticationManager {
     users: ArcSwap<HashMap<Uuid, Arc<SecretBytes>, FxBuildHasher>>,

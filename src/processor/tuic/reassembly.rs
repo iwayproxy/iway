@@ -5,7 +5,7 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 
-use crate::net::util::FxBuildHasher;
+use crate::common::FxBuildHasher;
 use crate::protocol::tuic::{
     address::Address,
     command::packet::{MAX_UDP_PACKET_SIZE, Packet},
@@ -50,14 +50,6 @@ impl FragmentSlots {
     }
 
     #[inline]
-    fn as_slice(&self, count: usize) -> &[Option<Bytes>] {
-        match self {
-            Self::Inline(arr) => &arr[..count],
-            Self::Spill(vec) => vec.as_slice(),
-        }
-    }
-
-    #[inline]
     fn as_mut_slice(&mut self, count: usize) -> &mut [Option<Bytes>] {
         match self {
             Self::Inline(arr) => &mut arr[..count],
@@ -69,7 +61,12 @@ impl FragmentSlots {
 struct FragmentedPacket {
     fragment_count: u8,
     received_bitmap: u128,
-    received: FragmentSlots,
+    /// Contiguous in-order prefix (`0..in_order_next`) accumulated directly into one `BytesMut`
+    /// so the 99% in-order arrival path does 1 allocation + 1 copy total (zero copy on `take()`).
+    in_order_buf: BytesMut,
+    in_order_next: u8,
+    /// Lazily populated only when an out-of-order fragment arrives ahead of `in_order_next`.
+    out_of_order: Option<FragmentSlots>,
     received_bytes: usize,
     created_at: Instant,
     address: Option<Address>,
@@ -79,6 +76,43 @@ impl FragmentedPacket {
     #[inline]
     fn is_complete(&self) -> bool {
         self.received_bitmap.count_ones() as u8 == self.fragment_count
+    }
+
+    #[inline]
+    fn has_fragment(&self, frag_id: u8) -> bool {
+        (self.received_bitmap & (1u128 << frag_id)) != 0
+    }
+
+    fn insert_fragment(&mut self, frag_id: u8, payload: &[u8]) {
+        let frag_count = self.fragment_count as usize;
+        if frag_id == self.in_order_next {
+            self.in_order_buf.extend_from_slice(payload);
+            self.in_order_next += 1;
+            // Drain any contiguous out-of-order fragments that are now ready in order.
+            if let Some(slots) = &mut self.out_of_order {
+                let slice = slots.as_mut_slice(frag_count);
+                while (self.in_order_next as usize) < frag_count {
+                    if let Some(next_bytes) = slice[self.in_order_next as usize].take() {
+                        self.in_order_buf.extend_from_slice(&next_bytes);
+                        self.in_order_next += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let detached = if payload.is_empty() {
+                Bytes::new()
+            } else {
+                Bytes::copy_from_slice(payload)
+            };
+            let slots = self
+                .out_of_order
+                .get_or_insert_with(|| FragmentSlots::with_count(frag_count));
+            slots.as_mut_slice(frag_count)[frag_id as usize] = Some(detached);
+        }
+        self.received_bitmap |= 1u128 << frag_id;
+        self.received_bytes += payload.len();
     }
 }
 
@@ -131,15 +165,7 @@ impl FragmentStore {
         self.expire_if_needed(now, reassembly_timeout);
 
         let packet_id = packet.pkt_id;
-        let fragment_index = packet.frag_id as usize;
         let payload_size = packet.payload.len();
-        // Detach the stored payload from the incoming QUIC/GRO `Bytes` receive buffer so
-        // tiny fragments cannot pin megabytes of underlying receive buffers across the session.
-        let detached_payload = if packet.payload.is_empty() {
-            Bytes::new()
-        } else {
-            Bytes::copy_from_slice(&packet.payload)
-        };
 
         let existing_len = self.packets.len();
         let current_bytes = self.bytes;
@@ -148,7 +174,6 @@ impl FragmentStore {
         match self.packets.entry(packet_id) {
             Entry::Occupied(mut occupied) => {
                 let existing = occupied.get_mut();
-                let frag_count = existing.fragment_count as usize;
                 let mismatch_err = if existing.fragment_count != packet.frag_total {
                     Some(format!(
                         "Inconsistent fragment count for TUIC packet {packet_id}"
@@ -159,7 +184,7 @@ impl FragmentStore {
                     {
                         existing.address = Some(address);
                     }
-                    if existing.received.as_slice(frag_count)[fragment_index].is_some() {
+                    if existing.has_fragment(packet.frag_id) {
                         return Ok(existing.is_complete().then_some(packet_id));
                     }
                     if existing.received_bytes.saturating_add(payload_size) > MAX_UDP_PACKET_SIZE {
@@ -178,9 +203,7 @@ impl FragmentStore {
                     anyhow::bail!("{reason}");
                 }
 
-                existing.received.as_mut_slice(frag_count)[fragment_index] = Some(detached_payload);
-                existing.received_bitmap |= 1u128 << packet.frag_id;
-                existing.received_bytes += payload_size;
+                existing.insert_fragment(packet.frag_id, &packet.payload);
                 let completed = existing.is_complete();
                 self.bytes += payload_size;
                 self.total_fragments += 1;
@@ -197,17 +220,25 @@ impl FragmentStore {
                     anyhow::bail!("TUIC reassembly fragment count limit exceeded");
                 }
 
-                let frag_count = packet.frag_total as usize;
-                let mut received = FragmentSlots::with_count(frag_count);
-                received.as_mut_slice(frag_count)[fragment_index] = Some(detached_payload);
-                vacant.insert(FragmentedPacket {
+                let initial_cap = if packet.frag_id == 0 {
+                    payload_size
+                        .saturating_mul(packet.frag_total as usize)
+                        .min(MAX_UDP_PACKET_SIZE)
+                } else {
+                    0
+                };
+                let mut frag_pkt = FragmentedPacket {
                     fragment_count: packet.frag_total,
-                    received_bitmap: 1u128 << packet.frag_id,
-                    received,
-                    received_bytes: payload_size,
+                    received_bitmap: 0,
+                    in_order_buf: BytesMut::with_capacity(initial_cap),
+                    in_order_next: 0,
+                    out_of_order: None,
+                    received_bytes: 0,
                     created_at: now,
                     address: packet_address,
-                });
+                };
+                frag_pkt.insert_fragment(packet.frag_id, &packet.payload);
+                vacant.insert(frag_pkt);
                 self.bytes += payload_size;
                 self.total_fragments += 1;
                 if self.oldest_created_at.is_none() {
@@ -220,11 +251,17 @@ impl FragmentStore {
 
     pub(super) fn take(&mut self, pkt_id: u16) -> Option<(Bytes, Option<Address>)> {
         let mut frag_pkt = self.remove_packet(pkt_id)?;
+        // Fast path: all fragments were assembled in order into `in_order_buf` (zero copy!).
+        if frag_pkt.in_order_next == frag_pkt.fragment_count {
+            return Some((frag_pkt.in_order_buf.freeze(), frag_pkt.address));
+        }
         let count = frag_pkt.fragment_count as usize;
-        let mut assembled = BytesMut::with_capacity(frag_pkt.received_bytes);
-        for slot in frag_pkt.received.as_mut_slice(count) {
-            if let Some(bytes) = slot.take() {
-                assembled.extend_from_slice(&bytes);
+        let mut assembled = frag_pkt.in_order_buf;
+        if let Some(slots) = &mut frag_pkt.out_of_order {
+            for slot in slots.as_mut_slice(count) {
+                if let Some(bytes) = slot.take() {
+                    assembled.extend_from_slice(&bytes);
+                }
             }
         }
         Some((assembled.freeze(), frag_pkt.address))

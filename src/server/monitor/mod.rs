@@ -3,6 +3,7 @@ mod dashboard;
 mod prometheus;
 mod routes;
 
+use std::any::Any;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,18 +12,15 @@ use anyhow::{Context, Error, Result, bail};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use tokio::net::TcpListener;
-use tokio::sync::{
-    Semaphore, broadcast,
-    watch::{self, Receiver},
-};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::authenticate::tuic::SecretBytes;
+use crate::common::{SecretBytes, run_dynamic_interval};
 use crate::metrics::ServerMetrics;
 
-use super::{Server, ServerStatus, wait_for_shutdown};
+use super::{Server, ServerStatus};
 use auth::AuthRateLimiter;
 use routes::build_router;
 
@@ -49,7 +47,6 @@ pub struct MonitorServer {
     listener: Option<TcpListener>,
     status: ServerStatus,
     metrics: Arc<ServerMetrics>,
-    shutdown_rx: Option<Receiver<()>>,
     shutdown: CancellationToken,
     sse_revocation: Arc<ArcSwap<CancellationToken>>,
     sampler_task: Option<JoinHandle<()>>,
@@ -59,7 +56,7 @@ pub struct MonitorServer {
 impl MonitorServer {
     pub fn new_with_config(
         config: Arc<crate::config::Config>,
-        shutdown_rx: Option<Receiver<()>>,
+        shutdown: CancellationToken,
         metrics: Arc<ServerMetrics>,
     ) -> Result<Self, Error> {
         let monitor = config.monitor();
@@ -75,7 +72,6 @@ impl MonitorServer {
 
         metrics.register_server("Monitor", &listen_addr.to_string(), "Initializing");
 
-        let shutdown = CancellationToken::new();
         let sse_revocation = Arc::new(ArcSwap::from_pointee(shutdown.child_token()));
         let refresh_interval = monitor.refresh_interval();
         let (refresh_interval_tx, _) = watch::channel(refresh_interval);
@@ -92,7 +88,6 @@ impl MonitorServer {
             listener: None,
             status: ServerStatus::Initializing(Instant::now()),
             metrics,
-            shutdown_rx,
             shutdown,
             sse_revocation,
             sampler_task: None,
@@ -101,48 +96,29 @@ impl MonitorServer {
     }
 }
 
-fn make_skip_interval(period: Duration) -> tokio::time::Interval {
-    let mut ticker = tokio::time::interval(period);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    ticker
-}
-
 fn spawn_sampler_task(
     metrics: Arc<ServerMetrics>,
     tx: broadcast::Sender<String>,
     shutdown: CancellationToken,
-    mut refresh_interval_rx: watch::Receiver<Duration>,
+    refresh_interval_rx: watch::Receiver<Duration>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut current_interval = *refresh_interval_rx.borrow();
-        let mut ticker = make_skip_interval(current_interval);
-        ticker.tick().await;
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => break,
-                Ok(()) = refresh_interval_rx.changed() => {
-                    let updated = *refresh_interval_rx.borrow();
-                    if updated != current_interval {
-                        current_interval = updated;
-                        ticker = make_skip_interval(current_interval);
-                        ticker.tick().await;
+        run_dynamic_interval(refresh_interval_rx, shutdown, || {
+            let metrics = Arc::clone(&metrics);
+            let tx = tx.clone();
+            async move {
+                if tx.receiver_count() > 0 {
+                    let snapshot = metrics.sample();
+                    if let Ok(json) = serde_json::to_string(&snapshot) {
+                        let _ = tx.send(json);
                     }
-                }
-                _ = ticker.tick() => {
-                    if tx.receiver_count() > 0 {
-                        let snapshot = metrics.sample();
-                        if let Ok(json) = serde_json::to_string(&snapshot) {
-                            let _ = tx.send(json);
-                        }
-                    } else {
-                        // Zero-allocation atomic-only history update while no browser is connected.
-                        metrics.record_history_sample();
-                    }
+                } else {
+                    // Zero-allocation atomic-only history update while no browser is connected.
+                    metrics.record_history_sample();
                 }
             }
-        }
+        })
+        .await;
     })
 }
 
@@ -208,7 +184,6 @@ impl Server for MonitorServer {
 
         let app = build_router(state);
         let shutdown = self.shutdown.clone();
-        let mut shutdown_rx = self.shutdown_rx.take();
 
         self.server_task = Some(tokio::spawn(async move {
             axum::serve(
@@ -216,13 +191,7 @@ impl Server for MonitorServer {
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => {}
-                    _ = wait_for_shutdown(&mut shutdown_rx) => {
-                        shutdown.cancel();
-                    }
-                }
+                shutdown.cancelled().await;
             })
             .await
             .context("Monitor HTTP server error")
@@ -269,21 +238,30 @@ impl Server for MonitorServer {
         &self.status
     }
 
-    async fn validate_reload(&self, config: &crate::config::Config) -> Result<(), Error> {
+    async fn prepare_reload(
+        &self,
+        config: &crate::config::Config,
+    ) -> Result<Box<dyn Any + Send>, Error> {
         if !config.monitor().enabled() {
             bail!("Cannot disable running Monitor server via hot-reload; restart required");
         }
-        config.monitor().validate_runtime_fields()
+        config.monitor().validate_runtime_fields()?;
+        let monitor = config.monitor();
+        Ok(Box::new(StagedMonitorReload {
+            auth_token: monitor
+                .auth_token()
+                .map(|token| Arc::new(SecretBytes::from_slice(token.as_bytes()))),
+            theme: monitor.theme().to_string(),
+            refresh_interval: monitor.refresh_interval(),
+        }))
     }
 
-    async fn reload_config(&mut self, config: &crate::config::Config) -> Result<(), Error> {
-        self.validate_reload(config).await?;
-        let monitor = config.monitor();
-        let new_token = monitor
-            .auth_token()
-            .map(|token| Arc::new(SecretBytes::from_slice(token.as_bytes())));
-        let prev_token = self.auth_token.swap(new_token.clone());
-        let token_changed = match (prev_token.as_deref(), new_token.as_deref()) {
+    fn commit_reload(&mut self, staged: Box<dyn Any + Send>) {
+        let Ok(staged) = staged.downcast::<StagedMonitorReload>() else {
+            return;
+        };
+        let prev_token = self.auth_token.swap(staged.auth_token.clone());
+        let token_changed = match (prev_token.as_deref(), staged.auth_token.as_deref()) {
             (Some(a), Some(b)) => a[..] != b[..],
             (None, None) => false,
             _ => true,
@@ -296,20 +274,22 @@ impl Server for MonitorServer {
                 .swap(Arc::new(self.shutdown.child_token()));
             old_revocation.cancel();
         }
-        self.default_theme
-            .store(Arc::new(monitor.theme().to_string()));
-        let next_interval = monitor.refresh_interval();
-        if next_interval != self.refresh_interval {
-            self.refresh_interval = next_interval;
-            let _ = self.refresh_interval_tx.send(next_interval);
+        self.default_theme.store(Arc::new(staged.theme.clone()));
+        if staged.refresh_interval != self.refresh_interval {
+            self.refresh_interval = staged.refresh_interval;
+            let _ = self.refresh_interval_tx.send(staged.refresh_interval);
         }
         info!(
             "[Monitor] Hot-reloaded auth token, theme ({}), and refresh_interval ({:?})",
-            monitor.theme(),
-            self.refresh_interval
+            staged.theme, self.refresh_interval
         );
-        Ok(())
     }
+}
+
+struct StagedMonitorReload {
+    auth_token: Option<Arc<SecretBytes>>,
+    theme: String,
+    refresh_interval: Duration,
 }
 
 #[cfg(test)]
@@ -570,9 +550,12 @@ theme = "midnight"
             .max_connections
             .store(512, std::sync::atomic::Ordering::Relaxed);
 
-        let mut server =
-            MonitorServer::new_with_config(Arc::new(initial_cfg), None, Arc::clone(&metrics))
-                .unwrap();
+        let mut server = MonitorServer::new_with_config(
+            Arc::new(initial_cfg),
+            CancellationToken::new(),
+            Arc::clone(&metrics),
+        )
+        .unwrap();
         let rx = server.refresh_interval_tx.subscribe();
         assert_eq!(*rx.borrow(), Duration::from_millis(2000));
 
@@ -586,7 +569,8 @@ theme = "nord"
 "#,
         )
         .unwrap();
-        server.reload_config(&updated_cfg).await.unwrap();
+        let staged = server.prepare_reload(&updated_cfg).await.unwrap();
+        server.commit_reload(staged);
         assert_eq!(server.refresh_interval, Duration::from_millis(500));
         assert_eq!(*rx.borrow(), Duration::from_millis(500));
 

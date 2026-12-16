@@ -8,7 +8,7 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use tokio::sync::watch;
 
-use crate::net::util::{FxBuildHasher, ShardedCounter};
+use crate::common::{FxBuildHasher, ShardedCounter, evict_batch_by_key};
 
 const DEFAULT_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_DNS_STALE_TTL: Duration = Duration::from_secs(30);
@@ -181,7 +181,7 @@ fn evict_if_full<V>(
         if map.len() >= max_entries {
             // Amortized O(1) batch eviction: remove the soonest-expiring ~5% (at least 1)
             // so unique-domain churn doesn't pay O(N) full scans on every insert.
-            crate::net::util::evict_batch_by_key(map, max_entries, &expires_at);
+            evict_batch_by_key(map, max_entries, &expires_at);
         }
     }
 }

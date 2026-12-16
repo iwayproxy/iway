@@ -6,7 +6,8 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::net::util::ShardedCounter;
+use crate::common::ShardedCounter;
+use crate::metrics::{IncomingConnEntry, OutgoingConnEntry, OutgoingConnGuard};
 
 const COUNTER_FLUSH_THRESHOLD: u64 = 256 * 1024;
 const INTERACTIVE_CHUNK_THRESHOLD: u64 = 8 * 1024;
@@ -19,48 +20,80 @@ enum PrimaryCounter {
     Sharded(Arc<ShardedCounter>),
 }
 
+#[derive(Clone, Copy, Default)]
+enum CounterDirection {
+    #[default]
+    Tx,
+    Rx,
+}
+
 /// Batched byte counter that coalesces bulk atomic updates (>= 256 KiB) while flushing
 /// small/interactive chunks (< 8 KiB) immediately and flushing any remainder on drop.
 #[derive(Default)]
 pub(crate) struct BatchedByteCounter {
     primary: PrimaryCounter,
-    extra: Option<Arc<AtomicU64>>,
-    parent: Option<Arc<AtomicU64>>,
+    outgoing: Option<Arc<OutgoingConnEntry>>,
+    parent: Option<Arc<IncomingConnEntry>>,
+    direction: CounterDirection,
     pending: u64,
 }
 
 impl BatchedByteCounter {
     fn build(
         primary: PrimaryCounter,
-        extra: Option<Arc<AtomicU64>>,
-        parent: Option<Arc<AtomicU64>>,
+        outgoing: Option<Arc<OutgoingConnEntry>>,
+        parent: Option<Arc<IncomingConnEntry>>,
+        direction: CounterDirection,
     ) -> Self {
         Self {
             primary,
-            extra,
+            outgoing,
             parent,
+            direction,
             pending: 0,
         }
     }
 
     pub(crate) fn with_atomic(counter: Arc<AtomicU64>) -> Self {
-        Self::build(PrimaryCounter::Atomic(counter), None, None)
+        Self::build(
+            PrimaryCounter::Atomic(counter),
+            None,
+            None,
+            CounterDirection::Tx,
+        )
     }
 
     pub(crate) fn with_sharded(counter: Arc<ShardedCounter>) -> Self {
-        Self::build(PrimaryCounter::Sharded(counter), None, None)
+        Self::build(
+            PrimaryCounter::Sharded(counter),
+            None,
+            None,
+            CounterDirection::Tx,
+        )
     }
 
-    pub(crate) fn with_sharded_and_connection(
+    pub(crate) fn with_sharded_tx(
         primary: Arc<ShardedCounter>,
-        extra: Arc<AtomicU64>,
-        parent: Option<Arc<AtomicU64>>,
+        outgoing: &OutgoingConnGuard,
     ) -> Self {
-        Self::build(PrimaryCounter::Sharded(primary), Some(extra), parent)
+        Self::build(
+            PrimaryCounter::Sharded(primary),
+            Some(outgoing.entry()),
+            outgoing.parent(),
+            CounterDirection::Tx,
+        )
     }
 
-    pub(crate) fn for_connection(extra: Arc<AtomicU64>, parent: Option<Arc<AtomicU64>>) -> Self {
-        Self::build(PrimaryCounter::None, Some(extra), parent)
+    pub(crate) fn with_sharded_rx(
+        primary: Arc<ShardedCounter>,
+        outgoing: &OutgoingConnGuard,
+    ) -> Self {
+        Self::build(
+            PrimaryCounter::Sharded(primary),
+            Some(outgoing.entry()),
+            outgoing.parent(),
+            CounterDirection::Rx,
+        )
     }
 
     #[inline]
@@ -85,11 +118,23 @@ impl BatchedByteCounter {
             }
             PrimaryCounter::Sharded(c) => c.add(delta),
         }
-        if let Some(c) = &self.extra {
-            c.fetch_add(delta, Ordering::Relaxed);
-        }
-        if let Some(c) = &self.parent {
-            c.fetch_add(delta, Ordering::Relaxed);
+        match self.direction {
+            CounterDirection::Tx => {
+                if let Some(c) = &self.outgoing {
+                    c.add_tx(delta);
+                }
+                if let Some(p) = &self.parent {
+                    p.add_tx(delta);
+                }
+            }
+            CounterDirection::Rx => {
+                if let Some(c) = &self.outgoing {
+                    c.add_rx(delta);
+                }
+                if let Some(p) = &self.parent {
+                    p.add_rx(delta);
+                }
+            }
         }
     }
 
@@ -142,32 +187,38 @@ impl<S> CountingStream<S> {
     }
 
     /// Creates a `CountingStream` that tracks only per-connection (and optional parent)
-    /// byte counters without allocating placeholder global atomics.
-    pub fn for_connection(
-        inner: S,
-        read_bytes: Arc<AtomicU64>,
-        write_bytes: Arc<AtomicU64>,
-        parent_read: Option<Arc<AtomicU64>>,
-        parent_write: Option<Arc<AtomicU64>>,
-    ) -> Self {
+    /// byte counters for an upstream socket where reads count as `rx` and writes count as `tx`.
+    pub fn for_outgoing(inner: S, outgoing: &OutgoingConnGuard) -> Self {
+        let entry = outgoing.entry();
+        let parent = outgoing.parent();
         Self {
             inner,
-            read: BatchedByteCounter::for_connection(read_bytes, parent_read),
-            write: BatchedByteCounter::for_connection(write_bytes, parent_write),
+            read: BatchedByteCounter::build(
+                PrimaryCounter::None,
+                Some(Arc::clone(&entry)),
+                parent.as_ref().map(Arc::clone),
+                CounterDirection::Rx,
+            ),
+            write: BatchedByteCounter::build(
+                PrimaryCounter::None,
+                Some(entry),
+                parent,
+                CounterDirection::Tx,
+            ),
         }
     }
 
-    pub fn with_connection_counters(
-        mut self,
-        read_bytes: Arc<AtomicU64>,
-        write_bytes: Arc<AtomicU64>,
-        parent_read: Option<Arc<AtomicU64>>,
-        parent_write: Option<Arc<AtomicU64>>,
-    ) -> Self {
-        self.read.extra = Some(read_bytes);
-        self.write.extra = Some(write_bytes);
-        self.read.parent = parent_read;
-        self.write.parent = parent_write;
+    /// Attaches per-connection (and optional parent) byte counters for an upstream socket
+    /// where reads count as `rx` (download) and writes count as `tx` (upload).
+    pub fn with_outgoing(mut self, outgoing: &OutgoingConnGuard) -> Self {
+        let entry = outgoing.entry();
+        let parent = outgoing.parent();
+        self.read.direction = CounterDirection::Rx;
+        self.read.outgoing = Some(Arc::clone(&entry));
+        self.read.parent = parent.as_ref().map(Arc::clone);
+        self.write.direction = CounterDirection::Tx;
+        self.write.outgoing = Some(entry);
+        self.write.parent = parent;
         self
     }
 }
