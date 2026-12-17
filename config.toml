@@ -1,10 +1,16 @@
+# iWay server configuration template
+# Pre-flight validate before starting or reloading:
+#   iway --check config.toml
+# Hot-reload users, TLS certs, fallback_addr, outbound ACL, and monitor auth/theme/refresh on Unix:
+#   kill -HUP <pid>
+
 [trojan]
 enabled = false
 server_addr = "[::]:443"
 cert_path = "server.crt"
 key_path = "server.key"
-# fallback_addr = "127.0.0.1:80"
-# tcp_listeners = 1 # Increase (>1) on Linux for SO_REUSEPORT multi-acceptor TCP sharding
+# fallback_addr = "127.0.0.1:80" # Hot-reloadable; defaults to built-in 404 response if omitted
+# tcp_listeners = 1 # Set to 4..=cores on multi-core Linux servers for SO_REUSEPORT TCP sharding
 
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
@@ -19,8 +25,8 @@ enabled = true
 server_addr = "[::]:443"
 cert_path = "server.crt"
 key_path = "server.key"
-# udp_endpoints = 1 # Increase (>1) on Linux for SO_REUSEPORT multi-socket QUIC sharding
-# congestion_control = "bbr" # bbr | cubic | new_reno
+# udp_endpoints = 1 # Set to 4..=cores on multi-core Linux servers for SO_REUSEPORT QUIC sharding
+# congestion_control = "bbr" # bbr (WAN loss-tolerant BBRv2-style, default) | cubic | new_reno
 
 [[tuic.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
@@ -37,7 +43,7 @@ socket_timeout = 10
 # max_reassembly_bytes_per_session = 1048576
 
 [runtime]
-# worker_threads = 4
+# worker_threads = 4 # Defaults to available CPU cores
 max_connection_tasks = 4096
 max_tasks_per_connection = 512
 max_datagrams_per_connection = 512
@@ -47,22 +53,22 @@ tls_handshake_timeout = 10
 auth_timeout = 10
 shutdown_grace_period = 5
 # io_uring = true # Auto-enabled on Linux 5.10+ (falls back automatically if unavailable or non-Linux)
-# ktls = false # Opt-in Linux kTLS 1.3 offload (recommended only for NICs with hardware kTLS; software kTLS is slower than userspace aws-lc-rs)
+# ktls = false # Opt-in Linux kTLS 1.3 offload (recommended only for NICs with hardware kTLS; userspace FastTlsStream is faster than software kTLS)
 
 [monitor]
 enabled = false
 listen_addr = "127.0.0.1:9090"
-# auth_token = "replace-with-strong-token"
+# auth_token = "replace-with-strong-token" # Hot-reloadable; supports Bearer and Basic auth
 refresh_interval_ms = 1000
 max_clients = 16
-# theme = "midnight" # midnight | obsidian | terminal | daylight | nord
+# theme = "midnight" # midnight | obsidian | terminal | daylight | nord (hot-reloadable)
 
 [security]
 auto_ban_enabled = true
 max_failures = 20
 window_secs = 300
 ban_duration_secs = 900
-# whitelist = ["127.0.0.1", "::1"]
+# whitelist = ["127.0.0.1", "::1"] # Hot-reloadable
 cert_check_interval_secs = 60
-# block_private_outbound = false # Set true on cloud VPSes to block SSRF to private/loopback/IMDS IPs
-# blocked_outbound_cidrs = ["169.254.169.254/32"]
+# block_private_outbound = false # Hot-reloadable; set true on cloud VPSes to block SSRF to private/loopback/IMDS IPs
+# blocked_outbound_cidrs = ["169.254.169.254/32"] # Hot-reloadable

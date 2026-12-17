@@ -2,7 +2,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Weak,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicU16, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -51,6 +51,7 @@ struct UdpSessionInner {
     socket_timeout: Duration,
     activity: ActivityTracker,
     next_pkt_id: AtomicU16,
+    last_tx_v4: AtomicU64,
     cancel: CancellationToken,
     sockets: OnceCell<ProxyUdpSockets>,
     assoc_id: u16,
@@ -121,6 +122,7 @@ impl UdpSession {
                 socket_timeout,
                 activity: ActivityTracker::new(),
                 next_pkt_id: AtomicU16::new(0),
+                last_tx_v4: AtomicU64::new(0),
                 cancel: CancellationToken::new(),
                 sockets: OnceCell::new(),
                 assoc_id,
@@ -155,6 +157,16 @@ impl UdpSession {
         self.set_last_target_if_changed(resolved, || address.to_string());
     }
 
+    #[inline]
+    fn pack_v4_key(addr: SocketAddr) -> u64 {
+        match addr {
+            SocketAddr::V4(v4) => {
+                (1u64 << 48) | (u64::from(u32::from(*v4.ip())) << 16) | u64::from(v4.port())
+            }
+            SocketAddr::V6(_) => 0,
+        }
+    }
+
     pub fn set_last_target_if_changed(
         &self,
         resolved: SocketAddr,
@@ -163,7 +175,14 @@ impl UdpSession {
         let Some(outgoing) = &self.inner.outgoing else {
             return;
         };
+        let key = Self::pack_v4_key(resolved);
+        if key != 0 && self.inner.last_tx_v4.load(Ordering::Relaxed) == key {
+            return;
+        }
         if outgoing.resolved_addr_matches(resolved) {
+            if key != 0 {
+                self.inner.last_tx_v4.store(key, Ordering::Relaxed);
+            }
             return;
         }
         outgoing.set_target(make_target());
@@ -171,7 +190,13 @@ impl UdpSession {
 
     fn record_tx(&self, remote_addr: SocketAddr, bytes: u64) {
         if let Some(outgoing) = &self.inner.outgoing {
-            outgoing.set_resolved_addr(remote_addr);
+            let key = Self::pack_v4_key(remote_addr);
+            if key == 0 || self.inner.last_tx_v4.load(Ordering::Relaxed) != key {
+                outgoing.set_resolved_addr(remote_addr);
+                if key != 0 {
+                    self.inner.last_tx_v4.store(key, Ordering::Relaxed);
+                }
+            }
         }
         if let Some(metrics) = &self.inner.metrics {
             metrics
@@ -199,7 +224,9 @@ impl UdpSession {
 
         match sockets.try_send_to(data, remote_addr) {
             Ok(sent) => {
-                self.touch_if_active(Instant::now(), self.inner.reassembly_timeout);
+                self.inner
+                    .activity
+                    .touch_coalesced(self.inner.reassembly_timeout);
                 self.record_tx(remote_addr, sent as u64);
                 Ok(true)
             }
