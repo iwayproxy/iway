@@ -348,9 +348,14 @@ impl ServerMetrics {
         let tuic = self.tuic.snapshot();
         let (tx_bps, rx_bps) = self.history.read().last_bps();
         let (security, banned_ips) = self.snapshot_security(now, now_secs);
-        let (incoming_connections, outgoing_connections, recent_closed) =
-            self.snapshot_connections(now);
-        let (clients, recent_client_events) = self.snapshot_clients(now, now_secs);
+        let connections::ConnectionsSnapshot {
+            incoming: incoming_connections,
+            outgoing: outgoing_connections,
+            recent_closed,
+            active_bytes_by_ip,
+        } = self.snapshot_connections(now);
+        let (clients, recent_client_events) =
+            self.snapshot_clients(now, now_secs, &active_bytes_by_ip);
         MetricsSnapshot {
             version: crate::VERSION,
             git_commit: crate::GIT_COMMIT,

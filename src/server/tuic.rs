@@ -202,7 +202,7 @@ async fn run_accept_loop(endpoint: Endpoint, ctx: Arc<TuicAcceptContext>) -> Res
     Ok(())
 }
 
-async fn await_quic_handshake_step<T, E, Fut>(
+async fn await_quic_handshake_step<T, Fut>(
     ctx: &TuicAcceptContext,
     peer_addr: SocketAddr,
     hs_meta: Option<&str>,
@@ -210,8 +210,7 @@ async fn await_quic_handshake_step<T, E, Fut>(
     fut: Fut,
 ) -> Option<T>
 where
-    E: std::fmt::Display,
-    Fut: std::future::Future<Output = std::result::Result<T, E>>,
+    Fut: std::future::Future<Output = std::result::Result<T, quinn::ConnectionError>>,
 {
     let result = tokio::select! {
         biased;
@@ -220,6 +219,13 @@ where
     };
     match result {
         Ok(Ok(val)) => Some(val),
+        Ok(Err(
+            ref error @ (quinn::ConnectionError::LocallyClosed
+            | quinn::ConnectionError::ApplicationClosed(_)),
+        )) => {
+            debug!("TUIC client {peer_addr} closed QUIC handshake cleanly: {error}");
+            None
+        }
         Ok(Err(error)) => {
             record_handshake_failure(
                 &ctx.metrics,

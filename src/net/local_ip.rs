@@ -89,7 +89,7 @@ fn with_local_ips<R>(f: impl FnOnce(&LocalIpSet) -> R) -> R {
     LOCAL_IP_CACHE.with(|tls| {
         let next = tls.ticks.get().wrapping_add(1);
         tls.ticks.set(next);
-        if (next & 0x0F) == 0 || next == 1 {
+        if (next & 0xFF) == 0 || next == 1 {
             LOCAL_IPS.maybe_refresh();
         }
         let current_gen = LOCAL_IPS.generation.load(Ordering::Acquire);
@@ -145,37 +145,51 @@ fn build_local_ips() -> LocalIpSet {
     })
 }
 
+/// Checks whether a canonicalized IP address (`IpAddr::to_canonical`) belongs to loopback
+/// or any local network interface on this host.
 #[inline]
-pub fn is_local_addr(addr: &SocketAddr) -> bool {
-    let ip = addr.ip();
-    if ip.is_loopback() {
+pub fn is_local_canonical_ip(canonical: IpAddr) -> bool {
+    if canonical.is_loopback() {
         return true;
     }
 
-    match ip {
+    match canonical {
         IpAddr::V4(v4) => with_local_ips(|ips| ips.contains_v4(v4)),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_loopback() || with_local_ips(|ips| ips.contains_v4(v4));
-            }
-            with_local_ips(|ips| ips.contains_v6(v6))
-        }
+        IpAddr::V6(v6) => with_local_ips(|ips| ips.contains_v6(v6)),
     }
+}
+
+#[inline]
+pub fn is_local_addr(addr: &SocketAddr) -> bool {
+    is_local_canonical_ip(addr.ip().to_canonical())
+}
+
+/// Normalizes a socket address to loopback when `is_local` is true, reusing an already-computed
+/// canonical IP and local-host check to avoid redundant TLS table lookups.
+#[inline]
+pub(crate) fn normalize_local_addr_with(
+    addr: SocketAddr,
+    canonical: IpAddr,
+    is_local: bool,
+) -> SocketAddr {
+    if !is_local {
+        return addr;
+    }
+
+    let loopback = match canonical {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+    };
+    SocketAddr::new(loopback, addr.port())
 }
 
 /// Normalize local host addresses to loopback so hairpin traffic stays local,
 /// preserving IPv4 for IPv4-mapped IPv6 addresses.
 #[inline]
 pub fn normalize_local_addr(addr: SocketAddr) -> SocketAddr {
-    if !is_local_addr(&addr) {
-        return addr;
-    }
-
-    let loopback = match addr.ip().to_canonical() {
-        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-    };
-    SocketAddr::new(loopback, addr.port())
+    let canonical = addr.ip().to_canonical();
+    let is_local = is_local_canonical_ip(canonical);
+    normalize_local_addr_with(addr, canonical, is_local)
 }
 
 /// Unmap IPv4-mapped IPv6 socket addresses (e.g., from a dual-stack socket) back to IPv4.

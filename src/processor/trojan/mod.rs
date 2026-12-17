@@ -6,6 +6,7 @@ use crate::metrics::{
     ActiveGuard, ClientEventKind, CountingStream, IncomingConnEntry, OutgoingConnGuard,
     ServerMetrics,
 };
+use crate::net::relay::is_peer_abort_error;
 use crate::processor::outbound::{
     OutboundTarget, TcpDialContext, dial_outbound_tcp, outgoing_client_addr, run_cancellable,
 };
@@ -273,6 +274,14 @@ impl TrojanConnectionProcessor {
                 }
                 Ok(Some((request, initial_payload)))
             }
+            Ok(Err(error)) if is_peer_abort_error(&error) => {
+                tracing::debug!(
+                    "[Trojan] Client {} disconnected before completing request: {}",
+                    context.client_addr,
+                    error
+                );
+                Ok(None)
+            }
             Ok(Err(error)) => Err(error),
         }
     }
@@ -332,7 +341,7 @@ impl TrojanConnectionProcessor {
             context.client_addr,
             fallback_addr
         );
-        run_cancellable(
+        match run_cancellable(
             Some(shutdown),
             fallback::handle_fallback_tracked(
                 stream,
@@ -344,6 +353,18 @@ impl TrojanConnectionProcessor {
         )
         .await
         .unwrap_or(Ok(()))
+        {
+            Ok(()) => Ok(()),
+            Err(error) if is_peer_abort_error(&error) => {
+                tracing::debug!(
+                    "[Trojan] Client {} aborted TLS fallback: {}",
+                    context.client_addr,
+                    error
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn prepare_connect_relay(
@@ -409,10 +430,22 @@ impl TrojanConnectionProcessor {
         let res = run_cancellable(Some(shutdown), relay(server_stream, Arc::clone(&outgoing)))
             .await
             .unwrap_or(Ok(()));
-        if let Err(err) = &res {
-            outgoing.mark_failed(err.to_string());
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) if is_peer_abort_error(&err) => {
+                tracing::debug!(
+                    "[Trojan] Client {} aborted TCP relay to {}: {}",
+                    context.client_addr,
+                    request.address,
+                    err
+                );
+                Ok(())
+            }
+            Err(err) => {
+                outgoing.mark_failed(err.to_string());
+                Err(err)
+            }
         }
-        res
     }
 }
 
@@ -602,6 +635,132 @@ mod tests {
         assert_eq!(
             metrics.trojan.bytes_rx.load(),
             expected_download.len() as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn client_abrupt_disconnect_closes_upstream_without_marking_failed() {
+        use sha2::{Digest, Sha224};
+        use std::io;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        /// Simulates a TLS client stream that delivers a valid Trojan CONNECT request and then
+        /// returns `UnexpectedEof` (e.g. client closed TCP without sending TLS `close_notify`).
+        struct AbortingClientStream {
+            wire: Vec<u8>,
+            pos: usize,
+            abort_rx: tokio::sync::oneshot::Receiver<()>,
+        }
+
+        impl AsyncRead for AbortingClientStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.pos < self.wire.len() {
+                    let avail = &self.wire[self.pos..];
+                    let n = avail.len().min(buf.remaining());
+                    buf.put_slice(&avail[..n]);
+                    self.pos += n;
+                    return Poll::Ready(Ok(()));
+                }
+                match Pin::new(&mut self.abort_rx).poll(cx) {
+                    Poll::Ready(_) => Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed connection without sending TLS close_notify",
+                    ))),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+
+        impl AsyncWrite for AbortingClientStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let mut buf = [0u8; 16];
+            let _ = sock.read(&mut buf).await;
+        });
+
+        let auth = Arc::new(TrojanAuthenticationManager::new(vec![
+            "abort-secret".to_string(),
+        ]));
+        let metrics = Arc::new(ServerMetrics::new());
+        let processor = TrojanConnectionProcessor::new(auth, Arc::clone(&metrics));
+
+        let mut hasher = Sha224::new();
+        hasher.update(b"abort-secret");
+        let hash = hex::encode(hasher.finalize());
+        let mut wire = Vec::new();
+        wire.extend_from_slice(hash.as_bytes());
+        wire.extend_from_slice(b"\r\n");
+        wire.push(0x01); // CONNECT
+        wire.push(0x01); // IPv4
+        match upstream_addr.ip() {
+            std::net::IpAddr::V4(v4) => wire.extend_from_slice(&v4.octets()),
+            _ => unreachable!(),
+        }
+        wire.extend_from_slice(&upstream_addr.port().to_be_bytes());
+        wire.extend_from_slice(b"\r\n");
+
+        let (abort_tx, abort_rx) = tokio::sync::oneshot::channel();
+        let client_stream = AbortingClientStream {
+            wire,
+            pos: 0,
+            abort_rx,
+        };
+        let ctx = Arc::new(RuntimeContext::new("127.0.0.1:51111".parse().unwrap()));
+        let task = tokio::spawn(async move {
+            processor
+                .process_stream(client_stream, ctx, CancellationToken::new())
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Trigger abrupt client disconnect without TLS close_notify.
+        let _ = abort_tx.send(());
+
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("Trojan relay must tear down promptly on client abort")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(500), upstream_task)
+            .await
+            .expect("upstream socket must close promptly on client abort")
+            .unwrap();
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.recent_closed.len(), 1);
+        assert_eq!(
+            snap.recent_closed[0].outcome, "Closed",
+            "abrupt client disconnect must not be recorded as a server failure"
         );
     }
 }

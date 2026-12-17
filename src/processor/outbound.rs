@@ -319,7 +319,10 @@ pub(crate) async fn dial_outbound_tcp(
 
     let Some(first_result) = run_cancellable(
         ctx.shutdown,
-        net_tcp::connect_any(target_addrs.clone(), remaining_budget(dial_deadline)),
+        net_tcp::connect_any(
+            target_addrs.iter().copied(),
+            remaining_budget(dial_deadline),
+        ),
     )
     .await
     else {

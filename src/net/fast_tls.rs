@@ -172,6 +172,33 @@ fn max_plaintext_for_cipher_space(avail_cipher: usize) -> usize {
     (full_records * TLS_RECORD_MAX_PLAINTEXT + tail_plain).min(MAX_PLAIN_PER_ENCRYPT)
 }
 
+/// RAII guard ensuring handshake buffers return to the thread-local pool on any early exit
+/// (client abort, handshake error, timeout, or task cancellation).
+struct HandshakeBufs {
+    rx: Vec<u8>,
+    tx: Vec<u8>,
+}
+
+impl HandshakeBufs {
+    fn acquire() -> Self {
+        Self {
+            rx: acquire_hs_rx(),
+            tx: acquire_hs_tx(),
+        }
+    }
+
+    fn into_parts(mut self) -> (Vec<u8>, Vec<u8>) {
+        (std::mem::take(&mut self.rx), std::mem::take(&mut self.tx))
+    }
+}
+
+impl Drop for HandshakeBufs {
+    fn drop(&mut self) {
+        release_hs_rx(std::mem::take(&mut self.rx));
+        release_hs_tx(std::mem::take(&mut self.tx));
+    }
+}
+
 /// High-throughput TLS 1.3 server acceptor producing [`FastTlsStream`]s.
 #[derive(Clone)]
 pub struct FastTlsAcceptor {
@@ -195,9 +222,8 @@ impl FastTlsAcceptor {
     {
         let mut conn =
             UnbufferedServerConnection::new(Arc::clone(&self.config)).map_err(tls_err)?;
-        let mut rx_cipher = acquire_hs_rx();
+        let mut bufs = HandshakeBufs::acquire();
         let mut rx_pos = 0usize;
-        let mut tx_cipher = acquire_hs_tx();
         let mut tx_pos = 0usize;
         let mut tx_filled = 0usize;
         let mut rx_plain = Vec::new();
@@ -205,13 +231,13 @@ impl FastTlsAcceptor {
 
         loop {
             let UnbufferedStatus { mut discard, state } =
-                conn.process_tls_records(&mut rx_cipher[rx_pos..]);
+                conn.process_tls_records(&mut bufs.rx[rx_pos..]);
             let state = match state {
                 Ok(state) => state,
                 Err(err) => {
                     rx_pos += discard;
                     // Best-effort flush any fatal TLS alert queued by rustls before returning.
-                    let _ = flush_slice(&mut io, &tx_cipher[tx_pos..tx_filled]).await;
+                    let _ = flush_slice(&mut io, &bufs.tx[tx_pos..tx_filled]).await;
                     let _ = rx_pos;
                     return Err(tls_err(err));
                 }
@@ -223,13 +249,13 @@ impl FastTlsAcceptor {
 
             match state {
                 ConnectionState::EncodeTlsData(mut encoder) => loop {
-                    match encoder.encode(&mut tx_cipher[tx_filled..]) {
+                    match encoder.encode(&mut bufs.tx[tx_filled..]) {
                         Ok(written) => {
                             tx_filled += written;
                             break;
                         }
                         Err(EncodeError::InsufficientSize(req)) => {
-                            tx_cipher.resize(tx_filled + req.required_size, 0);
+                            bufs.tx.resize(tx_filled + req.required_size, 0);
                         }
                         Err(EncodeError::AlreadyEncoded) => break,
                     }
@@ -274,31 +300,32 @@ impl FastTlsAcceptor {
 
             if discard > 0 {
                 rx_pos += discard;
-                if rx_pos >= rx_cipher.len() {
-                    rx_cipher.clear();
+                if rx_pos >= bufs.rx.len() {
+                    bufs.rx.clear();
                     rx_pos = 0;
                 }
             }
 
             if need_flush && tx_pos < tx_filled {
-                flush_slice(&mut io, &tx_cipher[tx_pos..tx_filled]).await?;
+                flush_slice(&mut io, &bufs.tx[tx_pos..tx_filled]).await?;
                 tx_pos = 0;
                 tx_filled = 0;
             }
 
             if handshake_done {
                 if tx_pos < tx_filled {
-                    flush_slice(&mut io, &tx_cipher[tx_pos..tx_filled]).await?;
+                    flush_slice(&mut io, &bufs.tx[tx_pos..tx_filled]).await?;
                     tx_pos = 0;
                     tx_filled = 0;
                 }
                 // Compact any unread pipelined ciphertext to index 0 before entering data mode.
                 if rx_pos > 0 {
-                    let rem = rx_cipher.len() - rx_pos;
-                    rx_cipher.copy_within(rx_pos.., 0);
-                    rx_cipher.truncate(rem);
+                    let rem = bufs.rx.len() - rx_pos;
+                    bufs.rx.copy_within(rx_pos.., 0);
+                    bufs.rx.truncate(rem);
                     rx_pos = 0;
                 }
+                let (rx_cipher, tx_cipher) = bufs.into_parts();
                 return Ok(FastTlsStream {
                     io,
                     conn,
@@ -319,21 +346,21 @@ impl FastTlsAcceptor {
 
             if need_read {
                 if rx_pos > 0 {
-                    let rem = rx_cipher.len() - rx_pos;
-                    rx_cipher.copy_within(rx_pos.., 0);
-                    rx_cipher.truncate(rem);
+                    let rem = bufs.rx.len() - rx_pos;
+                    bufs.rx.copy_within(rx_pos.., 0);
+                    bufs.rx.truncate(rem);
                     rx_pos = 0;
                 }
-                if rx_cipher.len() >= MAX_HANDSHAKE_BUF {
+                if bufs.rx.len() >= MAX_HANDSHAKE_BUF {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "TLS handshake exceeded maximum buffer size",
                     ));
                 }
-                if rx_cipher.capacity() == rx_cipher.len() {
-                    rx_cipher.reserve(4096);
+                if bufs.rx.capacity() == bufs.rx.len() {
+                    bufs.rx.reserve(4096);
                 }
-                let n = io.read_buf(&mut rx_cipher).await?;
+                let n = io.read_buf(&mut bufs.rx).await?;
                 if n == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,

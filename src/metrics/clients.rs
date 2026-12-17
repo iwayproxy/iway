@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
@@ -7,6 +6,8 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::common::evict_batch_by_key;
+
+use super::connections::ActiveBytesByIp;
 
 use super::{
     MAX_SNAPSHOT_CONNECTIONS, MAX_TRACKED_CLIENTS, RECENT_CLIENT_EVENTS_CAPACITY, ServerMetrics,
@@ -138,7 +139,7 @@ impl ClientProfile {
         ban_expires_secs: Option<u64>,
     ) -> ClientProfileSnapshot {
         let mask = self.protocols_mask.load(Ordering::Relaxed);
-        let mut protocols = Vec::with_capacity(PROTO_BITS.len());
+        let mut protocols = Vec::with_capacity(mask.count_ones() as usize);
         for &(name, bit) in &PROTO_BITS {
             if (mask & bit) != 0 {
                 protocols.push(name);
@@ -220,6 +221,10 @@ impl ServerMetrics {
         initial_event: Cow<'static, str>,
         update: impl FnOnce(&mut ClientProfile),
     ) {
+        if let Some(mut entry) = self.clients.get_mut(&ip) {
+            update(&mut entry);
+            return;
+        }
         self.ensure_client_capacity(ip);
         let mut entry = self
             .clients
@@ -253,6 +258,24 @@ impl ServerMetrics {
         let now_secs = self.fast_unix_secs();
         // Valid authentication proves the client has legitimate credentials; clear any prior auth failure window.
         self.security.clear_failure_window(ip);
+        // Shared-read fast path: steady-state repeat authentications only touch atomic fields
+        // when `last_event` is already `"Authenticated"`, avoiding shard write locks and
+        // `ensure_client_capacity()`'s full-table `len()` scan.
+        if let Some(entry) = self.clients.get(&ip) {
+            entry.mark_protocol(protocol);
+            if entry.last_seen_secs.load(Ordering::Relaxed) < now_secs {
+                entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
+            }
+            entry.auth_successes.fetch_add(1, Ordering::Relaxed);
+            if entry.last_event.as_ref() == "Authenticated" {
+                return;
+            }
+            drop(entry);
+            if let Some(mut entry) = self.clients.get_mut(&ip) {
+                entry.last_event = Cow::Borrowed("Authenticated");
+                return;
+            }
+        }
         self.with_client_mut(
             ip,
             now_secs,
@@ -260,7 +283,9 @@ impl ServerMetrics {
             Cow::Borrowed("Authenticated"),
             |entry| {
                 entry.mark_protocol(protocol);
-                entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
+                if entry.last_seen_secs.load(Ordering::Relaxed) < now_secs {
+                    entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
+                }
                 entry.auth_successes.fetch_add(1, Ordering::Relaxed);
                 entry.last_event = Cow::Borrowed("Authenticated");
             },
@@ -325,42 +350,52 @@ impl ServerMetrics {
         &self,
         now: Instant,
         now_secs: u64,
+        active_bytes_by_ip: &ActiveBytesByIp,
     ) -> (Vec<ClientProfileSnapshot>, Vec<ClientEventSnapshot>) {
-        let mut active_bytes_by_ip: HashMap<IpAddr, (u64, u64)> = HashMap::new();
-        for entry in self.incoming_connections.iter() {
-            let e = entry.value();
-            let tx = e.bytes_tx.load(Ordering::Relaxed);
-            let rx = e.bytes_rx.load(Ordering::Relaxed);
-            let totals = active_bytes_by_ip.entry(e.peer_ip).or_insert((0, 0));
-            totals.0 = totals.0.saturating_add(tx);
-            totals.1 = totals.1.saturating_add(rx);
-        }
-
         let has_active_bans = self.security.has_active_bans();
-        let mut clients: Vec<_> = self
+        let mut ranked: Vec<(IpAddr, Option<u64>, u64, u64)> = self
             .clients
             .iter()
             .map(|entry| {
                 let ip = *entry.key();
-                let (active_tx, active_rx) = active_bytes_by_ip.get(&ip).copied().unwrap_or((0, 0));
+                let profile = entry.value();
                 let ban_expires_secs = if has_active_bans {
                     self.security.ban_expires_unix(ip, now, now_secs)
                 } else {
                     None
                 };
-                entry
-                    .value()
-                    .snapshot(ip, active_tx, active_rx, ban_expires_secs)
+                let last_seen = profile.last_seen_secs.load(Ordering::Relaxed);
+                let failures = profile.auth_failures + profile.handshake_failures;
+                (ip, ban_expires_secs, last_seen, failures)
             })
             .collect();
-        clients.sort_unstable_by_key(|c| {
-            (
-                std::cmp::Reverse(c.is_banned),
-                std::cmp::Reverse(c.last_seen_secs),
-                std::cmp::Reverse(c.auth_failures + c.handshake_failures),
-            )
-        });
-        clients.truncate(MAX_SNAPSHOT_CONNECTIONS);
+
+        let sort_key =
+            |&(_, ban_expires, last_seen, failures): &(IpAddr, Option<u64>, u64, u64)| {
+                (
+                    std::cmp::Reverse(ban_expires.is_some()),
+                    std::cmp::Reverse(last_seen),
+                    std::cmp::Reverse(failures),
+                )
+            };
+        if ranked.len() > MAX_SNAPSHOT_CONNECTIONS {
+            ranked.select_nth_unstable_by_key(MAX_SNAPSHOT_CONNECTIONS, sort_key);
+            ranked.truncate(MAX_SNAPSHOT_CONNECTIONS);
+        }
+        ranked.sort_unstable_by_key(sort_key);
+
+        let clients: Vec<ClientProfileSnapshot> = ranked
+            .into_iter()
+            .filter_map(|(ip, ban_expires_secs, _, _)| {
+                let entry = self.clients.get(&ip)?;
+                let (active_tx, active_rx) = active_bytes_by_ip.get(&ip).copied().unwrap_or((0, 0));
+                Some(
+                    entry
+                        .value()
+                        .snapshot(ip, active_tx, active_rx, ban_expires_secs),
+                )
+            })
+            .collect();
 
         let recent_client_events = self.recent_client_events.read().iter().cloned().collect();
         (clients, recent_client_events)

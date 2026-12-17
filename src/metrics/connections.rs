@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -324,15 +325,37 @@ impl Drop for OutgoingConnGuard {
     }
 }
 
+fn top_entries_by_id<E, S>(
+    mut entries: Vec<(u64, Arc<E>)>,
+    to_snapshot: impl Fn(&E) -> S,
+) -> Vec<S> {
+    if entries.len() > MAX_SNAPSHOT_CONNECTIONS {
+        entries
+            .select_nth_unstable_by_key(MAX_SNAPSHOT_CONNECTIONS, |&(id, _)| std::cmp::Reverse(id));
+        entries.truncate(MAX_SNAPSHOT_CONNECTIONS);
+    }
+    entries.sort_unstable_by_key(|&(id, _)| std::cmp::Reverse(id));
+    entries.into_iter().map(|(_, e)| to_snapshot(&e)).collect()
+}
+
 fn snapshot_top_by_id<E, S>(
     map: &DashMap<u64, Arc<E>, FxBuildHasher>,
     to_snapshot: impl Fn(&E) -> S,
-    id_of: impl Fn(&S) -> u64,
 ) -> Vec<S> {
-    let mut items: Vec<S> = map.iter().map(|entry| to_snapshot(entry.value())).collect();
-    items.sort_unstable_by_key(|item| std::cmp::Reverse(id_of(item)));
-    items.truncate(MAX_SNAPSHOT_CONNECTIONS);
-    items
+    let entries: Vec<(u64, Arc<E>)> = map
+        .iter()
+        .map(|entry| (*entry.key(), Arc::clone(entry.value())))
+        .collect();
+    top_entries_by_id(entries, to_snapshot)
+}
+
+pub(super) type ActiveBytesByIp = HashMap<IpAddr, (u64, u64), FxBuildHasher>;
+
+pub(super) struct ConnectionsSnapshot {
+    pub(super) incoming: Vec<IncomingConnectionSnapshot>,
+    pub(super) outgoing: Vec<OutgoingConnectionSnapshot>,
+    pub(super) recent_closed: Vec<ClosedConnectionSnapshot>,
+    pub(super) active_bytes_by_ip: ActiveBytesByIp,
 }
 
 impl ServerMetrics {
@@ -407,25 +430,34 @@ impl ServerMetrics {
         );
     }
 
-    pub(super) fn snapshot_connections(
-        &self,
-        now: Instant,
-    ) -> (
-        Vec<IncomingConnectionSnapshot>,
-        Vec<OutgoingConnectionSnapshot>,
-        Vec<ClosedConnectionSnapshot>,
-    ) {
-        let incoming =
-            snapshot_top_by_id(&self.incoming_connections, |e| e.snapshot(now), |s| s.id);
-        let outgoing =
-            snapshot_top_by_id(&self.outgoing_connections, |e| e.snapshot(now), |s| s.id);
+    pub(super) fn snapshot_connections(&self, now: Instant) -> ConnectionsSnapshot {
+        let mut active_bytes_by_ip = ActiveBytesByIp::with_hasher(FxBuildHasher);
+        let mut incoming_entries: Vec<(u64, Arc<IncomingConnEntry>)> = Vec::new();
+        for entry in self.incoming_connections.iter() {
+            let e = entry.value();
+            let tx = e.bytes_tx.load(Ordering::Relaxed);
+            let rx = e.bytes_rx.load(Ordering::Relaxed);
+            if tx > 0 || rx > 0 {
+                let totals = active_bytes_by_ip.entry(e.peer_ip).or_insert((0, 0));
+                totals.0 = totals.0.saturating_add(tx);
+                totals.1 = totals.1.saturating_add(rx);
+            }
+            incoming_entries.push((*entry.key(), Arc::clone(e)));
+        }
+        let incoming = top_entries_by_id(incoming_entries, |e| e.snapshot(now));
+        let outgoing = snapshot_top_by_id(&self.outgoing_connections, |e| e.snapshot(now));
         let recent_closed = self
             .recent_closed
             .read()
             .iter()
             .map(ClosedConnectionRecord::to_snapshot)
             .collect();
-        (incoming, outgoing, recent_closed)
+        ConnectionsSnapshot {
+            incoming,
+            outgoing,
+            recent_closed,
+            active_bytes_by_ip,
+        }
     }
 }
 

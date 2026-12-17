@@ -579,16 +579,28 @@ pub fn record_tcp_winner(host: &str, winning_ip: IpAddr) {
 #[inline]
 pub fn lookup_cached_v4(host: &str, port: u16) -> Option<SocketAddr> {
     let key = normalize_host_key(host);
-    let mut entry = GLOBAL_DNS_CACHE.entries.get_mut(key.as_ref())?;
-    if Instant::now() >= entry.stale_until {
-        return None;
-    }
-    let v4_ip = entry.ips.iter().copied().find(IpAddr::is_ipv4)?;
-    if entry.ips.first().is_some_and(IpAddr::is_ipv6) {
+    let now = Instant::now();
+    // Shared-read fast path: avoid taking an exclusive shard write lock when IPv4 already
+    // leads (or when the entry is missing, expired, or has no IPv4 address).
+    let needs_promote = {
+        let entry = GLOBAL_DNS_CACHE.entries.get(key.as_ref())?;
+        if now >= entry.stale_until {
+            return None;
+        }
+        let v4_ip = entry.ips.iter().copied().find(IpAddr::is_ipv4)?;
+        if !entry.ips.first().is_some_and(IpAddr::is_ipv6) {
+            return Some(SocketAddr::new(v4_ip, port));
+        }
+        v4_ip
+    };
+    if let Some(mut entry) = GLOBAL_DNS_CACHE.entries.get_mut(key.as_ref())
+        && now < entry.stale_until
+        && entry.ips.first().is_some_and(IpAddr::is_ipv6)
+    {
         let reordered = reorder_ips_by_family(&entry.ips, None, true);
         entry.ips = Arc::from(reordered.as_slice());
     }
-    Some(SocketAddr::new(v4_ip, port))
+    Some(SocketAddr::new(needs_promote, port))
 }
 
 #[inline]

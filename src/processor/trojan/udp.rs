@@ -4,6 +4,7 @@ use std::io::Cursor;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, split};
 use tokio::net::UdpSocket;
@@ -39,6 +40,7 @@ pub(super) struct UdpAssociateConfig {
 struct UdpAssocState {
     idle_timeout: Duration,
     cancel: CancellationToken,
+    client_aborted: AtomicBool,
     metrics: Arc<ServerMetrics>,
     outgoing: OutgoingConnGuard,
     activity: ActivityTracker,
@@ -108,6 +110,7 @@ where
     let state = Arc::new(UdpAssocState {
         idle_timeout: cfg.idle_timeout,
         cancel: cancel.clone(),
+        client_aborted: AtomicBool::new(false),
         metrics: cfg.metrics,
         outgoing,
         activity: ActivityTracker::new(),
@@ -132,7 +135,12 @@ where
         let _ = handle.await;
     }
     let _ = send_task.await;
-    let _ = tokio::time::timeout(Duration::from_secs(1), stream_writer.shutdown()).await;
+    // Only send a graceful TLS close_notify when the client stream is still healthy; when the
+    // client already aborted/disconnected or server shutdown fired, drop immediately instead of
+    // blocking up to 1s trying to flush into a dead socket.
+    if !state.client_aborted.load(Ordering::Acquire) && !cfg.shutdown.is_cancelled() {
+        let _ = tokio::time::timeout(Duration::from_secs(1), stream_writer.shutdown()).await;
+    }
 
     Ok(())
 }
@@ -143,6 +151,7 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
 ) {
     let mut payload = Vec::new();
     let mut send_batch: Vec<(SocketAddr, Bytes)> = Vec::new();
+    let mut batch_slab = BytesMut::new();
     let mut last_dst: Option<Address> = None;
     let mut last_resolved: Option<SocketAddr> = None;
     let idle_sleep = tokio::time::sleep(ctx.state.idle_timeout);
@@ -165,6 +174,7 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                         }
                         Err(error) => {
                             tracing::debug!("Failed to read Trojan UDP frame: {}", error);
+                            ctx.state.client_aborted.store(true, Ordering::Release);
                             ctx.state.cancel.cancel();
                             break None;
                         }
@@ -220,6 +230,7 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                 target,
                 &payload,
                 &mut send_batch,
+                &mut batch_slab,
                 last_dst.as_ref(),
                 &mut last_resolved,
             )
@@ -249,16 +260,23 @@ impl UdpSendContext {
         target: SocketAddr,
         first_payload: &[u8],
         send_batch: &mut Vec<(SocketAddr, Bytes)>,
+        batch_slab: &mut BytesMut,
         last_dst: Option<&Address>,
         last_resolved: &mut Option<SocketAddr>,
     ) {
+        const SEND_SLAB_CAPACITY: usize = 64 * 1024;
         let destination = map_for_dual_stack(target);
         send_batch.clear();
-        send_batch.push((destination, Bytes::copy_from_slice(first_payload)));
+        if batch_slab.capacity() < first_payload.len() {
+            batch_slab.reserve(first_payload.len().max(SEND_SLAB_CAPACITY));
+        }
+        batch_slab.put_slice(first_payload);
+        send_batch.push((destination, batch_slab.split().freeze()));
         drain_buffered_dual_frames(
             stream_reader,
             destination,
             send_batch,
+            batch_slab,
             &self.state.metrics,
             self.client_addr,
         );
@@ -386,6 +404,7 @@ async fn run_udp_write_loop<W: AsyncWrite + Unpin>(
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         tracing::debug!("Failed to write UDP frame to TLS: {}", error);
+                        state.client_aborted.store(true, Ordering::Release);
                         break;
                     }
                     Err(_) => {
@@ -393,6 +412,7 @@ async fn run_udp_write_loop<W: AsyncWrite + Unpin>(
                             "Timed out writing Trojan UDP response after {:?}",
                             state.idle_timeout
                         );
+                        state.client_aborted.store(true, Ordering::Release);
                         break;
                     }
                 }
@@ -414,6 +434,7 @@ async fn receive_udp_packets(
     const SLAB_CAPACITY: usize = 64 * 1024;
     const MAX_BATCHES_PER_WAKE: usize = 2;
     let mut slab = BytesMut::new();
+    let mut backpressured = std::collections::VecDeque::new();
 
     loop {
         tokio::select! {
@@ -427,7 +448,7 @@ async fn receive_udp_packets(
             }
         }
 
-        let mut backpressured = std::collections::VecDeque::new();
+        backpressured.clear();
         let mut closed = false;
         let drain_res =
             UdpRecvBatch::drain_batches(&socket, MAX_BATCHES_PER_WAKE, |src, payload| {
@@ -511,10 +532,12 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
     stream_reader: &mut tokio::io::Chain<Cursor<Vec<u8>>, BufReader<R>>,
     expected_destination: SocketAddr,
     out: &mut Vec<(SocketAddr, Bytes)>,
+    slab: &mut BytesMut,
     metrics: &ServerMetrics,
     client_addr: SocketAddr,
 ) {
     use tokio::io::AsyncBufRead;
+    const SEND_SLAB_CAPACITY: usize = 64 * 1024;
 
     let (_, buf_reader) = stream_reader.get_mut();
     while out.len() < UDP_BATCH_SIZE {
@@ -537,7 +560,11 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
             // path with their own target tracking and IPv6->IPv4 fallback.
             break;
         }
-        let payload_bytes = Bytes::copy_from_slice(payload);
+        if slab.capacity() < payload.len() {
+            slab.reserve(payload.len().max(SEND_SLAB_CAPACITY));
+        }
+        slab.put_slice(payload);
+        let payload_bytes = slab.split().freeze();
         std::pin::Pin::new(&mut *buf_reader).consume(consumed);
         out.push((mapped, payload_bytes));
     }
@@ -821,6 +848,71 @@ mod tests {
         timeout(Duration::from_secs(2), assoc_task)
             .await
             .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_abort_exits_udp_association_immediately_without_shutdown_stall() {
+        use std::io;
+        use std::task::{Context, Poll};
+
+        /// Wraps a stream whose `poll_shutdown` hangs forever, proving teardown skips
+        /// the 1s graceful shutdown wait once the client stream has already aborted.
+        struct StallingShutdownStream<S>(S);
+
+        impl<S: AsyncRead + Unpin> AsyncRead for StallingShutdownStream<S> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_read(cx, buf)
+            }
+        }
+
+        impl<S: AsyncWrite + Unpin> AsyncWrite for StallingShutdownStream<S> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let (client, server) = tokio::io::duplex(4096);
+        let metrics = Arc::new(ServerMetrics::new());
+        let shutdown = CancellationToken::new();
+        let client_addr: SocketAddr = "127.0.0.1:50002".parse().unwrap();
+
+        let assoc_task = tokio::spawn(handle_udp_associate_stream(
+            StallingShutdownStream(server),
+            Vec::new(),
+            UdpAssociateConfig {
+                dns_timeout: Duration::from_secs(1),
+                idle_timeout: Duration::from_secs(30),
+                shutdown,
+                metrics,
+                client_addr,
+                incoming: None,
+            },
+        ));
+
+        // Client immediately drops the stream.
+        drop(client);
+
+        timeout(Duration::from_millis(300), assoc_task)
+            .await
+            .expect("aborted Trojan UDP association must not stall for 1s in shutdown()")
             .unwrap()
             .unwrap();
     }

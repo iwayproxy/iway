@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::authenticate::trojan::TrojanAuthenticationManager;
 use crate::metrics::{ClientEventKind, ServerMetrics};
+use crate::net::relay::is_peer_abort_io_error;
 use crate::processor::trojan::{RuntimeContext, TrojanConnectionProcessor};
 use crate::server::tls::{
     FastTlsAcceptor, StagedTlsReload, TlsCertManager, build_tls_server_config,
@@ -428,7 +429,7 @@ async fn await_handshake_step<T, E, Fut>(
     fut: Fut,
     ctx: &TrojanAcceptContext,
     peer_addr: SocketAddr,
-    on_err: impl FnOnce(E) -> (String, String),
+    on_err: impl FnOnce(E) -> Option<(String, String)>,
     on_timeout: impl FnOnce(Duration) -> (String, String),
 ) -> Option<T>
 where
@@ -442,8 +443,9 @@ where
     match result {
         Ok(Ok(val)) => Some(val),
         Ok(Err(err)) => {
-            let (event_detail, log_msg) = on_err(err);
-            record_tls_handshake_failure(&ctx.metrics, peer_addr, event_detail, &log_msg);
+            if let Some((event_detail, log_msg)) = on_err(err) {
+                record_tls_handshake_failure(&ctx.metrics, peer_addr, event_detail, &log_msg);
+            }
             None
         }
         Err(_) => {
@@ -521,10 +523,14 @@ async fn handle_connection(
         &ctx,
         peer_addr,
         |error| {
-            (
+            if is_peer_abort_io_error(&error) {
+                debug!("[Trojan] Client {peer_addr} aborted before ClientHello: {error}");
+                return None;
+            }
+            Some((
                 format!("Initial socket read failed: {error}"),
                 format!("Failed to inspect connection from {peer_addr}: {error}"),
-            )
+            ))
         },
         |timeout| {
             (
@@ -570,10 +576,14 @@ async fn handle_connection(
             &ctx,
             peer_addr,
             |e| {
-                (
+                if crate::net::relay::is_peer_abort_error(&e) {
+                    debug!("[Trojan] Client {peer_addr} aborted kTLS handshake: {e:#}");
+                    return None;
+                }
+                Some((
                     format!("kTLS handshake failed: {e}"),
                     format!("kTLS handshake failed with client IP: {peer_addr}, Error: {e:#}"),
-                )
+                ))
             },
             tls_timeout_msgs,
         )
@@ -612,10 +622,14 @@ async fn handle_connection(
         &ctx,
         peer_addr,
         |e| {
-            (
+            if is_peer_abort_io_error(&e) {
+                debug!("[Trojan] Client {peer_addr} aborted TLS handshake: {e}");
+                return None;
+            }
+            Some((
                 format!("TLS handshake failed: {e}"),
                 format!("TLS handshake failed with client IP: {peer_addr}, Error: {e}"),
-            )
+            ))
         },
         tls_timeout_msgs,
     )
@@ -868,5 +882,75 @@ password = "updated-password"
         let staged = server.prepare_reload(&cleared_cfg).await.unwrap();
         server.commit_reload(staged);
         assert_eq!(**server.fallback_addr.load(), None);
+    }
+
+    #[tokio::test]
+    async fn abrupt_client_handshake_abort_does_not_inflate_handshake_failures() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let metrics = Arc::new(ServerMetrics::new());
+        let accept_task = tokio::spawn(accept_loop(
+            listener,
+            Arc::new(TrojanAcceptContext {
+                tls_config: test_tls_config(),
+                processor: Arc::new(TrojanConnectionProcessor::new(
+                    Arc::new(crate::authenticate::trojan::TrojanAuthenticationManager::new(vec![])),
+                    Arc::clone(&metrics),
+                )),
+                connection_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+                fallback_addr: Arc::new(ArcSwap::from_pointee(None)),
+                tcp_connect_timeout: Duration::from_secs(1),
+                tls_handshake_timeout: Duration::from_secs(1),
+                shutdown_grace_period: Duration::from_secs(1),
+                shutdown: shutdown.clone(),
+                metrics: Arc::clone(&metrics),
+            }),
+        ));
+
+        // Send a truncated TLS record header (0x16 ...) and close immediately without completing
+        // ClientHello, simulating a speculative browser preconnect or mobile client abort.
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(&[0x16, 0x03, 0x01, 0x00, 0x20])
+            .await
+            .unwrap();
+        drop(client);
+
+        // Wait until the server has cleaned up the connection task.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if metrics.trojan.total_connections.load(Ordering::Relaxed) >= 1
+                    && metrics.trojan.active_connections.load(Ordering::Relaxed) == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            metrics
+                .trojan
+                .tls_handshake_failures
+                .load(Ordering::Relaxed),
+            0,
+            "client-aborted TLS handshake must not inflate tls_handshake_failures"
+        );
+        let snap = metrics.snapshot();
+        assert!(
+            snap.recent_client_events.is_empty(),
+            "client-aborted TLS handshake must not emit Handshake Failed event: {:?}",
+            snap.recent_client_events
+        );
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), accept_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

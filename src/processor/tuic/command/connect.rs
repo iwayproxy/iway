@@ -8,7 +8,9 @@ use crate::processor::outbound::{
 use anyhow::{Context as AnyhowContext, Result, bail};
 use bytes::{Buf, Bytes, BytesMut};
 use quinn::{Connection, RecvStream, SendStream};
+use std::future::Future;
 use std::io::IoSlice;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -149,17 +151,45 @@ struct ConnectStreamConfig {
     incoming: Option<Arc<IncomingConnEntry>>,
 }
 
-async fn setup_connect_upstream(
+async fn setup_connect_upstream<F>(
+    mut send_stopped: Pin<&mut F>,
     recv: &mut RecvStream,
     cfg: &ConnectStreamConfig,
-) -> Result<Option<(TcpStream, OutgoingConnGuard)>> {
+) -> Result<Option<(TcpStream, OutgoingConnGuard)>>
+where
+    F: Future<Output = std::result::Result<Option<quinn::VarInt>, quinn::StoppedError>>,
+{
     let remote = cfg.connection.remote_address();
-    let connect = match tokio::time::timeout(cfg.connect_timeout, Command::read_from(recv)).await {
+    // Poll `Command::read_from` first (biased) so buffered Connect headers complete without
+    // touching `send_stopped` at all; only when waiting for client bytes does `send_stopped`
+    // register once to wake on `STOP_SENDING` or connection close.
+    let connect_read = tokio::select! {
+        biased;
+        res = tokio::time::timeout(cfg.connect_timeout, Command::read_from(recv)) => res,
+        stopped = send_stopped.as_mut() => {
+            debug!("TUIC client {remote} aborted stream before Connect header completed: {stopped:?}");
+            return Ok(None);
+        }
+    };
+    let connect = match connect_read {
         Ok(Ok(Command::Connect(connect))) => connect,
         Ok(Ok(command)) => {
             bail!("Expected Connect command from client {remote} but received {command}");
         }
         Ok(Err(error)) => {
+            // If the client reset the stream (`RESET_STREAM`) or closed the connection while
+            // sending the Connect header, treat as a benign client abort.
+            let is_client_reset = crate::net::relay::is_peer_abort_error(&error)
+                || error.chain().any(|cause| {
+                    cause.downcast_ref::<quinn::ReadError>().is_some()
+                        || cause.downcast_ref::<quinn::ReadExactError>().is_some()
+                });
+            if is_client_reset || cfg.connection.close_reason().is_some() {
+                debug!(
+                    "TUIC client {remote} aborted stream while reading Connect command: {error}"
+                );
+                return Ok(None);
+            }
             return Err(error).context(format!("Failed to parse Connect command from {remote}"));
         }
         Err(_) => {
@@ -197,7 +227,18 @@ async fn setup_connect_upstream(
         outgoing: &outgoing,
         shutdown: None,
     };
-    match dial_outbound_tcp(target, &dial_ctx).await {
+    // Cancel DNS resolution and TCP dialing immediately if the client aborts the stream
+    // (`STOP_SENDING`) or closes the QUIC connection, releasing task permits and sockets
+    // without waiting for `connect_timeout` or recording a false dial failure.
+    let dial_res = tokio::select! {
+        biased;
+        res = dial_outbound_tcp(target, &dial_ctx) => res,
+        stopped = send_stopped.as_mut() => {
+            debug!("TUIC client {remote} aborted stream while dialing {target}: {stopped:?}");
+            return Ok(None);
+        }
+    };
+    match dial_res {
         Ok(Some(stream)) => Ok(Some((stream, outgoing))),
         Ok(None) => Ok(None),
         Err(error) => {
@@ -212,30 +253,48 @@ async fn handle_connect_stream(
     mut recv: RecvStream,
     cfg: ConnectStreamConfig,
 ) -> Result<()> {
-    let (tcp_stream, outgoing) = match setup_connect_upstream(&mut recv, &cfg).await {
-        Ok(Some(pair)) => pair,
-        Ok(None) => {
-            reset_quic_stream_pair(&mut send, &mut recv);
-            return Ok(());
-        }
-        Err(error) => {
-            reset_quic_stream_pair(&mut send, &mut recv);
-            return Err(error);
-        }
-    };
+    // Create ONE `'static` `stopped()` future for the entire stream lifecycle so Quinn's
+    // connection mutex is acquired at most once (only if an operation actually parks) instead
+    // of contending on `conn.state.lock` during active bulk transfers.
+    let send_stopped = send.stopped();
+    tokio::pin!(send_stopped);
+
+    let (tcp_stream, outgoing) =
+        match setup_connect_upstream(send_stopped.as_mut(), &mut recv, &cfg).await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                reset_quic_stream_pair(&mut send, &mut recv);
+                return Ok(());
+            }
+            Err(error) => {
+                reset_quic_stream_pair(&mut send, &mut recv);
+                return Err(error);
+            }
+        };
 
     let _relay_guard = cfg.metrics.tuic.track_tcp_relay();
-    relay_quic_tcp(send, recv, tcp_stream, &cfg.metrics, &outgoing).await;
+    relay_quic_tcp(
+        send,
+        recv,
+        send_stopped,
+        tcp_stream,
+        &cfg.metrics,
+        &outgoing,
+    )
+    .await;
     Ok(())
 }
 
-async fn relay_quic_tcp(
+async fn relay_quic_tcp<F>(
     mut quic_send: SendStream,
     mut quic_recv: RecvStream,
+    mut send_stopped: Pin<&mut F>,
     tcp_stream: TcpStream,
     metrics: &ServerMetrics,
     outgoing: &OutgoingConnGuard,
-) {
+) where
+    F: Future<Output = std::result::Result<Option<quinn::VarInt>, quinn::StoppedError>>,
+{
     let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
     let quic_to_tcp_progress = AtomicBool::new(false);
     let tcp_to_quic_progress = AtomicBool::new(false);
@@ -258,42 +317,59 @@ async fn relay_quic_tcp(
         &tcp_to_quic_progress,
     ));
 
+    // Keep the active bidirectional relay loop free of `send_stopped` polling so full-rate
+    // uploads and downloads pay zero extra lock/waker overhead (a client stream reset or
+    // connection drop already wakes `quic_to_tcp` immediately, and active downloads wake on
+    // `WriteError::Stopped`). Only race `send_stopped` during the post-half-close drain where
+    // `quic_to_tcp` has already finished and an idle upstream would otherwise stall up to 30s.
     tokio::select! {
         result = &mut quic_to_tcp => {
             drop(quic_to_tcp);
-            let _ = tcp_write.shutdown().await;
             match result {
                 Ok(_) => {
-                    match drain_with_idle_timeout(
-                        tcp_to_quic,
-                        &tcp_to_quic_progress,
-                        UPSTREAM_HALF_CLOSE_DRAIN_TIMEOUT,
-                    )
-                    .await
-                    {
-                        Some(Ok(_)) => {
+                    let _ = tcp_write.shutdown().await;
+                    let drain_res = tokio::select! {
+                        biased;
+                        res = drain_with_idle_timeout(
+                            tcp_to_quic,
+                            &tcp_to_quic_progress,
+                            UPSTREAM_HALF_CLOSE_DRAIN_TIMEOUT,
+                        ) => Some(res),
+                        stopped = send_stopped.as_mut() => {
+                            debug!(
+                                "TUIC client aborted stream during upstream drain: {:?}",
+                                stopped
+                            );
+                            None
+                        }
+                    };
+                    match drain_res {
+                        Some(Some(Ok(_))) => {
                             let _ = quic_send.finish();
                         }
-                        Some(Err(error)) => {
+                        Some(Some(Err(error))) => {
                             let _ = quic_send.reset(0u32.into());
                             debug!(
-                                "TCP to QUIC drain failed after client half-close: {}",
+                                "TCP to QUIC drain ended after client half-close: {}",
                                 error
                             );
                         }
-                        None => {
+                        Some(None) => {
                             let _ = quic_send.reset(0u32.into());
                             debug!(
                                 "TCP to QUIC drain idled out after {:?}",
                                 UPSTREAM_HALF_CLOSE_DRAIN_TIMEOUT
                             );
                         }
+                        None => {
+                            let _ = quic_send.reset(0u32.into());
+                        }
                     }
                 }
                 Err(error) => {
                     drop(tcp_to_quic);
                     let _ = quic_send.reset(0u32.into());
-                    debug!("QUIC to TCP relay failed: {}", error);
+                    debug!("QUIC to TCP relay ended: {}", error);
                 }
             }
         }
@@ -319,8 +395,7 @@ async fn relay_quic_tcp(
                     drop(quic_to_tcp);
                     let _ = quic_send.reset(0u32.into());
                     let _ = quic_recv.stop(0u32.into());
-                    let _ = tcp_write.shutdown().await;
-                    debug!("TCP to QUIC relay failed: {}", error);
+                    debug!("TCP to QUIC relay ended: {}", error);
                 }
             }
         }
@@ -469,4 +544,210 @@ async fn copy_tcp_to_quic_counted(
 
     counters.flush();
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::tuic::address::Address as TuicAddress;
+    use bytes::{BufMut, BytesMut};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    #[derive(Debug)]
+    struct TestAcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::client::danger::ServerCertVerifier for TestAcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+        {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    async fn make_quic_pair() -> (quinn::Endpoint, quinn::Endpoint, Connection, Connection) {
+        let cert_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("server.crt");
+        let key_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("server.key");
+        let certs = crate::server::tls::load_certs(&cert_path).unwrap();
+        let key = crate::server::tls::load_key(&key_path).unwrap();
+        let resolver = Arc::new(crate::server::resolver::PeerAwareCertResolver::new(
+            crate::server::tls::build_certified_key(certs, key).unwrap(),
+        ));
+        let mut server_tls = crate::server::tls::build_quic_tls_server_config(resolver).unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
+        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+
+        let provider = crate::server::tls::build_tls_provider();
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(crate::server::tls::TLS_PROTOCOL_VERSIONS)
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(TestAcceptAnyCert(provider)))
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_client = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+        let client_cfg = quinn::ClientConfig::new(Arc::new(quic_client));
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+
+        let (server_conn, client_conn) = tokio::join!(
+            async { server_ep.accept().await.unwrap().await.unwrap() },
+            async {
+                client_ep
+                    .connect(server_addr, "localhost")
+                    .unwrap()
+                    .await
+                    .unwrap()
+            }
+        );
+        (server_ep, client_ep, server_conn, client_conn)
+    }
+
+    #[tokio::test]
+    async fn client_stop_sending_immediately_aborts_silent_upstream_relay() {
+        let (server_ep, client_ep, server_conn, client_conn) = make_quic_pair().await;
+        let server_conn = Arc::new(server_conn);
+        let metrics = Arc::new(ServerMetrics::new());
+
+        // Silent upstream that accepts the TCP connection and never sends any bytes.
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            // Wait for proxy to close upstream when client aborts.
+            let mut buf = [0u8; 16];
+            let _ = sock.read(&mut buf).await;
+        });
+
+        let (mut client_send, mut client_recv) = client_conn.open_bi().await.unwrap();
+        let mut wire = BytesMut::new();
+        wire.put_slice(&[0x05, 0x01]); // TUIC v5 Connect
+        TuicAddress::Socket(upstream_addr).write_to_buf(&mut wire);
+        client_send.write_all(&wire).await.unwrap();
+        // Half-close client send side so server enters the 30s UPSTREAM_HALF_CLOSE_DRAIN_TIMEOUT.
+        client_send.finish().unwrap();
+
+        let (server_send, server_recv) = server_conn.accept_bi().await.unwrap();
+        let handler = tokio::spawn(handle_connect_stream(
+            server_send,
+            server_recv,
+            ConnectStreamConfig {
+                connection: Arc::clone(&server_conn),
+                connect_timeout: Duration::from_secs(5),
+                metrics: Arc::clone(&metrics),
+                incoming: None,
+            },
+        ));
+
+        timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Client aborts stream via STOP_SENDING while upstream is completely silent.
+        client_recv.stop(0u32.into()).unwrap();
+
+        // Both the server handler AND the upstream TCP connection must tear down immediately
+        // (well under the 30s half-close drain timeout).
+        timeout(Duration::from_millis(500), handler)
+            .await
+            .expect("server relay must abort immediately on client STOP_SENDING")
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_millis(500), upstream_task)
+            .await
+            .expect("upstream TCP socket must close promptly on client STOP_SENDING")
+            .unwrap();
+
+        client_conn.close(0u32.into(), b"done");
+        server_conn.close(0u32.into(), b"done");
+        client_ep.wait_idle().await;
+        server_ep.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn client_abort_before_connect_header_completes_exits_promptly_without_failure() {
+        let (server_ep, client_ep, server_conn, client_conn) = make_quic_pair().await;
+        let server_conn = Arc::new(server_conn);
+        let metrics = Arc::new(ServerMetrics::new());
+
+        let (mut client_send, mut client_recv) = client_conn.open_bi().await.unwrap();
+        // Send only 1 byte of the TUIC header so the server blocks reading the Connect header.
+        client_send.write_all(&[0x05]).await.unwrap();
+
+        let (server_send, server_recv) = server_conn.accept_bi().await.unwrap();
+        let handler = tokio::spawn(handle_connect_stream(
+            server_send,
+            server_recv,
+            ConnectStreamConfig {
+                connection: Arc::clone(&server_conn),
+                connect_timeout: Duration::from_secs(5),
+                metrics: Arc::clone(&metrics),
+                incoming: None,
+            },
+        ));
+
+        // Client immediately aborts the stream.
+        client_recv.stop(0u32.into()).unwrap();
+        let _ = client_send.reset(0u32.into());
+
+        timeout(Duration::from_millis(500), handler)
+            .await
+            .expect("aborted pre-header TUIC Connect must exit immediately")
+            .unwrap()
+            .unwrap();
+        assert_eq!(metrics.tuic.tcp_dial_failures.load(Ordering::Relaxed), 0);
+
+        client_conn.close(0u32.into(), b"done");
+        server_conn.close(0u32.into(), b"done");
+        client_ep.wait_idle().await;
+        server_ep.wait_idle().await;
+    }
 }

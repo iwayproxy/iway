@@ -38,15 +38,21 @@ impl IpCidr {
         }
     }
 
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        match (*self, ip) {
-            (IpCidr::V4 { network, mask }, _) => match ip.to_canonical() {
+    #[inline]
+    fn contains_with_canonical(&self, raw: IpAddr, canonical: IpAddr) -> bool {
+        match (*self, raw) {
+            (IpCidr::V4 { network, mask }, _) => match canonical {
                 IpAddr::V4(v4) => (u32::from(v4) & mask) == network,
                 IpAddr::V6(_) => false,
             },
             (IpCidr::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
             (IpCidr::V6 { .. }, IpAddr::V4(_)) => false,
         }
+    }
+
+    #[inline]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.contains_with_canonical(ip, ip.to_canonical())
     }
 }
 
@@ -92,16 +98,21 @@ impl FromStr for IpCidr {
     }
 }
 
+#[inline]
+fn is_private_or_reserved_canonical(canonical: IpAddr) -> bool {
+    match canonical {
+        IpAddr::V4(v4) => is_private_or_reserved_v4(v4),
+        IpAddr::V6(v6) => is_private_or_reserved_v6(v6),
+    }
+}
+
 /// Returns true if `ip` is a loopback, private, link-local (including cloud IMDS 169.254.169.254),
 /// CGNAT (100.64.0.0/10), unspecified, broadcast, or multicast address.
 /// IPv4-mapped IPv6 addresses (`::ffff:x.x.x.x`) are canonicalized to IPv4 first so they
 /// cannot bypass IPv4 private-network checks.
 #[inline]
 pub fn is_private_or_reserved(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => is_private_or_reserved_v4(v4),
-        IpAddr::V6(v6) => is_private_or_reserved_v6(v6),
-    }
+    is_private_or_reserved_canonical(ip.to_canonical())
 }
 
 #[inline]
@@ -183,52 +194,78 @@ impl OutboundAcl {
     }
 
     #[inline]
-    fn matches_cidr(&self, ip: IpAddr) -> bool {
-        self.blocked_cidrs.iter().any(|cidr| cidr.contains(ip))
+    fn matches_cidr(&self, raw: IpAddr, canonical: IpAddr) -> bool {
+        self.blocked_cidrs
+            .iter()
+            .any(|cidr| cidr.contains_with_canonical(raw, canonical))
+    }
+
+    /// Evaluates whether `ip` is allowed, returning `Some((canonical, cached_is_local))` when
+    /// permitted or `None` when blocked. Short-circuits cheap bitmask checks before consulting
+    /// the thread-local host interface table and computes `is_local` at most once.
+    #[inline]
+    fn check_allowed(&self, ip: IpAddr) -> Option<(IpAddr, Option<bool>)> {
+        let canonical = ip.to_canonical();
+        if self.is_permissive() {
+            return Some((canonical, None));
+        }
+        if self.block_private && is_private_or_reserved_canonical(canonical) {
+            return None;
+        }
+        let mut local_cache: Option<bool> = None;
+        let mut check_local = || {
+            *local_cache
+                .get_or_insert_with(|| crate::net::local_ip::is_local_canonical_ip(canonical))
+        };
+        if self.block_private && check_local() {
+            return None;
+        }
+        if !self.blocked_cidrs.is_empty() {
+            if self.matches_cidr(ip, canonical) {
+                return None;
+            }
+            // On Unix/macOS, connecting to 0.0.0.0 or :: routes to localhost; check loopback
+            // targets against blocked CIDRs so unspecified addresses cannot bypass loopback blocks.
+            if canonical.is_unspecified() {
+                let loopbacks: &[IpAddr] = match canonical {
+                    IpAddr::V4(_) => &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    IpAddr::V6(_) => &[
+                        IpAddr::V6(Ipv6Addr::LOCALHOST),
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    ],
+                };
+                if loopbacks.iter().any(|&lo| self.matches_cidr(lo, lo)) {
+                    return None;
+                }
+            }
+            // If hairpinning would redirect this host IP to loopback, also check the loopback
+            // target against blocked CIDRs so neither host-IP CIDRs nor loopback CIDRs can be bypassed.
+            if check_local() {
+                let loopback = match canonical {
+                    IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                };
+                if self.matches_cidr(loopback, loopback) {
+                    return None;
+                }
+            }
+        }
+        Some((canonical, local_cache))
     }
 
     #[inline]
     pub fn is_blocked(&self, ip: IpAddr) -> bool {
-        if self.is_permissive() {
-            return false;
-        }
-        let canonical = ip.to_canonical();
-        let is_local = crate::net::util::is_local_addr(&SocketAddr::new(ip, 0));
-        if self.block_private && (is_private_or_reserved(canonical) || is_local) {
-            return true;
-        }
-        if self.blocked_cidrs.is_empty() {
-            return false;
-        }
-        if self.matches_cidr(ip) {
-            return true;
-        }
-        // On Unix/macOS, connecting to 0.0.0.0 or :: routes to localhost; check loopback
-        // targets against blocked CIDRs so unspecified addresses cannot bypass loopback blocks.
-        if canonical.is_unspecified() {
-            let loopbacks: &[IpAddr] = match canonical {
-                IpAddr::V4(_) => &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                IpAddr::V6(_) => &[
-                    IpAddr::V6(Ipv6Addr::LOCALHOST),
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
-                ],
-            };
-            if loopbacks.iter().any(|&lo| self.matches_cidr(lo)) {
-                return true;
-            }
-        }
-        // If hairpinning would redirect this host IP to loopback, also check the loopback
-        // target against blocked CIDRs so neither host-IP CIDRs nor loopback CIDRs can be bypassed.
-        if is_local {
-            let loopback = match canonical {
-                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-            };
-            if self.matches_cidr(loopback) {
-                return true;
-            }
-        }
-        false
+        self.check_allowed(ip).is_none()
+    }
+
+    #[inline]
+    pub(crate) fn allow_and_normalize_addr(&self, addr: SocketAddr) -> Option<SocketAddr> {
+        let (canonical, local_cache) = self.check_allowed(addr.ip())?;
+        let is_local =
+            local_cache.unwrap_or_else(|| crate::net::local_ip::is_local_canonical_ip(canonical));
+        Some(crate::net::local_ip::normalize_local_addr_with(
+            addr, canonical, is_local,
+        ))
     }
 }
 
@@ -270,33 +307,36 @@ impl OutboundAclSlot {
 
     #[inline]
     pub(crate) fn allow_and_normalize(&self, addr: SocketAddr) -> Option<SocketAddr> {
-        if let Some(acl) = self.active_acl()
-            && acl.is_blocked(addr.ip())
-        {
-            return None;
+        if let Some(acl) = self.active_acl() {
+            return acl.allow_and_normalize_addr(addr);
         }
         Some(crate::net::util::normalize_local_addr(addr))
     }
 
-    pub(crate) fn filter_allowed_addrs(&self, addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
+    pub(crate) fn filter_allowed_addrs(
+        &self,
+        mut addrs: Vec<SocketAddr>,
+    ) -> Result<Vec<SocketAddr>> {
         if addrs.is_empty() {
             return Ok(addrs);
         }
         let Some(acl) = self.active_acl() else {
-            return Ok(addrs
-                .into_iter()
-                .map(crate::net::util::normalize_local_addr)
-                .collect());
+            for addr in &mut addrs {
+                *addr = crate::net::util::normalize_local_addr(*addr);
+            }
+            return Ok(addrs);
         };
-        let allowed: Vec<SocketAddr> = addrs
-            .into_iter()
-            .filter(|addr| !acl.is_blocked(addr.ip()))
-            .map(crate::net::util::normalize_local_addr)
-            .collect();
-        if allowed.is_empty() {
+        addrs.retain_mut(|addr| match acl.allow_and_normalize_addr(*addr) {
+            Some(normalized) => {
+                *addr = normalized;
+                true
+            }
+            None => false,
+        });
+        if addrs.is_empty() {
             bail!("Outbound destination blocked by security ACL policy");
         }
-        Ok(allowed)
+        Ok(addrs)
     }
 }
 

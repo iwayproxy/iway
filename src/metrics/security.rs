@@ -81,6 +81,7 @@ impl Default for SecurityPolicy {
 pub(super) struct SecurityState {
     pub(super) policy: RwLock<SecurityPolicy>,
     pub(super) failure_windows: DashMap<IpAddr, VecDeque<Instant>, FxBuildHasher>,
+    pub(super) failure_window_count: AtomicUsize,
     pub(super) banned_ips: DashMap<IpAddr, BanEntry, FxBuildHasher>,
     pub(super) active_bans: AtomicUsize,
     pub(super) banned_rejections: AtomicU64,
@@ -93,6 +94,7 @@ impl SecurityState {
         Self {
             policy: RwLock::new(SecurityPolicy::default()),
             failure_windows: DashMap::with_hasher(FxBuildHasher),
+            failure_window_count: AtomicUsize::new(0),
             banned_ips: DashMap::with_hasher(FxBuildHasher),
             active_bans: AtomicUsize::new(0),
             banned_rejections: AtomicU64::new(0),
@@ -103,8 +105,10 @@ impl SecurityState {
 
     #[inline]
     pub(super) fn clear_failure_window(&self, ip: IpAddr) {
-        if !self.failure_windows.is_empty() {
-            self.failure_windows.remove(&ip);
+        if self.failure_window_count.load(Ordering::Acquire) > 0
+            && self.failure_windows.remove(&ip).is_some()
+        {
+            self.failure_window_count.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -214,11 +218,11 @@ impl ServerMetrics {
             .checked_add(Duration::from_secs(duration_secs))
             .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86_400));
 
-        if self.security.banned_ips.len() >= MAX_TRACKED_CLIENTS
+        if self.security.active_bans.load(Ordering::Acquire) >= MAX_TRACKED_CLIENTS
             && !self.security.banned_ips.contains_key(&ip)
         {
             self.prune_expired_bans(now);
-            if self.security.banned_ips.len() >= MAX_TRACKED_CLIENTS {
+            if self.security.active_bans.load(Ordering::Acquire) >= MAX_TRACKED_CLIENTS {
                 let victim = self
                     .security
                     .banned_ips
@@ -233,7 +237,7 @@ impl ServerMetrics {
                 } else {
                     // Table is 100% full of manual bans; still clear failure_windows so the
                     // per-IP VecDeque cannot grow without bound.
-                    self.security.failure_windows.remove(&ip);
+                    self.security.clear_failure_window(ip);
                     return;
                 }
             }
@@ -256,7 +260,7 @@ impl ServerMetrics {
                 slot.insert(new_entry);
             }
         }
-        self.security.failure_windows.remove(&ip);
+        self.security.clear_failure_window(ip);
 
         let ban_event: Cow<'static, str> = Cow::Owned(format!("IP Banned: {reason}"));
         if !auto {
@@ -284,7 +288,7 @@ impl ServerMetrics {
 
     pub fn unban_ip(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
-        self.security.failure_windows.remove(&ip);
+        self.security.clear_failure_window(ip);
         let removed = self.security.banned_ips.remove(&ip).is_some();
         if removed {
             self.security.active_bans.fetch_sub(1, Ordering::AcqRel);
@@ -320,23 +324,47 @@ impl ServerMetrics {
         let window_dur = Duration::from_secs(window_secs);
         // Prevent unbounded tracking table under DDoS from spoofed/random IPs without failing
         // open: prune expired windows first, then batch-evict the oldest ~5% lowest-count entries.
-        if self.security.failure_windows.len() >= MAX_TRACKED_CLIENTS
+        if self.security.failure_window_count.load(Ordering::Acquire) >= MAX_TRACKED_CLIENTS
             && !self.security.failure_windows.contains_key(&ip)
         {
             self.security.failure_windows.retain(|_, q| {
-                q.back()
+                if q.back()
                     .is_some_and(|&ts| now.saturating_duration_since(ts) <= window_dur)
+                {
+                    true
+                } else {
+                    self.security
+                        .failure_window_count
+                        .fetch_sub(1, Ordering::AcqRel);
+                    false
+                }
             });
-            if self.security.failure_windows.len() >= MAX_TRACKED_CLIENTS {
-                evict_batch_by_key(&self.security.failure_windows, MAX_TRACKED_CLIENTS, |q| {
-                    (q.len(), q.back().copied())
-                });
+            if self.security.failure_window_count.load(Ordering::Acquire) >= MAX_TRACKED_CLIENTS {
+                let evicted =
+                    evict_batch_by_key(&self.security.failure_windows, MAX_TRACKED_CLIENTS, |q| {
+                        (q.len(), q.back().copied())
+                    });
+                if evicted > 0 {
+                    self.security
+                        .failure_window_count
+                        .fetch_sub(evicted, Ordering::AcqRel);
+                }
             }
         }
 
         let cap = (max_failures as usize).max(1);
         let failure_count = {
-            let mut window = self.security.failure_windows.entry(ip).or_default();
+            // Increment `failure_window_count` while holding the shard write lock BEFORE the
+            // entry becomes visible so concurrent removals can never decrement before increment.
+            let mut window = match self.security.failure_windows.entry(ip) {
+                dashmap::mapref::entry::Entry::Occupied(slot) => slot.into_ref(),
+                dashmap::mapref::entry::Entry::Vacant(slot) => {
+                    self.security
+                        .failure_window_count
+                        .fetch_add(1, Ordering::AcqRel);
+                    slot.insert(VecDeque::new())
+                }
+            };
             while window
                 .front()
                 .is_some_and(|&ts| now.saturating_duration_since(ts) > window_dur)
@@ -377,24 +405,29 @@ impl ServerMetrics {
         now: Instant,
         now_secs: u64,
     ) -> (SecuritySnapshot, Vec<BannedIpSnapshot>) {
-        self.prune_expired_bans(now);
-        let mut banned: Vec<BannedIpSnapshot> = self
-            .security
-            .banned_ips
-            .iter()
-            .filter_map(|entry| {
-                let remaining_secs = entry.remaining_secs(now)?;
-                Some(BannedIpSnapshot {
-                    ip: entry.key().to_string(),
-                    banned_at_secs: entry.banned_at_secs,
-                    expires_at_secs: now_secs.saturating_add(remaining_secs),
-                    remaining_secs,
-                    reason: entry.reason.clone(),
-                    auto: entry.auto,
+        let banned = if self.security.has_active_bans() {
+            self.prune_expired_bans(now);
+            let mut banned: Vec<BannedIpSnapshot> = self
+                .security
+                .banned_ips
+                .iter()
+                .filter_map(|entry| {
+                    let remaining_secs = entry.remaining_secs(now)?;
+                    Some(BannedIpSnapshot {
+                        ip: entry.key().to_string(),
+                        banned_at_secs: entry.banned_at_secs,
+                        expires_at_secs: now_secs.saturating_add(remaining_secs),
+                        remaining_secs,
+                        reason: entry.reason.clone(),
+                        auto: entry.auto,
+                    })
                 })
-            })
-            .collect();
-        banned.sort_unstable_by_key(|b| std::cmp::Reverse(b.banned_at_secs));
+                .collect();
+            banned.sort_unstable_by_key(|b| std::cmp::Reverse(b.banned_at_secs));
+            banned
+        } else {
+            Vec::new()
+        };
 
         let policy = self.security.policy.read();
         let security = SecuritySnapshot {
@@ -489,12 +522,33 @@ mod tests {
                 "Invalid authentication token",
             );
         }
+        assert_eq!(
+            metrics
+                .security
+                .failure_window_count
+                .load(Ordering::Acquire),
+            1
+        );
         metrics.record_client_auth_success(user_peer.ip(), "TUIC v5");
+        assert_eq!(
+            metrics
+                .security
+                .failure_window_count
+                .load(Ordering::Acquire),
+            0
+        );
         metrics.record_client_event(
             "TUIC v5",
             ClientEventKind::AuthFailed,
             user_peer,
             "Invalid authentication token",
+        );
+        assert_eq!(
+            metrics
+                .security
+                .failure_window_count
+                .load(Ordering::Acquire),
+            1
         );
         assert!(!metrics.is_ip_banned(user_peer.ip()));
     }

@@ -318,12 +318,14 @@ impl ActivityTracker {
 }
 
 /// Evicts the oldest/lowest-priority ~5% batch of entries (at least 1) from a bounded
-/// `DashMap` when inserting a new key would exceed `max_entries`.
+/// `DashMap` when inserting a new key would exceed `max_entries`, returning how many entries
+/// were actually removed.
 pub fn evict_batch_by_key<K, V, S, O, F>(
     map: &dashmap::DashMap<K, V, S>,
     max_entries: usize,
     mut score: F,
-) where
+) -> usize
+where
     K: Eq + std::hash::Hash + Clone,
     S: BuildHasher + Clone,
     O: Ord,
@@ -338,9 +340,13 @@ pub fn evict_batch_by_key<K, V, S, O, F>(
         entries.select_nth_unstable_by(evict_count, |a, b| a.1.cmp(&b.1));
         entries.truncate(evict_count);
     }
+    let mut removed = 0usize;
     for (key, _) in entries {
-        map.remove(&key);
+        if map.remove(&key).is_some() {
+            removed += 1;
+        }
     }
+    removed
 }
 
 /// Creates a `tokio::time::Interval` with `MissedTickBehavior::Skip` that fires after `period`

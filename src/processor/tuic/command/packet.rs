@@ -68,6 +68,10 @@ impl PacketProcessor {
         )
         .await?;
 
+        if connection.close_reason().is_some() {
+            return Ok(());
+        }
+
         let session = match session {
             Some(existing) => existing,
             None => context.get_session(assoc_id)?,

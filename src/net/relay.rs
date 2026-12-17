@@ -13,6 +13,31 @@ use tokio::net::TcpStream;
 /// Active slow downloads reset this timer.
 pub const DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Returns `true` when an `io::Error` represents a normal peer/client-side connection abort
+/// (TCP RST, broken pipe, abrupt disconnect without TLS `close_notify`, etc.) rather than a
+/// protocol corruption or server-side failure.
+#[inline]
+pub fn is_peer_abort_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NotConnected
+    )
+}
+
+/// Returns `true` if any error in `err`'s cause chain is a peer/client-side socket abort.
+#[inline]
+pub fn is_peer_abort_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(is_peer_abort_io_error)
+    })
+}
+
 const RELAY_BUF_POOL_MAX_PER_THREAD: usize = 8;
 const RELAY_BUF_POOL_MAX_CAP: usize = 512 * 1024;
 const TLS_RECORD_MAX_PLAINTEXT: usize = 16 * 1024;
@@ -454,7 +479,21 @@ mod splice_imp {
         match record_type {
             None => Ok(KtlsReadOutcome::NonKtls(n)),
             Some(TLS_RECORD_TYPE_DATA) => Ok(KtlsReadOutcome::Data(n)),
-            Some(TLS_RECORD_TYPE_ALERT) => Ok(KtlsReadOutcome::Eof),
+            Some(TLS_RECORD_TYPE_ALERT) => {
+                // RFC 8446 §6: alert payload is `[level, description]`; `close_notify` has
+                // description `0` (`[1, 0]`). Fatal alerts (`level == 2` or non-`close_notify`)
+                // signal an abrupt peer abort and must tear down immediately instead of waiting
+                // out the 30s half-close drain timer.
+                if n >= 2 && buf[1] == 0 {
+                    Ok(KtlsReadOutcome::Eof)
+                } else {
+                    let (level, desc) = if n >= 2 { (buf[0], buf[1]) } else { (0, 0) };
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("kTLS peer alert (level={level}, desc={desc})"),
+                    ))
+                }
+            }
             Some(other) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unsupported kTLS control record type {other}"),
