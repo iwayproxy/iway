@@ -2,7 +2,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Weak,
-        atomic::{AtomicU16, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -16,7 +16,7 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::common::ActivityTracker;
+use crate::common::{ActivityTracker, FxBuildHasher};
 use crate::config::DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION;
 use crate::metrics::{ActiveGuard, IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
 use crate::net::udp_batch::{RecvBatchControl, UdpRecvBatch};
@@ -31,6 +31,8 @@ const DEFAULT_REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const UDP_RECEIVE_BUFFER_SIZE: usize = u16::MAX as usize;
+
+pub(crate) type UdpSessionMap = DashMap<u16, UdpSession, FxBuildHasher>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpRelayMode {
@@ -52,10 +54,11 @@ struct UdpSessionInner {
     activity: ActivityTracker,
     next_pkt_id: AtomicU16,
     last_tx_v4: AtomicU64,
+    closed: AtomicBool,
     cancel: CancellationToken,
     sockets: OnceCell<ProxyUdpSockets>,
     assoc_id: u16,
-    registry: Option<Weak<DashMap<u16, UdpSession>>>,
+    registry: Option<Weak<UdpSessionMap>>,
     metrics: Option<Arc<ServerMetrics>>,
     outgoing: Option<OutgoingConnGuard>,
     _session_guard: Option<ActiveGuard>,
@@ -123,6 +126,7 @@ impl UdpSession {
                 activity: ActivityTracker::new(),
                 next_pkt_id: AtomicU16::new(0),
                 last_tx_v4: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
                 cancel: CancellationToken::new(),
                 sockets: OnceCell::new(),
                 assoc_id,
@@ -134,7 +138,7 @@ impl UdpSession {
         }
     }
 
-    pub fn with_registry(mut self, registry: Weak<DashMap<u16, UdpSession>>) -> Self {
+    pub(crate) fn with_registry(mut self, registry: Weak<UdpSessionMap>) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.registry = Some(registry);
         }
@@ -149,8 +153,15 @@ impl UdpSession {
         }
     }
 
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+
     pub fn close(&self) {
-        self.inner.cancel.cancel();
+        if !self.inner.closed.swap(true, Ordering::AcqRel) {
+            self.inner.cancel.cancel();
+        }
     }
 
     pub fn set_last_target_resolved(&self, address: &Address, resolved: SocketAddr) {
@@ -215,7 +226,7 @@ impl UdpSession {
         remote_addr: SocketAddr,
         data: &[u8],
     ) -> anyhow::Result<bool> {
-        if self.inner.cancel.is_cancelled() {
+        if self.is_closed() {
             anyhow::bail!("TUIC UDP association {} is closed", self.inner.assoc_id);
         }
         let Some(sockets) = self.inner.sockets.get() else {
@@ -236,12 +247,11 @@ impl UdpSession {
     }
 
     pub fn touch_if_active(&self, now: Instant, timeout: Duration) -> bool {
-        !self.inner.cancel.is_cancelled()
-            && self.inner.activity.touch_if_active_with_slack(now, timeout)
+        !self.is_closed() && self.inner.activity.touch_if_active_with_slack(now, timeout)
     }
 
     pub fn is_expired(&self, now: Instant, timeout: Duration) -> bool {
-        self.inner.cancel.is_cancelled() || self.inner.activity.is_expired_with_slack(now, timeout)
+        self.is_closed() || self.inner.activity.is_expired_with_slack(now, timeout)
     }
 
     fn remaining_idle(&self, now: Instant, timeout: Duration) -> Duration {
@@ -259,7 +269,7 @@ impl UdpSession {
         relay_mode: UdpRelayMode,
         connection: Arc<Connection>,
     ) -> anyhow::Result<()> {
-        if self.inner.cancel.is_cancelled() {
+        if self.is_closed() {
             anyhow::bail!("TUIC UDP association {assoc_id} is closed");
         }
         let sockets = self
@@ -412,7 +422,7 @@ async fn flush_quic_udp_frames(
     idle_timeout: Duration,
 ) -> bool {
     for encoded in quic_frames.drain(..) {
-        if session.inner.cancel.is_cancelled() || connection.close_reason().is_some() {
+        if session.is_closed() || connection.close_reason().is_some() {
             return true;
         }
         let write_fut = async {
@@ -538,7 +548,7 @@ async fn run_udp_recv_loop(
                     }
                 }
             }
-            if session.inner.cancel.is_cancelled() {
+            if session.is_closed() {
                 RecvBatchControl::Stop
             } else {
                 RecvBatchControl::Continue

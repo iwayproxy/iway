@@ -19,9 +19,10 @@ mod imp {
     use crate::net::util::retry_eintr;
     use parking_lot::Mutex;
     use std::io;
-    use std::mem::{size_of, zeroed};
+    use std::mem::{MaybeUninit, size_of, zeroed};
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
     use std::os::fd::AsRawFd;
+    use std::ptr::NonNull;
     use std::sync::LazyLock;
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
@@ -29,25 +30,92 @@ mod imp {
     const UDP_SLOT_SIZE: usize = u16::MAX as usize;
     const MAX_POOLED_BATCHES: usize = 4;
 
+    /// Heap-allocated `recvmmsg` buffers stored as `NonNull` raw pointers (not `Box`) so
+    /// moving `BatchStorage` between pool and stack never triggers Rust `Box` `noalias`
+    /// retagging against the pre-wired internal pointers inside `iovs`/`msgs`.
     struct BatchStorage {
-        bufs: Vec<u8>,
-        addrs: Box<[libc::sockaddr_storage; UDP_BATCH_SIZE]>,
-        iovs: Box<[libc::iovec; UDP_BATCH_SIZE]>,
-        msgs: Box<[libc::mmsghdr; UDP_BATCH_SIZE]>,
+        bufs: NonNull<u8>,
+        addrs: NonNull<libc::sockaddr_storage>,
+        iovs: NonNull<libc::iovec>,
+        msgs: NonNull<libc::mmsghdr>,
+        dirty: usize,
     }
 
-    // SAFETY: `BatchStorage` owns all buffers and raw pointers inside `iovs`/`msgs` are
-    // rewritten to point into `bufs`/`addrs` immediately before every `recvmmsg` call.
+    // SAFETY: `BatchStorage` uniquely owns all four heap allocations and transfers them
+    // as a unit between threads via `RECV_BATCH_POOL`.
     unsafe impl Send for BatchStorage {}
+
+    impl Drop for BatchStorage {
+        fn drop(&mut self) {
+            // SAFETY: Each pointer was allocated via `Box::into_raw` in `BatchStorage::new`.
+            unsafe {
+                drop(Box::from_raw(
+                    self.msgs.as_ptr().cast::<[libc::mmsghdr; UDP_BATCH_SIZE]>(),
+                ));
+                drop(Box::from_raw(
+                    self.iovs.as_ptr().cast::<[libc::iovec; UDP_BATCH_SIZE]>(),
+                ));
+                drop(Box::from_raw(
+                    self.addrs
+                        .as_ptr()
+                        .cast::<[libc::sockaddr_storage; UDP_BATCH_SIZE]>(),
+                ));
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    self.bufs.as_ptr(),
+                    UDP_BATCH_SIZE * UDP_SLOT_SIZE,
+                )));
+            }
+        }
+    }
 
     impl BatchStorage {
         fn new() -> Self {
-            Self {
-                bufs: vec![0u8; UDP_BATCH_SIZE * UDP_SLOT_SIZE],
-                // SAFETY: POSIX `sockaddr_storage`, `iovec`, and `mmsghdr` are plain-old-data C structs.
-                addrs: Box::new(unsafe { zeroed() }),
-                iovs: Box::new(unsafe { zeroed() }),
-                msgs: Box::new(unsafe { zeroed() }),
+            let bufs_ptr =
+                Box::into_raw(vec![0u8; UDP_BATCH_SIZE * UDP_SLOT_SIZE].into_boxed_slice())
+                    .cast::<u8>();
+            // SAFETY: POSIX `sockaddr_storage`, `iovec`, and `mmsghdr` are plain-old-data C structs.
+            let addrs_ptr = Box::into_raw(Box::new(unsafe {
+                zeroed::<[libc::sockaddr_storage; UDP_BATCH_SIZE]>()
+            }))
+            .cast::<libc::sockaddr_storage>();
+            let iovs_ptr = Box::into_raw(Box::new(unsafe {
+                zeroed::<[libc::iovec; UDP_BATCH_SIZE]>()
+            }))
+            .cast::<libc::iovec>();
+            let msgs_ptr = Box::into_raw(Box::new(unsafe {
+                zeroed::<[libc::mmsghdr; UDP_BATCH_SIZE]>()
+            }))
+            .cast::<libc::mmsghdr>();
+            for i in 0..UDP_BATCH_SIZE {
+                // SAFETY: All four raw pointers come from `Box::into_raw` above and remain
+                // pinned at fixed heap addresses until `Drop for BatchStorage`.
+                unsafe {
+                    let iov_slot = iovs_ptr.add(i);
+                    let addr_slot = addrs_ptr.add(i);
+                    iov_slot.write(libc::iovec {
+                        iov_base: bufs_ptr.add(i * UDP_SLOT_SIZE).cast(),
+                        iov_len: UDP_SLOT_SIZE,
+                    });
+                    let mut hdr: libc::msghdr = zeroed();
+                    hdr.msg_name = addr_slot.cast();
+                    hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                    hdr.msg_iov = iov_slot;
+                    hdr.msg_iovlen = 1 as _;
+                    msgs_ptr.add(i).write(libc::mmsghdr {
+                        msg_hdr: hdr,
+                        msg_len: 0,
+                    });
+                }
+            }
+            // SAFETY: `Box::into_raw` always returns a non-null pointer.
+            unsafe {
+                Self {
+                    bufs: NonNull::new_unchecked(bufs_ptr),
+                    addrs: NonNull::new_unchecked(addrs_ptr),
+                    iovs: NonNull::new_unchecked(iovs_ptr),
+                    msgs: NonNull::new_unchecked(msgs_ptr),
+                    dirty: 0,
+                }
             }
         }
     }
@@ -87,34 +155,23 @@ mod imp {
             let count = max_packets.clamp(1, UDP_BATCH_SIZE);
             let storage = self.storage.as_mut().expect("storage present until drop");
             let fd = socket.as_raw_fd();
+            let msgs_ptr = storage.msgs.as_ptr();
 
-            let bufs_ptr = storage.bufs.as_mut_ptr();
-            let addrs_ptr = storage.addrs.as_mut_ptr();
-            let iovs_ptr = storage.iovs.as_mut_ptr();
-            let msgs_ptr = storage.msgs.as_mut_ptr();
-
-            for i in 0..count {
-                // SAFETY: `i < count <= UDP_BATCH_SIZE`, so every offset stays within its
-                // respective pre-allocated array with disjoint per-slot pointers.
-                unsafe {
-                    let buf_ptr = bufs_ptr.add(i * UDP_SLOT_SIZE);
-                    let iov_slot = iovs_ptr.add(i);
-                    let addr_slot = addrs_ptr.add(i);
-                    iov_slot.write(libc::iovec {
-                        iov_base: buf_ptr.cast(),
-                        iov_len: UDP_SLOT_SIZE,
-                    });
-                    // Zero-initialize `msghdr` to safely handle private padding fields on musl.
-                    let mut hdr: libc::msghdr = zeroed();
-                    hdr.msg_name = addr_slot.cast();
-                    hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                    hdr.msg_iov = iov_slot;
-                    hdr.msg_iovlen = 1 as _;
-                    msgs_ptr.add(i).write(libc::mmsghdr {
-                        msg_hdr: hdr,
-                        msg_len: 0,
-                    });
+            // Only reset slots modified by the previous `recvmmsg` call; `iov_base`, `iov_len`,
+            // `msg_name`, and `msg_iov` are pre-wired once in `BatchStorage::new()`.
+            let dirty = storage.dirty;
+            if dirty > 0 {
+                let namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                for i in 0..dirty {
+                    // SAFETY: `i < dirty <= UDP_BATCH_SIZE` and `storage` is uniquely borrowed.
+                    unsafe {
+                        let msg = &mut *msgs_ptr.add(i);
+                        msg.msg_hdr.msg_namelen = namelen;
+                        msg.msg_hdr.msg_flags = 0;
+                        msg.msg_len = 0;
+                    }
                 }
+                storage.dirty = 0;
             }
 
             let received = socket.try_io(Interest::READABLE, || {
@@ -132,16 +189,26 @@ mod imp {
                     }
                 })
             })?;
+            storage.dirty = received.min(UDP_BATCH_SIZE);
 
             let mut delivered = 0usize;
             for i in 0..received {
-                let len = (storage.msgs[i].msg_len as usize).min(UDP_SLOT_SIZE);
-                let namelen = storage.msgs[i].msg_hdr.msg_namelen;
-                let Some(src) = sockaddr_to_socket_addr(&storage.addrs[i], namelen) else {
+                // SAFETY: `i < received <= count <= UDP_BATCH_SIZE`; kernel has finished writing
+                // `msgs[i]`, `addrs[i]`, and `bufs[i * UDP_SLOT_SIZE .. +len]`.
+                let (src, payload) = unsafe {
+                    let msg = &*msgs_ptr.add(i);
+                    let len = (msg.msg_len as usize).min(UDP_SLOT_SIZE);
+                    let namelen = msg.msg_hdr.msg_namelen;
+                    let src = sockaddr_to_socket_addr(&*storage.addrs.as_ptr().add(i), namelen);
+                    let payload = std::slice::from_raw_parts(
+                        storage.bufs.as_ptr().add(i * UDP_SLOT_SIZE),
+                        len,
+                    );
+                    (src, payload)
+                };
+                let Some(src) = src else {
                     continue;
                 };
-                let start = i * UDP_SLOT_SIZE;
-                let payload = &storage.bufs[start..start + len];
                 delivered += 1;
                 if !on_packet(src, payload) {
                     break;
@@ -164,35 +231,40 @@ mod imp {
 
     /// Sends up to `UDP_BATCH_SIZE` datagrams in a single `sendmmsg(2)` syscall.
     /// Returns the number of datagrams accepted by the kernel.
-    pub fn try_send_batch(
+    pub fn try_send_batch<P: AsRef<[u8]>>(
         socket: &UdpSocket,
-        packets: &[(SocketAddr, &[u8])],
+        packets: &[(SocketAddr, P)],
     ) -> io::Result<usize> {
         if packets.is_empty() {
             return Ok(0);
         }
         if packets.len() == 1 {
-            let (dst, payload) = packets[0];
-            socket.try_send_to(payload, dst)?;
+            let (dst, payload) = &packets[0];
+            socket.try_send_to(payload.as_ref(), *dst)?;
             return Ok(1);
         }
 
         let count = packets.len().min(UDP_BATCH_SIZE);
         let fd = socket.as_raw_fd();
-        let mut addrs: [libc::sockaddr_storage; UDP_BATCH_SIZE] = unsafe { zeroed() };
-        let mut iovs: [libc::iovec; UDP_BATCH_SIZE] = unsafe { zeroed() };
-        let mut msgs: [libc::mmsghdr; UDP_BATCH_SIZE] = unsafe { zeroed() };
+        // Leave tail slots uninitialized to avoid zeroing ~13 KiB of stack on small batches.
+        let mut addrs: [MaybeUninit<libc::sockaddr_storage>; UDP_BATCH_SIZE] =
+            [const { MaybeUninit::uninit() }; UDP_BATCH_SIZE];
+        let mut iovs: [MaybeUninit<libc::iovec>; UDP_BATCH_SIZE] =
+            [const { MaybeUninit::uninit() }; UDP_BATCH_SIZE];
+        let mut msgs: [MaybeUninit<libc::mmsghdr>; UDP_BATCH_SIZE] =
+            [const { MaybeUninit::uninit() }; UDP_BATCH_SIZE];
 
-        let addrs_ptr = addrs.as_mut_ptr();
-        let iovs_ptr = iovs.as_mut_ptr();
-        let msgs_ptr = msgs.as_mut_ptr();
+        let addrs_ptr = addrs.as_mut_ptr().cast::<libc::sockaddr_storage>();
+        let iovs_ptr = iovs.as_mut_ptr().cast::<libc::iovec>();
+        let msgs_ptr = msgs.as_mut_ptr().cast::<libc::mmsghdr>();
 
-        for (i, &(dst, payload)) in packets.iter().enumerate().take(count) {
-            // SAFETY: `i < count <= UDP_BATCH_SIZE`, writing disjoint array slots via raw base pointers.
+        for (i, (dst, payload)) in packets.iter().enumerate().take(count) {
+            let payload = payload.as_ref();
+            // SAFETY: `i < count <= UDP_BATCH_SIZE`, initializing disjoint slots via raw pointers.
             unsafe {
                 let addr_slot = addrs_ptr.add(i);
                 let iov_slot = iovs_ptr.add(i);
-                let namelen = socket_addr_to_sockaddr(dst, &mut *addr_slot);
+                let namelen = socket_addr_to_sockaddr_ptr(*dst, addr_slot);
                 iov_slot.write(libc::iovec {
                     iov_base: payload.as_ptr() as *mut libc::c_void,
                     iov_len: payload.len(),
@@ -211,8 +283,8 @@ mod imp {
 
         socket.try_io(Interest::WRITABLE, || {
             retry_eintr(|| {
-                // SAFETY: `msgs[..count]` references stack arrays and input `packets` slices
-                // that remain valid for the duration of the non-blocking `sendmmsg` syscall.
+                // SAFETY: `msgs[..count]` was fully initialized above and references stack arrays
+                // and `packets` slices valid for the duration of the non-blocking `sendmmsg`.
                 unsafe {
                     libc::sendmmsg(fd, msgs_ptr, count as libc::c_uint, libc::MSG_DONTWAIT as _)
                         as isize
@@ -221,28 +293,30 @@ mod imp {
         })
     }
 
-    pub(crate) fn socket_addr_to_sockaddr(
+    /// Writes `addr` into `storage` without requiring the full 128-byte `sockaddr_storage`
+    /// to be pre-initialized.
+    ///
+    /// # Safety
+    /// `storage` must be valid for writes and properly aligned for `libc::sockaddr_storage`.
+    unsafe fn socket_addr_to_sockaddr_ptr(
         addr: SocketAddr,
-        storage: &mut libc::sockaddr_storage,
+        storage: *mut libc::sockaddr_storage,
     ) -> libc::socklen_t {
         match addr {
             SocketAddr::V4(v4) => {
-                // SAFETY: `sockaddr_in` fits inside `sockaddr_storage` and is properly aligned.
-                let sin: &mut libc::sockaddr_in =
-                    unsafe { &mut *(storage as *mut libc::sockaddr_storage).cast() };
-                *sin = unsafe { zeroed() };
+                // SAFETY: `sockaddr_in` fits inside `sockaddr_storage` with compatible alignment.
+                let mut sin: libc::sockaddr_in = unsafe { zeroed() };
                 sin.sin_family = libc::AF_INET as libc::sa_family_t;
                 sin.sin_port = v4.port().to_be();
                 sin.sin_addr = libc::in_addr {
                     s_addr: u32::from_ne_bytes(v4.ip().octets()),
                 };
+                unsafe { storage.cast::<libc::sockaddr_in>().write(sin) };
                 size_of::<libc::sockaddr_in>() as libc::socklen_t
             }
             SocketAddr::V6(v6) => {
-                // SAFETY: `sockaddr_in6` fits inside `sockaddr_storage` and is properly aligned.
-                let sin6: &mut libc::sockaddr_in6 =
-                    unsafe { &mut *(storage as *mut libc::sockaddr_storage).cast() };
-                *sin6 = unsafe { zeroed() };
+                // SAFETY: `sockaddr_in6` fits inside `sockaddr_storage` with compatible alignment.
+                let mut sin6: libc::sockaddr_in6 = unsafe { zeroed() };
                 sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
                 sin6.sin6_port = v6.port().to_be();
                 sin6.sin6_flowinfo = v6.flowinfo();
@@ -250,9 +324,18 @@ mod imp {
                     s6_addr: v6.ip().octets(),
                 };
                 sin6.sin6_scope_id = v6.scope_id();
+                unsafe { storage.cast::<libc::sockaddr_in6>().write(sin6) };
                 size_of::<libc::sockaddr_in6>() as libc::socklen_t
             }
         }
+    }
+
+    pub(crate) fn socket_addr_to_sockaddr(
+        addr: SocketAddr,
+        storage: &mut libc::sockaddr_storage,
+    ) -> libc::socklen_t {
+        // SAFETY: `&mut sockaddr_storage` is valid for writes and properly aligned.
+        unsafe { socket_addr_to_sockaddr_ptr(addr, storage as *mut _) }
     }
 
     pub(crate) fn sockaddr_to_socket_addr(
@@ -291,6 +374,7 @@ mod imp {
 mod imp {
     use super::UDP_BATCH_SIZE;
     use parking_lot::Mutex;
+    use std::cell::RefCell;
     use std::io;
     use std::net::SocketAddr;
     use std::ops::{Deref, DerefMut};
@@ -298,13 +382,18 @@ mod imp {
     use tokio::net::UdpSocket;
 
     const UDP_BUF_POOL_MAX_BUFFERS: usize = 64;
+    const TLS_UDP_BUF_MAX: usize = 2;
     const UDP_RECV_BUF_SIZE: usize = u16::MAX as usize;
 
     static GLOBAL_UDP_BUF_POOL: LazyLock<Mutex<Vec<Vec<u8>>>> =
         LazyLock::new(|| Mutex::new(Vec::with_capacity(UDP_BUF_POOL_MAX_BUFFERS)));
 
-    /// Bounded pool of reusable 64 KiB UDP receive buffers so idle UDP associations hold
-    /// 0 bytes of receive buffer memory while active bursts reuse hot L2/L3 cache lines.
+    thread_local! {
+        static TLS_UDP_BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Bounded pool of reusable 64 KiB UDP receive buffers with a lock-free thread-local fast
+    /// cache so idle UDP associations hold 0 bytes while active bursts avoid global mutex traffic.
     pub(super) struct PooledUdpBuf {
         buf: Vec<u8>,
     }
@@ -312,10 +401,13 @@ mod imp {
     impl PooledUdpBuf {
         #[inline]
         pub(super) fn acquire() -> Self {
-            let buf = GLOBAL_UDP_BUF_POOL
-                .lock()
-                .pop()
-                .unwrap_or_else(|| vec![0u8; UDP_RECV_BUF_SIZE]);
+            let local = TLS_UDP_BUF_POOL.with(|pool| pool.borrow_mut().pop());
+            let buf = local.unwrap_or_else(|| {
+                GLOBAL_UDP_BUF_POOL
+                    .lock()
+                    .pop()
+                    .unwrap_or_else(|| vec![0u8; UDP_RECV_BUF_SIZE])
+            });
             Self { buf }
         }
     }
@@ -339,9 +431,23 @@ mod imp {
     impl Drop for PooledUdpBuf {
         fn drop(&mut self) {
             if self.buf.len() == UDP_RECV_BUF_SIZE {
-                let mut pool = GLOBAL_UDP_BUF_POOL.lock();
-                if pool.len() < UDP_BUF_POOL_MAX_BUFFERS {
-                    pool.push(std::mem::take(&mut self.buf));
+                let mut buf = std::mem::take(&mut self.buf);
+                let kept_local = TLS_UDP_BUF_POOL
+                    .try_with(|pool| {
+                        if let Ok(mut pool) = pool.try_borrow_mut()
+                            && pool.len() < TLS_UDP_BUF_MAX
+                        {
+                            pool.push(std::mem::take(&mut buf));
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if !kept_local {
+                    let mut pool = GLOBAL_UDP_BUF_POOL.lock();
+                    if pool.len() < UDP_BUF_POOL_MAX_BUFFERS {
+                        pool.push(buf);
+                    }
                 }
             }
         }
@@ -397,13 +503,13 @@ mod imp {
         }
     }
 
-    pub fn try_send_batch(
+    pub fn try_send_batch<P: AsRef<[u8]>>(
         socket: &UdpSocket,
-        packets: &[(SocketAddr, &[u8])],
+        packets: &[(SocketAddr, P)],
     ) -> io::Result<usize> {
         let mut sent = 0usize;
-        for &(dst, payload) in packets.iter().take(UDP_BATCH_SIZE) {
-            match socket.try_send_to(payload, dst) {
+        for (dst, payload) in packets.iter().take(UDP_BATCH_SIZE) {
+            match socket.try_send_to(payload.as_ref(), *dst) {
                 Ok(_) => sent += 1,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     if sent == 0 {
@@ -479,9 +585,9 @@ impl UdpRecvBatch {
 
 /// Async helper that sends a batch of datagrams, waiting for socket writability only
 /// if the kernel send buffer is momentarily full.
-pub async fn send_batch(
+pub async fn send_batch<P: AsRef<[u8]>>(
     socket: &UdpSocket,
-    packets: &[(SocketAddr, &[u8])],
+    packets: &[(SocketAddr, P)],
 ) -> std::io::Result<usize> {
     let mut offset = 0usize;
     let mut total_bytes = 0usize;
@@ -490,8 +596,8 @@ pub async fn send_batch(
         match try_send_batch(socket, slice) {
             Ok(0) => break,
             Ok(sent) => {
-                for &(_, payload) in &slice[..sent] {
-                    total_bytes += payload.len();
+                for (_, payload) in &slice[..sent] {
+                    total_bytes += payload.as_ref().len();
                 }
                 offset += sent;
             }

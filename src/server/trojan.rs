@@ -592,7 +592,7 @@ async fn handle_connection(
             return;
         };
         debug!(
-            "[Trojan] kTLS 1.3 offload active for {} (kx={}, suite={})",
+            "[Trojan] kTLS 1.3 offload active for {} (kx={:?}, suite={:?})",
             peer_addr, ktls.kx, ktls.suite
         );
         incoming_guard.set_state("Authenticating");
@@ -639,10 +639,10 @@ async fn handle_connection(
     };
 
     debug!(
-        "[Trojan] TLS handshake completed with {} (kx={}, suite={})",
+        "[Trojan] TLS handshake completed with {} (kx={:?}, suite={:?})",
         peer_addr,
-        tls_stream.negotiated_kx_name(),
-        tls_stream.negotiated_cipher_name()
+        tls_stream.negotiated_kx(),
+        tls_stream.negotiated_cipher()
     );
     incoming_guard.set_state("Authenticating");
     let context = Arc::new(RuntimeContext::with_incoming(

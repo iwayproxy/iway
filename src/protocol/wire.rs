@@ -108,14 +108,18 @@ pub(crate) async fn read_wire_addr_body<R: AsyncRead + Unpin>(
             if len == 0 {
                 bail!("Domain name must not be empty");
             }
-            let mut buf = vec![0u8; len + 2];
+            // Read and validate UTF-8 on the stack (max 255 + 2 = 257 bytes) before allocating
+            // the exact-sized `String`, avoiding heap allocation on malformed domains.
+            let mut stack_buf = [0u8; 257];
+            let slice = &mut stack_buf[..len + 2];
             reader
-                .read_exact(&mut buf)
+                .read_exact(slice)
                 .await
                 .context("Failed to read domain name and port")?;
-            let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
-            buf.truncate(len);
-            let domain = String::from_utf8(buf).context("Invalid domain name encoding")?;
+            let domain = std::str::from_utf8(&slice[..len])
+                .context("Invalid domain name encoding")?
+                .to_owned();
+            let port = u16::from_be_bytes([slice[len], slice[len + 1]]);
             Ok(OwnedWireAddr::Domain(domain, port))
         }
     }

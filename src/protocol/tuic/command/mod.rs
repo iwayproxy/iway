@@ -143,6 +143,7 @@ impl CommandType {
 impl TryFrom<u8> for CommandType {
     type Error = CommandTypeError;
 
+    #[inline]
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             0x00 => Ok(CommandType::Authenticate),

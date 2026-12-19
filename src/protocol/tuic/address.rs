@@ -142,6 +142,7 @@ impl AddressType {
 impl TryFrom<u8> for AddressType {
     type Error = anyhow::Error;
 
+    #[inline]
     fn try_from(value: u8) -> result::Result<Self, Self::Error> {
         match value {
             0x00 => Ok(AddressType::Domain),

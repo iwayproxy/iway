@@ -17,18 +17,18 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::common::{SecretBytes, run_dynamic_interval};
+use crate::common::run_dynamic_interval;
 use crate::metrics::ServerMetrics;
 
 use super::{Server, ServerStatus};
-use auth::AuthRateLimiter;
+use auth::{AuthRateLimiter, MonitorAuthToken};
 use routes::build_router;
 
 #[derive(Clone)]
 struct MonitorState {
     metrics: Arc<ServerMetrics>,
-    tx: broadcast::Sender<String>,
-    auth_token: Arc<ArcSwapOption<SecretBytes>>,
+    tx: broadcast::Sender<Arc<str>>,
+    auth_token: Arc<ArcSwapOption<MonitorAuthToken>>,
     auth_rate: Arc<AuthRateLimiter>,
     sse_slots: Arc<Semaphore>,
     sse_revocation: Arc<ArcSwap<CancellationToken>>,
@@ -38,7 +38,7 @@ struct MonitorState {
 pub struct MonitorServer {
     name: &'static str,
     listen_addr: SocketAddr,
-    auth_token: Arc<ArcSwapOption<SecretBytes>>,
+    auth_token: Arc<ArcSwapOption<MonitorAuthToken>>,
     default_theme: Arc<ArcSwap<String>>,
     refresh_interval: Duration,
     refresh_interval_tx: watch::Sender<Duration>,
@@ -67,7 +67,7 @@ impl MonitorServer {
 
         let auth_token =
             Arc::new(ArcSwapOption::new(monitor.auth_token().map(|token| {
-                Arc::new(SecretBytes::from_slice(token.as_bytes()))
+                Arc::new(MonitorAuthToken::from_bytes(token.as_bytes()))
             })));
 
         metrics.register_server("Monitor", &listen_addr.to_string(), "Initializing");
@@ -98,7 +98,7 @@ impl MonitorServer {
 
 fn spawn_sampler_task(
     metrics: Arc<ServerMetrics>,
-    tx: broadcast::Sender<String>,
+    tx: broadcast::Sender<Arc<str>>,
     shutdown: CancellationToken,
     refresh_interval_rx: watch::Receiver<Duration>,
 ) -> JoinHandle<()> {
@@ -110,7 +110,7 @@ fn spawn_sampler_task(
                 if tx.receiver_count() > 0 {
                     let snapshot = metrics.sample();
                     if let Ok(json) = serde_json::to_string(&snapshot) {
-                        let _ = tx.send(json);
+                        let _ = tx.send(Arc::from(json));
                     }
                 } else {
                     // Zero-allocation atomic-only history update while no browser is connected.
@@ -161,7 +161,7 @@ impl Server for MonitorServer {
             .take()
             .context("Monitor listener not initialized; call init() first")?;
 
-        let (tx, _rx) = broadcast::channel::<String>(32);
+        let (tx, _rx) = broadcast::channel::<Arc<str>>(32);
         let state = MonitorState {
             metrics: Arc::clone(&self.metrics),
             tx: tx.clone(),
@@ -250,7 +250,7 @@ impl Server for MonitorServer {
         Ok(Box::new(StagedMonitorReload {
             auth_token: monitor
                 .auth_token()
-                .map(|token| Arc::new(SecretBytes::from_slice(token.as_bytes()))),
+                .map(|token| Arc::new(MonitorAuthToken::from_bytes(token.as_bytes()))),
             theme: monitor.theme().to_string(),
             refresh_interval: monitor.refresh_interval(),
         }))
@@ -262,7 +262,7 @@ impl Server for MonitorServer {
         };
         let prev_token = self.auth_token.swap(staged.auth_token.clone());
         let token_changed = match (prev_token.as_deref(), staged.auth_token.as_deref()) {
-            (Some(a), Some(b)) => a[..] != b[..],
+            (Some(a), Some(b)) => !a.ct_eq_token(b),
             (None, None) => false,
             _ => true,
         };
@@ -287,7 +287,7 @@ impl Server for MonitorServer {
 }
 
 struct StagedMonitorReload {
-    auth_token: Option<Arc<SecretBytes>>,
+    auth_token: Option<Arc<MonitorAuthToken>>,
     theme: String,
     refresh_interval: Duration,
 }
@@ -317,7 +317,7 @@ mod tests {
                 metrics,
                 tx,
                 auth_token: Arc::new(ArcSwapOption::new(
-                    auth_token.map(|t| Arc::new(SecretBytes::from_slice(t))),
+                    auth_token.map(|t| Arc::new(MonitorAuthToken::from_bytes(t))),
                 )),
                 auth_rate: Arc::new(AuthRateLimiter::new()),
                 sse_slots: Arc::new(Semaphore::new(4)),

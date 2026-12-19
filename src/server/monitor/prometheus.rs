@@ -187,7 +187,7 @@ pub(super) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
     let dns = crate::net::dns::cache_stats();
     let uring = crate::net::io_uring_engine::stats();
     let ktls = crate::net::ktls::stats();
-    let mut out = String::with_capacity(4096);
+    let mut out = String::with_capacity(10 * 1024);
 
     let _ = writeln!(out, "# HELP iway_info iWay build metadata.");
     let _ = writeln!(out, "# TYPE iway_info gauge");

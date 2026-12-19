@@ -21,8 +21,7 @@ async fn send_owned_via_udp_batch(
     socket: &UdpSocket,
     packets: &[(SocketAddr, Bytes)],
 ) -> io::Result<usize> {
-    let slices: Vec<(SocketAddr, &[u8])> = packets.iter().map(|(a, b)| (*a, b.as_ref())).collect();
-    crate::net::udp_batch::send_batch(socket, &slices).await
+    crate::net::udp_batch::send_batch(socket, packets).await
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -35,6 +34,7 @@ pub struct IoUringStats {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{IoUringStats, send_owned_via_udp_batch};
+    use crate::common::FxBuildHasher;
     use crate::net::udp_batch::socket_addr_to_sockaddr;
     use bytes::Bytes;
     use io_uring::{IoUring, Probe, opcode, types};
@@ -59,78 +59,14 @@ mod imp {
     static ENGINE: OnceLock<IoUringHandle> = OnceLock::new();
     static INIT_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Single heap-allocated control block for `IORING_OP_SENDMSG` accessed exclusively via
-    /// raw pointers (`NonNull`) so moving `OwnedSendMsg` across queues/maps never invalidates
-    /// internal pointers under Rust's Stacked Borrows / `Box` aliasing model.
+    /// Contiguous control block for one `IORING_OP_SENDMSG` entry inside a batch.
+    /// Accessed exclusively via raw pointers (`NonNull`) derived from a pinned slice
+    /// allocation so moving handles across queues/maps never invalidates internal pointers
+    /// under Rust's aliasing model.
     struct SendMsgBlock {
         addr: libc::sockaddr_storage,
         iov: libc::iovec,
         msg: libc::msghdr,
-    }
-
-    struct OwnedSendMsg {
-        _socket: Arc<UdpSocket>,
-        _payload: Bytes,
-        block: NonNull<SendMsgBlock>,
-        fd: RawFd,
-        idx: usize,
-    }
-
-    // SAFETY: `OwnedSendMsg` owns the heap `SendMsgBlock`, `_payload`, and `Arc<UdpSocket>`
-    // exclusively and transfers them as a unit to the io_uring driver thread.
-    unsafe impl Send for OwnedSendMsg {}
-
-    impl Drop for OwnedSendMsg {
-        fn drop(&mut self) {
-            // SAFETY: `self.block` was allocated via `Box::into_raw` in `OwnedSendMsg::new`
-            // and is dropped only after the kernel CQE completes (or submission fails).
-            unsafe {
-                drop(Box::from_raw(self.block.as_ptr()));
-            }
-        }
-    }
-
-    impl OwnedSendMsg {
-        fn new(socket: Arc<UdpSocket>, dst: SocketAddr, payload: Bytes, idx: usize) -> Self {
-            let fd = socket.as_raw_fd();
-            let payload_len = payload.len();
-            let payload_ptr = payload.as_ptr() as *mut libc::c_void;
-            // SAFETY: `sockaddr_storage`, `iovec`, and `msghdr` are POD C structs.
-            let raw = Box::into_raw(Box::new(SendMsgBlock {
-                addr: unsafe { zeroed() },
-                iov: libc::iovec {
-                    iov_base: payload_ptr,
-                    iov_len: payload_len,
-                },
-                msg: unsafe { zeroed() },
-            }));
-            // SAFETY: `raw` is a freshly allocated, uniquely owned `SendMsgBlock`; we derive
-            // all internal pointers from `raw` so moving `NonNull` preserves provenance.
-            unsafe {
-                let addr_ptr = addr_of_mut!((*raw).addr);
-                let iov_ptr = addr_of_mut!((*raw).iov);
-                let msg_ptr = addr_of_mut!((*raw).msg);
-                let namelen = socket_addr_to_sockaddr(dst, &mut *addr_ptr);
-                (*msg_ptr).msg_name = addr_ptr.cast();
-                (*msg_ptr).msg_namelen = namelen;
-                (*msg_ptr).msg_iov = iov_ptr;
-                (*msg_ptr).msg_iovlen = 1 as _;
-            }
-            Self {
-                _socket: socket,
-                _payload: payload,
-                // SAFETY: `Box::into_raw` always returns a non-null pointer.
-                block: unsafe { NonNull::new_unchecked(raw) },
-                fd,
-                idx,
-            }
-        }
-
-        #[inline]
-        fn msg_ptr(&self) -> *const libc::msghdr {
-            // SAFETY: `self.block` remains valid until `OwnedSendMsg` is dropped.
-            unsafe { addr_of_mut!((*self.block.as_ptr()).msg).cast_const() }
-        }
     }
 
     struct BatchOutcome {
@@ -143,18 +79,85 @@ mod imp {
         tx: Option<oneshot::Sender<BatchOutcome>>,
     }
 
+    /// Owns the shared `UdpSocket`, payload buffers, and single contiguous `SendMsgBlock`
+    /// array for an entire UDP batch until all `IORING_OP_SENDMSG` CQEs have been reaped.
     struct BatchCompletion {
+        _socket: Arc<UdpSocket>,
+        _payloads: Box<[Bytes]>,
+        blocks: NonNull<SendMsgBlock>,
+        len: usize,
+        fd: RawFd,
         remaining: AtomicUsize,
         bytes_sent: AtomicUsize,
         state: Mutex<BatchState>,
     }
 
+    // SAFETY: `BatchCompletion` owns `_socket`, `_payloads`, and the pinned `SendMsgBlock`
+    // slice exclusively. `blocks` is immutable after construction in `BatchCompletion::new`
+    // and only freed in `Drop` once the last `Arc<BatchCompletion>` is released.
+    unsafe impl Send for BatchCompletion {}
+    unsafe impl Sync for BatchCompletion {}
+
+    impl Drop for BatchCompletion {
+        fn drop(&mut self) {
+            // SAFETY: `self.blocks` and `self.len` came from `Box::into_raw(Box<[SendMsgBlock]>)`
+            // in `BatchCompletion::new` and are dropped only after all in-flight CQEs complete.
+            unsafe {
+                let slice_ptr = std::ptr::slice_from_raw_parts_mut(self.blocks.as_ptr(), self.len);
+                drop(Box::from_raw(slice_ptr));
+            }
+        }
+    }
+
     impl BatchCompletion {
-        fn new(count: usize) -> (Arc<Self>, oneshot::Receiver<BatchOutcome>) {
+        fn new(
+            socket: Arc<UdpSocket>,
+            packets: &[(SocketAddr, Bytes)],
+        ) -> (Arc<Self>, oneshot::Receiver<BatchOutcome>) {
+            let len = packets.len();
+            let fd = socket.as_raw_fd();
+            let mut payloads = Vec::with_capacity(len);
+            let mut blocks = Vec::with_capacity(len);
+            for (_, payload) in packets {
+                payloads.push(payload.clone());
+                // SAFETY: `sockaddr_storage`, `iovec`, and `msghdr` are POD C structs.
+                blocks.push(SendMsgBlock {
+                    addr: unsafe { zeroed() },
+                    iov: libc::iovec {
+                        iov_base: payload.as_ptr() as *mut libc::c_void,
+                        iov_len: payload.len(),
+                    },
+                    msg: unsafe { zeroed() },
+                });
+            }
+            let raw_slice = Box::into_raw(blocks.into_boxed_slice());
+            let base = raw_slice.cast::<SendMsgBlock>();
+            // SAFETY: `base` points to a freshly allocated, uniquely owned contiguous slice of
+            // `len` `SendMsgBlock`s; deriving all internal pointers from `base` preserves
+            // provenance for the lifetime of `BatchCompletion`.
+            unsafe {
+                for (idx, (dst, _)) in packets.iter().enumerate() {
+                    let block = base.add(idx);
+                    let addr_ptr = addr_of_mut!((*block).addr);
+                    let iov_ptr = addr_of_mut!((*block).iov);
+                    let msg_ptr = addr_of_mut!((*block).msg);
+                    let namelen = socket_addr_to_sockaddr(*dst, &mut *addr_ptr);
+                    (*msg_ptr).msg_name = addr_ptr.cast();
+                    (*msg_ptr).msg_namelen = namelen;
+                    (*msg_ptr).msg_iov = iov_ptr;
+                    (*msg_ptr).msg_iovlen = 1 as _;
+                }
+            }
             let (tx, rx) = oneshot::channel();
             (
                 Arc::new(Self {
-                    remaining: AtomicUsize::new(count),
+                    _socket: socket,
+                    _payloads: payloads.into_boxed_slice(),
+                    // SAFETY: `Box::into_raw` on a non-empty slice always returns a non-null pointer.
+                    blocks: unsafe { NonNull::new_unchecked(base) },
+                    len,
+                    fd,
+                    remaining: AtomicUsize::new(len),
                     bytes_sent: AtomicUsize::new(0),
                     state: Mutex::new(BatchState {
                         failed_indices: Vec::new(),
@@ -163,6 +166,13 @@ mod imp {
                 }),
                 rx,
             )
+        }
+
+        #[inline]
+        fn msg_ptr(&self, idx: usize) -> *const libc::msghdr {
+            debug_assert!(idx < self.len);
+            // SAFETY: `idx < self.len` and `self.blocks` remains pinned until `Drop`.
+            unsafe { addr_of_mut!((*self.blocks.as_ptr().add(idx)).msg).cast_const() }
         }
 
         fn complete_one(&self, res: i32, idx: usize) {
@@ -185,13 +195,18 @@ mod imp {
         }
     }
 
-    struct PendingSend {
-        op: OwnedSendMsg,
+    struct PendingBatch {
         batch: Arc<BatchCompletion>,
+        next_idx: usize,
+    }
+
+    struct InFlightSend {
+        batch: Arc<BatchCompletion>,
+        idx: usize,
     }
 
     struct IoUringHandle {
-        queue: Arc<Mutex<VecDeque<PendingSend>>>,
+        queue: Arc<Mutex<VecDeque<PendingBatch>>>,
         event_fd: Arc<OwnedFd>,
     }
 
@@ -219,16 +234,10 @@ mod imp {
                     failed_indices: Vec::new(),
                 });
             }
-            let (batch, rx) = BatchCompletion::new(packets.len());
-            {
-                let mut q = self.queue.lock();
-                for (idx, (dst, payload)) in packets.iter().enumerate() {
-                    q.push_back(PendingSend {
-                        op: OwnedSendMsg::new(Arc::clone(socket), *dst, payload.clone(), idx),
-                        batch: Arc::clone(&batch),
-                    });
-                }
-            }
+            let (batch, rx) = BatchCompletion::new(Arc::clone(socket), packets);
+            self.queue
+                .lock()
+                .push_back(PendingBatch { batch, next_idx: 0 });
             self.notify();
             rx.await
                 .map_err(|_| io::Error::other("io_uring driver stopped"))
@@ -276,48 +285,87 @@ mod imp {
 
     fn drain_queue_to_sq(
         ring: &mut IoUring,
-        queue: &Mutex<VecDeque<PendingSend>>,
-        in_flight: &mut HashMap<u64, PendingSend>,
+        queue: &Mutex<VecDeque<PendingBatch>>,
+        local_queue: &mut VecDeque<PendingBatch>,
+        in_flight: &mut HashMap<u64, InFlightSend, FxBuildHasher>,
         next_token: &mut u64,
     ) -> bool {
+        let mut submitted = 0u64;
         // Bound in-flight operations by ring capacity so CQEs are always reaped promptly
         // and CQ overflow cannot deadlock `submit_and_wait`.
-        loop {
+        let has_more = loop {
             if in_flight.len() >= RING_ENTRIES as usize || ring.submission().is_full() {
-                return !queue.lock().is_empty();
+                break !local_queue.is_empty() || !queue.lock().is_empty();
             }
-            let Some(item) = queue.lock().pop_front() else {
-                return false;
-            };
-            let token = *next_token;
-            *next_token = next_token.wrapping_add(1);
-            if *next_token == WAKE_TOKEN {
-                *next_token = 1;
-            }
-            let sqe = opcode::SendMsg::new(types::Fd(item.op.fd), item.op.msg_ptr())
-                .flags(libc::MSG_DONTWAIT as u32)
-                .build()
-                .user_data(token);
-            in_flight.insert(token, item);
-            // SAFETY: `in_flight` retains `OwnedSendMsg` (buffers + `Arc<UdpSocket>`) until
-            // the matching CQE with `token` is reaped in `reap_completions`.
-            if unsafe { ring.submission().push(&sqe) }.is_err() {
-                let _ = ring.submit();
-                if unsafe { ring.submission().push(&sqe) }.is_err()
-                    && let Some(failed) = in_flight.remove(&token)
-                {
-                    failed.batch.complete_one(-libc::EAGAIN, failed.op.idx);
-                    return !queue.lock().is_empty();
+            if local_queue.is_empty() {
+                let mut q = queue.lock();
+                if q.is_empty() {
+                    break false;
                 }
+                std::mem::swap(local_queue, &mut *q);
             }
-            IO_URING_OPS.fetch_add(1, Ordering::Relaxed);
+
+            while let Some(front) = local_queue.front_mut() {
+                if in_flight.len() >= RING_ENTRIES as usize || ring.submission().is_full() {
+                    if submitted > 0 {
+                        IO_URING_OPS.fetch_add(submitted, Ordering::Relaxed);
+                    }
+                    return true;
+                }
+
+                let idx = front.next_idx;
+                let is_last = idx + 1 >= front.batch.len;
+                let fd = front.batch.fd;
+                let msg_ptr = front.batch.msg_ptr(idx);
+                let batch = if is_last {
+                    // Move the final `Arc` out of `local_queue` without an extra refcount bump.
+                    local_queue
+                        .pop_front()
+                        .expect("front_mut just yielded Some")
+                        .batch
+                } else {
+                    front.next_idx += 1;
+                    Arc::clone(&front.batch)
+                };
+
+                let token = *next_token;
+                *next_token = next_token.wrapping_add(1);
+                if *next_token == WAKE_TOKEN {
+                    *next_token = 1;
+                }
+                let sqe = opcode::SendMsg::new(types::Fd(fd), msg_ptr)
+                    .flags(libc::MSG_DONTWAIT as u32)
+                    .build()
+                    .user_data(token);
+                in_flight.insert(token, InFlightSend { batch, idx });
+                // SAFETY: `in_flight` retains `Arc<BatchCompletion>` (pinned `SendMsgBlock`
+                // slice + payloads + `Arc<UdpSocket>`) until the matching CQE with `token` is
+                // reaped in `reap_completions`.
+                if unsafe { ring.submission().push(&sqe) }.is_err() {
+                    let _ = ring.submit();
+                    if unsafe { ring.submission().push(&sqe) }.is_err()
+                        && let Some(failed) = in_flight.remove(&token)
+                    {
+                        failed.batch.complete_one(-libc::EAGAIN, failed.idx);
+                        if submitted > 0 {
+                            IO_URING_OPS.fetch_add(submitted, Ordering::Relaxed);
+                        }
+                        return !local_queue.is_empty() || !queue.lock().is_empty();
+                    }
+                }
+                submitted += 1;
+            }
+        };
+        if submitted > 0 {
+            IO_URING_OPS.fetch_add(submitted, Ordering::Relaxed);
         }
+        has_more
     }
 
     fn reap_completions(
         ring: &mut IoUring,
         efd: RawFd,
-        in_flight: &mut HashMap<u64, PendingSend>,
+        in_flight: &mut HashMap<u64, InFlightSend, FxBuildHasher>,
         poll_armed: &mut bool,
     ) -> usize {
         let mut reaped = 0usize;
@@ -328,7 +376,7 @@ mod imp {
                 *poll_armed = false;
                 drain_eventfd(efd);
             } else if let Some(pending) = in_flight.remove(&token) {
-                pending.batch.complete_one(cqe.result(), pending.op.idx);
+                pending.batch.complete_one(cqe.result(), pending.idx);
             }
         }
         reaped
@@ -337,17 +385,24 @@ mod imp {
     fn driver_loop(
         mut ring: IoUring,
         event_fd: Arc<OwnedFd>,
-        queue: Arc<Mutex<VecDeque<PendingSend>>>,
+        queue: Arc<Mutex<VecDeque<PendingBatch>>>,
     ) {
         let efd = event_fd.as_raw_fd();
         let mut next_token: u64 = 1;
-        let mut in_flight: HashMap<u64, PendingSend> = HashMap::with_capacity(256);
+        let mut local_queue: VecDeque<PendingBatch> = VecDeque::with_capacity(64);
+        let mut in_flight: HashMap<u64, InFlightSend, FxBuildHasher> =
+            HashMap::with_capacity_and_hasher(256, FxBuildHasher);
         let mut poll_armed = false;
 
         loop {
             arm_wakeup_poll(&mut ring, efd, &mut poll_armed);
-            let has_more_queued =
-                drain_queue_to_sq(&mut ring, &queue, &mut in_flight, &mut next_token);
+            let has_more_queued = drain_queue_to_sq(
+                &mut ring,
+                &queue,
+                &mut local_queue,
+                &mut in_flight,
+                &mut next_token,
+            );
             // Wait for at least 1 CQE when nothing else can be submitted right now (queue empty or
             // `in_flight` at ring capacity) so saturation never busy-spins at 100% CPU.
             let submit_res = if has_more_queued && in_flight.len() < RING_ENTRIES as usize {
@@ -378,7 +433,7 @@ mod imp {
         }
         // SAFETY: `raw_efd >= 0` is a freshly created owned file descriptor.
         let event_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_efd) });
-        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
+        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
         let thread_efd = Arc::clone(&event_fd);
         let thread_queue = Arc::clone(&queue);
         std::thread::Builder::new()

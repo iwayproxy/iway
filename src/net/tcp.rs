@@ -33,14 +33,13 @@ pub fn bind_tcp_listener_with_reuse_port(
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
+        let fd = socket.as_raw_fd();
         // Best-effort TCP Fast Open (queue depth 256) so TFO-capable Trojan clients save 1 RTT.
         let qlen: libc::c_int = 256;
-        let _ = crate::net::util::setsockopt_val(
-            socket.as_raw_fd(),
-            libc::SOL_TCP,
-            libc::TCP_FASTOPEN,
-            &qlen,
-        );
+        let _ = crate::net::util::setsockopt_val(fd, libc::SOL_TCP, libc::TCP_FASTOPEN, &qlen);
+        // Set TCP BBR on the listener before `listen()` so accepted connections inherit BBR
+        // pacing and initial window right from the SYN-ACK handshake.
+        let _ = crate::net::util::setsockopt_bytes(fd, libc::SOL_TCP, libc::TCP_CONGESTION, b"bbr");
     }
     socket.listen(backlog.max(128))?;
     socket.set_nonblocking(true)?;
@@ -229,6 +228,9 @@ pub fn configure_tcp_stream(stream: &TcpStream) {
         // Best-effort Linux TCP BBR congestion control on servers where `tcp_bbr` is available
         // (avoids CUBIC loss collapse on high-RTT/lossy WANs; silently falls back if unavailable).
         let _ = crate::net::util::setsockopt_bytes(fd, libc::SOL_TCP, libc::TCP_CONGESTION, b"bbr");
+        // Disable initial 40ms delayed-ACK timer so handshake & slow-start flights ramp immediately.
+        let quickack: libc::c_int = 1;
+        let _ = crate::net::util::setsockopt_val(fd, libc::SOL_TCP, libc::TCP_QUICKACK, &quickack);
         // Abort connections whose transmitted data stays unacknowledged for 60s
         // (aligns with keepalive 15s * 4 probes; SO_KEEPALIVE alone does not fire
         // while unacked data sits in the send buffer).

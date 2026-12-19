@@ -34,6 +34,8 @@ const TLS_RECORD_MAX_WIRE: usize = TLS_RECORD_MAX_PLAINTEXT + TLS_RECORD_OVERHEA
 const MAX_PLAIN_PER_ENCRYPT: usize = 256 * 1024;
 
 const POOL_MAX_SLABS_PER_THREAD: usize = 8;
+const MAX_POOLED_SLAB_CAP: usize = 1024 * 1024;
+const BULK_PROMOTE_BYTES: usize = 8 * 1024;
 
 thread_local! {
     static TLS_RX_SLAB_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
@@ -132,7 +134,7 @@ fn acquire_tx_slab(min_len: usize) -> Vec<u8> {
 
 #[inline]
 fn release_rx_slab(mut buf: Vec<u8>) {
-    if buf.capacity() < BULK_RX_CIPHER_CAP || buf.capacity() > 512 * 1024 {
+    if buf.capacity() < BULK_RX_CIPHER_CAP || buf.capacity() > MAX_POOLED_SLAB_CAP {
         return;
     }
     buf.clear();
@@ -147,7 +149,7 @@ fn release_rx_slab(mut buf: Vec<u8>) {
 
 #[inline]
 fn release_tx_slab(buf: Vec<u8>) {
-    if buf.len() < BULK_TX_CIPHER_CAP || buf.capacity() > 512 * 1024 {
+    if buf.len() < BULK_TX_CIPHER_CAP || buf.capacity() > MAX_POOLED_SLAB_CAP {
         return;
     }
     let _ = TLS_TX_SLAB_POOL.try_with(|pool| {
@@ -167,9 +169,11 @@ fn tls_err(err: rustls::Error) -> io::Error {
 #[inline]
 fn max_plaintext_for_cipher_space(avail_cipher: usize) -> usize {
     let full_records = avail_cipher / TLS_RECORD_MAX_WIRE;
-    let remainder = avail_cipher % TLS_RECORD_MAX_WIRE;
-    let tail_plain = remainder.saturating_sub(TLS_RECORD_OVERHEAD);
-    (full_records * TLS_RECORD_MAX_PLAINTEXT + tail_plain).min(MAX_PLAIN_PER_ENCRYPT)
+    if full_records > 0 {
+        (full_records * TLS_RECORD_MAX_PLAINTEXT).min(MAX_PLAIN_PER_ENCRYPT)
+    } else {
+        avail_cipher.saturating_sub(TLS_RECORD_OVERHEAD)
+    }
 }
 
 /// RAII guard ensuring handshake buffers return to the thread-local pool on any early exit
@@ -261,7 +265,8 @@ impl FastTlsAcceptor {
                     }
                 },
                 ConnectionState::TransmitTlsData(tx) => {
-                    need_flush = true;
+                    // Coalesce consecutive handshake records (ServerHello..ServerFinished) in
+                    // `bufs.tx` and flush once when waiting on peer input or completing the flight.
                     tx.done();
                 }
                 ConnectionState::BlockedHandshake => {
@@ -336,6 +341,8 @@ impl FastTlsAcceptor {
                     tx_filled,
                     rx_plain,
                     rx_plain_pos: 0,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
                     peer_closed,
                     peer_eof: false,
                     close_notify_queued: false,
@@ -392,6 +399,8 @@ pub struct FastTlsStream<S> {
     tx_filled: usize,
     rx_plain: Vec<u8>,
     rx_plain_pos: usize,
+    rx_bytes: usize,
+    tx_bytes: usize,
     peer_closed: bool,
     peer_eof: bool,
     close_notify_queued: bool,
@@ -417,17 +426,25 @@ impl<S> Drop for FastTlsStream<S> {
 }
 
 impl<S> FastTlsStream<S> {
+    #[inline]
+    pub fn negotiated_kx(&self) -> Option<rustls::NamedGroup> {
+        self.conn.negotiated_key_exchange_group().map(|g| g.name())
+    }
+
+    #[inline]
+    pub fn negotiated_cipher(&self) -> Option<rustls::CipherSuite> {
+        self.conn.negotiated_cipher_suite().map(|s| s.suite())
+    }
+
     pub fn negotiated_kx_name(&self) -> String {
-        self.conn
-            .negotiated_key_exchange_group()
-            .map(|g| format!("{:?}", g.name()))
+        self.negotiated_kx()
+            .map(|g| format!("{g:?}"))
             .unwrap_or_else(|| "-".to_string())
     }
 
     pub fn negotiated_cipher_name(&self) -> String {
-        self.conn
-            .negotiated_cipher_suite()
-            .map(|s| format!("{:?}", s.suite()))
+        self.negotiated_cipher()
+            .map(|s| format!("{s:?}"))
             .unwrap_or_else(|| "-".to_string())
     }
 
@@ -536,6 +553,52 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
         Poll::Ready(Ok(()))
     }
 
+    /// Promotes to the bulk TX slab once cumulative TX >= 8 KiB, attempts to flush any leftover
+    /// ciphertext from a prior partial write first so newly-writable sockets free the entire
+    /// 320 KiB slab, and compacts already-sent prefix bytes when `self.io` is backpressured.
+    fn prepare_tx_slab(
+        &mut self,
+        cx: &mut Context<'_>,
+        incoming_plain: usize,
+    ) -> Poll<io::Result<bool>> {
+        if !self.bulk_tx_promoted {
+            self.tx_bytes = self.tx_bytes.saturating_add(incoming_plain);
+            if self.tx_bytes >= BULK_PROMOTE_BYTES {
+                self.ensure_bulk_tx_slab();
+            }
+        }
+
+        if self.tx_pos < self.tx_filled {
+            match self.poll_flush_tx(cx) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(false)),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Pending => {
+                    if self.tx_pos > 0
+                        && (self.tx_cipher.len() - self.tx_filled < TLS_RECORD_MAX_WIRE * 4
+                            || self.tx_pos >= self.tx_filled / 2)
+                    {
+                        let rem = self.tx_filled - self.tx_pos;
+                        self.tx_cipher.copy_within(self.tx_pos..self.tx_filled, 0);
+                        self.tx_pos = 0;
+                        self.tx_filled = rem;
+                    }
+                    let min_needed = incoming_plain
+                        .saturating_add(TLS_RECORD_OVERHEAD)
+                        .min(TLS_RECORD_MAX_WIRE);
+                    if self.tx_cipher.len() - self.tx_filled < min_needed {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(Ok(true))
+                    }
+                }
+            }
+        } else {
+            self.tx_pos = 0;
+            self.tx_filled = 0;
+            Poll::Ready(Ok(false))
+        }
+    }
+
     /// Reads encrypted bytes from `self.io` directly into `rx_cipher`'s uninitialized spare
     /// capacity (up to 256 KiB in a single syscall).
     fn poll_read_cipher(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
@@ -558,8 +621,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
                     unsafe {
                         self.rx_cipher.set_len(new_len);
                     }
-                    if !self.bulk_rx_promoted && n >= 8 * 1024 {
-                        self.ensure_bulk_rx_slab();
+                    if !self.bulk_rx_promoted {
+                        self.rx_bytes = self.rx_bytes.saturating_add(n);
+                        if self.rx_bytes >= BULK_PROMOTE_BYTES {
+                            self.ensure_bulk_rx_slab();
+                        }
                     }
                 }
                 Poll::Ready(Ok(n))
@@ -581,7 +647,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
             return Poll::Ready(Ok(()));
         }
 
-        // Fast path: drain any leftover decrypted plaintext from a prior large record.
+        let initial_filled = buf.filled().len();
+
+        // Fast path: drain any leftover decrypted plaintext from a prior large record, then
+        // continue decrypting already-buffered `rx_cipher` records if `buf` still has space.
         if this.rx_plain_pos < this.rx_plain.len() {
             let avail = &this.rx_plain[this.rx_plain_pos..];
             let take = avail.len().min(buf.remaining());
@@ -591,14 +660,45 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
                 this.rx_plain.clear();
                 this.rx_plain_pos = 0;
             }
-            return Poll::Ready(Ok(()));
+            if buf.remaining() == 0 || (this.rx_pos >= this.rx_cipher.len() && !this.peer_closed) {
+                return Poll::Ready(Ok(()));
+            }
         }
-
-        let initial_filled = buf.filled().len();
 
         loop {
             if this.peer_closed {
                 return Poll::Ready(Ok(()));
+            }
+
+            // Fast path: when `rx_cipher` is completely drained, pull fresh ciphertext from the
+            // socket immediately rather than running an empty `process_tls_records(&mut [])` pass.
+            if this.rx_pos >= this.rx_cipher.len() {
+                if this.tx_pos < this.tx_filled
+                    && let Poll::Ready(Err(err)) = this.poll_flush_tx(cx)
+                {
+                    return Poll::Ready(Err(err));
+                }
+                if buf.filled().len() > initial_filled {
+                    return Poll::Ready(Ok(()));
+                }
+                if this.peer_eof {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed connection without sending TLS close_notify",
+                    )));
+                }
+                match this.poll_read_cipher(cx) {
+                    Poll::Ready(Ok(0)) => {
+                        this.peer_eof = true;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed connection without sending TLS close_notify",
+                        )));
+                    }
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => return Poll::Pending,
+                }
             }
 
             let UnbufferedStatus { mut discard, state } = this
@@ -748,19 +848,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
             return Poll::Ready(Ok(0));
         }
 
-        if !this.bulk_tx_promoted && buf.len() >= 8 * 1024 {
-            this.ensure_bulk_tx_slab();
-        }
-
-        // First flush any leftover ciphertext if the TX slab doesn't have room for a record.
-        reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
-        if this.tx_filled > 0 && this.tx_cipher.len() - this.tx_filled < TLS_RECORD_MAX_WIRE {
-            match this.poll_flush_tx(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
+        let io_would_block = match this.prepare_tx_slab(cx, buf.len()) {
+            Poll::Ready(Ok(blocked)) => blocked,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        };
 
         // Drive control states until we reach `WriteTraffic`.
         let encrypted_plain = loop {
@@ -849,9 +941,113 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
             }
         };
 
+        if io_would_block {
+            return Poll::Ready(Ok(encrypted_plain));
+        }
         // Immediately write the contiguous encrypted slab to the transport in one syscall.
         match this.poll_flush_tx(cx) {
             Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(encrypted_plain)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let first_non_empty = match bufs.iter().position(|s| !s.is_empty()) {
+            Some(idx) => idx,
+            None => return Poll::Ready(Ok(0)),
+        };
+        if first_non_empty + 1 == bufs.len() {
+            return self.poll_write(cx, &bufs[first_non_empty]);
+        }
+
+        let this = self.as_mut().get_mut();
+        let total_plain: usize = bufs[first_non_empty..].iter().map(|s| s.len()).sum();
+        let io_would_block = match this.prepare_tx_slab(cx, total_plain) {
+            Poll::Ready(Ok(blocked)) => blocked,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        };
+
+        // Pack multiple `IoSlice`s directly into `tx_cipher` before flushing once.
+        let mut total_encrypted = 0usize;
+        for slice in &bufs[first_non_empty..] {
+            if slice.is_empty() {
+                continue;
+            }
+            if this.tx_cipher.len() - this.tx_filled < TLS_RECORD_MAX_WIRE && total_encrypted > 0 {
+                break;
+            }
+            let UnbufferedStatus { discard, state } = this.conn.process_tls_records(&mut []);
+            debug_assert_eq!(discard, 0);
+            match state {
+                Ok(ConnectionState::WriteTraffic(mut writer)) => {
+                    reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
+                    let avail = this.tx_cipher.len() - this.tx_filled;
+                    let max_plain = max_plaintext_for_cipher_space(avail);
+                    if max_plain == 0 {
+                        if total_encrypted > 0 {
+                            break;
+                        }
+                        this.tx_cipher
+                            .resize(this.tx_filled + TLS_RECORD_MAX_WIRE, 0);
+                    }
+                    let avail = this.tx_cipher.len() - this.tx_filled;
+                    let to_encrypt = slice
+                        .len()
+                        .min(max_plaintext_for_cipher_space(avail).max(1));
+                    match writer
+                        .encrypt(&slice[..to_encrypt], &mut this.tx_cipher[this.tx_filled..])
+                    {
+                        Ok(written) => {
+                            this.tx_filled += written;
+                            total_encrypted += to_encrypt;
+                        }
+                        Err(EncryptError::InsufficientSize(req)) => {
+                            this.tx_cipher.resize(this.tx_filled + req.required_size, 0);
+                            let written = writer
+                                .encrypt(
+                                    &slice[..to_encrypt],
+                                    &mut this.tx_cipher[this.tx_filled..],
+                                )
+                                .map_err(|e| io::Error::other(e.to_string()))?;
+                            this.tx_filled += written;
+                            total_encrypted += to_encrypt;
+                        }
+                        Err(EncryptError::EncryptExhausted) => {
+                            if total_encrypted > 0 {
+                                break;
+                            }
+                            return Poll::Ready(Err(io::Error::other(
+                                "TLS traffic encrypter exhausted",
+                            )));
+                        }
+                    }
+                    if to_encrypt < slice.len() {
+                        break;
+                    }
+                }
+                _ => {
+                    if total_encrypted > 0 {
+                        break;
+                    }
+                    return self.poll_write(cx, slice);
+                }
+            }
+        }
+
+        if io_would_block {
+            return Poll::Ready(Ok(total_encrypted));
+        }
+        match this.poll_flush_tx(cx) {
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(total_encrypted)),
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
         }
     }
@@ -1051,5 +1247,101 @@ mod tests {
 
         server_task.await.unwrap();
         assert_eq!(got_down, download);
+    }
+
+    #[tokio::test]
+    async fn fast_tls_stream_write_vectored_round_trips_multi_slice_batches() {
+        let (server_cfg, client_cfg) = test_configs();
+        let acceptor = FastTlsAcceptor::new(server_cfg);
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let part_a = b"HTTP/1.1 200 OK\r\nContent-Length: 98304\r\n\r\n".to_vec();
+        let part_b: Vec<u8> = (0..(32 * 1024)).map(|i| (i % 251) as u8).collect();
+        let part_c: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 13) % 251) as u8).collect();
+
+        let mut expected = Vec::with_capacity(part_a.len() + part_b.len() + part_c.len());
+        expected.extend_from_slice(&part_a);
+        expected.extend_from_slice(&part_b);
+        expected.extend_from_slice(&part_c);
+
+        let server_task = tokio::spawn(async move {
+            let mut tls = acceptor.accept(server_io).await.unwrap();
+            assert!(tls.is_write_vectored());
+
+            let mut slices_storage = [
+                io::IoSlice::new(&part_a),
+                io::IoSlice::new(&part_b),
+                io::IoSlice::new(&part_c),
+            ];
+            let mut slices: &mut [io::IoSlice<'_>] = &mut slices_storage;
+            while !slices.is_empty() {
+                let n =
+                    std::future::poll_fn(|cx| Pin::new(&mut tls).poll_write_vectored(cx, slices))
+                        .await
+                        .unwrap();
+                assert!(n > 0);
+                io::IoSlice::advance_slices(&mut slices, n);
+            }
+            tls.shutdown().await.unwrap();
+        });
+
+        let mut client = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+
+        server_task.await.unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn fast_tls_download_over_narrow_backpressured_pipe_transfers_intact() {
+        let (server_cfg, client_cfg) = test_configs();
+        let acceptor = FastTlsAcceptor::new(server_cfg);
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        // 4 KiB client transport pipe forces frequent `WouldBlock` partial writes inside
+        // `FastTlsStream::prepare_tx_slab` while upstream feeds 1.5 MiB into `relay_tcp`.
+        let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+        let (proxy_right, mut upstream) = tokio::io::duplex(128 * 1024);
+        let download: Vec<u8> = (0..(1536 * 1024))
+            .map(|i| ((i * 19 + 5) % 251) as u8)
+            .collect();
+        let expected = download.clone();
+
+        let upstream_task = tokio::spawn(async move {
+            upstream.write_all(&download).await.unwrap();
+            upstream.shutdown().await.unwrap();
+        });
+
+        let server_task = tokio::spawn(async move {
+            let tls = acceptor.accept(server_io).await.unwrap();
+            crate::net::relay::relay_tcp(tls, proxy_right, 512 * 1024)
+                .await
+                .unwrap();
+        });
+
+        let mut client = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .unwrap();
+        let mut got = Vec::with_capacity(expected.len());
+        let mut buf = [0u8; 3000];
+        loop {
+            let n = client.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        client.shutdown().await.unwrap();
+
+        upstream_task.await.unwrap();
+        server_task.await.unwrap();
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got, expected);
     }
 }

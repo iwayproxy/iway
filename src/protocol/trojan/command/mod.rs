@@ -9,8 +9,10 @@ use crate::protocol::wire::{BorrowedWireAddr, parse_wire_addr_body};
 const CRLF: &[u8] = b"\r\n";
 const PASSWORD_HASH_LENGTH: usize = 56;
 // Maximum Trojan header size is 56 (hash) + 2 (CRLF) + 1 (cmd) + 1 (atyp) + 1 (len) + 255 (domain) + 2 (port) + 2 (CRLF) = 320 bytes.
-// A 512-byte uninitialized stack buffer always holds the full header plus common initial request payloads with zero heap allocation and zero stack zero-fill.
-const INITIAL_STACK_BUF: usize = 512;
+// A 4096-byte uninitialized stack buffer captures the full Trojan header plus any pipelined
+// inner TLS 1.3 post-quantum ClientHello (~1.8 KiB) or HTTP GET headers in a single read
+// (zero heap allocation and zero stack zero-fill) so outbound TCP sends one atomic packet.
+const INITIAL_STACK_BUF: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

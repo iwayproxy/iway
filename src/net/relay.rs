@@ -40,6 +40,7 @@ pub fn is_peer_abort_error(err: &anyhow::Error) -> bool {
 
 const RELAY_BUF_POOL_MAX_PER_THREAD: usize = 8;
 const RELAY_BUF_POOL_MAX_CAP: usize = 512 * 1024;
+const READAHEAD_MIN_FREE_BYTES: usize = 64 * 1024;
 const TLS_RECORD_MAX_PLAINTEXT: usize = 16 * 1024;
 
 /// Polls `fut` until completion or until `idle_timeout` elapses with no forward progress
@@ -181,6 +182,35 @@ impl AdaptiveCopyBuf {
         }
     }
 
+    fn poll_read_once<R: AsyncRead + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: &mut R,
+    ) -> Poll<io::Result<usize>> {
+        let remaining = self.max_cap - self.cap;
+        let spare = &mut self.buf.spare_capacity_mut()[..remaining];
+        let mut read_buf = ReadBuf::uninit(spare);
+        match Pin::new(reader).poll_read(cx, &mut read_buf) {
+            Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 {
+                    self.read_done = true;
+                } else {
+                    // SAFETY: `poll_read` initialized the first `n` bytes of `spare`,
+                    // immediately following `self.buf[..self.cap]`.
+                    unsafe {
+                        self.buf.set_len(self.cap + n);
+                    }
+                    self.cap += n;
+                    self.bytes_copied = self.bytes_copied.wrapping_add(n as u64);
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
     fn poll_copy<R, W>(
         &mut self,
         cx: &mut Context<'_>,
@@ -207,27 +237,12 @@ impl AdaptiveCopyBuf {
                         self.buf.reserve(self.max_cap - self.buf.len());
                     }
                 }
-                // Coalesce immediately-ready small/TLS-record reads (<= 16 KiB, such as multiple
-                // decrypted TLS 1.3 records sitting in rustls) into a single larger write, while
-                // skipping speculative extra `poll_read` calls when a full >16 KiB chunk arrived.
+                // Coalesce immediately-ready small/TLS-record reads (<= 16 KiB) into a single larger
+                // write, while skipping speculative extra reads once a > 16 KiB chunk arrived.
                 while self.cap < self.max_cap {
-                    let remaining = self.max_cap - self.cap;
-                    let spare = &mut self.buf.spare_capacity_mut()[..remaining];
-                    let mut read_buf = ReadBuf::uninit(spare);
-                    match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-                        Poll::Ready(Ok(())) => {
-                            let n = read_buf.filled().len();
-                            if n == 0 {
-                                self.read_done = true;
-                                break;
-                            }
-                            // SAFETY: `poll_read` initialized the first `n` bytes of `spare`,
-                            // immediately following `self.buf[..self.cap]`.
-                            unsafe {
-                                self.buf.set_len(self.cap + n);
-                            }
-                            self.cap += n;
-                            self.bytes_copied = self.bytes_copied.wrapping_add(n as u64);
+                    match self.poll_read_once(cx, reader) {
+                        Poll::Ready(Ok(0)) => break,
+                        Poll::Ready(Ok(n)) => {
                             if n > TLS_RECORD_MAX_PLAINTEXT {
                                 break;
                             }
@@ -236,7 +251,6 @@ impl AdaptiveCopyBuf {
                             if self.cap == 0 {
                                 return Poll::Ready(Err(err));
                             }
-                            // Deliver already-read bytes to the writer before surfacing the read error.
                             self.pending_read_err = Some(err);
                             break;
                         }
@@ -274,7 +288,37 @@ impl AdaptiveCopyBuf {
                         self.need_flush = true;
                     }
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => {
+                        // While the downstream writer (e.g. client WAN TCP socket) is backpressured,
+                        // keep draining the upstream reader into the remaining 512 KiB slab so
+                        // kernel TCP receive-window auto-tuning (`tcp_rcv_space_adjust`) never stalls.
+                        if !self.read_done && self.pending_read_err.is_none() {
+                            if self.pos > 0
+                                && self.max_cap - self.cap < READAHEAD_MIN_FREE_BYTES
+                                && self.pos >= self.max_cap / 2
+                            {
+                                let rem = self.cap - self.pos;
+                                self.buf.copy_within(self.pos..self.cap, 0);
+                                self.buf.truncate(rem);
+                                self.pos = 0;
+                                self.cap = rem;
+                            }
+                            while !self.read_done
+                                && self.max_cap - self.cap >= READAHEAD_MIN_FREE_BYTES
+                            {
+                                match self.poll_read_once(cx, reader) {
+                                    Poll::Ready(Ok(0)) => break,
+                                    Poll::Ready(Ok(_)) => continue,
+                                    Poll::Ready(Err(err)) => {
+                                        self.pending_read_err = Some(err);
+                                        break;
+                                    }
+                                    Poll::Pending => break,
+                                }
+                            }
+                        }
+                        return Poll::Pending;
+                    }
                 }
             }
 
@@ -394,15 +438,23 @@ async fn copy_one_way<F>(
 where
     F: Fn(u64),
 {
-    let mut buf = vec![0u8; 256 * 1024];
+    struct PooledBuf(Vec<u8>);
+    impl Drop for PooledBuf {
+        fn drop(&mut self) {
+            release_relay_buf(std::mem::take(&mut self.0));
+        }
+    }
+
+    let mut pooled = PooledBuf(acquire_relay_buf(256 * 1024));
     loop {
-        let n = reader.read(&mut buf).await?;
+        pooled.0.clear();
+        let n = reader.read_buf(&mut pooled.0).await?;
         if n == 0 {
             let _ = writer.shutdown().await;
             return Ok(());
         }
         progress.store(true, Ordering::Relaxed);
-        writer.write_all(&buf[..n]).await?;
+        writer.write_all(&pooled.0[..n]).await?;
         progress.store(true, Ordering::Relaxed);
         on_bytes(n as u64);
     }
@@ -417,14 +469,23 @@ mod splice_imp {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use tokio::io::{AsyncWriteExt, Interest};
 
-    const SPLICE_CHUNK_BYTES: usize = 512 * 1024;
-    const PIPE_BUF_BYTES: libc::c_int = 512 * 1024;
+    const SPLICE_COUNTER_FLUSH_BYTES: u64 = 256 * 1024;
+    const PIPE_MIN_FREE_BYTES: usize = 64 * 1024;
+    const PIPE_DEFAULT_CAP_BYTES: usize = 64 * 1024;
+    const PIPE_TARGET_SIZES: [libc::c_int; 4] = [1024 * 1024, 512 * 1024, 256 * 1024, 128 * 1024];
+    const PIPE_POOL_MAX_PER_THREAD: usize = 8;
+    const SPLICE_COOP_BUDGET: u8 = 32;
     const SOL_TLS: libc::c_int = 282;
     const TLS_GET_RECORD_TYPE: libc::c_int = 1;
     const TLS_RECORD_TYPE_ALERT: u8 = 21;
     const TLS_RECORD_TYPE_DATA: u8 = 23;
 
     static SPLICE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        static SPLICE_PIPE_POOL: std::cell::RefCell<Vec<KernelPipe>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
 
     enum KtlsReadOutcome {
         Eof,
@@ -509,6 +570,7 @@ mod splice_imp {
     struct KernelPipe {
         read_fd: OwnedFd,
         write_fd: OwnedFd,
+        cap: usize,
     }
 
     impl KernelPipe {
@@ -519,13 +581,32 @@ mod splice_imp {
             if ret < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // Best-effort pipe capacity bump to 512 KiB for high-BDP zero-copy splice.
-            // SAFETY: `fds[1]` is a valid pipe fd.
-            let _ = unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, PIPE_BUF_BYTES) };
+            // Negotiate the largest unprivileged pipe ring allowed by `/proc/sys/fs/pipe-max-size`
+            // (1 MiB on standard Linux kernels; gracefully steps down on restricted containers
+            // instead of failing `EPERM` and remaining stuck at 64 KiB).
+            let mut cap = 0usize;
+            for target in PIPE_TARGET_SIZES {
+                // SAFETY: `fds[1]` is a valid pipe fd; `F_SETPIPE_SZ` returns new byte capacity.
+                let res = unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, target) };
+                if res > 0 {
+                    cap = res as usize;
+                    break;
+                }
+            }
+            if cap == 0 {
+                // SAFETY: `fds[1]` is a valid pipe fd.
+                let cur = unsafe { libc::fcntl(fds[1], libc::F_GETPIPE_SZ) };
+                cap = if cur > 0 {
+                    cur as usize
+                } else {
+                    PIPE_DEFAULT_CAP_BYTES
+                };
+            }
             Ok(Self {
                 // SAFETY: Both fds were freshly created by `pipe2`.
                 read_fd: unsafe { OwnedFd::from_raw_fd(fds[0]) },
                 write_fd: unsafe { OwnedFd::from_raw_fd(fds[1]) },
+                cap,
             })
         }
     }
@@ -586,6 +667,66 @@ mod splice_imp {
         Ok(())
     }
 
+    struct PooledPipe {
+        pipe: Option<KernelPipe>,
+        is_empty: bool,
+    }
+
+    impl PooledPipe {
+        fn acquire() -> io::Result<Self> {
+            let cached = SPLICE_PIPE_POOL.with(|pool| pool.borrow_mut().pop());
+            let pipe = match cached {
+                Some(p) => p,
+                None => KernelPipe::new()?,
+            };
+            Ok(Self {
+                pipe: Some(pipe),
+                is_empty: true,
+            })
+        }
+
+        #[inline]
+        fn read_fd(&self) -> RawFd {
+            self.pipe
+                .as_ref()
+                .expect("pipe present until drop")
+                .read_fd
+                .as_raw_fd()
+        }
+
+        #[inline]
+        fn write_fd(&self) -> RawFd {
+            self.pipe
+                .as_ref()
+                .expect("pipe present until drop")
+                .write_fd
+                .as_raw_fd()
+        }
+
+        #[inline]
+        fn cap(&self) -> usize {
+            self.pipe.as_ref().expect("pipe present until drop").cap
+        }
+    }
+
+    impl Drop for PooledPipe {
+        fn drop(&mut self) {
+            // Only return empty pipes to the thread-local pool so stale unread bytes can never
+            // leak across connections; non-empty pipes are closed by the OS on drop.
+            if self.is_empty
+                && let Some(pipe) = self.pipe.take()
+            {
+                let _ = SPLICE_PIPE_POOL.try_with(|pool| {
+                    if let Ok(mut pool) = pool.try_borrow_mut()
+                        && pool.len() < PIPE_POOL_MAX_PER_THREAD
+                    {
+                        pool.push(pipe);
+                    }
+                });
+            }
+        }
+    }
+
     pub(super) async fn relay_one_way<F>(
         reader: &mut tokio::net::tcp::ReadHalf<'_>,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
@@ -595,107 +736,215 @@ mod splice_imp {
     where
         F: Fn(u64),
     {
-        let pipe = KernelPipe::new()?;
+        let mut pipe = PooledPipe::acquire()?;
+        let pipe_cap = pipe.cap();
         let mut buffered: usize = 0;
         let mut eof = false;
+        let mut read_blocked = false;
+        let mut write_blocked = false;
+        let mut defer_probe = false;
+        let mut coop_steps: u8 = 0;
+        let mut pending_splice_bytes: u64 = 0;
+
+        let flush_splice_bytes = |pending: &mut u64| {
+            if *pending > 0 {
+                let delta = *pending;
+                *pending = 0;
+                SPLICE_BYTES.fetch_add(delta, Ordering::Relaxed);
+                on_bytes(delta);
+            }
+        };
 
         loop {
-            if buffered == 0 && !eof {
+            // 1. Continuously fill the 1 MiB kernel pipe from `reader` whenever free space is
+            //    available — even while `writer` is temporarily backpressured on WAN ACKs — so
+            //    Linux `tcp_rcv_space_adjust` grows upstream `rwnd` to full BDP and kTLS TX
+            //    receives multi-page batches that pack into full 16 KiB TLS 1.3 records.
+            if !eof && !defer_probe && !read_blocked {
                 let r_sock = reader.as_ref();
-                r_sock.readable().await?;
-                match r_sock.try_io(Interest::READABLE, || {
-                    splice_nonblocking(
-                        r_sock.as_raw_fd(),
-                        pipe.write_fd.as_raw_fd(),
-                        SPLICE_CHUNK_BYTES,
-                        libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
-                    )
-                }) {
-                    Ok(0) => eof = true,
-                    Ok(n) => {
-                        buffered += n;
-                        progress.store(true, Ordering::Relaxed);
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(err) if is_splice_unsupported(&err) => {
-                        let mut probe_buf = vec![0u8; 16 * 1024];
-                        match r_sock.try_io(Interest::READABLE, || {
-                            recv_ktls_or_plain(r_sock.as_raw_fd(), &mut probe_buf)
-                        }) {
-                            Ok(KtlsReadOutcome::Eof) => eof = true,
-                            Ok(KtlsReadOutcome::Data(n)) => {
-                                writer.write_all(&probe_buf[..n]).await?;
-                                progress.store(true, Ordering::Relaxed);
-                                on_bytes(n as u64);
+                while buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= pipe_cap {
+                    let max_pull = pipe_cap.saturating_sub(buffered).max(16 * 1024);
+                    match r_sock.try_io(Interest::READABLE, || {
+                        splice_nonblocking(
+                            r_sock.as_raw_fd(),
+                            pipe.write_fd(),
+                            max_pull,
+                            libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+                        )
+                    }) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            buffered += n;
+                            pipe.is_empty = false;
+                            progress.store(true, Ordering::Relaxed);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            read_blocked = true;
+                            break;
+                        }
+                        Err(err) if is_splice_unsupported(&err) => {
+                            if buffered > 0 {
+                                // Drain already-spliced payload bytes before consuming the
+                                // trailing kTLS control/alert record so byte ordering stays exact.
+                                defer_probe = true;
+                                break;
                             }
-                            Ok(KtlsReadOutcome::NonKtls(n)) => {
-                                drop(pipe);
-                                writer.write_all(&probe_buf[..n]).await?;
-                                progress.store(true, Ordering::Relaxed);
-                                on_bytes(n as u64);
-                                return copy_one_way(reader, writer, progress, on_bytes).await;
+                            flush_splice_bytes(&mut pending_splice_bytes);
+                            let mut probe_buf = vec![0u8; 16 * 1024];
+                            match r_sock.try_io(Interest::READABLE, || {
+                                recv_ktls_or_plain(r_sock.as_raw_fd(), &mut probe_buf)
+                            }) {
+                                Ok(KtlsReadOutcome::Eof) => {
+                                    eof = true;
+                                    break;
+                                }
+                                Ok(KtlsReadOutcome::Data(n)) => {
+                                    writer.write_all(&probe_buf[..n]).await?;
+                                    progress.store(true, Ordering::Relaxed);
+                                    on_bytes(n as u64);
+                                }
+                                Ok(KtlsReadOutcome::NonKtls(n)) => {
+                                    drop(pipe);
+                                    writer.write_all(&probe_buf[..n]).await?;
+                                    progress.store(true, Ordering::Relaxed);
+                                    on_bytes(n as u64);
+                                    return copy_one_way(reader, writer, progress, on_bytes).await;
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    read_blocked = true;
+                                    break;
+                                }
+                                Err(e) => return Err(e),
                             }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                            Err(e) => return Err(e),
+                        }
+                        Err(err) => {
+                            flush_splice_bytes(&mut pending_splice_bytes);
+                            return Err(err);
                         }
                     }
-                    Err(err) => return Err(err),
                 }
             }
 
-            while buffered > 0 {
+            // 2. Drain buffered pipe pages into `writer` (`kTLS` TX or plain TCP).
+            if buffered > 0 && !write_blocked {
                 let w_sock = writer.as_ref();
-                w_sock.writable().await?;
                 // Never pass `SPLICE_F_MORE` here: Linux `tls_sw` (`ctx->open_rec`) has no
                 // flush timer, so `MSG_MORE` on the final byte of a >16 KiB non-multiple message
                 // permanently deadlocks keep-alive connections. Within a single `splice(2)` call
-                // of `buffered` bytes, the kernel already packs full 16 KiB TLS records cleanly.
+                // of `buffered` bytes, `pipe_to_sendpage` sets `MSG_SENDPAGE_NOTLAST` on pages
+                // `0..N-2` so `tls_sw` packs full 16 KiB TLS records automatically.
                 let splice_flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
-                match w_sock.try_io(Interest::WRITABLE, || {
-                    splice_nonblocking(
-                        pipe.read_fd.as_raw_fd(),
-                        w_sock.as_raw_fd(),
-                        buffered,
-                        splice_flags,
-                    )
-                }) {
-                    Ok(0) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "zero-copy splice wrote 0 bytes",
-                        ));
-                    }
-                    Ok(n) => {
-                        buffered -= n;
-                        progress.store(true, Ordering::Relaxed);
-                        let delta = n as u64;
-                        SPLICE_BYTES.fetch_add(delta, Ordering::Relaxed);
-                        on_bytes(delta);
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(err) if is_splice_unsupported(&err) => {
-                        drain_pipe_to_writer(
-                            pipe.read_fd.as_raw_fd(),
+                while buffered > 0 {
+                    match w_sock.try_io(Interest::WRITABLE, || {
+                        splice_nonblocking(
+                            pipe.read_fd(),
+                            w_sock.as_raw_fd(),
                             buffered,
-                            writer,
-                            progress,
-                            &on_bytes,
+                            splice_flags,
                         )
-                        .await?;
-                        drop(pipe);
-                        if eof {
-                            let _ = writer.shutdown().await;
-                            return Ok(());
+                    }) {
+                        Ok(0) => {
+                            flush_splice_bytes(&mut pending_splice_bytes);
+                            return Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "zero-copy splice wrote 0 bytes",
+                            ));
                         }
-                        return copy_one_way(reader, writer, progress, on_bytes).await;
+                        Ok(n) => {
+                            buffered -= n;
+                            if buffered == 0 {
+                                pipe.is_empty = true;
+                                defer_probe = false;
+                            }
+                            progress.store(true, Ordering::Relaxed);
+                            pending_splice_bytes += n as u64;
+                            if pending_splice_bytes >= SPLICE_COUNTER_FLUSH_BYTES {
+                                flush_splice_bytes(&mut pending_splice_bytes);
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            write_blocked = true;
+                            break;
+                        }
+                        Err(err) if is_splice_unsupported(&err) => {
+                            flush_splice_bytes(&mut pending_splice_bytes);
+                            drain_pipe_to_writer(
+                                pipe.read_fd(),
+                                buffered,
+                                writer,
+                                progress,
+                                &on_bytes,
+                            )
+                            .await?;
+                            pipe.is_empty = true;
+                            drop(pipe);
+                            if eof {
+                                let _ = writer.shutdown().await;
+                                return Ok(());
+                            }
+                            return copy_one_way(reader, writer, progress, on_bytes).await;
+                        }
+                        Err(err) => {
+                            flush_splice_bytes(&mut pending_splice_bytes);
+                            return Err(err);
+                        }
                     }
-                    Err(err) => return Err(err),
                 }
             }
 
-            if eof {
+            if eof && buffered == 0 {
+                flush_splice_bytes(&mut pending_splice_bytes);
                 let _ = writer.shutdown().await;
                 return Ok(());
+            }
+
+            let room_to_read = buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= pipe_cap;
+            let can_read_now = !eof && !defer_probe && !read_blocked && room_to_read;
+            let can_write_now = buffered > 0 && !write_blocked;
+            if can_read_now || can_write_now {
+                coop_steps = coop_steps.wrapping_add(1);
+                if coop_steps >= SPLICE_COOP_BUDGET {
+                    coop_steps = 0;
+                    flush_splice_bytes(&mut pending_splice_bytes);
+                    tokio::task::yield_now().await;
+                }
+                continue;
+            }
+
+            flush_splice_bytes(&mut pending_splice_bytes);
+            coop_steps = 0;
+            let wait_read = !eof && !defer_probe && room_to_read;
+            let wait_write = buffered > 0;
+            let r_sock = reader.as_ref();
+            let w_sock = writer.as_ref();
+            match (wait_read, wait_write) {
+                (true, false) => {
+                    r_sock.readable().await?;
+                    read_blocked = false;
+                }
+                (false, true) => {
+                    w_sock.writable().await?;
+                    write_blocked = false;
+                }
+                (true, true) => {
+                    tokio::select! {
+                        res = r_sock.readable() => {
+                            res?;
+                            read_blocked = false;
+                        }
+                        res = w_sock.writable() => {
+                            res?;
+                            write_blocked = false;
+                        }
+                    }
+                }
+                (false, false) => {
+                    let _ = writer.shutdown().await;
+                    return Ok(());
+                }
             }
         }
     }
@@ -1062,5 +1311,63 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn backpressured_wan_download_pipelines_upstream_readahead_intact() {
+        // Fast upstream (64 KiB pipe sending 1.5 MiB in small & bulk bursts) -> narrow 4 KiB
+        // client WAN pipe that drains slowly in 3 KiB steps, exercising `AdaptiveCopyBuf`
+        // backpressure read-ahead + prefix compaction without reordering or truncation.
+        let (mut client, proxy_left) = tokio::io::duplex(4 * 1024);
+        let (proxy_right, mut upstream) = tokio::io::duplex(64 * 1024);
+
+        let relay = tokio::spawn(relay_tcp(proxy_left, proxy_right, 512 * 1024));
+        let payload: Vec<u8> = (0..(1536 * 1024))
+            .map(|i| ((i * 17 + 3) % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+
+        let upstream_task = tokio::spawn(async move {
+            let mut offset = 0usize;
+            for (step, &chunk_len) in [1448usize, 4096, 14_480, 65_536, 131_072]
+                .iter()
+                .cycle()
+                .enumerate()
+            {
+                if offset >= payload.len() {
+                    break;
+                }
+                let end = (offset + chunk_len).min(payload.len());
+                upstream.write_all(&payload[offset..end]).await.unwrap();
+                offset = end;
+                if step % 4 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            upstream.shutdown().await.unwrap();
+        });
+
+        let mut received = Vec::with_capacity(expected.len());
+        let mut read_chunk = [0u8; 3072];
+        loop {
+            let n = timeout(Duration::from_secs(5), client.read(&mut read_chunk))
+                .await
+                .unwrap()
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&read_chunk[..n]);
+        }
+        client.shutdown().await.unwrap();
+
+        upstream_task.await.unwrap();
+        timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
     }
 }

@@ -355,8 +355,9 @@ pub(crate) async fn dial_outbound_tcp(
         if let Some(host) = target.domain_host() {
             record_tcp_winner(host, peer.ip());
         }
-        ctx.outgoing.set_resolved_addr(peer);
+        ctx.outgoing.set_resolved_addr_and_state(peer, "Relaying");
+    } else {
+        ctx.outgoing.set_state("Relaying");
     }
-    ctx.outgoing.set_state("Relaying");
     Ok(Some(server_stream))
 }

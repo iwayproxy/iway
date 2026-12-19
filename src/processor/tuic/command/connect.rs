@@ -12,6 +12,7 @@ use std::future::Future;
 use std::io::IoSlice;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -31,6 +32,77 @@ const CLIENT_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 fn reset_quic_stream_pair(send: &mut SendStream, recv: &mut RecvStream) {
     let _ = send.reset(0u32.into());
     let _ = recv.stop(0u32.into());
+}
+
+struct StoppedWakeBridge {
+    woken: AtomicBool,
+    waker: Waker,
+}
+
+impl Wake for StoppedWakeBridge {
+    fn wake(self: Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+        self.waker.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+        self.waker.wake_by_ref();
+    }
+}
+
+/// Edge-triggered wrapper around `quinn::SendStream::stopped()` that polls the inner future
+/// at most ONCE per waker registration, avoiding repeated `conn.state.lock()` acquisitions on
+/// every `Poll::Pending` during high-throughput half-closed TUIC downloads while still waking
+/// immediately if the peer sends `STOP_SENDING` or closes the QUIC connection.
+struct GuardedStopped<F> {
+    inner: F,
+    bridge: Option<Arc<StoppedWakeBridge>>,
+}
+
+impl<F> GuardedStopped<F> {
+    fn new(inner: F) -> Self {
+        Self {
+            inner,
+            bridge: None,
+        }
+    }
+}
+
+impl<F: Future> Future for GuardedStopped<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `inner` is structurally pinned and never moved; `bridge` is `Unpin`.
+        let this = unsafe { self.get_unchecked_mut() };
+        let mut inner = unsafe { Pin::new_unchecked(&mut this.inner) };
+
+        if let Some(bridge) = &this.bridge
+            && bridge.waker.will_wake(cx.waker())
+        {
+            if !bridge.woken.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+            bridge.woken.store(false, Ordering::Release);
+            let bridge_waker = Waker::from(Arc::clone(bridge));
+            let mut bridge_cx = Context::from_waker(&bridge_waker);
+            return inner.as_mut().poll(&mut bridge_cx);
+        }
+
+        let bridge = Arc::new(StoppedWakeBridge {
+            woken: AtomicBool::new(false),
+            waker: cx.waker().clone(),
+        });
+        let bridge_waker = Waker::from(Arc::clone(&bridge));
+        let mut bridge_cx = Context::from_waker(&bridge_waker);
+        match inner.as_mut().poll(&mut bridge_cx) {
+            Poll::Ready(out) => Poll::Ready(out),
+            Poll::Pending => {
+                this.bridge = Some(bridge);
+                Poll::Pending
+            }
+        }
+    }
 }
 
 pub struct ConnectProcessor {
@@ -253,10 +325,10 @@ async fn handle_connect_stream(
     mut recv: RecvStream,
     cfg: ConnectStreamConfig,
 ) -> Result<()> {
-    // Create ONE `'static` `stopped()` future for the entire stream lifecycle so Quinn's
-    // connection mutex is acquired at most once (only if an operation actually parks) instead
-    // of contending on `conn.state.lock` during active bulk transfers.
-    let send_stopped = send.stopped();
+    // Wrap `send.stopped()` in `GuardedStopped` so Quinn's global `conn.state.lock()` is
+    // acquired at most once when registering the abort waker, rather than on every chunk of a
+    // post-half-close download drain.
+    let send_stopped = GuardedStopped::new(send.stopped());
     tokio::pin!(send_stopped);
 
     let (tcp_stream, outgoing) =
@@ -403,6 +475,7 @@ async fn relay_quic_tcp<F>(
 }
 
 const QUIC_READ_CHUNK_BATCH: usize = 128;
+const WRITEV_BATCH_SLOTS: usize = 32;
 
 async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
@@ -423,13 +496,13 @@ async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
             total += len;
             break;
         }
-        let mut slices = [IoSlice::new(&[]); QUIC_READ_CHUNK_BATCH];
+        let mut slices = [IoSlice::new(&[]); WRITEV_BATCH_SLOTS];
         let mut count = 0;
         for chunk in &chunks[idx..] {
             if !chunk.is_empty() {
                 slices[count] = IoSlice::new(chunk);
                 count += 1;
-                if count == QUIC_READ_CHUNK_BATCH {
+                if count == WRITEV_BATCH_SLOTS {
                     break;
                 }
             }
@@ -485,7 +558,7 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
         if written > 0 {
             progress.store(true, Ordering::Relaxed);
             let delta = written as u64;
-            counters.record(delta);
+            counters.record_bulk(delta);
             total += delta;
         }
     }
@@ -501,10 +574,9 @@ async fn copy_tcp_to_quic_counted(
     progress: &AtomicBool,
 ) -> Result<u64> {
     const INITIAL_SLAB_CAPACITY: usize = 256 * 1024;
-    const MAX_SLAB_CAPACITY: usize = 2 * 1024 * 1024;
+    const MAX_SLAB_CAPACITY: usize = 512 * 1024;
     const MIN_READ_CAPACITY: usize = 64 * 1024;
-    const MAX_READ_CAPACITY: usize = 512 * 1024;
-    const COALESCE_TARGET: usize = 256 * 1024;
+    const MAX_READ_CAPACITY: usize = 256 * 1024;
 
     let mut slab_capacity = INITIAL_SLAB_CAPACITY;
     let mut min_read_capacity = MIN_READ_CAPACITY;
@@ -519,26 +591,15 @@ async fn copy_tcp_to_quic_counted(
         if n == 0 {
             break;
         }
-        // Coalesce any immediately-buffered kernel TCP bytes without blocking so bulk
-        // downloads submit larger `Bytes` slabs and minimize QUIC connection-mutex wakeups.
-        // Break on any non-fatal/read error too so already-buffered bytes in `buf` are
-        // delivered to QUIC first; the next `read_buf().await` will surface persistent errors.
-        while buf.len() < COALESCE_TARGET && buf.capacity() - buf.len() >= 16 * 1024 {
-            match tcp_read.try_read_buf(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-        let chunk_len = buf.len();
-        if chunk_len >= min_read_capacity {
+        if n >= min_read_capacity {
             slab_capacity = (slab_capacity * 2).min(MAX_SLAB_CAPACITY);
             min_read_capacity = (min_read_capacity * 2).min(MAX_READ_CAPACITY);
         }
         let chunk = buf.split().freeze();
         quic_send.write_chunk(chunk).await?;
         progress.store(true, Ordering::Relaxed);
-        let delta = chunk_len as u64;
-        counters.record(delta);
+        let delta = n as u64;
+        counters.record_bulk(delta);
         total += delta;
     }
 
@@ -749,5 +810,60 @@ mod tests {
         server_conn.close(0u32.into(), b"done");
         client_ep.wait_idle().await;
         server_ep.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn guarded_stopped_polls_inner_once_until_woken() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingPending {
+            polls: Arc<AtomicUsize>,
+            ready: Arc<AtomicBool>,
+            waker: Arc<parking_lot::Mutex<Option<Waker>>>,
+        }
+
+        impl Future for CountingPending {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                if self.ready.load(Ordering::SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    *self.waker.lock() = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let ready = Arc::new(AtomicBool::new(false));
+        let stored_waker = Arc::new(parking_lot::Mutex::new(None));
+
+        let guarded = GuardedStopped::new(CountingPending {
+            polls: Arc::clone(&polls),
+            ready: Arc::clone(&ready),
+            waker: Arc::clone(&stored_waker),
+        });
+        tokio::pin!(guarded);
+
+        // Drive 100 repeated `tokio::select!` polls while pending; the inner future must be
+        // polled exactly once (proving zero repeated Quinn `conn.state.lock()` acquisitions).
+        let mut yields = 0usize;
+        loop {
+            tokio::select! {
+                biased;
+                _ = tokio::task::yield_now() => {
+                    yields += 1;
+                    if yields == 100 {
+                        assert_eq!(polls.load(Ordering::SeqCst), 1);
+                        ready.store(true, Ordering::SeqCst);
+                        stored_waker.lock().take().unwrap().wake();
+                    }
+                }
+                _ = guarded.as_mut() => break,
+            }
+        }
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
     }
 }

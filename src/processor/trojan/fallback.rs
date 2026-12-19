@@ -56,9 +56,9 @@ where
     }
     if let Some(guard) = outgoing {
         let mut counted = CountingStream::for_outgoing(fallback_stream, guard);
-        crate::net::relay::relay_tcp(&mut client_stream, &mut counted, 256 * 1024).await?;
+        crate::net::relay::relay_tcp(&mut client_stream, &mut counted, 512 * 1024).await?;
     } else {
-        crate::net::relay::relay_tcp(&mut client_stream, &mut fallback_stream, 256 * 1024).await?;
+        crate::net::relay::relay_tcp(&mut client_stream, &mut fallback_stream, 512 * 1024).await?;
     }
     debug!("[Trojan] Fallback connection closed");
     Ok(())

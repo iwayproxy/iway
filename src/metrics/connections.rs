@@ -261,6 +261,16 @@ impl OutgoingConnGuard {
         self.entry.detail.write().resolved_addr = Some(addr);
     }
 
+    pub fn set_resolved_addr_and_state(
+        &self,
+        addr: SocketAddr,
+        state: impl Into<Cow<'static, str>>,
+    ) {
+        let mut detail = self.entry.detail.write();
+        detail.resolved_addr = Some(addr);
+        detail.state = state.into();
+    }
+
     pub fn mark_failed(&self, reason: impl Into<String>) {
         let msg = truncate_detail(reason.into(), 96);
         let mut detail = self.entry.detail.write();
@@ -295,14 +305,22 @@ impl Drop for OutgoingConnGuard {
         }
 
         let now = Instant::now();
-        let (target, resolved_addr, failure_reason) = {
-            let mut detail = self.entry.detail.write();
-            (
-                std::mem::replace(&mut detail.target, Cow::Borrowed("")),
-                detail.resolved_addr,
-                detail.failure_reason.take(),
-            )
-        };
+        let (target, resolved_addr, failure_reason) =
+            if let Some(entry) = Arc::get_mut(&mut self.entry) {
+                let detail = entry.detail.get_mut();
+                (
+                    std::mem::replace(&mut detail.target, Cow::Borrowed("")),
+                    detail.resolved_addr,
+                    detail.failure_reason.take(),
+                )
+            } else {
+                let mut detail = self.entry.detail.write();
+                (
+                    std::mem::replace(&mut detail.target, Cow::Borrowed("")),
+                    detail.resolved_addr,
+                    detail.failure_reason.take(),
+                )
+            };
         let record = ClosedConnectionRecord {
             id: self.entry.id,
             incoming_id: self.entry.incoming_id,

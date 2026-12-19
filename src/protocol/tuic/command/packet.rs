@@ -168,31 +168,54 @@ impl Packet {
     where
         F: FnMut(Bytes),
     {
-        let src_addr = Address::Socket(src);
-        let addr_len = src_addr.encoded_len();
+        let addr_len = match src {
+            SocketAddr::V4(_) => 1 + 4 + 2,
+            SocketAddr::V6(_) => 1 + 16 + 2,
+        };
         let max_payload = max_payload_for_mtu(addr_len, max_datagram_size)?;
-        let header = Header::new(CommandType::Packet);
+        let assoc_be = assoc_id.to_be_bytes();
+        let pkt_be = pkt_id.to_be_bytes();
+
+        // Pre-pack the full stack header (up to 10 + 19 = 29 bytes) once per fragment so each
+        // frame needs only 2 `BytesMut::put_slice` calls instead of 10 individual `BufMut` writes.
+        let mut hdr = [0u8; FIXED_HEADER_LEN + 19];
+        hdr[0] = 0x05; // TUIC v5
+        hdr[1] = CommandType::Packet as u8;
+        hdr[2] = assoc_be[0];
+        hdr[3] = assoc_be[1];
+        hdr[4] = pkt_be[0];
+        hdr[5] = pkt_be[1];
 
         let mut emit = |frag_total: u8, frag_id: u8, chunk: &[u8]| {
-            let addr = if frag_id == 0 {
-                &src_addr
+            let size_be = (chunk.len() as u16).to_be_bytes();
+            hdr[6] = frag_total;
+            hdr[7] = frag_id;
+            hdr[8] = size_be[0];
+            hdr[9] = size_be[1];
+            let hdr_len = if frag_id == 0 {
+                match src {
+                    SocketAddr::V4(v4) => {
+                        hdr[10] = crate::protocol::tuic::address::AddressType::IpV4 as u8;
+                        hdr[11..15].copy_from_slice(&v4.ip().octets());
+                        hdr[15..17].copy_from_slice(&v4.port().to_be_bytes());
+                        FIXED_HEADER_LEN + 7
+                    }
+                    SocketAddr::V6(v6) => {
+                        hdr[10] = crate::protocol::tuic::address::AddressType::IpV6 as u8;
+                        hdr[11..27].copy_from_slice(&v6.ip().octets());
+                        hdr[27..29].copy_from_slice(&v6.port().to_be_bytes());
+                        FIXED_HEADER_LEN + 19
+                    }
+                }
             } else {
-                &Address::None
+                hdr[10] = crate::protocol::tuic::address::AddressType::None as u8;
+                FIXED_HEADER_LEN + 1
             };
-            let needed = FIXED_HEADER_LEN + addr.encoded_len() + chunk.len();
+            let needed = hdr_len + chunk.len();
             if slab.capacity() < needed {
                 slab.reserve(needed.max(64 * 1024));
             }
-            write_frame_header(
-                slab,
-                &header,
-                assoc_id,
-                pkt_id,
-                frag_total,
-                frag_id,
-                chunk.len() as u16,
-                addr,
-            );
+            slab.put_slice(&hdr[..hdr_len]);
             slab.put_slice(chunk);
             on_frame(slab.split().freeze());
         };
@@ -319,6 +342,7 @@ impl Packet {
     }
 }
 
+#[inline]
 fn validate_fragment_metadata(frag_total: u8, frag_id: u8, payload_size: usize) -> Result<()> {
     if frag_total == 0 || frag_id >= frag_total {
         anyhow::bail!("Invalid TUIC fragment index {frag_id} for {frag_total} fragments");

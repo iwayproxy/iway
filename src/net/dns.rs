@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,7 @@ type InFlightOutcome = Option<std::result::Result<Arc<[IpAddr]>, String>>;
 struct DnsCache {
     entries: DashMap<String, CacheEntry, FxBuildHasher>,
     negative_entries: DashMap<String, NegativeEntry, FxBuildHasher>,
+    negative_count: AtomicUsize,
     in_flight: DashMap<String, watch::Receiver<InFlightOutcome>, FxBuildHasher>,
     ttl: Duration,
     stale_ttl: Duration,
@@ -166,7 +168,7 @@ fn dedup_ips(raw_ips: Vec<IpAddr>) -> Arc<[IpAddr]> {
             deduped.push(ip);
         }
     }
-    Arc::from(deduped.as_slice())
+    Arc::from(deduped)
 }
 
 fn evict_if_full<V>(
@@ -223,6 +225,7 @@ impl DnsCache {
         Self {
             entries: DashMap::with_hasher(FxBuildHasher),
             negative_entries: DashMap::with_hasher(FxBuildHasher),
+            negative_count: AtomicUsize::new(0),
             in_flight: DashMap::with_hasher(FxBuildHasher),
             ttl,
             stale_ttl,
@@ -243,7 +246,7 @@ impl DnsCache {
             misses: self.misses.load(),
             negative_hits: self.negative_hits.load(),
             entries: self.entries.len(),
-            negative_entries: self.negative_entries.len(),
+            negative_entries: self.negative_count.load(Ordering::Acquire),
         }
     }
 
@@ -317,20 +320,37 @@ impl DnsCache {
         }
     }
 
+    #[inline]
+    fn remove_negative(&self, key: &str) {
+        if self.negative_count.load(Ordering::Acquire) > 0
+            && self.negative_entries.remove(key).is_some()
+        {
+            self.negative_count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     fn get_negative(&self, key: &str, now: Instant) -> Option<Arc<str>> {
+        if self.negative_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let entry = self.negative_entries.get(key)?;
         if now < entry.expires_at {
             self.negative_hits.inc();
             return Some(Arc::clone(&entry.error));
         }
         drop(entry);
-        self.negative_entries
-            .remove_if(key, |_, e| now >= e.expires_at);
+        if self
+            .negative_entries
+            .remove_if(key, |_, e| now >= e.expires_at)
+            .is_some()
+        {
+            self.negative_count.fetch_sub(1, Ordering::AcqRel);
+        }
         None
     }
 
     fn insert(&self, key: String, ips: Arc<[IpAddr]>, now: Instant) {
-        self.negative_entries.remove(&key);
+        self.remove_negative(&key);
         evict_if_full(&self.entries, &key, self.max_entries, now, |entry| {
             entry.stale_until
         });
@@ -364,34 +384,58 @@ impl DnsCache {
         {
             return;
         }
-        evict_if_full(
-            &self.negative_entries,
-            &key,
-            self.max_negative_entries,
-            now,
-            |entry| entry.expires_at,
-        );
-        self.negative_entries.insert(
-            key,
-            NegativeEntry {
-                error: Arc::from(error),
-                expires_at: now + self.negative_ttl,
-            },
-        );
+        if self.negative_count.load(Ordering::Acquire) >= self.max_negative_entries
+            && !self.negative_entries.contains_key(&key)
+        {
+            self.negative_entries.retain(|_, entry| {
+                if now < entry.expires_at {
+                    true
+                } else {
+                    self.negative_count.fetch_sub(1, Ordering::AcqRel);
+                    false
+                }
+            });
+            if self.negative_count.load(Ordering::Acquire) >= self.max_negative_entries {
+                let evicted =
+                    evict_batch_by_key(&self.negative_entries, self.max_negative_entries, |e| {
+                        e.expires_at
+                    });
+                if evicted > 0 {
+                    self.negative_count.fetch_sub(evicted, Ordering::AcqRel);
+                }
+            }
+        }
+        let new_entry = NegativeEntry {
+            error: Arc::from(error),
+            expires_at: now + self.negative_ttl,
+        };
+        match self.negative_entries.entry(key) {
+            Entry::Occupied(mut slot) => {
+                slot.insert(new_entry);
+            }
+            Entry::Vacant(slot) => {
+                self.negative_count.fetch_add(1, Ordering::AcqRel);
+                slot.insert(new_entry);
+            }
+        }
     }
 
     fn claim_in_flight(
         &self,
-        key: String,
+        key: &str,
     ) -> std::result::Result<InFlightGuard<'_>, watch::Receiver<InFlightOutcome>> {
-        match self.in_flight.entry(key.clone()) {
+        if let Some(existing) = self.in_flight.get(key) {
+            return Err(existing.value().clone());
+        }
+        let owned = key.to_owned();
+        match self.in_flight.entry(owned.clone()) {
             Entry::Occupied(entry) => Err(entry.get().clone()),
             Entry::Vacant(slot) => {
                 let (tx, rx) = watch::channel(None);
                 slot.insert(rx);
                 Ok(InFlightGuard {
                     cache: self,
-                    key,
+                    key: owned,
                     tx,
                     completed: false,
                 })
@@ -408,7 +452,7 @@ impl DnsCache {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return false;
         };
-        let Ok(guard) = self.claim_in_flight(key) else {
+        let Ok(guard) = self.claim_in_flight(&key) else {
             return false;
         };
         handle.spawn(async move {
@@ -455,7 +499,7 @@ impl DnsCache {
                 return Err(anyhow!("Failed to resolve {host}:{port}: {neg_err}"));
             }
 
-            match self.claim_in_flight(key.as_ref().to_owned()) {
+            match self.claim_in_flight(key.as_ref()) {
                 Ok(guard) => {
                     self.misses.inc();
                     match lookup().await {
@@ -526,7 +570,7 @@ pub fn invalidate_host(host: &str) {
     }
     let key = normalize_host_key(host);
     GLOBAL_DNS_CACHE.entries.remove(key.as_ref());
-    GLOBAL_DNS_CACHE.negative_entries.remove(key.as_ref());
+    GLOBAL_DNS_CACHE.remove_negative(key.as_ref());
 }
 
 /// Records which resolved IP won a TCP Happy Eyeballs dial for `host`.

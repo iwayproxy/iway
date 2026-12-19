@@ -461,34 +461,23 @@ async fn receive_udp_packets(
                     // Drain all remaining already-dequeued packets from this `recvmmsg` batch
                     // so Linux never discards packets 1..received on channel backpressure.
                     backpressured.push_back((src, data));
-                    return if cancel.is_cancelled() {
-                        RecvBatchControl::Stop
-                    } else {
-                        RecvBatchControl::FinishBatch
-                    };
+                    return RecvBatchControl::FinishBatch;
                 }
                 match tx.try_send((src, data)) {
-                    Ok(()) => {
-                        if cancel.is_cancelled() {
-                            RecvBatchControl::Stop
-                        } else {
-                            RecvBatchControl::Continue
-                        }
-                    }
+                    Ok(()) => RecvBatchControl::Continue,
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         closed = true;
                         RecvBatchControl::Stop
                     }
                     Err(mpsc::error::TrySendError::Full(item)) => {
                         backpressured.push_back(item);
-                        if cancel.is_cancelled() {
-                            RecvBatchControl::Stop
-                        } else {
-                            RecvBatchControl::FinishBatch
-                        }
+                        RecvBatchControl::FinishBatch
                     }
                 }
             });
+        if cancel.is_cancelled() {
+            return;
+        }
         if let Err(error) = drain_res {
             if is_transient_udp_recv_error(&error) {
                 tracing::debug!("Ignoring transient Trojan UDP recv error: {}", error);

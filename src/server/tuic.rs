@@ -489,9 +489,9 @@ pub fn build_tuic_transport_config_with_cc(
     // never starves sibling TCP streams or QUIC-mode UDP replies sharing the TUIC connection.
     tc.max_concurrent_bidi_streams(1024u32.into())
         .max_concurrent_uni_streams(1024u32.into())
-        .stream_receive_window(VarInt::from_u32(32 * 1024 * 1024))
-        .receive_window(VarInt::from_u32(64 * 1024 * 1024))
-        .send_window(64 * 1024 * 1024)
+        .stream_receive_window(VarInt::from_u32(64 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(128 * 1024 * 1024))
+        .send_window(128 * 1024 * 1024)
         .packet_threshold(5)
         .datagram_receive_buffer_size(Some(8 * 1024 * 1024))
         .datagram_send_buffer_size(8 * 1024 * 1024)

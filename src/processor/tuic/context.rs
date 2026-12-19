@@ -7,11 +7,12 @@ use parking_lot::Mutex;
 use tokio::sync::{Semaphore, watch};
 use tracing::{debug, warn};
 
+use crate::common::FxBuildHasher;
 use crate::config::UdpSessionConfig;
 use crate::metrics::{ClientEventKind, IncomingConnEntry, ServerMetrics};
 use crate::processor::tuic::{
     notifier::{AuthWaitResult, OneShotNotifier},
-    session::UdpSession,
+    session::{UdpSession, UdpSessionMap},
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -35,7 +36,7 @@ impl UdpSessionSettings {
 
 pub(crate) struct RuntimeContext {
     notifier: OneShotNotifier,
-    udp_sessions: Arc<DashMap<u16, UdpSession>>,
+    udp_sessions: Arc<UdpSessionMap>,
     udp: UdpSessionSettings,
     task_slots: Arc<Semaphore>,
     metrics: Option<Arc<ServerMetrics>>,
@@ -56,7 +57,9 @@ impl RuntimeContext {
     ) -> Self {
         Self {
             notifier,
-            udp_sessions: Arc::new(DashMap::new()),
+            // Per-connection UDP associations are small (typically 0–4); 4 FxHash shards
+            // cut per-connection memory ~16x vs DashMap::new()'s 64 SipHash shards.
+            udp_sessions: Arc::new(DashMap::with_hasher_and_shard_amount(FxBuildHasher, 4)),
             udp,
             task_slots: Arc::new(Semaphore::new(max_tasks_per_connection.max(1))),
             metrics,
@@ -210,7 +213,8 @@ impl RuntimeContext {
 
         // Reap expired sessions (including uninitialized fragment-only sessions that never
         // spawned a recv loop) whenever the table grows beyond a small floor or hits its cap.
-        if self.udp_sessions.len() >= self.udp.max_sessions || self.udp_sessions.len() >= 16 {
+        let session_count = self.udp_sessions.len();
+        if session_count >= self.udp.max_sessions || session_count >= 16 {
             self.udp_sessions.retain(|_, session| {
                 if session.is_expired(now, self.udp.session_timeout) {
                     session.close();

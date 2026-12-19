@@ -17,7 +17,7 @@ use crate::metrics::{ClientEventKind, ServerMetrics};
 use crate::processor::outbound::{OutboundTarget, allow_udp_target, lookup_allowed_v4_fallback};
 use crate::processor::tuic::command::CommandUniprocessor;
 use crate::processor::tuic::context::{RuntimeContext, TaskGroup};
-use crate::processor::tuic::session::UdpRelayMode;
+use crate::processor::tuic::session::{UdpRelayMode, UdpSession};
 use crate::protocol::tuic::address::AddressType as TuicAddressType;
 use crate::protocol::tuic::command::{Command, CommandType};
 use crate::protocol::tuic::header::Header;
@@ -176,6 +176,7 @@ impl TuicConnectionProcessor {
         let conn_task_slots = context.task_slots();
         let connection_tasks = Arc::clone(&self.connection_tasks);
         let mut command_tasks = TaskGroup::new("TUIC datagram command");
+        let mut cached_session: Option<(u16, UdpSession)> = None;
 
         loop {
             command_tasks.reap_ready();
@@ -190,7 +191,12 @@ impl TuicConnectionProcessor {
                         Ok(bytes) => bytes,
                         Err(_) => break,
                     };
-                    if self.try_handle_fast_datagram(&bytes, &context, &connection) {
+                    if self.try_handle_fast_datagram(
+                        &bytes,
+                        &context,
+                        &connection,
+                        &mut cached_session,
+                    ) {
                         continue;
                     }
 
@@ -203,6 +209,12 @@ impl TuicConnectionProcessor {
                             debug!("Processing heartbeat from {}", connection.remote_address());
                         }
                         Command::Dissociate(dissociate) => {
+                            if cached_session
+                                .as_ref()
+                                .is_some_and(|(id, _)| *id == dissociate.assoc_id())
+                            {
+                                cached_session = None;
+                            }
                             context.remove_session(dissociate.assoc_id());
                         }
                         Command::Authenticate(_) | Command::Connect(_) => {
@@ -258,6 +270,7 @@ impl TuicConnectionProcessor {
         bytes: &[u8],
         context: &RuntimeContext,
         connection: &Connection,
+        cached_session: &mut Option<(u16, UdpSession)>,
     ) -> bool {
         let Some(fast) = parse_fast_datagram_packet(bytes) else {
             return false;
@@ -274,15 +287,18 @@ impl TuicConnectionProcessor {
             debug!("Blocked TUIC fast-path UDP destination {}", raw_addr);
             return true;
         };
-        let session = match context.get_session(fast.assoc_id) {
-            Ok(session) => session,
-            Err(error) => {
-                debug!("Dropped TUIC fast-path UDP datagram: {}", error);
-                return true;
-            }
+        let session_ref: &UdpSession = match cached_session {
+            Some((id, session)) if *id == fast.assoc_id && !session.is_closed() => session,
+            slot => match context.get_session(fast.assoc_id) {
+                Ok(session) => &slot.insert((fast.assoc_id, session)).1,
+                Err(error) => {
+                    debug!("Dropped TUIC fast-path UDP datagram: {}", error);
+                    return true;
+                }
+            },
         };
-        session.set_last_target_if_changed(remote_addr, || fast.target.to_string());
-        match session.try_send_packet_fast(remote_addr, fast.payload) {
+        session_ref.set_last_target_if_changed(remote_addr, || fast.target.to_string());
+        match session_ref.try_send_packet_fast(remote_addr, fast.payload) {
             Ok(true) => true,
             Ok(false) => false,
             Err(error) => {
@@ -290,8 +306,8 @@ impl TuicConnectionProcessor {
                     && let Some(v4_addr) =
                         lookup_allowed_v4_fallback(fast.target, remote_addr, Some(&self.metrics))
                 {
-                    session.set_last_target_if_changed(v4_addr, || fast.target.to_string());
-                    match session.try_send_packet_fast(v4_addr, fast.payload) {
+                    session_ref.set_last_target_if_changed(v4_addr, || fast.target.to_string());
+                    match session_ref.try_send_packet_fast(v4_addr, fast.payload) {
                         Ok(true) => return true,
                         Ok(false) => return false,
                         Err(fallback_err) => {

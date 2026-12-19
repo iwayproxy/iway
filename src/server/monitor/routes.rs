@@ -211,7 +211,7 @@ async fn api_events(State(state): State<MonitorState>) -> Response {
         let _keep_permit: &OwnedSemaphorePermit = &permit;
         match item {
             Ok(data) => Some(Ok::<Event, Infallible>(
-                Event::default().event("tick").data(data),
+                Event::default().event("tick").data(data.as_ref()),
             )),
             Err(_) => None,
         }

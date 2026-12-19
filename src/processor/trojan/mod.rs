@@ -182,7 +182,7 @@ impl TrojanConnectionProcessor {
                         let counted_upstream =
                             CountingStream::with_sharded(server_stream, bytes_rx, bytes_tx)
                                 .with_outgoing(&outgoing);
-                        relay_tcp(stream, counted_upstream, 256 * 1024).await
+                        relay_tcp(stream, counted_upstream, 512 * 1024).await
                     },
                 )
                 .await

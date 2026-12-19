@@ -11,6 +11,7 @@ use crate::metrics::{IncomingConnEntry, OutgoingConnEntry, OutgoingConnGuard};
 
 const COUNTER_FLUSH_THRESHOLD: u64 = 256 * 1024;
 const INTERACTIVE_CHUNK_THRESHOLD: u64 = 8 * 1024;
+const BULK_INTERACTIVE_THRESHOLD: u64 = 1400;
 
 #[derive(Default)]
 enum PrimaryCounter {
@@ -100,6 +101,17 @@ impl BatchedByteCounter {
     pub(crate) fn record(&mut self, delta: u64) {
         self.pending += delta;
         if self.pending >= COUNTER_FLUSH_THRESHOLD || delta < INTERACTIVE_CHUNK_THRESHOLD {
+            self.flush();
+        }
+    }
+
+    /// Bulk-stream variant for TUIC QUIC loops where 1.4–7 KiB packet bursts arrive continuously;
+    /// avoids flushing shared per-connection atomics on every QUIC read while still flushing
+    /// single-packet interactive traffic (`< 1400 B`) promptly.
+    #[inline]
+    pub(crate) fn record_bulk(&mut self, delta: u64) {
+        self.pending += delta;
+        if self.pending >= COUNTER_FLUSH_THRESHOLD || delta < BULK_INTERACTIVE_THRESHOLD {
             self.flush();
         }
     }

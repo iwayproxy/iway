@@ -189,9 +189,72 @@ fn partial_record_remaining(incoming: &[u8]) -> Option<usize> {
         .filter(|&n| n > 0)
 }
 
+/// Thread-local pooled handshake buffers for Linux kTLS handshakes so repeated connections
+/// and aborted handshakes pay zero heap allocations and zero 16 KiB zero-fills.
+#[cfg(any(target_os = "linux", test))]
+mod hs_pool {
+    use std::cell::RefCell;
+
+    pub(super) const HS_RX_CAP: usize = 16 * 1024;
+    pub(super) const HS_TX_CAP: usize = 16 * 1024;
+    pub(super) const MAX_HANDSHAKE_BUF: usize = 64 * 1024;
+    const MAX_POOLED_PER_THREAD: usize = 8;
+
+    thread_local! {
+        static RX_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+        static TX_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) struct KtlsHandshakeBufs {
+        pub(super) rx: Vec<u8>,
+        pub(super) tx: Vec<u8>,
+    }
+
+    impl KtlsHandshakeBufs {
+        pub(super) fn acquire() -> Self {
+            let rx = RX_POOL.with(|p| {
+                if let Some(mut b) = p.borrow_mut().pop() {
+                    b.clear();
+                    b
+                } else {
+                    Vec::with_capacity(HS_RX_CAP)
+                }
+            });
+            let tx = TX_POOL.with(|p| p.borrow_mut().pop().unwrap_or_else(|| vec![0u8; HS_TX_CAP]));
+            Self { rx, tx }
+        }
+    }
+
+    impl Drop for KtlsHandshakeBufs {
+        fn drop(&mut self) {
+            let mut rx = std::mem::take(&mut self.rx);
+            if rx.capacity() >= HS_RX_CAP && rx.capacity() <= MAX_HANDSHAKE_BUF {
+                rx.clear();
+                let _ = RX_POOL.try_with(|p| {
+                    if let Ok(mut pool) = p.try_borrow_mut()
+                        && pool.len() < MAX_POOLED_PER_THREAD
+                    {
+                        pool.push(rx);
+                    }
+                });
+            }
+            let tx = std::mem::take(&mut self.tx);
+            if tx.len() >= HS_TX_CAP && tx.capacity() <= MAX_HANDSHAKE_BUF {
+                let _ = TX_POOL.try_with(|p| {
+                    if let Ok(mut pool) = p.try_borrow_mut()
+                        && pool.len() < MAX_POOLED_PER_THREAD
+                    {
+                        pool.push(tx);
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// Drives a `rustls::server::UnbufferedServerConnection` TLS 1.3 handshake over `stream`
 /// until `WriteTraffic` is reached with zero leftover encrypted bytes in the input buffer,
-/// then extracts `(ExtractedSecrets, initial_plaintext, kx_name, suite_name)`.
+/// then extracts `(ExtractedSecrets, initial_plaintext, kx_group, cipher_suite)`.
 ///
 /// Any TLS 1.3 ApplicationData records pipelined by the client right behind `ClientFinished`
 /// are decrypted and returned in `initial_plaintext` so zero bytes are lost on kTLS handoff.
@@ -199,26 +262,32 @@ fn partial_record_remaining(incoming: &[u8]) -> Option<usize> {
 pub(crate) async fn handshake_and_extract_secrets<S>(
     stream: &mut S,
     config: std::sync::Arc<rustls::ServerConfig>,
-) -> anyhow::Result<(rustls::ExtractedSecrets, Vec<u8>, String, String)>
+) -> anyhow::Result<(
+    rustls::ExtractedSecrets,
+    Vec<u8>,
+    Option<rustls::NamedGroup>,
+    Option<rustls::CipherSuite>,
+)>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use anyhow::{Context, bail};
+    use hs_pool::{KtlsHandshakeBufs, MAX_HANDSHAKE_BUF};
     use rustls::server::UnbufferedServerConnection;
     use rustls::unbuffered::{ConnectionState, EncodeError, UnbufferedStatus};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncWriteExt, ReadBuf};
 
-    const MAX_HANDSHAKE_BUF: usize = 64 * 1024;
     let mut conn = UnbufferedServerConnection::new(config)
         .context("Failed to initialize UnbufferedServerConnection")?;
-    let mut incoming = Vec::with_capacity(4096);
-    let mut outgoing = vec![0u8; 8192];
+    let mut bufs = KtlsHandshakeBufs::acquire();
+    let mut rx_pos = 0usize;
     let mut out_len = 0usize;
     let mut initial_plaintext = Vec::new();
     let mut draining_partial_record = false;
 
     loop {
-        let UnbufferedStatus { discard, state } = conn.process_tls_records(&mut incoming);
+        let UnbufferedStatus { mut discard, state } =
+            conn.process_tls_records(&mut bufs.rx[rx_pos..]);
         let state = state.context("TLS 1.3 handshake failed")?;
 
         let mut need_flush = false;
@@ -227,19 +296,20 @@ where
 
         match state {
             ConnectionState::EncodeTlsData(mut encoder) => loop {
-                match encoder.encode(&mut outgoing[out_len..]) {
+                match encoder.encode(&mut bufs.tx[out_len..]) {
                     Ok(written) => {
                         out_len += written;
                         break;
                     }
                     Err(EncodeError::InsufficientSize(req)) => {
-                        outgoing.resize(out_len + req.required_size, 0);
+                        bufs.tx.resize(out_len + req.required_size, 0);
                     }
                     Err(EncodeError::AlreadyEncoded) => break,
                 }
             },
             ConnectionState::TransmitTlsData(tx) => {
-                need_flush = true;
+                // Keep coalescing consecutive handshake records (ServerHello..ServerFinished)
+                // inside `bufs.tx` and flush once when waiting on peer I/O or entering data mode.
                 tx.done();
             }
             ConnectionState::BlockedHandshake => {
@@ -249,21 +319,23 @@ where
             ConnectionState::ReadTraffic(mut reader) => {
                 while let Some(res) = reader.next_record() {
                     let record = res.context("Failed to decrypt pipelined TLS 1.3 record")?;
+                    discard += record.discard;
                     initial_plaintext.extend_from_slice(record.payload);
                 }
             }
             ConnectionState::ReadEarlyData(mut reader) => {
                 while let Some(res) = reader.next_record() {
                     let record = res.context("Failed to decrypt early data record")?;
+                    discard += record.discard;
                     initial_plaintext.extend_from_slice(record.payload);
                 }
             }
             ConnectionState::WriteTraffic(_) => {
                 need_flush = true;
-                if incoming.len() == discard {
+                if bufs.rx.len() - rx_pos == discard {
                     ready_for_ktls = true;
                 } else {
-                    // A partial encrypted record remains in `incoming`; read ONLY the exact
+                    // A partial encrypted record remains in `bufs.rx`; read ONLY the exact
                     // remaining bytes of this single TLS record so kTLS RX starts on an exact
                     // record boundary even when the client pipelines a continuous upload.
                     draining_partial_record = true;
@@ -272,7 +344,7 @@ where
             }
             ConnectionState::PeerClosed => {
                 need_flush = true;
-                if conn.negotiated_cipher_suite().is_some() && incoming.len() == discard {
+                if conn.negotiated_cipher_suite().is_some() && bufs.rx.len() - rx_pos == discard {
                     ready_for_ktls = true;
                 } else {
                     bail!("Peer closed connection during TLS 1.3 handshake");
@@ -285,24 +357,22 @@ where
         }
 
         if need_flush && out_len > 0 {
-            stream.write_all(&outgoing[..out_len]).await?;
+            stream.write_all(&bufs.tx[..out_len]).await?;
             stream.flush().await?;
             out_len = 0;
         }
 
         if discard > 0 {
-            incoming.drain(..discard);
+            rx_pos += discard;
+            if rx_pos >= bufs.rx.len() {
+                bufs.rx.clear();
+                rx_pos = 0;
+            }
         }
 
         if ready_for_ktls {
-            let kx = conn
-                .negotiated_key_exchange_group()
-                .map(|g| format!("{:?}", g.name()))
-                .unwrap_or_else(|| "-".to_string());
-            let suite = conn
-                .negotiated_cipher_suite()
-                .map(|s| format!("{:?}", s.suite()))
-                .unwrap_or_else(|| "-".to_string());
+            let kx = conn.negotiated_key_exchange_group().map(|g| g.name());
+            let suite = conn.negotiated_cipher_suite().map(|s| s.suite());
             let (secrets, _kernel_conn) = conn
                 .dangerous_into_kernel_connection()
                 .context("Failed to extract TLS 1.3 traffic secrets for kTLS")?;
@@ -310,22 +380,47 @@ where
         }
 
         if need_read {
-            if incoming.len() >= MAX_HANDSHAKE_BUF {
+            if rx_pos > 0 {
+                let rem = bufs.rx.len() - rx_pos;
+                bufs.rx.copy_within(rx_pos.., 0);
+                bufs.rx.truncate(rem);
+                rx_pos = 0;
+            }
+            if bufs.rx.len() >= MAX_HANDSHAKE_BUF {
                 bail!("TLS 1.3 handshake buffer limit exceeded");
             }
-            let mut tmp = [0u8; 4096];
-            let mut max_chunk = (MAX_HANDSHAKE_BUF - incoming.len()).min(tmp.len());
+            let mut max_chunk = (MAX_HANDSHAKE_BUF - bufs.rx.len()).min(8192);
             if draining_partial_record {
-                match partial_record_remaining(&incoming) {
-                    Some(rem) => max_chunk = max_chunk.min(rem),
+                match partial_record_remaining(&bufs.rx) {
+                    Some(rem) => max_chunk = (MAX_HANDSHAKE_BUF - bufs.rx.len()).min(rem),
                     None => continue,
                 }
             }
-            let n = stream.read(&mut tmp[..max_chunk]).await?;
+            if bufs.rx.capacity() - bufs.rx.len() < max_chunk {
+                bufs.rx.reserve(max_chunk);
+            }
+            let avail = (bufs.rx.capacity() - bufs.rx.len()).min(max_chunk);
+            let n = std::future::poll_fn(|cx| {
+                let spare = &mut bufs.rx.spare_capacity_mut()[..avail];
+                let mut read_buf = ReadBuf::uninit(spare);
+                match std::pin::Pin::new(&mut *stream).poll_read(cx, &mut read_buf) {
+                    std::task::Poll::Ready(Ok(())) => {
+                        let filled = read_buf.filled().len();
+                        if filled > 0 {
+                            let new_len = bufs.rx.len() + filled;
+                            // SAFETY: `poll_read` initialized `filled` bytes of `spare`.
+                            unsafe { bufs.rx.set_len(new_len) };
+                        }
+                        std::task::Poll::Ready(Ok(filled))
+                    }
+                    std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            })
+            .await?;
             if n == 0 {
                 bail!("Unexpected EOF during TLS 1.3 handshake");
             }
-            incoming.extend_from_slice(&tmp[..n]);
         }
     }
 }
@@ -416,8 +511,8 @@ mod imp {
     pub struct KtlsAccepted {
         pub stream: TcpStream,
         pub initial_plaintext: Vec<u8>,
-        pub kx: String,
-        pub suite: String,
+        pub kx: Option<rustls::NamedGroup>,
+        pub suite: Option<rustls::CipherSuite>,
     }
 
     pub async fn accept_ktls(
@@ -641,8 +736,13 @@ mod tests {
         let rx_info = KernelCryptoInfo::from_rustls(secrets.rx.0, &secrets.rx.1).unwrap();
         assert_eq!(tx_info.as_bytes().len(), 40);
         assert_eq!(rx_info.as_bytes().len(), 40);
-        assert!(kx.contains("X25519MLKEM768"), "unexpected kx: {kx}");
-        assert!(suite.contains("AES_128_GCM"), "unexpected suite: {suite}");
+        let kx_dbg = format!("{kx:?}");
+        let suite_dbg = format!("{suite:?}");
+        assert!(kx_dbg.contains("X25519MLKEM768"), "unexpected kx: {kx_dbg}");
+        assert!(
+            suite_dbg.contains("AES_128_GCM"),
+            "unexpected suite: {suite_dbg}"
+        );
         // Pipelined bytes (if they arrived with Finished) are preserved intact, never dropped.
         assert!(plaintext.is_empty() || plaintext == b"pipelined-trojan-request");
     }

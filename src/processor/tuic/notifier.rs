@@ -1,9 +1,13 @@
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use tokio::{sync::watch, time::timeout};
 use tracing::debug;
 
 const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTH_STATE_UNSET: u8 = 0;
+const AUTH_STATE_REJECTED: u8 = 1;
+const AUTH_STATE_AUTHENTICATED: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthWaitResult {
@@ -19,6 +23,7 @@ impl AuthWaitResult {
 }
 
 pub struct OneShotNotifier {
+    state: AtomicU8,
     tx: watch::Sender<Option<bool>>,
     _rx: watch::Receiver<Option<bool>>,
     auth_timeout: Duration,
@@ -28,6 +33,7 @@ impl OneShotNotifier {
     pub fn with_timeout(auth_timeout: Duration) -> Self {
         let (tx, _rx) = watch::channel(None);
         Self {
+            state: AtomicU8::new(AUTH_STATE_UNSET),
             tx,
             _rx,
             auth_timeout,
@@ -41,18 +47,30 @@ impl OneShotNotifier {
     /// Records the immutable auth decision if unset, returning `true` iff this call
     /// performed the `None -> Some(v)` transition.
     pub fn notify(&self, v: bool) -> bool {
-        self.tx.send_if_modified(|current| {
-            if current.is_some() {
-                false
-            } else {
-                *current = Some(v);
-                true
-            }
-        })
+        let target = if v {
+            AUTH_STATE_AUTHENTICATED
+        } else {
+            AUTH_STATE_REJECTED
+        };
+        if self
+            .state
+            .compare_exchange(
+                AUTH_STATE_UNSET,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let _ = self.tx.send(Some(v));
+        true
     }
 
+    #[inline]
     pub fn is_authenticated(&self) -> bool {
-        matches!(*self.tx.borrow(), Some(true))
+        self.state.load(Ordering::Acquire) == AUTH_STATE_AUTHENTICATED
     }
 
     pub async fn wait(&self) -> AuthWaitResult {
@@ -60,6 +78,11 @@ impl OneShotNotifier {
     }
 
     pub async fn wait_timeout(&self, dur: Duration) -> AuthWaitResult {
+        match self.state.load(Ordering::Acquire) {
+            AUTH_STATE_AUTHENTICATED => return AuthWaitResult::Authenticated,
+            AUTH_STATE_REJECTED => return AuthWaitResult::Rejected,
+            _ => {}
+        }
         let mut rx = self.tx.subscribe();
         let timed_out = timeout(dur, rx.wait_for(|v| v.is_some())).await.is_err();
         if timed_out {

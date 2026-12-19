@@ -1,16 +1,21 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use dashmap::DashMap;
+use dashmap::{DashMap, mapref::entry::Entry};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tracing::warn;
+use zeroize::Zeroize;
+
+use crate::common::FxBuildHasher;
 
 use super::MonitorState;
 
@@ -19,6 +24,45 @@ const MONITOR_AUTH_WINDOW: Duration = Duration::from_secs(300);
 const MONITOR_AUTH_LOCKOUT: Duration = Duration::from_secs(300);
 const MAX_TRACKED_AUTH_IPS: usize = 1024;
 const AUTH_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
+const AUTH_RATE_SHARDS: usize = 4;
+
+/// Pre-hashed monitor auth token stored as a zeroized-on-drop SHA-256 digest.
+/// Avoids retaining plaintext credentials in heap memory and halves per-request
+/// SHA-256 hashing during constant-time authorization checks.
+pub(super) struct MonitorAuthToken {
+    sha256: [u8; 32],
+}
+
+impl MonitorAuthToken {
+    pub(super) fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            sha256: Sha256::digest(bytes).into(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn matches(&self, candidate: &[u8]) -> bool {
+        let digest = Sha256::digest(candidate);
+        bool::from(digest.ct_eq(&self.sha256))
+    }
+
+    #[inline]
+    pub(super) fn ct_eq_token(&self, other: &Self) -> bool {
+        bool::from(self.sha256.ct_eq(&other.sha256))
+    }
+}
+
+impl fmt::Debug for MonitorAuthToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Drop for MonitorAuthToken {
+    fn drop(&mut self) {
+        self.sha256.zeroize();
+    }
+}
 
 struct AuthRateState {
     failures: VecDeque<Instant>,
@@ -26,30 +70,42 @@ struct AuthRateState {
 }
 
 pub(super) struct AuthRateLimiter {
-    entries: DashMap<IpAddr, AuthRateState>,
+    entries: DashMap<IpAddr, AuthRateState, FxBuildHasher>,
+    entry_count: AtomicUsize,
     last_prune: Mutex<Option<Instant>>,
 }
 
 impl AuthRateLimiter {
     pub(super) fn new() -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: DashMap::with_hasher_and_shard_amount(FxBuildHasher, AUTH_RATE_SHARDS),
+            entry_count: AtomicUsize::new(0),
             last_prune: Mutex::new(None),
         }
     }
 
     fn locked_retry_after(&self, ip: IpAddr, now: Instant) -> Option<u64> {
+        if self.entry_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let entry = self.entries.get(&ip)?;
         let until = entry.locked_until?;
         (until > now).then(|| until.saturating_duration_since(now).as_secs().max(1))
     }
 
     fn clear(&self, ip: IpAddr) {
-        self.entries.remove(&ip);
+        if self.entry_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if self.entries.remove(&ip).is_some() {
+            self.entry_count.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     fn record_failure(&self, ip: IpAddr, now: Instant) {
-        if self.entries.len() >= MAX_TRACKED_AUTH_IPS && !self.entries.contains_key(&ip) {
+        if self.entry_count.load(Ordering::Acquire) >= MAX_TRACKED_AUTH_IPS
+            && !self.entries.contains_key(&ip)
+        {
             // Throttle full-table expired-entry sweeps to at most once per 5s so sustained
             // unique-IP auth floods never trigger O(N) scans on every single request.
             let should_prune = {
@@ -62,27 +118,45 @@ impl AuthRateLimiter {
                 }
             };
             if should_prune {
+                let mut removed = 0usize;
                 self.entries.retain(|_, st| {
-                    st.locked_until.is_some_and(|u| u > now)
+                    let keep = st.locked_until.is_some_and(|u| u > now)
                         || st.failures.back().is_some_and(|t| {
                             now.saturating_duration_since(*t) < MONITOR_AUTH_WINDOW
-                        })
+                        });
+                    if !keep {
+                        removed += 1;
+                    }
+                    keep
                 });
+                if removed > 0 {
+                    self.entry_count.fetch_sub(removed, Ordering::AcqRel);
+                }
             }
             // If still at capacity under an IP-flood attack, batch-evict the ~5% oldest unlocked
             // entries with the fewest failures instead of failing open for new brute-force IPs.
-            if self.entries.len() >= MAX_TRACKED_AUTH_IPS {
-                crate::common::evict_batch_by_key(&self.entries, MAX_TRACKED_AUTH_IPS, |st| {
-                    let is_locked = st.locked_until.is_some_and(|u| u > now);
-                    (is_locked, st.failures.len(), st.failures.back().copied())
-                });
+            if self.entry_count.load(Ordering::Acquire) >= MAX_TRACKED_AUTH_IPS {
+                let evicted =
+                    crate::common::evict_batch_by_key(&self.entries, MAX_TRACKED_AUTH_IPS, |st| {
+                        let is_locked = st.locked_until.is_some_and(|u| u > now);
+                        (is_locked, st.failures.len(), st.failures.back().copied())
+                    });
+                if evicted > 0 {
+                    self.entry_count.fetch_sub(evicted, Ordering::AcqRel);
+                }
             }
         }
 
-        let mut entry = self.entries.entry(ip).or_insert_with(|| AuthRateState {
-            failures: VecDeque::new(),
-            locked_until: None,
-        });
+        let mut entry = match self.entries.entry(ip) {
+            Entry::Occupied(entry) => entry.into_ref(),
+            Entry::Vacant(slot) => {
+                self.entry_count.fetch_add(1, Ordering::AcqRel);
+                slot.insert(AuthRateState {
+                    failures: VecDeque::new(),
+                    locked_until: None,
+                })
+            }
+        };
         while entry
             .failures
             .front()
@@ -220,14 +294,14 @@ fn passes_same_origin_check(headers: &axum::http::HeaderMap) -> bool {
     true
 }
 
-fn verify_authorization_header(header_value: &str, expected: &[u8]) -> bool {
+fn verify_authorization_header(header_value: &str, expected: &MonitorAuthToken) -> bool {
     let Some((scheme, rest)) = header_value.trim_start().split_once(' ') else {
         return false;
     };
     let rest = rest.trim();
 
     if scheme.eq_ignore_ascii_case("bearer") {
-        return ct_eq_bytes(rest.as_bytes(), expected);
+        return expected.matches(rest.as_bytes());
     }
 
     if scheme.eq_ignore_ascii_case("basic")
@@ -235,17 +309,10 @@ fn verify_authorization_header(header_value: &str, expected: &[u8]) -> bool {
         && let Some(colon_pos) = decoded.iter().position(|&b| b == b':')
     {
         let password = &decoded[colon_pos + 1..];
-        return ct_eq_bytes(password, expected);
+        return expected.matches(password);
     }
 
     false
-}
-
-/// Constant-time comparison using fixed-length SHA-256 digests so token length is never leaked.
-fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    let ha = Sha256::digest(a);
-    let hb = Sha256::digest(b);
-    bool::from(ha.ct_eq(&hb))
 }
 
 fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
@@ -305,36 +372,38 @@ mod tests {
 
     #[test]
     fn verifies_bearer_and_basic_authorization() {
-        let secret = b"top-secret";
-        assert!(verify_authorization_header("Bearer top-secret", secret));
-        assert!(!verify_authorization_header("Bearer wrong", secret));
+        let secret = MonitorAuthToken::from_bytes(b"top-secret");
+        assert!(verify_authorization_header("Bearer top-secret", &secret));
+        assert!(!verify_authorization_header("Bearer wrong", &secret));
         // base64("admin:top-secret") == "YWRtaW46dG9wLXNlY3JldA=="
         assert!(verify_authorization_header(
             "Basic YWRtaW46dG9wLXNlY3JldA==",
-            secret
+            &secret
         ));
         assert!(!verify_authorization_header(
             "Basic YWRtaW46d3Jvbmc=",
-            secret
+            &secret
         ));
     }
 
     #[test]
     fn basic_auth_base64_rejects_mid_stream_padding_and_malformed_quanta() {
+        let secret = MonitorAuthToken::from_bytes(b"secret");
+        let empty = MonitorAuthToken::from_bytes(b"");
         assert!(!verify_authorization_header(
             "Basic QQ==OnNlY3JldA==",
-            b"secret"
+            &secret
         ));
-        assert!(!verify_authorization_header("Basic ==AA", b""));
-        assert!(!verify_authorization_header("Basic Q=AA", b""));
+        assert!(!verify_authorization_header("Basic ==AA", &empty));
+        assert!(!verify_authorization_header("Basic Q=AA", &empty));
         assert!(verify_authorization_header(
             "Basic dXNlcjpzZWNyZXQ=",
-            b"secret"
+            &secret
         ));
-        assert!(verify_authorization_header("bearer secret", b"secret"));
+        assert!(verify_authorization_header("bearer secret", &secret));
         assert!(verify_authorization_header(
             "basic dXNlcjpzZWNyZXQ=",
-            b"secret"
+            &secret
         ));
     }
 
@@ -378,6 +447,11 @@ mod tests {
         let fresh_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250));
         limiter.record_failure(fresh_ip, t_later);
         assert_eq!(limiter.entries.len(), 1);
+        assert_eq!(limiter.entry_count.load(Ordering::Acquire), 1);
         assert_eq!(*limiter.last_prune.lock(), Some(t_later));
+
+        limiter.clear(fresh_ip);
+        assert_eq!(limiter.entries.len(), 0);
+        assert_eq!(limiter.entry_count.load(Ordering::Acquire), 0);
     }
 }
