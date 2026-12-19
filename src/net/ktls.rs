@@ -577,7 +577,7 @@ pub fn stats() -> KtlsStats {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::{KtlsAccepted, accept_ktls};
+pub use imp::accept_ktls;
 
 #[cfg(test)]
 mod tests {

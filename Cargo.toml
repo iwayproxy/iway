@@ -52,10 +52,10 @@ zeroize = { version = "1.6", features = ["derive"] }
 subtle = "2.5"
 parking_lot = "0.13.0"
 if-addrs = "0.16.0"
-tokio-rustls = { version = "0.26.4", default-features = false, features = [
-    "aws_lc_rs",
-    "logging",
-] }
+# tokio-rustls = { version = "0.26.4", default-features = false, features = [
+#     "aws_lc_rs",
+#     "logging",
+# ] }
 
 chrono = "0.4"
 axum = { version = "0.8", default-features = false, features = [
