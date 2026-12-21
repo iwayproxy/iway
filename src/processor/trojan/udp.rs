@@ -92,7 +92,7 @@ where
 
     let (raw_reader, mut stream_writer) = split(stream);
     let stream_reader =
-        Cursor::new(initial_payload).chain(BufReader::with_capacity(64 * 1024, raw_reader));
+        Cursor::new(initial_payload).chain(BufReader::with_capacity(128 * 1024, raw_reader));
     let (udp_resp_tx, udp_resp_rx) = mpsc::channel::<(SocketAddr, Bytes)>(1024);
     let cancel = cfg.shutdown.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
@@ -377,16 +377,20 @@ async fn run_udp_write_loop<W: AsyncWrite + Unpin>(
                 frame_buf.clear();
                 let mut total_rx = payload.len() as u64;
                 let mut rx_packets = 1u64;
-                let addr = Address::Socket(unmap_ipv4_mapped(src));
-                if encode_trojan_udp_frame(&mut frame_buf, &addr, payload.as_ref()).is_err() {
+                if encode_socket_udp_frame(&mut frame_buf, unmap_ipv4_mapped(src), payload.as_ref()).is_err() {
                     continue;
                 }
                 while frame_buf.len() < UDP_FLUSH_BATCH_LIMIT {
                     let Ok((next_src, next_payload)) = udp_resp_rx.try_recv() else {
                         break;
                     };
-                    let next_addr = Address::Socket(unmap_ipv4_mapped(next_src));
-                    if encode_trojan_udp_frame(&mut frame_buf, &next_addr, next_payload.as_ref()).is_ok() {
+                    if encode_socket_udp_frame(
+                        &mut frame_buf,
+                        unmap_ipv4_mapped(next_src),
+                        next_payload.as_ref(),
+                    )
+                    .is_ok()
+                    {
                         total_rx += next_payload.len() as u64;
                         rx_packets += 1;
                     }
@@ -431,8 +435,8 @@ async fn receive_udp_packets(
     tx: mpsc::Sender<(SocketAddr, Bytes)>,
     cancel: CancellationToken,
 ) {
-    const SLAB_CAPACITY: usize = 64 * 1024;
-    const MAX_BATCHES_PER_WAKE: usize = 2;
+    const SLAB_CAPACITY: usize = 256 * 1024;
+    const MAX_BATCHES_PER_WAKE: usize = 4;
     let mut slab = BytesMut::new();
     let mut backpressured = std::collections::VecDeque::new();
 
@@ -601,6 +605,44 @@ async fn read_trojan_udp_frame<R: AsyncRead + Unpin>(
     Ok(address)
 }
 
+/// Single-reservation stack-header Trojan UDP frame encoder for resolved socket addresses.
+#[inline]
+fn encode_socket_udp_frame(
+    frame_buf: &mut BytesMut,
+    src: SocketAddr,
+    payload: &[u8],
+) -> Result<()> {
+    let payload_len = u16::try_from(payload.len())
+        .map_err(|_| anyhow::anyhow!("UDP payload exceeds u16::MAX"))?;
+    let len_be = payload_len.to_be_bytes();
+    let mut hdr = [0u8; 23]; // max: 1 (atyp) + 16 (IPv6) + 2 (port) + 2 (len) + 2 (CRLF)
+    let hdr_len = match src {
+        SocketAddr::V4(v4) => {
+            hdr[0] = AddressType::IPv4 as u8;
+            hdr[1..5].copy_from_slice(&v4.ip().octets());
+            hdr[5..7].copy_from_slice(&v4.port().to_be_bytes());
+            hdr[7..9].copy_from_slice(&len_be);
+            hdr[9] = b'\r';
+            hdr[10] = b'\n';
+            11
+        }
+        SocketAddr::V6(v6) => {
+            hdr[0] = AddressType::IPv6 as u8;
+            hdr[1..17].copy_from_slice(&v6.ip().octets());
+            hdr[17..19].copy_from_slice(&v6.port().to_be_bytes());
+            hdr[19..21].copy_from_slice(&len_be);
+            hdr[21] = b'\r';
+            hdr[22] = b'\n';
+            23
+        }
+    };
+    frame_buf.reserve(hdr_len + payload.len());
+    frame_buf.put_slice(&hdr[..hdr_len]);
+    frame_buf.put_slice(payload);
+    Ok(())
+}
+
+#[cfg(test)]
 fn encode_trojan_udp_frame(frame_buf: &mut BytesMut, addr: &Address, payload: &[u8]) -> Result<()> {
     let payload_len = u16::try_from(payload.len())
         .map_err(|_| anyhow::anyhow!("UDP payload exceeds u16::MAX"))?;
@@ -904,5 +946,18 @@ mod tests {
             .expect("aborted Trojan UDP association must not stall for 1s in shutdown()")
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn encode_socket_udp_frame_matches_generic_encoder_for_v4_and_v6() {
+        let payload = b"fast-trojan-udp-payload";
+        for addr_str in ["198.51.100.7:5353", "[2001:db8::42]:443"] {
+            let sa: SocketAddr = addr_str.parse().unwrap();
+            let mut fast = BytesMut::new();
+            let mut generic = BytesMut::new();
+            encode_socket_udp_frame(&mut fast, sa, payload).unwrap();
+            encode_trojan_udp_frame(&mut generic, &Address::Socket(sa), payload).unwrap();
+            assert_eq!(fast, generic);
+        }
     }
 }
