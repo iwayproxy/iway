@@ -34,7 +34,7 @@ mod imp {
     /// moving `BatchStorage` between pool and stack never triggers Rust `Box` `noalias`
     /// retagging against the pre-wired internal pointers inside `iovs`/`msgs`.
     struct BatchStorage {
-        bufs: NonNull<u8>,
+        bufs: NonNull<MaybeUninit<u8>>,
         addrs: NonNull<libc::sockaddr_storage>,
         iovs: NonNull<libc::iovec>,
         msgs: NonNull<libc::mmsghdr>,
@@ -70,9 +70,12 @@ mod imp {
 
     impl BatchStorage {
         fn new() -> Self {
-            let bufs_ptr =
-                Box::into_raw(vec![0u8; UDP_BATCH_SIZE * UDP_SLOT_SIZE].into_boxed_slice())
-                    .cast::<u8>();
+            // Allocate 4 MiB uninitialized slot storage so new batch buffers skip eager zero-fill;
+            // `recvmmsg(2)` writes `msg_len` bytes before any slot slice is constructed.
+            let bufs_ptr = Box::into_raw(Box::<[u8]>::new_uninit_slice(
+                UDP_BATCH_SIZE * UDP_SLOT_SIZE,
+            ))
+            .cast::<MaybeUninit<u8>>();
             // SAFETY: POSIX `sockaddr_storage`, `iovec`, and `mmsghdr` are plain-old-data C structs.
             let addrs_ptr = Box::into_raw(Box::new(unsafe {
                 zeroed::<[libc::sockaddr_storage; UDP_BATCH_SIZE]>()
@@ -201,7 +204,7 @@ mod imp {
                     let namelen = msg.msg_hdr.msg_namelen;
                     let src = sockaddr_to_socket_addr(&*storage.addrs.as_ptr().add(i), namelen);
                     let payload = std::slice::from_raw_parts(
-                        storage.bufs.as_ptr().add(i * UDP_SLOT_SIZE),
+                        storage.bufs.as_ptr().add(i * UDP_SLOT_SIZE).cast::<u8>(),
                         len,
                     );
                     (src, payload)
@@ -395,7 +398,7 @@ mod imp {
     /// Bounded pool of reusable 64 KiB UDP receive buffers with a lock-free thread-local fast
     /// cache so idle UDP associations hold 0 bytes while active bursts avoid global mutex traffic.
     pub(super) struct PooledUdpBuf {
-        buf: Vec<u8>,
+        pub(super) buf: Vec<u8>,
     }
 
     impl PooledUdpBuf {
@@ -406,7 +409,7 @@ mod imp {
                 GLOBAL_UDP_BUF_POOL
                     .lock()
                     .pop()
-                    .unwrap_or_else(|| vec![0u8; UDP_RECV_BUF_SIZE])
+                    .unwrap_or_else(|| Vec::with_capacity(UDP_RECV_BUF_SIZE))
             });
             Self { buf }
         }
@@ -430,8 +433,9 @@ mod imp {
 
     impl Drop for PooledUdpBuf {
         fn drop(&mut self) {
-            if self.buf.len() == UDP_RECV_BUF_SIZE {
+            if self.buf.capacity() >= UDP_RECV_BUF_SIZE {
                 let mut buf = std::mem::take(&mut self.buf);
+                buf.clear();
                 let kept_local = TLS_UDP_BUF_POOL
                     .try_with(|pool| {
                         if let Ok(mut pool) = pool.try_borrow_mut()
@@ -478,10 +482,11 @@ mod imp {
             let count = max_packets.clamp(1, UDP_BATCH_SIZE);
             let mut delivered = 0usize;
             for _ in 0..count {
-                match socket.try_recv_from(&mut self.buf) {
+                self.buf.buf.clear();
+                match socket.try_recv_buf_from(&mut self.buf.buf) {
                     Ok((len, src)) => {
                         delivered += 1;
-                        if !on_packet(src, &self.buf[..len]) {
+                        if !on_packet(src, &self.buf.buf[..len]) {
                             break;
                         }
                     }
@@ -660,12 +665,12 @@ mod tests {
     fn pooled_udp_buf_returns_full_64k_buffer_and_reuses_allocation() {
         let ptr1 = {
             let mut b = imp::PooledUdpBuf::acquire();
-            assert_eq!(b.len(), u16::MAX as usize);
-            b[0] = 0xAA;
-            b.as_ptr() as usize
+            assert_eq!(b.buf.capacity(), u16::MAX as usize);
+            b.buf.push(0xAA);
+            b.buf.as_ptr() as usize
         };
         let b2 = imp::PooledUdpBuf::acquire();
-        assert_eq!(b2.len(), u16::MAX as usize);
-        assert_eq!(b2.as_ptr() as usize, ptr1);
+        assert_eq!(b2.buf.capacity(), u16::MAX as usize);
+        assert_eq!(b2.buf.as_ptr() as usize, ptr1);
     }
 }

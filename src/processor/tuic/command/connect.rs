@@ -475,7 +475,7 @@ async fn relay_quic_tcp<F>(
 }
 
 const QUIC_READ_CHUNK_BATCH: usize = 128;
-const WRITEV_BATCH_SLOTS: usize = 32;
+const WRITEV_BATCH_SLOTS: usize = 128;
 
 async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
     writer: &mut W,

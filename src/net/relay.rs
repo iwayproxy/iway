@@ -113,35 +113,33 @@ thread_local! {
 
 #[inline]
 fn acquire_relay_buf(min_cap: usize) -> Vec<u8> {
-    RELAY_BUF_POOL.with(|pool| {
-        let mut pool = pool.borrow_mut();
-        if let Some(idx) = pool.iter().position(|b| b.capacity() >= min_cap) {
-            let mut buf = pool.swap_remove(idx);
-            buf.clear();
-            return buf;
-        }
-        if let Some(mut buf) = pool.pop() {
-            buf.clear();
-            buf.reserve(min_cap);
-            return buf;
-        }
-        Vec::with_capacity(min_cap)
-    })
+    crate::common::buf_pool::acquire_cap(&RELAY_BUF_POOL, min_cap)
 }
 
 #[inline]
-fn release_relay_buf(mut buf: Vec<u8>) {
-    if buf.capacity() == 0 || buf.capacity() > RELAY_BUF_POOL_MAX_CAP {
-        return;
+fn release_relay_buf(buf: Vec<u8>) {
+    crate::common::buf_pool::release_cap(
+        &RELAY_BUF_POOL,
+        buf,
+        1,
+        RELAY_BUF_POOL_MAX_CAP,
+        RELAY_BUF_POOL_MAX_PER_THREAD,
+    );
+}
+
+struct PooledRelayBuf(Vec<u8>);
+
+impl PooledRelayBuf {
+    #[inline]
+    fn acquire(min_cap: usize) -> Self {
+        Self(acquire_relay_buf(min_cap))
     }
-    buf.clear();
-    let _ = RELAY_BUF_POOL.try_with(|pool| {
-        if let Ok(mut pool) = pool.try_borrow_mut()
-            && pool.len() < RELAY_BUF_POOL_MAX_PER_THREAD
-        {
-            pool.push(buf);
-        }
-    });
+}
+
+impl Drop for PooledRelayBuf {
+    fn drop(&mut self) {
+        release_relay_buf(std::mem::take(&mut self.0));
+    }
 }
 
 struct AdaptiveCopyBuf {
@@ -438,14 +436,7 @@ async fn copy_one_way<F>(
 where
     F: Fn(u64),
 {
-    struct PooledBuf(Vec<u8>);
-    impl Drop for PooledBuf {
-        fn drop(&mut self) {
-            release_relay_buf(std::mem::take(&mut self.0));
-        }
-    }
-
-    let mut pooled = PooledBuf(acquire_relay_buf(256 * 1024));
+    let mut pooled = PooledRelayBuf::acquire(256 * 1024);
     loop {
         pooled.0.clear();
         let n = reader.read_buf(&mut pooled.0).await?;
@@ -462,9 +453,10 @@ where
 
 #[cfg(target_os = "linux")]
 mod splice_imp {
-    use super::copy_one_way;
+    use super::{PooledRelayBuf, copy_one_way};
     use crate::net::util::retry_eintr;
     use std::io;
+    use std::mem::MaybeUninit;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use tokio::io::{AsyncWriteExt, Interest};
@@ -496,7 +488,7 @@ mod splice_imp {
     /// Probes a socket after `splice()` returns `EINVAL` using `recvmsg(2)` with a `SOL_TLS`
     /// control-message buffer so kTLS control records (such as TLS `close_notify` alerts) are
     /// handled as clean half-close EOFs rather than returning `-EIO` from plain `read(2)`.
-    fn recv_ktls_or_plain(fd: RawFd, buf: &mut [u8]) -> io::Result<KtlsReadOutcome> {
+    fn recv_ktls_or_plain(fd: RawFd, buf: &mut [MaybeUninit<u8>]) -> io::Result<KtlsReadOutcome> {
         #[repr(C, align(8))]
         struct CmsgBuf([u8; 64]);
 
@@ -545,13 +537,21 @@ mod splice_imp {
                 // description `0` (`[1, 0]`). Fatal alerts (`level == 2` or non-`close_notify`)
                 // signal an abrupt peer abort and must tear down immediately instead of waiting
                 // out the 30s half-close drain timer.
-                if n >= 2 && buf[1] == 0 {
-                    Ok(KtlsReadOutcome::Eof)
+                if n >= 2 {
+                    // SAFETY: `recvmsg` initialized the first `n >= 2` bytes of `buf`.
+                    let (level, desc) = unsafe { (buf[0].assume_init(), buf[1].assume_init()) };
+                    if desc == 0 {
+                        Ok(KtlsReadOutcome::Eof)
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            format!("kTLS peer alert (level={level}, desc={desc})"),
+                        ))
+                    }
                 } else {
-                    let (level, desc) = if n >= 2 { (buf[0], buf[1]) } else { (0, 0) };
                     Err(io::Error::new(
                         io::ErrorKind::ConnectionAborted,
-                        format!("kTLS peer alert (level={level}, desc={desc})"),
+                        "kTLS peer alert (level=0, desc=0)",
                     ))
                 }
             }
@@ -650,16 +650,22 @@ mod splice_imp {
     where
         F: Fn(u64),
     {
-        let mut buf = vec![0u8; buffered.min(256 * 1024)];
+        let mut buf = PooledRelayBuf::acquire(buffered.min(256 * 1024));
+        let cap = buf.0.capacity();
         while buffered > 0 {
-            let want = buffered.min(buf.len());
+            let want = buffered.min(cap);
+            let spare = &mut buf.0.spare_capacity_mut()[..want];
             // SAFETY: `pipe_read_fd` is a valid open non-blocking pipe fd holding `buffered` bytes.
-            let n =
-                retry_eintr(|| unsafe { libc::read(pipe_read_fd, buf.as_mut_ptr().cast(), want) })?;
+            let n = retry_eintr(|| unsafe {
+                libc::read(pipe_read_fd, spare.as_mut_ptr().cast(), want)
+            })?;
             if n == 0 {
                 break;
             }
-            writer.write_all(&buf[..n]).await?;
+            // SAFETY: `read(2)` initialized the first `n` bytes of `spare`.
+            unsafe { buf.0.set_len(n) };
+            writer.write_all(&buf.0[..n]).await?;
+            buf.0.clear();
             buffered -= n;
             progress.store(true, Ordering::Relaxed);
             on_bytes(n as u64);
@@ -793,22 +799,29 @@ mod splice_imp {
                                 break;
                             }
                             flush_splice_bytes(&mut pending_splice_bytes);
-                            let mut probe_buf = vec![0u8; 16 * 1024];
-                            match r_sock.try_io(Interest::READABLE, || {
-                                recv_ktls_or_plain(r_sock.as_raw_fd(), &mut probe_buf)
-                            }) {
+                            let mut probe_buf = PooledRelayBuf::acquire(16 * 1024);
+                            let probe_res = r_sock.try_io(Interest::READABLE, || {
+                                let spare = &mut probe_buf.0.spare_capacity_mut()[..16 * 1024];
+                                recv_ktls_or_plain(r_sock.as_raw_fd(), spare)
+                            });
+                            match probe_res {
                                 Ok(KtlsReadOutcome::Eof) => {
                                     eof = true;
                                     break;
                                 }
                                 Ok(KtlsReadOutcome::Data(n)) => {
-                                    writer.write_all(&probe_buf[..n]).await?;
+                                    // SAFETY: `recvmsg` initialized the first `n` bytes.
+                                    unsafe { probe_buf.0.set_len(n) };
+                                    writer.write_all(&probe_buf.0[..n]).await?;
                                     progress.store(true, Ordering::Relaxed);
                                     on_bytes(n as u64);
                                 }
                                 Ok(KtlsReadOutcome::NonKtls(n)) => {
+                                    // SAFETY: `recvmsg` initialized the first `n` bytes.
+                                    unsafe { probe_buf.0.set_len(n) };
                                     drop(pipe);
-                                    writer.write_all(&probe_buf[..n]).await?;
+                                    writer.write_all(&probe_buf.0[..n]).await?;
+                                    drop(probe_buf);
                                     progress.store(true, Ordering::Relaxed);
                                     on_bytes(n as u64);
                                     return copy_one_way(reader, writer, progress, on_bytes).await;

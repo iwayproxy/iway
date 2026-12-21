@@ -189,69 +189,6 @@ fn partial_record_remaining(incoming: &[u8]) -> Option<usize> {
         .filter(|&n| n > 0)
 }
 
-/// Thread-local pooled handshake buffers for Linux kTLS handshakes so repeated connections
-/// and aborted handshakes pay zero heap allocations and zero 16 KiB zero-fills.
-#[cfg(any(target_os = "linux", test))]
-mod hs_pool {
-    use std::cell::RefCell;
-
-    pub(super) const HS_RX_CAP: usize = 16 * 1024;
-    pub(super) const HS_TX_CAP: usize = 16 * 1024;
-    pub(super) const MAX_HANDSHAKE_BUF: usize = 64 * 1024;
-    const MAX_POOLED_PER_THREAD: usize = 8;
-
-    thread_local! {
-        static RX_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-        static TX_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-    }
-
-    pub(super) struct KtlsHandshakeBufs {
-        pub(super) rx: Vec<u8>,
-        pub(super) tx: Vec<u8>,
-    }
-
-    impl KtlsHandshakeBufs {
-        pub(super) fn acquire() -> Self {
-            let rx = RX_POOL.with(|p| {
-                if let Some(mut b) = p.borrow_mut().pop() {
-                    b.clear();
-                    b
-                } else {
-                    Vec::with_capacity(HS_RX_CAP)
-                }
-            });
-            let tx = TX_POOL.with(|p| p.borrow_mut().pop().unwrap_or_else(|| vec![0u8; HS_TX_CAP]));
-            Self { rx, tx }
-        }
-    }
-
-    impl Drop for KtlsHandshakeBufs {
-        fn drop(&mut self) {
-            let mut rx = std::mem::take(&mut self.rx);
-            if rx.capacity() >= HS_RX_CAP && rx.capacity() <= MAX_HANDSHAKE_BUF {
-                rx.clear();
-                let _ = RX_POOL.try_with(|p| {
-                    if let Ok(mut pool) = p.try_borrow_mut()
-                        && pool.len() < MAX_POOLED_PER_THREAD
-                    {
-                        pool.push(rx);
-                    }
-                });
-            }
-            let tx = std::mem::take(&mut self.tx);
-            if tx.len() >= HS_TX_CAP && tx.capacity() <= MAX_HANDSHAKE_BUF {
-                let _ = TX_POOL.try_with(|p| {
-                    if let Ok(mut pool) = p.try_borrow_mut()
-                        && pool.len() < MAX_POOLED_PER_THREAD
-                    {
-                        pool.push(tx);
-                    }
-                });
-            }
-        }
-    }
-}
-
 /// Drives a `rustls::server::UnbufferedServerConnection` TLS 1.3 handshake over `stream`
 /// until `WriteTraffic` is reached with zero leftover encrypted bytes in the input buffer,
 /// then extracts `(ExtractedSecrets, initial_plaintext, kx_group, cipher_suite)`.
@@ -271,15 +208,15 @@ pub(crate) async fn handshake_and_extract_secrets<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    use crate::net::fast_tls::{HandshakeBufs, MAX_HANDSHAKE_BUF, encode_handshake_tls_data};
     use anyhow::{Context, bail};
-    use hs_pool::{KtlsHandshakeBufs, MAX_HANDSHAKE_BUF};
     use rustls::server::UnbufferedServerConnection;
-    use rustls::unbuffered::{ConnectionState, EncodeError, UnbufferedStatus};
+    use rustls::unbuffered::{ConnectionState, UnbufferedStatus};
     use tokio::io::{AsyncWriteExt, ReadBuf};
 
     let mut conn = UnbufferedServerConnection::new(config)
         .context("Failed to initialize UnbufferedServerConnection")?;
-    let mut bufs = KtlsHandshakeBufs::acquire();
+    let mut bufs = HandshakeBufs::acquire();
     let mut rx_pos = 0usize;
     let mut out_len = 0usize;
     let mut initial_plaintext = Vec::new();
@@ -295,18 +232,9 @@ where
         let mut ready_for_ktls = false;
 
         match state {
-            ConnectionState::EncodeTlsData(mut encoder) => loop {
-                match encoder.encode(&mut bufs.tx[out_len..]) {
-                    Ok(written) => {
-                        out_len += written;
-                        break;
-                    }
-                    Err(EncodeError::InsufficientSize(req)) => {
-                        bufs.tx.resize(out_len + req.required_size, 0);
-                    }
-                    Err(EncodeError::AlreadyEncoded) => break,
-                }
-            },
+            ConnectionState::EncodeTlsData(encoder) => {
+                encode_handshake_tls_data(&mut bufs.tx, &mut out_len, encoder);
+            }
             ConnectionState::TransmitTlsData(tx) => {
                 // Keep coalescing consecutive handshake records (ServerHello..ServerFinished)
                 // inside `bufs.tx` and flush once when waiting on peer I/O or entering data mode.

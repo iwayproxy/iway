@@ -317,6 +317,95 @@ impl ActivityTracker {
     }
 }
 
+/// Thread-local `Vec<u8>` buffer pool helpers that reuse heap allocations across tasks
+/// on the same worker thread with zero locking and zero `memset(0)` on pool hits.
+pub(crate) mod buf_pool {
+    use std::cell::RefCell;
+    use std::thread::LocalKey;
+
+    pub(crate) type LocalBufPool = LocalKey<RefCell<Vec<Vec<u8>>>>;
+
+    /// Acquires a cleared buffer with `capacity() >= min_cap` without zero-filling memory.
+    #[inline]
+    pub(crate) fn acquire_cap(pool: &'static LocalBufPool, min_cap: usize) -> Vec<u8> {
+        pool.with(|p| {
+            let mut p = p.borrow_mut();
+            if let Some(idx) = p.iter().position(|b| b.capacity() >= min_cap) {
+                let mut buf = p.swap_remove(idx);
+                buf.clear();
+                return buf;
+            }
+            if let Some(mut buf) = p.pop() {
+                buf.clear();
+                buf.reserve(min_cap);
+                return buf;
+            }
+            Vec::with_capacity(min_cap)
+        })
+    }
+
+    /// Acquires an initialized buffer with `len() >= min_len`, avoiding `memset(0)` on pool hits.
+    #[inline]
+    pub(crate) fn acquire_len(pool: &'static LocalBufPool, min_len: usize) -> Vec<u8> {
+        pool.with(|p| {
+            let mut p = p.borrow_mut();
+            if let Some(idx) = p.iter().position(|b| b.len() >= min_len) {
+                return p.swap_remove(idx);
+            }
+            if let Some(mut buf) = p.pop() {
+                if buf.len() < min_len {
+                    buf.resize(min_len, 0);
+                }
+                return buf;
+            }
+            vec![0u8; min_len]
+        })
+    }
+
+    /// Returns a capacity-mode buffer to `pool` if its capacity is within `[min_cap, max_cap]`.
+    #[inline]
+    pub(crate) fn release_cap(
+        pool: &'static LocalBufPool,
+        mut buf: Vec<u8>,
+        min_cap: usize,
+        max_cap: usize,
+        max_pooled: usize,
+    ) {
+        if buf.capacity() < min_cap || buf.capacity() > max_cap {
+            return;
+        }
+        buf.clear();
+        let _ = pool.try_with(|p| {
+            if let Ok(mut p) = p.try_borrow_mut()
+                && p.len() < max_pooled
+            {
+                p.push(buf);
+            }
+        });
+    }
+
+    /// Returns an initialized-length buffer to `pool` if `len() >= min_len` and `capacity() <= max_cap`.
+    #[inline]
+    pub(crate) fn release_len(
+        pool: &'static LocalBufPool,
+        buf: Vec<u8>,
+        min_len: usize,
+        max_cap: usize,
+        max_pooled: usize,
+    ) {
+        if buf.len() < min_len || buf.capacity() > max_cap {
+            return;
+        }
+        let _ = pool.try_with(|p| {
+            if let Ok(mut p) = p.try_borrow_mut()
+                && p.len() < max_pooled
+            {
+                p.push(buf);
+            }
+        });
+    }
+}
+
 /// Evicts the oldest/lowest-priority ~5% batch of entries (at least 1) from a bounded
 /// `DashMap` when inserting a new key would exceed `max_entries`, returning how many entries
 /// were actually removed.

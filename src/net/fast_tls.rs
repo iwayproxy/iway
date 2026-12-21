@@ -18,13 +18,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use crate::common::buf_pool;
 use rustls::server::UnbufferedServerConnection;
 use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, UnbufferedStatus};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const HANDSHAKE_RX_CAP: usize = 16 * 1024;
 const HANDSHAKE_TX_CAP: usize = 16 * 1024;
-const MAX_HANDSHAKE_BUF: usize = 64 * 1024;
+pub(crate) const MAX_HANDSHAKE_BUF: usize = 64 * 1024;
 
 const BULK_RX_CIPHER_CAP: usize = 256 * 1024;
 const BULK_TX_CIPHER_CAP: usize = 320 * 1024;
@@ -46,119 +47,67 @@ thread_local! {
 
 #[inline]
 fn acquire_hs_rx() -> Vec<u8> {
-    TLS_HS_RX_POOL.with(|pool| {
-        if let Some(mut buf) = pool.borrow_mut().pop() {
-            buf.clear();
-            buf
-        } else {
-            Vec::with_capacity(HANDSHAKE_RX_CAP)
-        }
-    })
+    buf_pool::acquire_cap(&TLS_HS_RX_POOL, HANDSHAKE_RX_CAP)
 }
 
 #[inline]
 fn acquire_hs_tx() -> Vec<u8> {
-    TLS_HS_TX_POOL.with(|pool| {
-        if let Some(buf) = pool.borrow_mut().pop() {
-            buf
-        } else {
-            vec![0u8; HANDSHAKE_TX_CAP]
-        }
-    })
+    buf_pool::acquire_len(&TLS_HS_TX_POOL, HANDSHAKE_TX_CAP)
 }
 
 #[inline]
-fn release_hs_rx(mut buf: Vec<u8>) {
-    if buf.capacity() < HANDSHAKE_RX_CAP || buf.capacity() > MAX_HANDSHAKE_BUF {
-        return;
-    }
-    buf.clear();
-    let _ = TLS_HS_RX_POOL.try_with(|pool| {
-        if let Ok(mut pool) = pool.try_borrow_mut()
-            && pool.len() < POOL_MAX_SLABS_PER_THREAD
-        {
-            pool.push(buf);
-        }
-    });
+fn release_hs_rx(buf: Vec<u8>) {
+    buf_pool::release_cap(
+        &TLS_HS_RX_POOL,
+        buf,
+        HANDSHAKE_RX_CAP,
+        MAX_HANDSHAKE_BUF,
+        POOL_MAX_SLABS_PER_THREAD,
+    );
 }
 
 #[inline]
 fn release_hs_tx(buf: Vec<u8>) {
-    if buf.len() < HANDSHAKE_TX_CAP || buf.capacity() > MAX_HANDSHAKE_BUF {
-        return;
-    }
-    let _ = TLS_HS_TX_POOL.try_with(|pool| {
-        if let Ok(mut pool) = pool.try_borrow_mut()
-            && pool.len() < POOL_MAX_SLABS_PER_THREAD
-        {
-            pool.push(buf);
-        }
-    });
+    buf_pool::release_len(
+        &TLS_HS_TX_POOL,
+        buf,
+        HANDSHAKE_TX_CAP,
+        MAX_HANDSHAKE_BUF,
+        POOL_MAX_SLABS_PER_THREAD,
+    );
 }
 
 #[inline]
 fn acquire_rx_slab(min_cap: usize) -> Vec<u8> {
-    TLS_RX_SLAB_POOL.with(|pool| {
-        let mut pool = pool.borrow_mut();
-        if let Some(idx) = pool.iter().position(|b| b.capacity() >= min_cap) {
-            let mut buf = pool.swap_remove(idx);
-            buf.clear();
-            return buf;
-        }
-        if let Some(mut buf) = pool.pop() {
-            buf.clear();
-            buf.reserve(min_cap);
-            return buf;
-        }
-        Vec::with_capacity(min_cap)
-    })
+    buf_pool::acquire_cap(&TLS_RX_SLAB_POOL, min_cap)
 }
 
 /// Acquires a pre-initialized TX slab (`len >= min_len`) with zero `memset(0)` on pool hit.
 #[inline]
 fn acquire_tx_slab(min_len: usize) -> Vec<u8> {
-    TLS_TX_SLAB_POOL.with(|pool| {
-        let mut pool = pool.borrow_mut();
-        if let Some(idx) = pool.iter().position(|b| b.len() >= min_len) {
-            return pool.swap_remove(idx);
-        }
-        if let Some(mut buf) = pool.pop() {
-            if buf.len() < min_len {
-                buf.resize(min_len, 0);
-            }
-            return buf;
-        }
-        vec![0u8; min_len]
-    })
+    buf_pool::acquire_len(&TLS_TX_SLAB_POOL, min_len)
 }
 
 #[inline]
-fn release_rx_slab(mut buf: Vec<u8>) {
-    if buf.capacity() < BULK_RX_CIPHER_CAP || buf.capacity() > MAX_POOLED_SLAB_CAP {
-        return;
-    }
-    buf.clear();
-    let _ = TLS_RX_SLAB_POOL.try_with(|pool| {
-        if let Ok(mut pool) = pool.try_borrow_mut()
-            && pool.len() < POOL_MAX_SLABS_PER_THREAD
-        {
-            pool.push(buf);
-        }
-    });
+fn release_rx_slab(buf: Vec<u8>) {
+    buf_pool::release_cap(
+        &TLS_RX_SLAB_POOL,
+        buf,
+        BULK_RX_CIPHER_CAP,
+        MAX_POOLED_SLAB_CAP,
+        POOL_MAX_SLABS_PER_THREAD,
+    );
 }
 
 #[inline]
 fn release_tx_slab(buf: Vec<u8>) {
-    if buf.len() < BULK_TX_CIPHER_CAP || buf.capacity() > MAX_POOLED_SLAB_CAP {
-        return;
-    }
-    let _ = TLS_TX_SLAB_POOL.try_with(|pool| {
-        if let Ok(mut pool) = pool.try_borrow_mut()
-            && pool.len() < POOL_MAX_SLABS_PER_THREAD
-        {
-            pool.push(buf);
-        }
-    });
+    buf_pool::release_len(
+        &TLS_TX_SLAB_POOL,
+        buf,
+        BULK_TX_CIPHER_CAP,
+        MAX_POOLED_SLAB_CAP,
+        POOL_MAX_SLABS_PER_THREAD,
+    );
 }
 
 #[inline]
@@ -176,23 +125,49 @@ fn max_plaintext_for_cipher_space(avail_cipher: usize) -> usize {
     }
 }
 
-/// RAII guard ensuring handshake buffers return to the thread-local pool on any early exit
-/// (client abort, handshake error, timeout, or task cancellation).
-struct HandshakeBufs {
-    rx: Vec<u8>,
-    tx: Vec<u8>,
+/// RAII guard ensuring handshake buffers return to the shared thread-local pool on any early
+/// exit (client abort, handshake error, timeout, or task cancellation). Shared across both
+/// userspace `FastTlsAcceptor` and Linux kTLS handshakes to keep pooled pages warm and avoid
+/// duplicate per-thread buffers.
+pub(crate) struct HandshakeBufs {
+    pub(crate) rx: Vec<u8>,
+    pub(crate) tx: Vec<u8>,
 }
 
 impl HandshakeBufs {
-    fn acquire() -> Self {
+    #[inline]
+    pub(crate) fn acquire() -> Self {
         Self {
             rx: acquire_hs_rx(),
             tx: acquire_hs_tx(),
         }
     }
 
-    fn into_parts(mut self) -> (Vec<u8>, Vec<u8>) {
+    #[inline]
+    pub(crate) fn into_parts(mut self) -> (Vec<u8>, Vec<u8>) {
         (std::mem::take(&mut self.rx), std::mem::take(&mut self.tx))
+    }
+}
+
+/// Encodes a single rustls handshake message into `tx[tx_filled..]`, growing the buffer only
+/// if `EncodeError::InsufficientSize` is returned.
+#[inline]
+pub(crate) fn encode_handshake_tls_data(
+    tx: &mut Vec<u8>,
+    tx_filled: &mut usize,
+    mut encoder: rustls::unbuffered::EncodeTlsData<'_, rustls::server::ServerConnectionData>,
+) {
+    loop {
+        match encoder.encode(&mut tx[*tx_filled..]) {
+            Ok(written) => {
+                *tx_filled += written;
+                return;
+            }
+            Err(EncodeError::InsufficientSize(req)) => {
+                tx.resize(*tx_filled + req.required_size, 0);
+            }
+            Err(EncodeError::AlreadyEncoded) => return,
+        }
     }
 }
 
@@ -252,18 +227,9 @@ impl FastTlsAcceptor {
             let mut handshake_done = false;
 
             match state {
-                ConnectionState::EncodeTlsData(mut encoder) => loop {
-                    match encoder.encode(&mut bufs.tx[tx_filled..]) {
-                        Ok(written) => {
-                            tx_filled += written;
-                            break;
-                        }
-                        Err(EncodeError::InsufficientSize(req)) => {
-                            bufs.tx.resize(tx_filled + req.required_size, 0);
-                        }
-                        Err(EncodeError::AlreadyEncoded) => break,
-                    }
-                },
+                ConnectionState::EncodeTlsData(encoder) => {
+                    encode_handshake_tls_data(&mut bufs.tx, &mut tx_filled, encoder);
+                }
                 ConnectionState::TransmitTlsData(tx) => {
                     // Coalesce consecutive handshake records (ServerHello..ServerFinished) in
                     // `bufs.tx` and flush once when waiting on peer input or completing the flight.
