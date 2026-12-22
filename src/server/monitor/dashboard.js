@@ -271,18 +271,23 @@ const toPath = (arr) => arr.map((v, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixe
 const toArea = (arr) => arr.length >= 2
 ? `${toPath(arr)} L${xOf(arr.length - 1).toFixed(1)},130 L${xOf(0).toFixed(1)},130 Z`
 : ''; const pA = len >= 2 ? toPath(seriesA) : ''; const pB = len >= 2 ? toPath(seriesB) : ''; const aA = toArea(seriesA); const aB = toArea(seriesB);
-const gridColor = cssVar('--chart-grid', '#182542'); svg.innerHTML =
-`<defs>` +
-`<linearGradient id="grad-${key}-a" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${colorA}" stop-opacity="0.24"/><stop offset="100%" stop-color="${colorA}" stop-opacity="0"/></linearGradient>` +
-`<linearGradient id="grad-${key}-b" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${colorB}" stop-opacity="0.2"/><stop offset="100%" stop-color="${colorB}" stop-opacity="0"/></linearGradient>` +
+const gridColor = cssVar('--chart-grid', '#182542');
+const areaOpacity = Number(cssVar('--chart-area-opacity', '1'));
+const areaMarkup = areaOpacity > 0
+? `<defs>` +
+`<linearGradient id="grad-${key}-a" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${colorA}" stop-opacity="${(0.24 * areaOpacity).toFixed(2)}"/><stop offset="100%" stop-color="${colorA}" stop-opacity="0"/></linearGradient>` +
+`<linearGradient id="grad-${key}-b" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${colorB}" stop-opacity="${(0.2 * areaOpacity).toFixed(2)}"/><stop offset="100%" stop-color="${colorB}" stop-opacity="0"/></linearGradient>` +
 `</defs>` +
+(aB ? `<path d="${aB}" fill="url(#grad-${key}-b)"/>` : '') +
+(aA ? `<path d="${aA}" fill="url(#grad-${key}-a)"/>` : '')
+: '';
+svg.innerHTML =
 `<line x1="0" y1="10" x2="600" y2="10" stroke="${gridColor}" stroke-dasharray="3 4" opacity="0.7"/>` +
 `<line x1="0" y1="70" x2="600" y2="70" stroke="${gridColor}" stroke-dasharray="4 4"/>` +
 `<line x1="0" y1="130" x2="600" y2="130" stroke="${gridColor}" opacity="0.7"/>` +
-(aB ? `<path d="${aB}" fill="url(#grad-${key}-b)"/>` : '') +
-(aA ? `<path d="${aA}" fill="url(#grad-${key}-a)"/>` : '') +
-(pB ? `<path d="${pB}" fill="none" stroke="${colorB}" stroke-width="2" vector-effect="non-scaling-stroke"/>` : '') +
-(pA ? `<path d="${pA}" fill="none" stroke="${colorA}" stroke-width="2" vector-effect="non-scaling-stroke"/>` : '');
+areaMarkup +
+(pB ? `<path d="${pB}" fill="none" stroke="${colorB}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` : '') +
+(pA ? `<path d="${pA}" fill="none" stroke="${colorA}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` : '');
 chartState[key] = { ...cfg, maxVal, len, xOf, yOf }; }; const updateChartIndicators = () => { ['bw', 'conn'].forEach((key) => { const st = chartState[key]; if (!st) return;
 const cross = $(`${key}-crosshair`);
 const dotA = $(`${key}-dot-a`);
@@ -366,14 +371,93 @@ $('trojan-tcp').textContent = `${s.trojan.active_tcp_relays} / ${s.trojan.total_
 $('trojan-udp-sess').textContent = `${s.trojan.active_udp_sessions} / ${s.trojan.total_udp_sessions}`;
 $('trojan-udp-pkt').textContent = `${s.trojan.udp_packets_tx || 0} / ${s.trojan.udp_packets_rx || 0}`;
 $('trojan-traffic').textContent = `${fmtBytes(s.trojan.bytes_tx)} / ${fmtBytes(s.trojan.bytes_rx)}`;
-updateTabCounts(s); if (!paused) renderConnections(); }; const redrawCharts = () => { const txColor = cssVar('--chart-tx', '#38bdf8');
+updateTabCounts(s); updateMicroViz(s); if (!paused) renderConnections(); };
+const renderSegBar = (elId, a, b, total) => {
+const el = $(elId); if (!el) return;
+const sum = Math.max(0, Number(a) || 0) + Math.max(0, Number(b) || 0);
+const cap = Math.max(sum, Number(total) || 0);
+if (cap <= 0 || sum <= 0) { el.innerHTML = '<span class="seg-part seg-empty" style="flex:1"></span>'; return; }
+const aPct = Math.min(100, (a / cap) * 100);
+const bPct = Math.min(100 - aPct, (b / cap) * 100);
+const ePct = Math.max(0, 100 - aPct - bPct);
+el.innerHTML =
+(aPct > 0 ? `<span class="seg-part seg-a" style="flex:${aPct.toFixed(2)}"></span>` : '') +
+(bPct > 0 ? `<span class="seg-part seg-b" style="flex:${bPct.toFixed(2)}"></span>` : '') +
+(ePct > 0.5 ? `<span class="seg-part seg-empty" style="flex:${ePct.toFixed(2)}"></span>` : '');
+};
+const renderDotMatrix = (elId, used, max) => {
+const el = $(elId); if (!el) return;
+const cells = 32;
+const ratio = max > 0 ? Math.min(1, Math.max(0, used / max)) : 0;
+const lit = ratio > 0 ? Math.max(1, Math.round(ratio * cells)) : 0;
+if (el.childElementCount !== cells) {
+el.innerHTML = Array.from({ length: cells }, () => '<span class="dm-cell"></span>').join('');
+}
+for (let i = 0; i < cells; i++) {
+const c = el.children[i];
+c.classList.toggle('on', i < lit);
+c.classList.toggle('mid', i === lit && ratio > 0 && ratio < 1 && (ratio * cells - Math.floor(ratio * cells)) > 0.25);
+}
+};
+const renderNetDots = (elId, txBps, rxBps) => {
+const el = $(elId); if (!el) return;
+const cols = 22;
+if (el.childElementCount !== cols * 2) {
+el.innerHTML = Array.from({ length: cols * 2 }, () => '<span class="nd"></span>').join('');
+}
+let peak = Math.max(txBps || 0, rxBps || 0, 1024 * 1024);
+for (let i = 0; i < history.length; i++) {
+const p = history[i];
+if (p.tx_bps > peak) peak = p.tx_bps;
+if (p.rx_bps > peak) peak = p.rx_bps;
+}
+const logLevel = (v) => (v > 0 ? Math.min(cols, Math.max(1, Math.round((Math.log10(v + 1) / Math.log10(peak + 1)) * cols))) : 0);
+const txLit = logLevel(txBps);
+const rxLit = logLevel(rxBps);
+for (let i = 0; i < cols; i++) {
+el.children[i].className = i < txLit ? 'nd on-a' : 'nd';
+el.children[cols + i].className = i < rxLit ? 'nd on-b' : 'nd';
+}
+};
+const renderBlockMeter = (elId, currentVal) => {
+const el = $(elId); if (!el) return;
+const cols = 8;
+if (el.childElementCount !== cols) {
+el.innerHTML = Array.from({ length: cols }, () => '<span class="bm-cell"><span class="bm-fill" style="height:0%"></span></span>').join('');
+}
+const recent = [];
+const start = Math.max(0, history.length - cols);
+for (let i = start; i < history.length; i++) {
+const pt = history[i];
+recent.push((pt.active_relays || 0) + (pt.active_udp_sessions || 0));
+}
+while (recent.length < cols) recent.unshift(0);
+if (currentVal > 0 && recent[cols - 1] === 0) recent[cols - 1] = currentVal;
+const maxV = Math.max(1, ...recent);
+for (let i = 0; i < cols; i++) {
+const pct = recent[i] > 0 ? Math.max(16, Math.round((recent[i] / maxV) * 100)) : 0;
+el.children[i].firstElementChild.style.height = `${pct}%`;
+}
+};
+const updateMicroViz = (s) => {
+if (!s) return;
+renderSegBar('kpi-conn-seg', s.tuic.active_connections, s.trojan.active_connections, s.total_active_connections);
+renderNetDots('kpi-net-dots', s.tx_bps, s.rx_bps);
+renderSegBar('kpi-bytes-seg', s.total_bytes_tx, s.total_bytes_rx, s.total_bytes_tx + s.total_bytes_rx);
+renderBlockMeter('kpi-relay-bars', (s.total_active_relays || 0) + (s.total_active_udp_sessions || 0));
+renderDotMatrix('tuic-slot-matrix', s.tuic.active_connections, s.tuic.max_connections);
+renderDotMatrix('trojan-slot-matrix', s.trojan.active_connections, s.trojan.max_connections);
+};
+renderSegBar('kpi-conn-seg', 0, 0, 0); renderNetDots('kpi-net-dots', 0, 0); renderSegBar('kpi-bytes-seg', 0, 0, 0);
+renderBlockMeter('kpi-relay-bars', 0); renderDotMatrix('tuic-slot-matrix', 0, 1); renderDotMatrix('trojan-slot-matrix', 0, 1);
+const redrawCharts = () => { const txColor = cssVar('--chart-tx', '#38bdf8');
 const rxColor = cssVar('--chart-rx', '#34d399'); const relayColor = cssVar('--chart-relay', '#fbbf24'); renderChart({ key: 'bw', svgId: 'chart-bw',
 seriesA: history.map(p => p.tx_bps), seriesB: history.map(p => p.rx_bps), labelA: 'TX', labelB: 'RX', colorA: txColor, colorB: rxColor, peakId: 'chart-bw-peak',
 curAId: 'chart-bw-cur-a', curBId: 'chart-bw-cur-b',
 fmtVal: (v) => `${fmtBytes(v)}/s`,
 integerScale: false, }); renderChart({ key: 'conn', svgId: 'chart-conn', seriesA: history.map(p => p.active_connections), seriesB: history.map(p => p.active_relays),
 labelA: 'Conns', labelB: 'Relays', colorA: txColor, colorB: relayColor, peakId: 'chart-conn-peak', curAId: 'chart-conn-cur-a', curBId: 'chart-conn-cur-b', fmtVal: (v) => String(v),
-integerScale: true, }); updateChartIndicators(); }; const pushLiveHistoryPoint = (snap) => { const pt = { timestamp_secs: Math.floor(Date.now() / 1000),
+integerScale: true, }); updateChartIndicators(); if (latestSnap) updateMicroViz(latestSnap); }; const pushLiveHistoryPoint = (snap) => { const pt = { timestamp_secs: Math.floor(Date.now() / 1000),
 uptime_secs: snap.uptime_secs, active_connections: snap.total_active_connections, active_relays: snap.total_active_relays, active_udp_sessions: snap.total_active_udp_sessions,
 tx_bps: snap.tx_bps, rx_bps: snap.rx_bps, samples: 1, _n: 1, _txSum: snap.tx_bps, _rxSum: snap.rx_bps, }; const bucket = Math.max(1, activeBucketSecs);
 if (bucket > 1 && history.length > 0) { const last = history[history.length - 1]; if (Math.floor(last.uptime_secs / bucket) === Math.floor(pt.uptime_secs / bucket)) {

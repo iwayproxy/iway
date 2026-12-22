@@ -208,7 +208,7 @@ benches/
    # auth_token = "replace-with-strong-token" # Hot-reloadable; supports Bearer and Basic auth
    refresh_interval_ms = 1000
    max_clients = 16
-   # theme = "midnight" # midnight | obsidian | terminal | daylight | nord (hot-reloadable)
+   # theme = "midnight" # midnight | obsidian | terminal | daylight | nord | mono (hot-reloadable)
 
    [security]
    auto_ban_enabled = true

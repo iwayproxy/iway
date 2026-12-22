@@ -302,6 +302,9 @@ mod tests {
         config.monitor.theme = "daylight".to_string();
         assert!(config.validate().is_ok());
 
+        config.monitor.theme = "mono".to_string();
+        assert!(config.validate().is_ok());
+
         config.monitor.theme = "neon-invalid".to_string();
         assert!(
             config

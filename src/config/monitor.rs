@@ -9,8 +9,9 @@ pub(crate) const DEFAULT_MONITOR_LISTEN_ADDR: &str = "127.0.0.1:9090";
 pub(crate) const DEFAULT_MONITOR_REFRESH_INTERVAL_MS: u64 = 1000;
 pub(crate) const DEFAULT_MONITOR_MAX_CLIENTS: usize = 16;
 pub(crate) const DEFAULT_MONITOR_THEME: &str = "midnight";
-pub(crate) const VALID_MONITOR_THEMES: &[&str] =
-    &["midnight", "obsidian", "terminal", "daylight", "nord"];
+pub(crate) const VALID_MONITOR_THEMES: &[&str] = &[
+    "midnight", "obsidian", "terminal", "daylight", "nord", "mono",
+];
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
