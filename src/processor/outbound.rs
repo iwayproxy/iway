@@ -276,6 +276,45 @@ pub(crate) async fn dial_outbound_tcp(
     ctx: &TcpDialContext<'_>,
 ) -> Result<Option<TcpStream>> {
     let dial_deadline = tokio::time::Instant::now() + ctx.timeout;
+
+    // Fast path for IP-literal targets: skip `Vec<SocketAddr>` allocation and `filter_allowed_addrs`.
+    if let OutboundTarget::Socket(raw_addr) = target {
+        let Some(allowed) = ctx.metrics.allow_and_normalize(raw_addr) else {
+            ctx.metrics.record_acl_block(
+                ctx.protocol_label,
+                ctx.client_addr,
+                format!("Blocked TCP target {target}"),
+            );
+            ctx.record_failure("Outbound destination blocked by security ACL policy");
+            return Err(anyhow!(
+                "Blocked {} TCP target {target}",
+                ctx.protocol_label
+            ));
+        };
+        let Some(res) = run_cancellable(
+            ctx.shutdown,
+            net_tcp::connect_any([allowed], remaining_budget(dial_deadline)),
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        return match res {
+            Ok(stream) => {
+                if let Ok(peer) = stream.peer_addr() {
+                    ctx.outgoing.set_resolved_addr_and_state(peer, "Relaying");
+                } else {
+                    ctx.outgoing.set_state("Relaying");
+                }
+                Ok(Some(stream))
+            }
+            Err(err) => {
+                ctx.record_failure(format!("{err:#}"));
+                Err(err.context(format!("Failed to connect to {target}")))
+            }
+        };
+    }
+
     let (target_addrs, from_dns_cache) = if let Some(cached) = target.resolve_cached_all() {
         (cached, target.is_domain())
     } else {

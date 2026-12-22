@@ -1,6 +1,5 @@
-use std::cell::UnsafeCell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -8,6 +7,7 @@ use arc_swap::ArcSwap;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const INLINE_V4_CAP: usize = 8;
+const LOCALHOST_V4_U32: u32 = u32::from_be_bytes([127, 0, 0, 1]);
 
 /// Cache-line-compact flat local IP tables; linear scan over 2–8 integers beats SipHash
 /// by >15x with zero hashing overhead.
@@ -28,9 +28,44 @@ impl LocalIpSet {
     }
 }
 
-/// Top-level generation counter so the hot path avoids `LazyLock` initialization checks
-/// once a thread has populated its inline local-IP cache.
-static LOCAL_IPS_GEN: AtomicU64 = AtomicU64::new(0);
+/// Read-mostly 64-byte cache-line-aligned global non-loopback IPv4 interface table.
+/// Loopback (`127.0.0.0/8`) is already short-circuited by `canonical.is_loopback()`, so
+/// typical hosts only hold 1–2 entries in this single Shared L1d cache line—avoiding
+/// `thread_local!` (`__tlv_get_addr`) calls and hot-path writes completely.
+#[repr(align(64))]
+struct LocalV4FastTable {
+    /// `0` = uninitialized, `1..=9` = initialized with `len - 1` non-loopback IPv4 entries,
+    /// `u8::MAX` = spill to `LOCAL_IPS`.
+    state: AtomicU8,
+    addrs: [AtomicU32; INLINE_V4_CAP],
+}
+
+static LOCAL_V4_FAST: LocalV4FastTable = LocalV4FastTable {
+    state: AtomicU8::new(0),
+    addrs: [const { AtomicU32::new(LOCALHOST_V4_U32) }; INLINE_V4_CAP],
+};
+
+fn publish_v4_fast(v4: &[u32]) {
+    let mut non_loopback = [LOCALHOST_V4_U32; INLINE_V4_CAP];
+    let mut count = 0usize;
+    for &raw in v4 {
+        if Ipv4Addr::from(raw).is_loopback() {
+            continue;
+        }
+        if count >= INLINE_V4_CAP {
+            LOCAL_V4_FAST.state.store(u8::MAX, Ordering::Release);
+            return;
+        }
+        non_loopback[count] = raw;
+        count += 1;
+    }
+    for (idx, slot) in LOCAL_V4_FAST.addrs.iter().enumerate() {
+        slot.store(non_loopback[idx], Ordering::Relaxed);
+    }
+    LOCAL_V4_FAST
+        .state
+        .store((count as u8) + 1, Ordering::Release);
+}
 
 struct LocalIpCache {
     ips: ArcSwap<LocalIpSet>,
@@ -40,13 +75,13 @@ struct LocalIpCache {
 
 impl LocalIpCache {
     fn new() -> Self {
-        let cache = Self {
-            ips: ArcSwap::from_pointee(build_local_ips()),
+        let initial = build_local_ips();
+        publish_v4_fast(&initial.v4);
+        Self {
+            ips: ArcSwap::from_pointee(initial),
             epoch: Instant::now(),
             last_refresh_ms: AtomicU64::new(0),
-        };
-        LOCAL_IPS_GEN.store(1, Ordering::Release);
-        cache
+        }
     }
 
     #[cold]
@@ -62,166 +97,61 @@ impl LocalIpCache {
                 .is_ok()
             && let Some(fresh) = try_build_local_ips()
         {
+            publish_v4_fast(&fresh.v4);
             self.ips.store(Arc::new(fresh));
-            LOCAL_IPS_GEN.fetch_add(1, Ordering::Release);
         }
     }
-}
-
-const LOCALHOST_V4_U32: u32 = u32::from_be_bytes([127, 0, 0, 1]);
-
-/// Pure-`Copy` (no `Drop`) thread-local IPv4 cache so Rust emits direct zero-overhead
-/// `const` TLS (`%gs:` / `tp` access) without `LocalKey` destructor-registration guards.
-/// Unused lanes are padded with `127.0.0.1` (already matched by `canonical.is_loopback()`
-/// before this cache is consulted), enabling a branchless 8-lane SIMD equality scan.
-#[derive(Clone, Copy)]
-struct LocalIpV4FastTls {
-    ticks: u32,
-    generation: u64,
-    inline_len: u8,
-    addrs: [u32; INLINE_V4_CAP],
-}
-
-impl LocalIpV4FastTls {
-    const EMPTY: Self = Self {
-        ticks: 0,
-        generation: 0,
-        inline_len: 0,
-        addrs: [LOCALHOST_V4_U32; INLINE_V4_CAP],
-    };
-}
-
-struct LocalIpSpillTls {
-    generation: u64,
-    ips: Option<Arc<LocalIpSet>>,
-}
-
-thread_local! {
-    static LOCAL_IP_V4_TLS: UnsafeCell<LocalIpV4FastTls> =
-        const { UnsafeCell::new(LocalIpV4FastTls::EMPTY) };
-    static LOCAL_IP_SPILL_TLS: UnsafeCell<LocalIpSpillTls> = const {
-        UnsafeCell::new(LocalIpSpillTls {
-            generation: 0,
-            ips: None,
-        })
-    };
 }
 
 static LOCAL_IPS: LazyLock<LocalIpCache> = LazyLock::new(LocalIpCache::new);
 
-#[cold]
-#[inline(never)]
-fn refresh_v4_tls(cell: &UnsafeCell<LocalIpV4FastTls>, force_probe: bool) {
-    let cache = &*LOCAL_IPS;
-    if force_probe {
-        cache.maybe_refresh();
+/// Triggers a best-effort refresh of the cached local-interface table if `REFRESH_INTERVAL`
+/// (60 s) has elapsed. Invoked from periodic background paths (metrics history tick, DNS
+/// inserts) so hot-path lookups perform zero memory writes or timer checks.
+#[inline]
+pub(crate) fn refresh_if_due() {
+    if LOCAL_V4_FAST.state.load(Ordering::Relaxed) != 0 {
+        LOCAL_IPS.maybe_refresh();
     }
-    let current_gen = LOCAL_IPS_GEN.load(Ordering::Acquire);
-    // SAFETY: `cell` is thread-local and `refresh_v4_tls` is never re-entered.
-    let st = unsafe { &mut *cell.get() };
-    if st.generation == current_gen {
-        return;
-    }
-    let fresh = cache.ips.load_full();
-    st.addrs = [LOCALHOST_V4_U32; INLINE_V4_CAP];
-    if fresh.v4.len() <= INLINE_V4_CAP {
-        st.inline_len = fresh.v4.len() as u8;
-        st.addrs[..fresh.v4.len()].copy_from_slice(&fresh.v4);
-    } else {
-        st.inline_len = u8::MAX;
-        let _ = LOCAL_IP_SPILL_TLS.try_with(|spill| {
-            // SAFETY: Leaf thread-local mutation; no re-entrancy.
-            let sp = unsafe { &mut *spill.get() };
-            sp.generation = current_gen;
-            sp.ips = Some(Arc::clone(&fresh));
-        });
-    }
-    st.generation = current_gen;
 }
 
 #[cold]
 #[inline(never)]
-fn is_local_v4_spill(ip: Ipv4Addr) -> bool {
-    LOCAL_IP_SPILL_TLS.with(|spill| {
-        let cur_gen = LOCAL_IPS_GEN.load(Ordering::Acquire);
-        // SAFETY: Leaf thread-local access; no re-entrancy.
-        let sp = unsafe { &mut *spill.get() };
-        if sp.generation != cur_gen || sp.ips.is_none() {
-            let cache = &*LOCAL_IPS;
-            sp.ips = Some(cache.ips.load_full());
-            sp.generation = LOCAL_IPS_GEN.load(Ordering::Acquire);
-        }
-        sp.ips.as_deref().is_some_and(|ips| ips.contains_v4(ip))
-    })
+fn is_local_v4_slow(ip: Ipv4Addr) -> bool {
+    let cache = &*LOCAL_IPS;
+    cache.ips.load().contains_v4(ip)
 }
 
 #[inline(always)]
 fn is_local_v4_fast(ip: Ipv4Addr) -> bool {
+    let state = LOCAL_V4_FAST.state.load(Ordering::Acquire);
+    if state == 0 || state == u8::MAX {
+        return is_local_v4_slow(ip);
+    }
+    let count = (state - 1) as usize;
     let needle = u32::from(ip);
-    LOCAL_IP_V4_TLS.with(|cell| {
-        // SAFETY: `cell` is thread-local and only accessed as a pure leaf check here.
-        let st = unsafe { &mut *cell.get() };
-        let next = st.ticks.wrapping_add(1);
-        st.ticks = next;
-        let cur_gen = LOCAL_IPS_GEN.load(Ordering::Acquire);
-        if cur_gen == 0 || st.generation != cur_gen || (next & 0xFFF) == 0 {
-            refresh_v4_tls(cell, (next & 0xFFF) == 0);
+    let a = &LOCAL_V4_FAST.addrs;
+    match count {
+        0 => false,
+        1 => a[0].load(Ordering::Relaxed) == needle,
+        2 => (a[0].load(Ordering::Relaxed) == needle) | (a[1].load(Ordering::Relaxed) == needle),
+        _ => {
+            let mut i = 0;
+            while i < count {
+                // SAFETY: `state <= INLINE_V4_CAP + 1`, so `count <= INLINE_V4_CAP`.
+                if unsafe { a.get_unchecked(i) }.load(Ordering::Relaxed) == needle {
+                    return true;
+                }
+                i += 1;
+            }
+            false
         }
-        // SAFETY: `cell` is initialized above; no re-entrancy possible.
-        let st = unsafe { &*cell.get() };
-        if st.inline_len <= INLINE_V4_CAP as u8 {
-            let a = st.addrs;
-            (a[0] == needle)
-                | (a[1] == needle)
-                | (a[2] == needle)
-                | (a[3] == needle)
-                | (a[4] == needle)
-                | (a[5] == needle)
-                | (a[6] == needle)
-                | (a[7] == needle)
-        } else {
-            is_local_v4_spill(ip)
-        }
-    })
-}
-
-#[cold]
-#[inline(never)]
-fn refresh_v6_spill(spill: &UnsafeCell<LocalIpSpillTls>, force_probe: bool) {
-    let cache = &*LOCAL_IPS;
-    if force_probe {
-        cache.maybe_refresh();
     }
-    let current_gen = LOCAL_IPS_GEN.load(Ordering::Acquire);
-    // SAFETY: Leaf thread-local mutation; no re-entrancy.
-    let sp = unsafe { &mut *spill.get() };
-    if sp.generation == current_gen && sp.ips.is_some() {
-        return;
-    }
-    sp.ips = Some(cache.ips.load_full());
-    sp.generation = current_gen;
 }
 
 #[inline(always)]
 fn is_local_v6_fast(ip: Ipv6Addr) -> bool {
-    let force_probe = LOCAL_IP_V4_TLS.with(|cell| {
-        // SAFETY: Leaf thread-local tick update.
-        let st = unsafe { &mut *cell.get() };
-        let next = st.ticks.wrapping_add(1);
-        st.ticks = next;
-        (next & 0xFFF) == 0
-    });
-    LOCAL_IP_SPILL_TLS.with(|spill| {
-        let cur_gen = LOCAL_IPS_GEN.load(Ordering::Acquire);
-        // SAFETY: Leaf thread-local read.
-        let cached_gen = unsafe { (*spill.get()).generation };
-        if cur_gen == 0 || cached_gen != cur_gen || force_probe {
-            refresh_v6_spill(spill, force_probe);
-        }
-        // SAFETY: Initialized above; no re-entrancy.
-        let sp = unsafe { &*spill.get() };
-        sp.ips.as_deref().is_some_and(|ips| ips.contains_v6(ip))
-    })
+    LOCAL_IPS.ips.load().contains_v6(ip)
 }
 
 fn push_unique<T: PartialEq>(vec: &mut Vec<T>, val: T) {

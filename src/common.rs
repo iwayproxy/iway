@@ -2,7 +2,6 @@ use std::cell::Cell;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::ops::{Deref, DerefMut};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -65,7 +64,8 @@ impl<T> DerefMut for CachePadded<T> {
     }
 }
 
-const COUNTER_SHARDS: usize = 8;
+const COUNTER_SHARDS: usize = 16;
+const SHARED_OVERFLOW_SHARD: usize = COUNTER_SHARDS - 1;
 
 static NEXT_COUNTER_SHARD: AtomicUsize = AtomicUsize::new(0);
 
@@ -76,7 +76,8 @@ thread_local! {
 #[cold]
 #[inline(never)]
 fn init_thread_counter_shard() -> usize {
-    let idx = NEXT_COUNTER_SHARD.fetch_add(1, Ordering::Relaxed) & (COUNTER_SHARDS - 1);
+    let raw = NEXT_COUNTER_SHARD.fetch_add(1, Ordering::AcqRel);
+    let idx = raw.min(SHARED_OVERFLOW_SHARD);
     THREAD_COUNTER_SHARD.set(idx);
     idx
 }
@@ -92,8 +93,9 @@ fn thread_counter_shard() -> usize {
 }
 
 /// Cache-line-sharded monotonic counter that eliminates cross-core MESI cache-line bouncing
-/// on hot increment paths (e.g., DNS cache hits, global TX/RX byte and packet counters)
-/// while aggregating exact totals on read.
+/// and `lock xadd` RMW overhead on hot increment paths: the first 15 threads each own an
+/// exclusive cache-padded shard updated via relaxed load+store (1–2 cycles on x86_64/ARM64),
+/// while any additional threads share the overflow shard via atomic `fetch_add`.
 #[derive(Debug)]
 pub struct ShardedCounter {
     shards: [CachePadded<AtomicU64>; COUNTER_SHARDS],
@@ -121,20 +123,38 @@ impl ShardedCounter {
     pub fn add(&self, delta: u64) {
         let idx = thread_counter_shard();
         // SAFETY: `thread_counter_shard()` always returns `< COUNTER_SHARDS`.
-        unsafe { self.shards.get_unchecked(idx) }.fetch_add(delta, Ordering::Relaxed);
+        let shard = unsafe { self.shards.get_unchecked(idx) };
+        if idx < SHARED_OVERFLOW_SHARD {
+            // Exclusive single-writer shard: relaxed load+store is data-race-free and
+            // avoids an ~15 ns `lock xadd` atomic RMW on x86_64.
+            let prev = shard.load(Ordering::Relaxed);
+            shard.store(prev.wrapping_add(delta), Ordering::Relaxed);
+        } else {
+            shard.fetch_add(delta, Ordering::Relaxed);
+        }
     }
 
     #[inline(always)]
     pub fn fetch_add(&self, delta: u64, _order: Ordering) -> u64 {
         let idx = thread_counter_shard();
         // SAFETY: `thread_counter_shard()` always returns `< COUNTER_SHARDS`.
-        unsafe { self.shards.get_unchecked(idx) }.fetch_add(delta, Ordering::Relaxed)
+        let shard = unsafe { self.shards.get_unchecked(idx) };
+        if idx < SHARED_OVERFLOW_SHARD {
+            let prev = shard.load(Ordering::Relaxed);
+            shard.store(prev.wrapping_add(delta), Ordering::Relaxed);
+            prev
+        } else {
+            shard.fetch_add(delta, Ordering::Relaxed)
+        }
     }
 
     #[inline]
     pub fn load(&self) -> u64 {
+        let active = NEXT_COUNTER_SHARD
+            .load(Ordering::Acquire)
+            .min(COUNTER_SHARDS);
         let mut sum = 0u64;
-        for shard in &self.shards {
+        for shard in &self.shards[..active] {
             sum = sum.wrapping_add(shard.load(Ordering::Relaxed));
         }
         sum
@@ -142,12 +162,29 @@ impl ShardedCounter {
 }
 
 /// Per-process randomized initial state for `FxBuildHasher` to prevent HashDoS on
-/// attacker-controlled keys (such as DNS hostnames).
-static FX_HASH_SEED: LazyLock<u64> = LazyLock::new(|| {
-    std::collections::hash_map::RandomState::new()
+/// attacker-controlled keys (such as DNS hostnames). Stored as a plain `AtomicU64`
+/// (with `0` = uninitialized, initialized values always odd) so `build_hasher()` pays
+/// a single relaxed load instead of a `LazyLock` state check on every `DashMap` op.
+static FX_HASH_SEED: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+#[inline(never)]
+fn init_fx_hash_seed() -> u64 {
+    let candidate = std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish()
-});
+        | 1;
+    match FX_HASH_SEED.compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => candidate,
+        Err(existing) => existing,
+    }
+}
+
+#[inline(always)]
+fn fx_hash_seed() -> u64 {
+    let seed = FX_HASH_SEED.load(Ordering::Relaxed);
+    if seed != 0 { seed } else { init_fx_hash_seed() }
+}
 
 /// Compact, zero-dependency fast hasher (FxHash-style) with per-process random seeding
 /// for internal fixed/bounded maps (UUID auth table, bounded DNS cache, per-session UDP maps).
@@ -228,7 +265,7 @@ impl BuildHasher for FxBuildHasher {
     #[inline(always)]
     fn build_hasher(&self) -> Self::Hasher {
         FxHasher {
-            state: *FX_HASH_SEED,
+            state: fx_hash_seed(),
         }
     }
 }

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 
 pub use clients::{ClientEventKind, ClientEventSnapshot, ClientProfileSnapshot};
@@ -177,11 +177,11 @@ pub struct ServerMetrics {
     process_health: ProcessHealthCache,
     incoming_connections: DashMap<u64, Arc<IncomingConnEntry>, FxBuildHasher>,
     outgoing_connections: DashMap<u64, Arc<OutgoingConnEntry>, FxBuildHasher>,
-    recent_closed: RwLock<VecDeque<ClosedConnectionRecord>>,
+    recent_closed: Mutex<VecDeque<ClosedConnectionRecord>>,
     recent_closed_count: AtomicUsize,
     clients: DashMap<IpAddr, Arc<ClientProfile>, FxBuildHasher>,
     clients_gen: AtomicU64,
-    recent_client_events: RwLock<VecDeque<ClientEventSnapshot>>,
+    recent_client_events: Mutex<VecDeque<ClientEventSnapshot>>,
     recent_events_count: AtomicUsize,
     pub trojan: TrojanMetrics,
     pub tuic: TuicMetrics,
@@ -219,11 +219,11 @@ impl ServerMetrics {
             process_health: ProcessHealthCache::new(),
             incoming_connections: DashMap::with_hasher(FxBuildHasher),
             outgoing_connections: DashMap::with_hasher(FxBuildHasher),
-            recent_closed: RwLock::new(VecDeque::with_capacity(RECENT_CLOSED_CAPACITY)),
+            recent_closed: Mutex::new(VecDeque::with_capacity(RECENT_CLOSED_CAPACITY)),
             recent_closed_count: AtomicUsize::new(0),
             clients: DashMap::with_hasher(FxBuildHasher),
             clients_gen: AtomicU64::new(1),
-            recent_client_events: RwLock::new(VecDeque::with_capacity(
+            recent_client_events: Mutex::new(VecDeque::with_capacity(
                 RECENT_CLIENT_EVENTS_CAPACITY,
             )),
             recent_events_count: AtomicUsize::new(0),
@@ -308,6 +308,7 @@ impl ServerMetrics {
     /// Zero-allocation atomic-only history tick for idle background sampling when no
     /// monitor clients are subscribed to SSE broadcasts.
     pub fn record_history_sample(&self) -> (u64, u64) {
+        crate::net::local_ip::refresh_if_due();
         let now = Instant::now();
         let total_tx = self
             .trojan

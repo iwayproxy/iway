@@ -985,6 +985,7 @@ impl Future for ResolveHostFuture<'_> {
 
 #[cold]
 async fn resolve_host_slow(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    crate::net::local_ip::refresh_if_due();
     let ips = GLOBAL_DNS_CACHE
         .resolve_with(host, port, || async move {
             let resolved = tokio::net::lookup_host((host, port)).await?;

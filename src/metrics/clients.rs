@@ -256,7 +256,7 @@ thread_local! {
 impl ServerMetrics {
     pub(super) fn push_client_event(&self, event: ClientEventSnapshot) {
         let evicted = {
-            let mut ring = self.recent_client_events.write();
+            let mut ring = self.recent_client_events.lock();
             let ev = push_bounded_front(&mut ring, RECENT_CLIENT_EVENTS_CAPACITY, event);
             self.recent_events_count
                 .store(ring.len(), Ordering::Release);
@@ -562,7 +562,7 @@ impl ServerMetrics {
         let recent_client_events = if self.recent_events_count.load(Ordering::Acquire) == 0 {
             Vec::new()
         } else {
-            self.recent_client_events.read().iter().cloned().collect()
+            self.recent_client_events.lock().iter().cloned().collect()
         };
         (clients, recent_client_events)
     }

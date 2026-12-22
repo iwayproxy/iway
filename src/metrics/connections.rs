@@ -773,9 +773,9 @@ impl ServerMetrics {
 
     #[inline]
     pub(super) fn push_closed_connection(&self, record: ClosedConnectionRecord) {
-        // Drop any evicted `ClosedConnectionRecord` (and its heap strings) outside the write lock.
+        // Drop any evicted `ClosedConnectionRecord` (and its heap strings) outside the lock.
         let evicted = {
-            let mut ring = self.recent_closed.write();
+            let mut ring = self.recent_closed.lock();
             let ev = push_bounded_front(&mut ring, RECENT_CLOSED_CAPACITY, record);
             self.recent_closed_count
                 .store(ring.len(), Ordering::Release);
@@ -806,7 +806,7 @@ impl ServerMetrics {
             Vec::new()
         } else {
             self.recent_closed
-                .read()
+                .lock()
                 .iter()
                 .map(ClosedConnectionRecord::to_snapshot)
                 .collect()

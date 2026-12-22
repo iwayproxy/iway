@@ -361,13 +361,15 @@ async fn relay_quic_tcp<F>(
     mut quic_send: SendStream,
     mut quic_recv: RecvStream,
     mut send_stopped: Pin<&mut F>,
-    tcp_stream: TcpStream,
+    mut tcp_stream: TcpStream,
     metrics: &ServerMetrics,
     outgoing: &OutgoingConnGuard,
 ) where
     F: Future<Output = std::result::Result<Option<quinn::VarInt>, quinn::StoppedError>>,
 {
-    let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
+    // Borrowed `TcpStream::split()` avoids the per-stream `Arc<TcpStream>` heap allocation
+    // and refcount atomics incurred by `into_split()`.
+    let (mut tcp_read, mut tcp_write) = tcp_stream.split();
     let quic_to_tcp_progress = AtomicBool::new(false);
     let tcp_to_quic_progress = AtomicBool::new(false);
 
@@ -567,20 +569,77 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
     Ok(total)
 }
 
+const TUIC_TX_SLAB_POOL_MAX: usize = 8;
+const TUIC_TX_SLAB_MIN_RETAIN: usize = 16 * 1024;
+const TUIC_TX_SLAB_MAX_RETAIN: usize = 1024 * 1024;
+
+thread_local! {
+    static TUIC_TX_SLAB_POOL: std::cell::RefCell<Vec<BytesMut>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct PooledBytesMut(BytesMut);
+
+impl PooledBytesMut {
+    #[inline]
+    fn acquire(min_cap: usize) -> Self {
+        let reused = TUIC_TX_SLAB_POOL
+            .try_with(|pool| pool.borrow_mut().pop())
+            .ok()
+            .flatten();
+        match reused {
+            Some(mut buf) => {
+                buf.clear();
+                if buf.capacity() < min_cap {
+                    buf.reserve(min_cap);
+                }
+                Self(buf)
+            }
+            None => Self(BytesMut::with_capacity(min_cap)),
+        }
+    }
+}
+
+impl Drop for PooledBytesMut {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.0);
+        buf.clear();
+        let cap = buf.capacity();
+        if (TUIC_TX_SLAB_MIN_RETAIN..=TUIC_TX_SLAB_MAX_RETAIN).contains(&cap) {
+            let _ = TUIC_TX_SLAB_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < TUIC_TX_SLAB_POOL_MAX {
+                    pool.push(buf);
+                }
+            });
+        }
+    }
+}
+
 async fn copy_tcp_to_quic_counted(
-    tcp_read: &mut tokio::net::tcp::OwnedReadHalf,
+    tcp_read: &mut tokio::net::tcp::ReadHalf<'_>,
     quic_send: &mut SendStream,
     mut counters: BatchedByteCounter,
     progress: &AtomicBool,
 ) -> Result<u64> {
-    const INITIAL_SLAB_CAPACITY: usize = 256 * 1024;
+    const START_SLAB_CAPACITY: usize = 16 * 1024;
+    const BULK_SLAB_CAPACITY: usize = 256 * 1024;
     const MAX_SLAB_CAPACITY: usize = 1024 * 1024;
     const MIN_READ_CAPACITY: usize = 64 * 1024;
     const MAX_READ_CAPACITY: usize = 256 * 1024;
 
-    let mut slab_capacity = INITIAL_SLAB_CAPACITY;
-    let mut min_read_capacity = MIN_READ_CAPACITY;
-    let mut buf = BytesMut::with_capacity(slab_capacity);
+    let mut pooled = PooledBytesMut::acquire(START_SLAB_CAPACITY);
+    let buf = &mut pooled.0;
+    let mut slab_capacity = if buf.capacity() >= BULK_SLAB_CAPACITY {
+        BULK_SLAB_CAPACITY
+    } else {
+        START_SLAB_CAPACITY
+    };
+    let mut min_read_capacity = if slab_capacity >= BULK_SLAB_CAPACITY {
+        MIN_READ_CAPACITY
+    } else {
+        START_SLAB_CAPACITY
+    };
     let mut total = 0u64;
     let mut eof = false;
 
@@ -588,7 +647,7 @@ async fn copy_tcp_to_quic_counted(
         if buf.capacity() < min_read_capacity {
             buf.reserve(slab_capacity);
         }
-        let n = tcp_read.read_buf(&mut buf).await?;
+        let n = tcp_read.read_buf(buf).await?;
         if n == 0 {
             break;
         }
@@ -596,7 +655,7 @@ async fn copy_tcp_to_quic_counted(
         // Quinn `conn.state.lock()` acquisitions and Bytes refcount splits on bulk flows.
         let mut pending_err = None;
         while buf.len() < min_read_capacity && buf.capacity() - buf.len() >= 16 * 1024 {
-            match tcp_read.as_ref().try_read_buf(&mut buf) {
+            match tcp_read.as_ref().try_read_buf(buf) {
                 Ok(0) => {
                     eof = true;
                     break;
@@ -611,8 +670,8 @@ async fn copy_tcp_to_quic_counted(
         }
         let chunk_len = buf.len();
         if chunk_len >= min_read_capacity {
-            slab_capacity = (slab_capacity * 2).min(MAX_SLAB_CAPACITY);
-            min_read_capacity = (min_read_capacity * 2).min(MAX_READ_CAPACITY);
+            slab_capacity = (slab_capacity * 2).clamp(BULK_SLAB_CAPACITY, MAX_SLAB_CAPACITY);
+            min_read_capacity = (min_read_capacity * 2).clamp(MIN_READ_CAPACITY, MAX_READ_CAPACITY);
         }
         let chunk = buf.split().freeze();
         quic_send.write_chunk(chunk).await?;

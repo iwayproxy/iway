@@ -1,5 +1,4 @@
 use anyhow::{Result, bail};
-use std::collections::VecDeque;
 use std::{net::SocketAddr, time::Duration};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
@@ -59,10 +58,10 @@ pub async fn connect(addr: SocketAddr) -> Result<TcpStream> {
 }
 
 /// Interleaves IPv4 and IPv6 addresses (RFC 8305) while preserving the leading family's
-/// priority and deduplicating identical socket addresses.
+/// priority and deduplicating identical socket addresses with minimal allocations.
 fn interleave_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
-    let mut primary = VecDeque::new();
-    let mut secondary = VecDeque::new();
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
     let mut first_is_v6: Option<bool> = None;
 
     for addr in addrs {
@@ -74,17 +73,27 @@ fn interleave_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAd
             &mut secondary
         };
         if !target.contains(&addr) {
-            target.push_back(addr);
+            target.push(addr);
         }
     }
 
+    if secondary.is_empty() {
+        return primary;
+    }
     let mut ordered = Vec::with_capacity(primary.len() + secondary.len());
-    while !primary.is_empty() || !secondary.is_empty() {
-        if let Some(a) = primary.pop_front() {
+    let mut p_iter = primary.into_iter();
+    let mut s_iter = secondary.into_iter();
+    loop {
+        let p = p_iter.next();
+        let s = s_iter.next();
+        if let Some(a) = p {
             ordered.push(a);
         }
-        if let Some(b) = secondary.pop_front() {
+        if let Some(b) = s {
             ordered.push(b);
+        }
+        if p.is_none() && s.is_none() {
+            break;
         }
     }
     ordered
