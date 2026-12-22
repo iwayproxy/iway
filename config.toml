@@ -1,7 +1,7 @@
 # iWay server configuration template
 # Pre-flight validate before starting or reloading:
 #   iway --check config.toml
-# Hot-reload users, TLS certs, fallback_addr, outbound ACL, and monitor auth/theme/refresh on Unix:
+# Hot-reload users, TLS certs, fallback_addr, [security] rules, and monitor auth/theme/refresh on Unix:
 #   kill -HUP <pid>
 
 [trojan]
@@ -60,16 +60,19 @@ shutdown_grace_period = 5
 enabled = false
 listen_addr = "127.0.0.1:9090"
 # auth_token = "replace-with-strong-token" # Hot-reloadable; supports Bearer and Basic auth
-refresh_interval_ms = 1000
+refresh_interval_ms = 1000 # Hot-reloadable (min 100 ms)
 max_clients = 16
-# theme = "midnight" # midnight | obsidian | terminal | daylight | nord | mono (hot-reloadable)
+# Default dashboard theme (hot-reloadable; also switchable live in the browser UI):
+#   midnight (default) | obsidian | terminal | daylight | nord | mono (Mono Instrument precision monochrome sheet)
+# theme = "midnight"
 
 [security]
+# All [security] fields are hot-reloadable via SIGHUP.
 auto_ban_enabled = true
 max_failures = 20
 window_secs = 300
 ban_duration_secs = 900
-# whitelist = ["127.0.0.1", "::1"] # Hot-reloadable
+# whitelist = ["127.0.0.1", "::1"]
 cert_check_interval_secs = 60
-# block_private_outbound = false # Hot-reloadable; set true on cloud VPSes to block SSRF to private/loopback/IMDS IPs
-# blocked_outbound_cidrs = ["169.254.169.254/32"] # Hot-reloadable
+# block_private_outbound = false # Set true on cloud VPSes to block SSRF to private/loopback/IMDS IPs
+# blocked_outbound_cidrs = ["169.254.169.254/32"]

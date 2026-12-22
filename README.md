@@ -59,6 +59,7 @@ Note:
   - Per-client bandwidth and security event tracking
 - **Real-time runtime monitor & observability**:
   - Optional Axum HTTP/SSE dashboard (`/`), JSON status/history/events APIs, health check (`/healthz`), and alert-ready Prometheus exposition endpoint (`/metrics`, with `# HELP` descriptions, rolling `tx`/`rx` bytes/sec gauges, `iway_server_up`, configured connection caps, TUIC/Trojan TCP & UDP packet/byte counters, process health, TLS cert expiry, security ACL/ban counters, DNS cache stats, and Linux `io_uring`/splice/kTLS counters)
+  - 6 built-in themes (`midnight`, `obsidian`, `terminal`, `daylight`, `nord`, and `mono` — *Mono Instrument* flat monochrome sheet) with live theme switching, `Comfortable`/`Compact` density toggle, tactile micro-visualizations (2×22 live TX/RX dot strip, 2×16 dot-matrix connection slot gauges, 8-column vertical relay block meter, segmented split bars), interactive hover-crosshair SVG charts (`5m`–`7d`), live connection/client/security inspection with search, CSV/JSON export, and manual IP ban/unban controls
   - Constant-time Bearer/Basic authentication with per-IP brute-force rate limiting
 - **Automatic loopback hairpinning** when the proxy target resolves to the server itself:
 
@@ -125,7 +126,7 @@ src/
 ├── protocol/                    # Decoupled wire framing & shared address codecs (Trojan & TUIC v5)
 └── server/                      # Protocol servers, TLS, and optional runtime monitor
     ├── mod.rs                   # ServerManager lifecycle, typed ManagedServer/StagedReload, & 2-phase hot-reload
-    ├── monitor/                 # Optional (`monitor` feature) HTTP/SSE monitor, auth, dashboard, & /metrics
+    ├── monitor/                 # Optional (`monitor` feature) HTTP/SSE monitor, auth, 6-theme dashboard (incl. `mono`), & /metrics
     ├── resolver.rs              # Peer-aware dynamic TLS certificate resolver
     ├── tls.rs                   # Post-quantum TLS 1.3 provider, Ticketer, & TlsCertManager
     ├── trojan.rs                # Trojan TLS server (FastTlsAcceptor, opt-in SO_REUSEPORT & kTLS)
@@ -206,19 +207,22 @@ benches/
    enabled = false
    listen_addr = "127.0.0.1:9090"
    # auth_token = "replace-with-strong-token" # Hot-reloadable; supports Bearer and Basic auth
-   refresh_interval_ms = 1000
+   refresh_interval_ms = 1000 # Hot-reloadable (min 100 ms)
    max_clients = 16
-   # theme = "midnight" # midnight | obsidian | terminal | daylight | nord | mono (hot-reloadable)
+   # Default dashboard theme (hot-reloadable; also switchable live in the browser UI):
+   #   midnight (default) | obsidian | terminal | daylight | nord | mono (Mono Instrument precision monochrome sheet)
+   # theme = "midnight"
 
    [security]
+   # All [security] fields are hot-reloadable via SIGHUP.
    auto_ban_enabled = true
    max_failures = 20
    window_secs = 300
    ban_duration_secs = 900
-   # whitelist = ["127.0.0.1", "::1"] # Hot-reloadable
+   # whitelist = ["127.0.0.1", "::1"]
    cert_check_interval_secs = 60
-   # block_private_outbound = false # Hot-reloadable; set true on cloud VPSes to block SSRF to private/loopback/IMDS IPs
-   # blocked_outbound_cidrs = ["169.254.169.254/32"] # Hot-reloadable
+   # block_private_outbound = false # Set true on cloud VPSes to block SSRF to private/loopback/IMDS IPs
+   # blocked_outbound_cidrs = ["169.254.169.254/32"]
    ```
 
 4. **Validate & Run the Binary**
@@ -275,6 +279,25 @@ When `[monitor].enabled = true`, the HTTP server exposes:
 | `/api/security/unban` | `POST` | Manually unban an IP address |
 
 When `auth_token` is configured, authenticate with either `Authorization: Bearer <token>` or HTTP Basic auth (any username, password = `<token>`).
+
+### Dashboard Themes & Telemetry UI
+
+The HTML dashboard at `/` supports 6 built-in themes configured via `[monitor].theme` (hot-reloadable on `SIGHUP`) and switchable live from the header dropdown (persisted per browser in `localStorage`):
+
+| Theme | Label | Style |
+| --- | --- | --- |
+| `midnight` | Midnight Ops *(default)* | Deep slate dark dashboard with cyan/emerald telemetry accents |
+| `obsidian` | Obsidian Minimal | High-contrast near-black dark surface with restrained neutral chrome |
+| `terminal` | Terminal Console | Monospace CRT-inspired phosphor green/amber console aesthetic |
+| `daylight` | Daylight Clean | Bright high-legibility light dashboard |
+| `nord` | Nordic Frost | Cool Arctic dark palette inspired by Nord |
+| `mono` | Mono Instrument | Flat paper-white hardware-monitor sheet (`#FFFFFF` on `#F5F5F7`) with `1px` hairlines, strict `#141416`/`#76767E` monochrome typography, segmented pill controls, right-aligned chart axes, horizontal line-swatch legends, and zero-fill precision ink waveforms |
+
+Dashboard highlights:
+
+- **Tactile micro-visualizations**: 2×22 live TX/RX activity dot strip on the Throughput card, 2×16 rounded-square dot-matrix gauges for TUIC & Trojan connection slots in `mono` mode, an 8-column vertical fill block meter for Active Relays & UDP, and horizontal segmented split bars for Active Connections and Total Transferred.
+- **Interactive multi-range history (`5m`, `15m`, `1h`, `6h`, `24h`, `7d`)**: hover crosshairs, peak/live readouts, and automatic zero-allocation history sampling when no browser is connected.
+- **Live inspection & operations**: `Comfortable` / `Compact` density toggle, tabbed `Outgoing`, `Incoming`, `Recent Closed`, `Clients`, and `Security Events` views, instant search & `Failures Only` filtering, automatic pause while text is selected, one-click `CSV` / `JSON` export, and manual `+ Ban IP` / unban actions.
 
 ## Testing & Benchmarks
 
