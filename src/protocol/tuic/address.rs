@@ -1,4 +1,8 @@
-use std::{fmt, net::SocketAddr, result};
+use std::{
+    fmt,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    result,
+};
 
 use anyhow::{Context, Result};
 use bytes::BufMut;
@@ -75,19 +79,44 @@ impl Address {
         let Some(&type_byte) = buf.first() else {
             return Err(err_eof_addr_type());
         };
-        let kind = match type_byte {
-            0x01 => WireAddrKind::IpV4,
-            0x00 => WireAddrKind::Domain,
-            0x02 => WireAddrKind::IpV6,
-            0xFF => return Ok((Address::None, 1)),
-            other => return Err(err_invalid_addr_type(other)),
-        };
-        let (wire_addr, consumed) = parse_wire_addr_body(kind, &buf[1..])?;
-        let addr = match wire_addr {
-            BorrowedWireAddr::Socket(sa) => Address::Socket(sa),
-            BorrowedWireAddr::Domain(d, p) => Address::Domain(d.to_owned(), p),
-        };
-        Ok((addr, 1 + consumed))
+        match type_byte {
+            0x01 => {
+                if buf.len() < 7 {
+                    return Err(err_eof_addr_body("Unexpected EOF reading IPv4 address"));
+                }
+                let ip = Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
+                let port = u16::from_be_bytes([buf[5], buf[6]]);
+                Ok((
+                    Address::Socket(SocketAddr::V4(SocketAddrV4::new(ip, port))),
+                    7,
+                ))
+            }
+            0xFF => Ok((Address::None, 1)),
+            0x00 => {
+                let (wire_addr, consumed) = parse_wire_addr_body(WireAddrKind::Domain, &buf[1..])?;
+                let BorrowedWireAddr::Domain(d, p) = wire_addr else {
+                    unreachable!()
+                };
+                Ok((Address::Domain(d.to_owned(), p), 1 + consumed))
+            }
+            0x02 => {
+                if buf.len() < 19 {
+                    return Err(err_eof_addr_body("Unexpected EOF reading IPv6 address"));
+                }
+                let octets: [u8; 16] = buf[1..17].try_into().expect("16 bytes");
+                let port = u16::from_be_bytes([buf[17], buf[18]]);
+                Ok((
+                    Address::Socket(SocketAddr::V6(SocketAddrV6::new(
+                        Ipv6Addr::from(octets),
+                        port,
+                        0,
+                        0,
+                    ))),
+                    19,
+                ))
+            }
+            other => Err(err_invalid_addr_type(other)),
+        }
     }
 
     pub async fn read_from<R>(read: &mut R) -> Result<Self>
@@ -147,6 +176,12 @@ impl AddressType {
 #[inline(never)]
 fn err_eof_addr_type() -> anyhow::Error {
     anyhow::anyhow!("Unexpected EOF reading TUIC address type")
+}
+
+#[cold]
+#[inline(never)]
+fn err_eof_addr_body(msg: &'static str) -> anyhow::Error {
+    anyhow::anyhow!("{msg}")
 }
 
 #[cold]

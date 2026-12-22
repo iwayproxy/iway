@@ -47,7 +47,7 @@ async fn prometheus_metrics(State(state): State<MonitorState>) -> impl IntoRespo
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        render_prometheus_metrics(&state.metrics),
+        render_prometheus_metrics(&state.app),
     )
 }
 
@@ -60,7 +60,7 @@ struct HealthPayload {
 }
 
 async fn healthz(State(state): State<MonitorState>) -> impl IntoResponse {
-    let healthy = state.metrics.all_servers_running();
+    let healthy = state.app.metrics().all_servers_running();
     let code = if healthy {
         StatusCode::OK
     } else {
@@ -72,13 +72,13 @@ async fn healthz(State(state): State<MonitorState>) -> impl IntoResponse {
             status: if healthy { "ok" } else { "degraded" },
             version: crate::VERSION,
             git_commit: crate::GIT_COMMIT,
-            uptime_secs: state.metrics.uptime_secs(),
+            uptime_secs: state.app.metrics().uptime_secs(),
         }),
     )
 }
 
 async fn api_status(State(state): State<MonitorState>) -> impl IntoResponse {
-    Json(state.metrics.status_payload())
+    Json(state.app.status_payload())
 }
 
 async fn api_history(State(state): State<MonitorState>, uri: Uri) -> impl IntoResponse {
@@ -86,7 +86,7 @@ async fn api_history(State(state): State<MonitorState>, uri: Uri) -> impl IntoRe
         .query()
         .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("range=")));
     let range = HistoryRange::parse(range_str);
-    Json(state.metrics.history_payload(range))
+    Json(state.app.metrics().history_payload(range))
 }
 
 #[derive(Deserialize)]
@@ -146,7 +146,7 @@ async fn api_security_ban(
         .reason
         .filter(|r| !r.trim().is_empty())
         .unwrap_or_else(|| "Manual ban from Monitor".to_string());
-    state.metrics.ban_ip(ip, duration, reason, false);
+    state.app.ban_ip(ip, duration, reason, false);
     info!("[Monitor] Manually banned IP {} for {}s", ip, duration);
     SecurityActionResponse::ok(format!("Banned {ip} for {duration}s"))
 }
@@ -158,7 +158,7 @@ async fn api_security_unban(
     let Some(ip) = parse_canonical_ip(&payload.ip) else {
         return SecurityActionResponse::bad_request("Invalid IP address");
     };
-    let removed = state.metrics.unban_ip(ip);
+    let removed = state.app.unban_ip(ip);
     if removed {
         info!("[Monitor] Manually unbanned IP {}", ip);
     }
@@ -200,7 +200,7 @@ async fn api_events(State(state): State<MonitorState>) -> Response {
 
     let cancel_token = state.sse_revocation.load_full().as_ref().clone();
     let initial_payload =
-        serde_json::to_string(&state.metrics.status_payload()).unwrap_or_else(|_| "{}".to_string());
+        serde_json::to_string(&state.app.status_payload()).unwrap_or_else(|_| "{}".to_string());
     let rx = state.tx.subscribe();
 
     let initial_stream = tokio_stream::once(Ok::<Event, Infallible>(
@@ -227,7 +227,7 @@ async fn api_events(State(state): State<MonitorState>) -> Response {
 }
 
 async fn dashboard_page(State(state): State<MonitorState>) -> Html<String> {
-    let snapshot = state.metrics.snapshot();
+    let snapshot = state.app.snapshot();
     let theme = state.default_theme.load();
     Html(render_dashboard_html(&snapshot, theme.as_str()))
 }

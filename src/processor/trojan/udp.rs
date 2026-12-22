@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::common::ActivityTracker;
-use crate::metrics::{IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
-use crate::net::io_uring_engine::send_udp_batch_owned;
+use crate::metrics::{IncomingConnEntry, OutgoingConnGuard};
+use crate::net::io_uring_engine::send_udp_batch_owned_with;
 use crate::net::udp_batch::{RecvBatchControl, UDP_BATCH_SIZE, UdpRecvBatch};
 use crate::net::util::{
     ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets,
@@ -25,6 +25,7 @@ use crate::processor::outbound::{
     resolve_udp_target,
 };
 use crate::protocol::trojan::address::{Address, AddressType};
+use crate::runtime::AppContext;
 
 const UDP_FLUSH_BATCH_LIMIT: usize = 128 * 1024;
 
@@ -32,7 +33,7 @@ pub(super) struct UdpAssociateConfig {
     pub dns_timeout: Duration,
     pub idle_timeout: Duration,
     pub shutdown: CancellationToken,
-    pub metrics: Arc<ServerMetrics>,
+    pub app: Arc<AppContext>,
     pub client_addr: SocketAddr,
     pub incoming: Option<Arc<IncomingConnEntry>>,
 }
@@ -41,7 +42,7 @@ struct UdpAssocState {
     idle_timeout: Duration,
     cancel: CancellationToken,
     client_aborted: AtomicBool,
-    metrics: Arc<ServerMetrics>,
+    app: Arc<AppContext>,
     outgoing: OutgoingConnGuard,
     activity: ActivityTracker,
 }
@@ -80,9 +81,9 @@ pub(super) async fn handle_udp_associate_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let _udp_guard = cfg.metrics.trojan.track_udp_session();
+    let _udp_guard = cfg.app.metrics().trojan.track_udp_session();
     let client_addr_str = outgoing_client_addr(cfg.incoming.as_ref(), cfg.client_addr);
-    let outgoing = cfg.metrics.track_outgoing(
+    let outgoing = cfg.app.metrics().track_outgoing(
         "Trojan UDP",
         client_addr_str,
         "UDP Association",
@@ -111,7 +112,7 @@ where
         idle_timeout: cfg.idle_timeout,
         cancel: cancel.clone(),
         client_aborted: AtomicBool::new(false),
-        metrics: cfg.metrics,
+        app: cfg.app,
         outgoing,
         activity: ActivityTracker::new(),
     });
@@ -201,7 +202,7 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
             ctx.dns_timeout,
             "Trojan",
             ctx.client_addr,
-            Some(&ctx.state.metrics),
+            Some(&ctx.state.app),
         )
         .await
         {
@@ -246,10 +247,11 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
 impl UdpSendContext {
     #[inline]
     fn record_sent(&self, packets: u64, bytes: usize) {
-        self.state
-            .metrics
-            .trojan
-            .record_udp_tx(packets, bytes as u64, Some(&self.state.outgoing));
+        self.state.app.metrics().trojan.record_udp_tx(
+            packets,
+            bytes as u64,
+            Some(&self.state.outgoing),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -277,11 +279,12 @@ impl UdpSendContext {
             destination,
             send_batch,
             batch_slab,
-            &self.state.metrics,
+            &self.state.app,
             self.client_addr,
         );
         let batch_pkts = send_batch.len() as u64;
-        match send_udp_batch_owned(dual, send_batch).await {
+        let use_io_uring = self.state.app.io_uring_enabled();
+        match send_udp_batch_owned_with(dual, send_batch, use_io_uring).await {
             Ok(sent) => self.record_sent(batch_pkts, sent),
             Err(error)
                 if is_udp_unreachable_io_error(&error)
@@ -289,7 +292,7 @@ impl UdpSendContext {
                     && let Some(v4_addr) = lookup_allowed_v4_fallback(
                         OutboundTarget::from_trojan(dst),
                         target,
-                        Some(&self.state.metrics),
+                        Some(&self.state.app),
                     ) =>
             {
                 let v4_dest = map_for_dual_stack(v4_addr);
@@ -298,7 +301,7 @@ impl UdpSendContext {
                         *dest = v4_dest;
                     }
                 }
-                match send_udp_batch_owned(dual, send_batch).await {
+                match send_udp_batch_owned_with(dual, send_batch, use_io_uring).await {
                     Ok(sent) => {
                         self.state.outgoing.set_resolved_addr(v4_addr);
                         *last_resolved = Some(v4_addr);
@@ -332,7 +335,7 @@ impl UdpSendContext {
                     && let Some(v4_addr) = lookup_allowed_v4_fallback(
                         OutboundTarget::from_trojan(dst),
                         target,
-                        Some(&self.state.metrics),
+                        Some(&self.state.app),
                     ) =>
             {
                 match self.sockets.send_to(payload, v4_addr).await {
@@ -395,7 +398,7 @@ async fn run_udp_write_loop<W: AsyncWrite + Unpin>(
                         rx_packets += 1;
                     }
                 }
-                state.metrics.trojan.record_udp_rx(rx_packets, total_rx, Some(&state.outgoing));
+                state.app.metrics().trojan.record_udp_rx(rx_packets, total_rx, Some(&state.outgoing));
                 let write_res = tokio::select! {
                     biased;
                     _ = state.cancel.cancelled() => break,
@@ -526,7 +529,7 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
     expected_destination: SocketAddr,
     out: &mut Vec<(SocketAddr, Bytes)>,
     slab: &mut BytesMut,
-    metrics: &ServerMetrics,
+    app: &AppContext,
     client_addr: SocketAddr,
 ) {
     use tokio::io::AsyncBufRead;
@@ -535,14 +538,15 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
     let (_, buf_reader) = stream_reader.get_mut();
     while out.len() < UDP_BATCH_SIZE {
         let buf = buf_reader.buffer();
-        let Some((consumed, target_opt, payload)) = parse_buffered_trojan_udp_frame(buf) else {
+        let Some((consumed, target_opt, payload)) = parse_buffered_trojan_udp_frame(buf, app.dns())
+        else {
             break;
         };
         let Some(target) = target_opt else {
             // Uncached domain: stop batching so the normal async path resolves it.
             break;
         };
-        let Some(allowed_target) = allow_udp_target(target, "Trojan", client_addr, Some(metrics))
+        let Some(allowed_target) = allow_udp_target(target, "Trojan", client_addr, Some(app))
         else {
             std::pin::Pin::new(&mut *buf_reader).consume(consumed);
             continue;
@@ -565,7 +569,10 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
 
 /// Parses a complete Trojan UDP frame from an in-memory buffer slice without consuming it.
 /// Returns `None` if the frame is incomplete or malformed (caller falls back to async reader).
-fn parse_buffered_trojan_udp_frame(buf: &[u8]) -> Option<(usize, Option<SocketAddr>, &[u8])> {
+fn parse_buffered_trojan_udp_frame<'a>(
+    buf: &'a [u8],
+    dns: &crate::net::dns::DnsResolver,
+) -> Option<(usize, Option<SocketAddr>, &'a [u8])> {
     let atyp = AddressType::from_u8(*buf.first()?).ok()?;
     let (target, body_len) = OutboundTarget::parse_wire_body(atyp.wire_kind(), &buf[1..])?;
     let pos = 1 + body_len;
@@ -576,7 +583,7 @@ fn parse_buffered_trojan_udp_frame(buf: &[u8]) -> Option<(usize, Option<SocketAd
     let payload_start = pos + 4;
     let payload_end = payload_start.checked_add(payload_len)?;
     let payload = buf.get(payload_start..payload_end)?;
-    Some((payload_end, target.resolve_cached(), payload))
+    Some((payload_end, target.resolve_cached(dns), payload))
 }
 
 async fn read_trojan_udp_frame<R: AsyncRead + Unpin>(
@@ -740,7 +747,7 @@ mod tests {
         });
 
         let (mut client, server) = tokio::io::duplex(4096);
-        let metrics = Arc::new(ServerMetrics::new());
+        let app = Arc::new(AppContext::new());
         let shutdown = CancellationToken::new();
         let client_addr: SocketAddr = "127.0.0.1:50000".parse().unwrap();
 
@@ -751,7 +758,7 @@ mod tests {
                 dns_timeout: Duration::from_secs(1),
                 idle_timeout: Duration::from_millis(120),
                 shutdown,
-                metrics,
+                app,
                 client_addr,
                 incoming: None,
             },
@@ -812,7 +819,7 @@ mod tests {
         });
 
         let (mut client, server) = tokio::io::duplex(4096);
-        let metrics = Arc::new(ServerMetrics::new());
+        let app = Arc::new(AppContext::new());
         let shutdown = CancellationToken::new();
         let client_addr: SocketAddr = "127.0.0.1:50001".parse().unwrap();
 
@@ -823,7 +830,7 @@ mod tests {
                 dns_timeout: Duration::from_secs(1),
                 idle_timeout: Duration::from_millis(240),
                 shutdown: shutdown.clone(),
-                metrics,
+                app,
                 client_addr,
                 incoming: None,
             },
@@ -921,7 +928,7 @@ mod tests {
         }
 
         let (client, server) = tokio::io::duplex(4096);
-        let metrics = Arc::new(ServerMetrics::new());
+        let app = Arc::new(AppContext::new());
         let shutdown = CancellationToken::new();
         let client_addr: SocketAddr = "127.0.0.1:50002".parse().unwrap();
 
@@ -932,7 +939,7 @@ mod tests {
                 dns_timeout: Duration::from_secs(1),
                 idle_timeout: Duration::from_secs(30),
                 shutdown,
-                metrics,
+                app,
                 client_addr,
                 incoming: None,
             },

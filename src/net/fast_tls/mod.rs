@@ -1,0 +1,395 @@
+//! High-throughput, zero-thrash TLS 1.3 server stream built directly on
+//! `rustls::server::UnbufferedServerConnection`.
+//!
+//! Why this beats `tokio_rustls::TlsStream` (`rustls::ServerConnection`) by 2–4x on bulk relays:
+//! 1. Standard `rustls::ServerConnection` uses `DeframerVecBuffer::READ_SIZE = 4096` and calls
+//!    `shrink_to(4096)` after every record — causing 5 `read(2)` syscalls + 5 reallocs/zero-fills
+//!    per 16 KiB TLS record. `FastTlsStream` reads up to 256 KiB (~16 TLS records) in a single
+//!    syscall into a pooled slab buffer that is never shrunk.
+//! 2. Standard `rustls` allocates a fresh `Vec<u8>` per 16 KiB encrypted record in `ChunkVecBuffer`.
+//!    `FastTlsStream` encrypts entire 256 KiB batches directly into a single contiguous pooled
+//!    320 KiB ciphertext slab (zero per-record heap allocations) and flushes in one `write(2)`.
+//! 3. `poll_read` drains multiple decrypted records directly into the caller's `ReadBuf` without
+//!    bouncing through an extra intermediate buffer when space is available.
+
+mod handshake;
+mod relay;
+mod stream;
+
+use std::cell::RefCell;
+use std::io;
+
+use crate::common::buf_pool;
+
+pub use handshake::FastTlsAcceptor;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use handshake::{HandshakeBufs, encode_handshake_tls_data};
+pub use relay::relay_fast_tls;
+pub use stream::FastTlsStream;
+
+pub(super) const HANDSHAKE_RX_CAP: usize = 16 * 1024;
+pub(super) const HANDSHAKE_TX_CAP: usize = 16 * 1024;
+pub(crate) const MAX_HANDSHAKE_BUF: usize = 64 * 1024;
+
+pub(super) const BULK_RX_CIPHER_CAP: usize = 256 * 1024;
+pub(super) const BULK_TX_CIPHER_CAP: usize = 320 * 1024;
+pub(super) const TLS_RECORD_MAX_PLAINTEXT: usize = 16 * 1024;
+pub(super) const TLS_RECORD_OVERHEAD: usize = 22; // 5B header + 1B inner content type + 16B AEAD tag
+pub(super) const TLS_RECORD_MAX_WIRE: usize = TLS_RECORD_MAX_PLAINTEXT + TLS_RECORD_OVERHEAD;
+pub(super) const MAX_PLAIN_PER_ENCRYPT: usize = 256 * 1024;
+
+const POOL_MAX_SLABS_PER_THREAD: usize = 8;
+const MAX_POOLED_SLAB_CAP: usize = 1024 * 1024;
+pub(super) const BULK_PROMOTE_BYTES: usize = 8 * 1024;
+
+thread_local! {
+    static TLS_RX_SLAB_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static TLS_TX_SLAB_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static TLS_HS_RX_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static TLS_HS_TX_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+pub(super) fn acquire_hs_rx() -> Vec<u8> {
+    buf_pool::acquire_cap(&TLS_HS_RX_POOL, HANDSHAKE_RX_CAP)
+}
+
+#[inline]
+pub(super) fn acquire_hs_tx() -> Vec<u8> {
+    buf_pool::acquire_len(&TLS_HS_TX_POOL, HANDSHAKE_TX_CAP)
+}
+
+#[inline]
+pub(super) fn release_hs_rx(buf: Vec<u8>) {
+    buf_pool::release_cap(
+        &TLS_HS_RX_POOL,
+        buf,
+        HANDSHAKE_RX_CAP,
+        MAX_HANDSHAKE_BUF,
+        POOL_MAX_SLABS_PER_THREAD,
+    );
+}
+
+#[inline]
+pub(super) fn release_hs_tx(buf: Vec<u8>) {
+    buf_pool::release_len(
+        &TLS_HS_TX_POOL,
+        buf,
+        HANDSHAKE_TX_CAP,
+        MAX_HANDSHAKE_BUF,
+        POOL_MAX_SLABS_PER_THREAD,
+    );
+}
+
+#[inline]
+pub(super) fn acquire_rx_slab(min_cap: usize) -> Vec<u8> {
+    buf_pool::acquire_cap(&TLS_RX_SLAB_POOL, min_cap)
+}
+
+/// Acquires a pre-initialized TX slab (`len >= min_len`) with zero `memset(0)` on pool hit.
+#[inline]
+pub(super) fn acquire_tx_slab(min_len: usize) -> Vec<u8> {
+    buf_pool::acquire_len(&TLS_TX_SLAB_POOL, min_len)
+}
+
+#[inline]
+pub(super) fn release_rx_slab(buf: Vec<u8>) {
+    buf_pool::release_cap(
+        &TLS_RX_SLAB_POOL,
+        buf,
+        BULK_RX_CIPHER_CAP,
+        MAX_POOLED_SLAB_CAP,
+        POOL_MAX_SLABS_PER_THREAD,
+    );
+}
+
+#[inline]
+pub(super) fn release_tx_slab(buf: Vec<u8>) {
+    buf_pool::release_len(
+        &TLS_TX_SLAB_POOL,
+        buf,
+        BULK_TX_CIPHER_CAP,
+        MAX_POOLED_SLAB_CAP,
+        POOL_MAX_SLABS_PER_THREAD,
+    );
+}
+
+#[inline]
+pub(super) fn tls_err(err: rustls::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, err)
+}
+
+#[inline]
+pub(super) fn max_plaintext_for_cipher_space(avail_cipher: usize) -> usize {
+    let full_records = avail_cipher / TLS_RECORD_MAX_WIRE;
+    if full_records > 0 {
+        (full_records * TLS_RECORD_MAX_PLAINTEXT).min(MAX_PLAIN_PER_ENCRYPT)
+    } else {
+        avail_cipher.saturating_sub(TLS_RECORD_OVERHEAD)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::resolver::PeerAwareCertResolver;
+    use crate::server::tls::{
+        TLS_PROTOCOL_VERSIONS, build_certified_key, build_tls_provider, build_tls_server_config,
+        load_certs, load_key,
+    };
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    #[derive(Debug)]
+    struct AcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    fn test_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let certs = load_certs(&dir.join("server.crt")).unwrap();
+        let key = load_key(&dir.join("server.key")).unwrap();
+        let resolver = Arc::new(PeerAwareCertResolver::new(
+            build_certified_key(certs, key).unwrap(),
+        ));
+        let server_cfg = Arc::new(build_tls_server_config(resolver).unwrap());
+        let provider = build_tls_provider();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+                .with_no_client_auth(),
+        );
+        (server_cfg, client_cfg)
+    }
+
+    #[tokio::test]
+    async fn fast_tls_stream_round_trips_bulk_bidirectional_and_half_close() {
+        let (server_cfg, client_cfg) = test_configs();
+        let acceptor = FastTlsAcceptor::new(server_cfg);
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let upload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        let download: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+
+        let expected_up = upload.clone();
+        let send_down = download.clone();
+        let server_task = tokio::spawn(async move {
+            let mut tls = acceptor.accept(server_io).await.unwrap();
+            let mut got = Vec::new();
+            tls.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, expected_up);
+            tls.write_all(&send_down).await.unwrap();
+            tls.shutdown().await.unwrap();
+        });
+
+        let mut client = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .unwrap();
+        client.write_all(&upload).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut got_down = Vec::new();
+        client.read_to_end(&mut got_down).await.unwrap();
+
+        server_task.await.unwrap();
+        assert_eq!(got_down, download);
+    }
+
+    #[tokio::test]
+    async fn fast_tls_stream_write_vectored_round_trips_multi_slice_batches() {
+        let (server_cfg, client_cfg) = test_configs();
+        let acceptor = FastTlsAcceptor::new(server_cfg);
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let part_a = b"HTTP/1.1 200 OK\r\nContent-Length: 98304\r\n\r\n".to_vec();
+        let part_b: Vec<u8> = (0..(32 * 1024)).map(|i| (i % 251) as u8).collect();
+        let part_c: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 13) % 251) as u8).collect();
+
+        let mut expected = Vec::with_capacity(part_a.len() + part_b.len() + part_c.len());
+        expected.extend_from_slice(&part_a);
+        expected.extend_from_slice(&part_b);
+        expected.extend_from_slice(&part_c);
+
+        let server_task = tokio::spawn(async move {
+            let mut tls = acceptor.accept(server_io).await.unwrap();
+            assert!(tls.is_write_vectored());
+
+            let mut slices_storage = [
+                io::IoSlice::new(&part_a),
+                io::IoSlice::new(&part_b),
+                io::IoSlice::new(&part_c),
+            ];
+            let mut slices: &mut [io::IoSlice<'_>] = &mut slices_storage;
+            while !slices.is_empty() {
+                let n =
+                    std::future::poll_fn(|cx| Pin::new(&mut tls).poll_write_vectored(cx, slices))
+                        .await
+                        .unwrap();
+                assert!(n > 0);
+                io::IoSlice::advance_slices(&mut slices, n);
+            }
+            tls.shutdown().await.unwrap();
+        });
+
+        let mut client = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+
+        server_task.await.unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn fast_tls_download_over_narrow_backpressured_pipe_transfers_intact() {
+        let (server_cfg, client_cfg) = test_configs();
+        let acceptor = FastTlsAcceptor::new(server_cfg);
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        // 4 KiB client transport pipe forces frequent `WouldBlock` partial writes inside
+        // `FastTlsStream::prepare_tx_slab` while upstream feeds 1.5 MiB into `relay_tcp`.
+        let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+        let (proxy_right, mut upstream) = tokio::io::duplex(128 * 1024);
+        let download: Vec<u8> = (0..(1536 * 1024))
+            .map(|i| ((i * 19 + 5) % 251) as u8)
+            .collect();
+        let expected = download.clone();
+
+        let upstream_task = tokio::spawn(async move {
+            upstream.write_all(&download).await.unwrap();
+            upstream.shutdown().await.unwrap();
+        });
+
+        let server_task = tokio::spawn(async move {
+            let tls = acceptor.accept(server_io).await.unwrap();
+            crate::net::relay::relay_tcp(tls, proxy_right, 512 * 1024)
+                .await
+                .unwrap();
+        });
+
+        let mut client = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .unwrap();
+        let mut got = Vec::with_capacity(expected.len());
+        let mut buf = [0u8; 3000];
+        loop {
+            let n = client.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        client.shutdown().await.unwrap();
+
+        upstream_task.await.unwrap();
+        server_task.await.unwrap();
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn relay_fast_tls_zero_copy_upload_and_download_under_backpressure() {
+        let (server_cfg, client_cfg) = test_configs();
+        let acceptor = FastTlsAcceptor::new(server_cfg);
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        // Narrow 4 KiB upstream pipe forces partial vectored writes and spillover into rx_plain.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (proxy_right, mut upstream) = tokio::io::duplex(4 * 1024);
+        let upload: Vec<u8> = (0..(1024 * 1024))
+            .map(|i| ((i * 23 + 7) % 251) as u8)
+            .collect();
+        let download: Vec<u8> = (0..(512 * 1024))
+            .map(|i| ((i * 31 + 11) % 251) as u8)
+            .collect();
+        let expected_up = upload.clone();
+        let send_down = download.clone();
+
+        let upstream_task = tokio::spawn(async move {
+            let mut got_up = Vec::with_capacity(expected_up.len());
+            let mut buf = [0u8; 3000];
+            loop {
+                let n = upstream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got_up.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(got_up, expected_up);
+            upstream.write_all(&send_down).await.unwrap();
+            upstream.shutdown().await.unwrap();
+        });
+
+        let server_task = tokio::spawn(async move {
+            let tls = acceptor.accept(server_io).await.unwrap();
+            relay_fast_tls(tls, proxy_right, 256 * 1024).await.unwrap();
+        });
+
+        let mut client = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .unwrap();
+        client.write_all(&upload).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut got_down = Vec::with_capacity(download.len());
+        client.read_to_end(&mut got_down).await.unwrap();
+
+        upstream_task.await.unwrap();
+        server_task.await.unwrap();
+        assert_eq!(got_down, download);
+    }
+}

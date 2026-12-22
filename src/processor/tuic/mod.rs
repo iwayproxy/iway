@@ -6,6 +6,8 @@ mod reassembly;
 pub mod session;
 
 use anyhow::Result;
+use bytes::Bytes;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +15,10 @@ use quinn::Connection;
 use tracing::debug;
 
 use crate::authenticate::tuic::TuicAuthenticationManager;
-use crate::metrics::{ClientEventKind, ServerMetrics};
+use crate::metrics::ClientEventKind;
+use crate::net::io_uring_engine::send_udp_batch_owned_with;
+use crate::net::udp_batch::UDP_BATCH_SIZE;
+use crate::net::util::{is_udp_unreachable_io_error, map_for_dual_stack};
 use crate::processor::outbound::{OutboundTarget, allow_udp_target, lookup_allowed_v4_fallback};
 use crate::processor::tuic::command::CommandUniprocessor;
 use crate::processor::tuic::context::{RuntimeContext, TaskGroup};
@@ -21,6 +26,7 @@ use crate::processor::tuic::session::{UdpRelayMode, UdpSession};
 use crate::protocol::tuic::address::AddressType as TuicAddressType;
 use crate::protocol::tuic::command::{Command, CommandType};
 use crate::protocol::tuic::header::Header;
+use crate::runtime::AppContext;
 
 struct FastDatagramPacket<'a> {
     assoc_id: u16,
@@ -67,7 +73,7 @@ pub(crate) struct TuicConnectionProcessor {
     connection_tasks: Arc<tokio::sync::Semaphore>,
     max_datagrams_per_connection: usize,
     command_read_timeout: Duration,
-    metrics: Arc<ServerMetrics>,
+    app: Arc<AppContext>,
 }
 
 impl TuicConnectionProcessor {
@@ -82,7 +88,7 @@ impl TuicConnectionProcessor {
             context: Arc::clone(&context),
             command_processor: Arc::clone(&self.command_processor),
             connection: Arc::clone(&connection),
-            metrics: Arc::clone(&self.metrics),
+            app: Arc::clone(&self.app),
             global_slots: Arc::clone(&self.connection_tasks),
             pre_auth_wait_slots: Arc::new(tokio::sync::Semaphore::new(16)),
         });
@@ -177,88 +183,236 @@ impl TuicConnectionProcessor {
         let connection_tasks = Arc::clone(&self.connection_tasks);
         let mut command_tasks = TaskGroup::new("TUIC datagram command");
         let mut cached_session: Option<(u16, UdpSession)> = None;
+        let mut burst: Vec<Bytes> = Vec::with_capacity(UDP_BATCH_SIZE);
+        let mut send_batch: Vec<(SocketAddr, Bytes)> = Vec::with_capacity(UDP_BATCH_SIZE);
 
         loop {
             command_tasks.reap_ready();
-            tokio::select! {
+            burst.clear();
+            let first = tokio::select! {
                 biased;
                 _ = connection.closed() => break,
                 Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
                     command_tasks.log_result(result);
+                    continue;
                 }
-                received = connection.read_datagram() => {
-                    let bytes = match received {
-                        Ok(bytes) => bytes,
-                        Err(_) => break,
-                    };
-                    if self.try_handle_fast_datagram(
-                        &bytes,
+                received = connection.read_datagram() => match received {
+                    Ok(bytes) => bytes,
+                    Err(_) => break,
+                },
+            };
+
+            // Drain any additional already-queued QUIC datagrams without re-entering
+            // `tokio::select!`. Single interactive datagrams bypass batching completely.
+            let mut conn_closed = false;
+            if let Some(next_res) = try_read_datagram_nowait(&connection) {
+                burst.push(first);
+                match next_res {
+                    Ok(bytes) => {
+                        burst.push(bytes);
+                        while burst.len() < UDP_BATCH_SIZE {
+                            match try_read_datagram_nowait(&connection) {
+                                Some(Ok(bytes)) => burst.push(bytes),
+                                Some(Err(_)) => {
+                                    conn_closed = true;
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                    Err(_) => conn_closed = true,
+                }
+            } else {
+                // Zero-allocation single-packet fast path (0 added latency for interactive UDP).
+                if !self.try_handle_fast_datagram(
+                    &first,
+                    &context,
+                    &connection,
+                    &mut cached_session,
+                ) {
+                    self.handle_slow_datagram(
+                        first,
                         &context,
                         &connection,
                         &mut cached_session,
-                    ) {
-                        continue;
-                    }
+                        &datagram_slots,
+                        &conn_task_slots,
+                        &connection_tasks,
+                        &mut command_tasks,
+                    );
+                }
+                continue;
+            }
 
-                    let Ok(command) = Command::parse_bytes(bytes) else {
-                        debug!("Failed to parse command from QUIC datagram");
+            // Burst path (2..=64 datagrams): coalesce fast-path packets targeting the same
+            // initialized dual-stack session into a single `sendmmsg`/`io_uring` submission
+            // using zero-copy `Bytes::slice_ref`.
+            let use_io_uring = self.app.io_uring_enabled();
+            let mut batch_session: Option<(u16, UdpSession, SocketAddr)> = None;
+            send_batch.clear();
+
+            for bytes in burst.drain(..) {
+                if let Some(fast) = parse_fast_datagram_packet(&bytes)
+                    && let Some(raw_addr) = fast.target.resolve_cached(self.app.dns())
+                {
+                    let Some(remote_addr) = allow_udp_target(
+                        raw_addr,
+                        "TUIC v5",
+                        connection.remote_address(),
+                        Some(&self.app),
+                    ) else {
+                        debug!("Blocked TUIC fast-path UDP destination {}", raw_addr);
                         continue;
                     };
-                    match command {
-                        Command::Heartbeat(_) => {
-                            debug!("Processing heartbeat from {}", connection.remote_address());
-                        }
-                        Command::Dissociate(dissociate) => {
-                            if cached_session
-                                .as_ref()
-                                .is_some_and(|(id, _)| *id == dissociate.assoc_id())
-                            {
-                                cached_session = None;
+                    let session_ok = match &cached_session {
+                        Some((id, s)) if *id == fast.assoc_id && !s.is_closed() => true,
+                        _ => match context.get_session(fast.assoc_id) {
+                            Ok(s) => {
+                                cached_session = Some((fast.assoc_id, s));
+                                true
                             }
-                            context.remove_session(dissociate.assoc_id());
+                            Err(error) => {
+                                debug!("Dropped TUIC fast-path UDP datagram: {}", error);
+                                false
+                            }
+                        },
+                    };
+                    if !session_ok {
+                        continue;
+                    }
+                    let session = &cached_session.as_ref().expect("populated above").1;
+                    if session.dual_socket_if_ready().is_some() {
+                        if let Some((cur_id, _, _)) = &batch_session
+                            && *cur_id != fast.assoc_id
+                        {
+                            let (_, prev_session, prev_remote) =
+                                batch_session.take().expect("checked above");
+                            flush_tuic_udp_batch(
+                                &prev_session,
+                                prev_remote,
+                                &mut send_batch,
+                                use_io_uring,
+                            )
+                            .await;
                         }
-                        Command::Authenticate(_) | Command::Connect(_) => {
-                            debug!("Rejected non-datagram TUIC command received via QUIC datagram");
+                        session.set_last_target_if_changed(remote_addr, || fast.target.to_string());
+                        if batch_session.is_none() {
+                            batch_session = Some((fast.assoc_id, session.clone(), remote_addr));
+                        } else if let Some((_, _, last_remote)) = &mut batch_session {
+                            *last_remote = remote_addr;
                         }
-                        Command::Packet(packet) => {
-                            // Never block the datagram receive loop on slow-path task saturation:
-                            // UDP datagrams are unreliable, and blocking here would head-of-line
-                            // stall fast-path UDP, Heartbeat, and Dissociate on this connection.
-                            let Ok(permit) = Arc::clone(&datagram_slots).try_acquire_owned() else {
-                                debug!("Dropped TUIC slow-path UDP datagram (per-connection datagram cap)");
-                                continue;
-                            };
-                            let Ok(conn_permit) = Arc::clone(&conn_task_slots).try_acquire_owned() else {
-                                debug!("Dropped TUIC slow-path UDP datagram (per-connection task cap)");
-                                continue;
-                            };
-                            let Ok(task_permit) = Arc::clone(&connection_tasks).try_acquire_owned() else {
-                                debug!("Dropped TUIC slow-path UDP datagram (global task cap)");
-                                continue;
-                            };
-
-                            let context = Arc::clone(&context);
-                            let command_processor = Arc::clone(&self.command_processor);
-                            let connection = Arc::clone(&connection);
-                            command_tasks.spawn(async move {
-                                let _permits = (permit, conn_permit, task_permit);
-                                command_processor
-                                    .process(
-                                        context,
-                                        connection,
-                                        Command::Packet(packet),
-                                        UdpRelayMode::Native,
-                                    )
-                                    .await
-                            });
-                        }
+                        send_batch.push((
+                            map_for_dual_stack(remote_addr),
+                            bytes.slice_ref(fast.payload),
+                        ));
+                        continue;
                     }
                 }
+
+                // Flush any pending fast-path batch before handling a slow/control datagram so
+                // packet ordering stays exact.
+                if let Some((_, prev_session, prev_remote)) = batch_session.take() {
+                    flush_tuic_udp_batch(&prev_session, prev_remote, &mut send_batch, use_io_uring)
+                        .await;
+                }
+                if !self.try_handle_fast_datagram(
+                    &bytes,
+                    &context,
+                    &connection,
+                    &mut cached_session,
+                ) {
+                    self.handle_slow_datagram(
+                        bytes,
+                        &context,
+                        &connection,
+                        &mut cached_session,
+                        &datagram_slots,
+                        &conn_task_slots,
+                        &connection_tasks,
+                        &mut command_tasks,
+                    );
+                }
+            }
+
+            if let Some((_, prev_session, prev_remote)) = batch_session.take() {
+                flush_tuic_udp_batch(&prev_session, prev_remote, &mut send_batch, use_io_uring)
+                    .await;
+            }
+            if conn_closed {
+                break;
             }
         }
 
         command_tasks.abort_and_drain().await;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_slow_datagram(
+        &self,
+        bytes: Bytes,
+        context: &Arc<RuntimeContext>,
+        connection: &Arc<Connection>,
+        cached_session: &mut Option<(u16, UdpSession)>,
+        datagram_slots: &Arc<tokio::sync::Semaphore>,
+        conn_task_slots: &Arc<tokio::sync::Semaphore>,
+        connection_tasks: &Arc<tokio::sync::Semaphore>,
+        command_tasks: &mut TaskGroup,
+    ) {
+        let Ok(command) = Command::parse_bytes(bytes) else {
+            debug!("Failed to parse command from QUIC datagram");
+            return;
+        };
+        match command {
+            Command::Heartbeat(_) => {
+                debug!("Processing heartbeat from {}", connection.remote_address());
+            }
+            Command::Dissociate(dissociate) => {
+                if cached_session
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == dissociate.assoc_id())
+                {
+                    *cached_session = None;
+                }
+                context.remove_session(dissociate.assoc_id());
+            }
+            Command::Authenticate(_) | Command::Connect(_) => {
+                debug!("Rejected non-datagram TUIC command received via QUIC datagram");
+            }
+            Command::Packet(packet) => {
+                // Never block the datagram receive loop on slow-path task saturation:
+                // UDP datagrams are unreliable, and blocking here would head-of-line
+                // stall fast-path UDP, Heartbeat, and Dissociate on this connection.
+                let Ok(permit) = Arc::clone(datagram_slots).try_acquire_owned() else {
+                    debug!("Dropped TUIC slow-path UDP datagram (per-connection datagram cap)");
+                    return;
+                };
+                let Ok(conn_permit) = Arc::clone(conn_task_slots).try_acquire_owned() else {
+                    debug!("Dropped TUIC slow-path UDP datagram (per-connection task cap)");
+                    return;
+                };
+                let Ok(task_permit) = Arc::clone(connection_tasks).try_acquire_owned() else {
+                    debug!("Dropped TUIC slow-path UDP datagram (global task cap)");
+                    return;
+                };
+
+                let context = Arc::clone(context);
+                let command_processor = Arc::clone(&self.command_processor);
+                let connection = Arc::clone(connection);
+                command_tasks.spawn(async move {
+                    let _permits = (permit, conn_permit, task_permit);
+                    command_processor
+                        .process(
+                            context,
+                            connection,
+                            Command::Packet(packet),
+                            UdpRelayMode::Native,
+                        )
+                        .await
+                });
+            }
+        }
     }
 
     /// Zero-allocation, zero-spawn fast path for single-fragment IP or DNS-cached domain UDP
@@ -275,14 +429,14 @@ impl TuicConnectionProcessor {
         let Some(fast) = parse_fast_datagram_packet(bytes) else {
             return false;
         };
-        let Some(raw_addr) = fast.target.resolve_cached() else {
+        let Some(raw_addr) = fast.target.resolve_cached(self.app.dns()) else {
             return false;
         };
         let Some(remote_addr) = allow_udp_target(
             raw_addr,
             "TUIC v5",
             connection.remote_address(),
-            Some(&self.metrics),
+            Some(&self.app),
         ) else {
             debug!("Blocked TUIC fast-path UDP destination {}", raw_addr);
             return true;
@@ -304,7 +458,7 @@ impl TuicConnectionProcessor {
             Err(error) => {
                 if crate::net::util::is_udp_unreachable_error(&error)
                     && let Some(v4_addr) =
-                        lookup_allowed_v4_fallback(fast.target, remote_addr, Some(&self.metrics))
+                        lookup_allowed_v4_fallback(fast.target, remote_addr, Some(&self.app))
                 {
                     session_ref.set_last_target_if_changed(v4_addr, || fast.target.to_string());
                     match session_ref.try_send_packet_fast(v4_addr, fast.payload) {
@@ -331,7 +485,7 @@ impl TuicConnectionProcessor {
         max_datagrams_per_connection: usize,
         tcp_connect_timeout: Duration,
         command_read_timeout: Duration,
-        metrics: Arc<ServerMetrics>,
+        app: Arc<AppContext>,
     ) -> Self {
         let connection_tasks = Arc::new(tokio::sync::Semaphore::new(max_connection_tasks));
 
@@ -339,7 +493,7 @@ impl TuicConnectionProcessor {
             authentication_manager,
             Arc::clone(&connection_tasks),
             tcp_connect_timeout,
-            Arc::clone(&metrics),
+            Arc::clone(&app),
         ));
 
         Self {
@@ -347,9 +501,62 @@ impl TuicConnectionProcessor {
             connection_tasks,
             max_datagrams_per_connection,
             command_read_timeout,
-            metrics,
+            app,
         }
     }
+}
+
+/// Polls `connection.read_datagram()` once with a zero-cost noop waker to drain
+/// already-queued QUIC datagrams without re-entering `tokio::select!`.
+#[inline]
+fn try_read_datagram_nowait(
+    connection: &Connection,
+) -> Option<std::result::Result<Bytes, quinn::ConnectionError>> {
+    let mut fut = std::pin::pin!(connection.read_datagram());
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    match std::future::Future::poll(fut.as_mut(), &mut cx) {
+        std::task::Poll::Ready(res) => Some(res),
+        std::task::Poll::Pending => None,
+    }
+}
+
+/// Flushes a coalesced batch of fast-path TUIC native UDP datagrams via `sendmmsg`/`io_uring`
+/// when `>= 2` packets are queued, or direct `try_send_packet_fast` for a single packet.
+async fn flush_tuic_udp_batch(
+    session: &UdpSession,
+    last_remote: SocketAddr,
+    send_batch: &mut Vec<(SocketAddr, Bytes)>,
+    use_io_uring: bool,
+) {
+    if send_batch.is_empty() {
+        return;
+    }
+    if send_batch.len() == 1 {
+        let (_, payload) = &send_batch[0];
+        if let Err(err) = session.try_send_packet_fast(last_remote, payload) {
+            debug!("TUIC fast-path UDP send failed: {}", err);
+        }
+        send_batch.clear();
+        return;
+    }
+    let Some(dual) = session.dual_socket_if_ready() else {
+        send_batch.clear();
+        return;
+    };
+    let batch_pkts = send_batch.len() as u64;
+    match send_udp_batch_owned_with(dual, send_batch, use_io_uring).await {
+        Ok(sent) => {
+            session.record_tx_batch(last_remote, batch_pkts, sent as u64);
+        }
+        Err(err) if is_udp_unreachable_io_error(&err) => {
+            debug!("TUIC batched UDP send unreachable: {}", err);
+        }
+        Err(err) => {
+            debug!("TUIC batched UDP send failed: {}", err);
+        }
+    }
+    send_batch.clear();
 }
 
 async fn read_uni_with_timeout<T>(
@@ -357,13 +564,13 @@ async fn read_uni_with_timeout<T>(
     label: &str,
     context: &RuntimeContext,
     connection: &Connection,
-    metrics: &ServerMetrics,
+    app: &AppContext,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Option<T> {
     match tokio::time::timeout(timeout, fut).await {
         Ok(Ok(val)) => Some(val),
         Ok(Err(error)) => {
-            handle_pre_auth_read_error(context, connection, metrics, error).await;
+            handle_pre_auth_read_error(context, connection, app, error).await;
             None
         }
         Err(_) => {
@@ -378,7 +585,7 @@ struct UniStreamContext {
     context: Arc<RuntimeContext>,
     command_processor: Arc<CommandUniprocessor>,
     connection: Arc<Connection>,
-    metrics: Arc<ServerMetrics>,
+    app: Arc<AppContext>,
     global_slots: Arc<tokio::sync::Semaphore>,
     pre_auth_wait_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -398,7 +605,7 @@ async fn handle_uni_stream(
         "header",
         &uni_ctx.context,
         &uni_ctx.connection,
-        &uni_ctx.metrics,
+        &uni_ctx.app,
         Header::read_from(&mut recv_stream),
     )
     .await
@@ -446,7 +653,7 @@ async fn handle_uni_stream(
         "command",
         &uni_ctx.context,
         &uni_ctx.connection,
-        &uni_ctx.metrics,
+        &uni_ctx.app,
         Command::read_body_from(header, recv_stream),
     )
     .await
@@ -467,7 +674,7 @@ async fn handle_uni_stream(
 async fn handle_pre_auth_read_error(
     context: &RuntimeContext,
     connection: &Connection,
-    metrics: &ServerMetrics,
+    app: &AppContext,
     error: anyhow::Error,
 ) {
     debug!("Failed to read unidirectional command: {}", error);
@@ -479,7 +686,7 @@ async fn handle_pre_auth_read_error(
         context
             .fail_auth_once(
                 connection,
-                metrics,
+                app,
                 ClientEventKind::TlsFallback,
                 false,
                 format!("Invalid pre-auth TUIC stream: {error}"),

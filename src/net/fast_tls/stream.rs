@@ -1,0 +1,805 @@
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use rustls::server::UnbufferedServerConnection;
+use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, UnbufferedStatus};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use super::{
+    BULK_PROMOTE_BYTES, BULK_RX_CIPHER_CAP, BULK_TX_CIPHER_CAP, TLS_RECORD_MAX_PLAINTEXT,
+    TLS_RECORD_MAX_WIRE, TLS_RECORD_OVERHEAD, acquire_rx_slab, acquire_tx_slab,
+    max_plaintext_for_cipher_space, release_hs_rx, release_hs_tx, release_rx_slab, release_tx_slab,
+    tls_err,
+};
+
+/// High-throughput TLS 1.3 stream backed by `rustls::server::UnbufferedServerConnection`
+/// and thread-local 256 KiB / 320 KiB slab buffers.
+pub struct FastTlsStream<S> {
+    pub(super) io: S,
+    pub(super) conn: UnbufferedServerConnection,
+    pub(super) rx_cipher: Vec<u8>,
+    pub(super) rx_pos: usize,
+    pub(super) tx_cipher: Vec<u8>,
+    pub(super) tx_pos: usize,
+    pub(super) tx_filled: usize,
+    pub(super) rx_plain: Vec<u8>,
+    pub(super) rx_plain_pos: usize,
+    pub(super) rx_bytes: usize,
+    pub(super) tx_bytes: usize,
+    pub(super) peer_closed: bool,
+    pub(super) peer_eof: bool,
+    pub(super) rx_needs_more: bool,
+    pub(super) close_notify_queued: bool,
+    pub(super) bulk_rx_promoted: bool,
+    pub(super) bulk_tx_promoted: bool,
+}
+
+impl<S> Drop for FastTlsStream<S> {
+    fn drop(&mut self) {
+        let rx = std::mem::take(&mut self.rx_cipher);
+        let tx = std::mem::take(&mut self.tx_cipher);
+        let plain = std::mem::take(&mut self.rx_plain);
+        if self.bulk_rx_promoted {
+            release_rx_slab(rx);
+        } else {
+            release_hs_rx(rx);
+        }
+        if self.bulk_tx_promoted {
+            release_tx_slab(tx);
+        } else {
+            release_hs_tx(tx);
+        }
+        if plain.capacity() > 0 {
+            crate::net::relay::release_relay_buf(plain);
+        }
+    }
+}
+
+impl<S> FastTlsStream<S> {
+    #[inline]
+    pub fn negotiated_kx(&self) -> Option<rustls::NamedGroup> {
+        self.conn.negotiated_key_exchange_group().map(|g| g.name())
+    }
+
+    #[inline]
+    pub fn negotiated_cipher(&self) -> Option<rustls::CipherSuite> {
+        self.conn.negotiated_cipher_suite().map(|s| s.suite())
+    }
+
+    pub fn negotiated_kx_name(&self) -> String {
+        self.negotiated_kx()
+            .map(|g| format!("{g:?}"))
+            .unwrap_or_else(|| "-".to_string())
+    }
+
+    pub fn negotiated_cipher_name(&self) -> String {
+        self.negotiated_cipher()
+            .map(|s| format!("{s:?}"))
+            .unwrap_or_else(|| "-".to_string())
+    }
+
+    #[inline]
+    pub(super) fn compact_rx_if_needed(&mut self) {
+        if self.rx_pos == 0 {
+            return;
+        }
+        let rem = self.rx_cipher.len() - self.rx_pos;
+        if rem == 0 {
+            self.rx_cipher.clear();
+            self.rx_pos = 0;
+        } else {
+            let cap = self.rx_cipher.capacity();
+            let free = cap - self.rx_cipher.len();
+            // Keep a contiguous landing zone (>= 64 KiB on bulk slabs, >= 16 KiB on
+            // handshake slabs) so `read(2)` never fragments into tiny tail chunks while
+            // staying hot inside CPU L2 cache.
+            let min_free = if self.bulk_rx_promoted {
+                64 * 1024
+            } else {
+                16 * 1024
+            };
+            if free < min_free || (self.rx_pos >= cap / 2 && rem <= 32 * 1024) {
+                self.rx_cipher.copy_within(self.rx_pos.., 0);
+                self.rx_cipher.truncate(rem);
+                self.rx_pos = 0;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn ensure_bulk_rx_slab(&mut self) {
+        if !self.bulk_rx_promoted {
+            let mut slab = acquire_rx_slab(BULK_RX_CIPHER_CAP);
+            if self.rx_pos < self.rx_cipher.len() {
+                slab.extend_from_slice(&self.rx_cipher[self.rx_pos..]);
+            }
+            let old = std::mem::replace(&mut self.rx_cipher, slab);
+            release_hs_rx(old);
+            self.rx_pos = 0;
+            self.bulk_rx_promoted = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn ensure_bulk_tx_slab(&mut self) {
+        if !self.bulk_tx_promoted {
+            let mut slab = acquire_tx_slab(BULK_TX_CIPHER_CAP);
+            let pending = self.tx_filled - self.tx_pos;
+            if pending > 0 {
+                slab[..pending].copy_from_slice(&self.tx_cipher[self.tx_pos..self.tx_filled]);
+            }
+            let old = std::mem::replace(&mut self.tx_cipher, slab);
+            release_hs_tx(old);
+            self.tx_pos = 0;
+            self.tx_filled = pending;
+            self.bulk_tx_promoted = true;
+        }
+    }
+}
+
+#[inline]
+pub(super) fn reset_tx_if_empty(tx_pos: &mut usize, tx_filled: &mut usize) {
+    if *tx_pos == *tx_filled {
+        *tx_pos = 0;
+        *tx_filled = 0;
+    }
+}
+
+pub(super) fn encode_tls_into(
+    tx_cipher: &mut Vec<u8>,
+    tx_pos: &mut usize,
+    tx_filled: &mut usize,
+    mut encoder: rustls::unbuffered::EncodeTlsData<'_, rustls::server::ServerConnectionData>,
+) {
+    reset_tx_if_empty(tx_pos, tx_filled);
+    loop {
+        if tx_cipher.len() < *tx_filled + 256 {
+            let next = (*tx_filled + 4096).max(tx_cipher.len() * 2);
+            tx_cipher.resize(next, 0);
+        }
+        match encoder.encode(&mut tx_cipher[*tx_filled..]) {
+            Ok(written) => {
+                *tx_filled += written;
+                return;
+            }
+            Err(EncodeError::InsufficientSize(req)) => {
+                tx_cipher.resize(*tx_filled + req.required_size, 0);
+            }
+            Err(EncodeError::AlreadyEncoded) => return,
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
+    /// Non-blocking drain of buffered `tx_cipher` into `self.io`.
+    pub(super) fn poll_flush_tx(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.tx_pos < self.tx_filled {
+            match Pin::new(&mut self.io)
+                .poll_write(cx, &self.tx_cipher[self.tx_pos..self.tx_filled])
+            {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero byte into TLS transport",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.tx_pos += n;
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.tx_pos = 0;
+        self.tx_filled = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    /// Promotes to the bulk TX slab once cumulative TX >= 8 KiB, attempts to flush any leftover
+    /// ciphertext from a prior partial write first so newly-writable sockets free the entire
+    /// 320 KiB slab, and compacts already-sent prefix bytes when `self.io` is backpressured.
+    fn prepare_tx_slab(
+        &mut self,
+        cx: &mut Context<'_>,
+        incoming_plain: usize,
+    ) -> Poll<io::Result<bool>> {
+        if !self.bulk_tx_promoted {
+            self.tx_bytes = self.tx_bytes.saturating_add(incoming_plain);
+            if self.tx_bytes >= BULK_PROMOTE_BYTES {
+                self.ensure_bulk_tx_slab();
+            }
+        }
+
+        if self.tx_pos < self.tx_filled {
+            match self.poll_flush_tx(cx) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(false)),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Pending => {
+                    if self.tx_pos > 0
+                        && (self.tx_cipher.len() - self.tx_filled < TLS_RECORD_MAX_WIRE * 4
+                            || self.tx_pos >= self.tx_filled / 2)
+                    {
+                        let rem = self.tx_filled - self.tx_pos;
+                        self.tx_cipher.copy_within(self.tx_pos..self.tx_filled, 0);
+                        self.tx_pos = 0;
+                        self.tx_filled = rem;
+                    }
+                    let min_needed = incoming_plain
+                        .saturating_add(TLS_RECORD_OVERHEAD)
+                        .min(TLS_RECORD_MAX_WIRE);
+                    if self.tx_cipher.len() - self.tx_filled < min_needed {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(Ok(true))
+                    }
+                }
+            }
+        } else {
+            self.tx_pos = 0;
+            self.tx_filled = 0;
+            Poll::Ready(Ok(false))
+        }
+    }
+
+    /// Returns `true` when `rx_cipher[rx_pos..]` contains at least one complete TLS record
+    /// (5-byte record header + declared payload length) or an oversized record header that
+    /// should be handed to `rustls` immediately for `RecordOverflow` rejection.
+    #[inline(always)]
+    pub(super) fn has_complete_rx_record(&self) -> bool {
+        let rem = self.rx_cipher.len() - self.rx_pos;
+        if rem < 5 {
+            return false;
+        }
+        let rec_len = u16::from_be_bytes([
+            self.rx_cipher[self.rx_pos + 3],
+            self.rx_cipher[self.rx_pos + 4],
+        ]) as usize;
+        rec_len > TLS_RECORD_MAX_WIRE + 256 || rem >= 5 + rec_len
+    }
+
+    /// Reads encrypted bytes from `self.io` directly into `rx_cipher`'s uninitialized spare
+    /// capacity (up to 256 KiB in a single syscall).
+    pub(super) fn poll_read_cipher(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        self.compact_rx_if_needed();
+        if self.rx_cipher.len() == self.rx_cipher.capacity() {
+            if !self.bulk_rx_promoted {
+                self.ensure_bulk_rx_slab();
+            } else {
+                self.rx_cipher.reserve(64 * 1024);
+            }
+        }
+        let spare = self.rx_cipher.spare_capacity_mut();
+        let mut read_buf = ReadBuf::uninit(spare);
+        match Pin::new(&mut self.io).poll_read(cx, &mut read_buf) {
+            Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n > 0 {
+                    let new_len = self.rx_cipher.len() + n;
+                    // SAFETY: `poll_read` initialized the first `n` bytes of `spare`.
+                    unsafe {
+                        self.rx_cipher.set_len(new_len);
+                    }
+                    self.rx_needs_more = false;
+                    if !self.bulk_rx_promoted {
+                        self.rx_bytes = self.rx_bytes.saturating_add(n);
+                        if self.rx_bytes >= BULK_PROMOTE_BYTES {
+                            self.ensure_bulk_rx_slab();
+                        }
+                    }
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        let initial_filled = buf.filled().len();
+
+        // Fast path: drain any leftover decrypted plaintext from a prior large record, then
+        // continue decrypting already-buffered `rx_cipher` records if `buf` still has space.
+        if this.rx_plain_pos < this.rx_plain.len() {
+            let avail = &this.rx_plain[this.rx_plain_pos..];
+            let take = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..take]);
+            this.rx_plain_pos += take;
+            if this.rx_plain_pos >= this.rx_plain.len() {
+                this.rx_plain.clear();
+                this.rx_plain_pos = 0;
+            }
+            if buf.remaining() == 0 || (this.rx_pos >= this.rx_cipher.len() && !this.peer_closed) {
+                return Poll::Ready(Ok(()));
+            }
+        }
+
+        loop {
+            if this.peer_closed {
+                return Poll::Ready(Ok(()));
+            }
+
+            // Fast path: when `rx_cipher` is empty or holds only an already-known incomplete
+            // trailing TLS record, pull fresh ciphertext from the socket immediately rather than
+            // running a wasted `process_tls_records` pass.
+            if this.rx_pos >= this.rx_cipher.len() || this.rx_needs_more {
+                if this.tx_pos < this.tx_filled
+                    && let Poll::Ready(Err(err)) = this.poll_flush_tx(cx)
+                {
+                    return Poll::Ready(Err(err));
+                }
+                if buf.filled().len() > initial_filled {
+                    return Poll::Ready(Ok(()));
+                }
+                if this.peer_eof {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed connection without sending TLS close_notify",
+                    )));
+                }
+                match this.poll_read_cipher(cx) {
+                    Poll::Ready(Ok(0)) => {
+                        this.peer_eof = true;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed connection without sending TLS close_notify",
+                        )));
+                    }
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+
+            let UnbufferedStatus { mut discard, state } = this
+                .conn
+                .process_tls_records(&mut this.rx_cipher[this.rx_pos..]);
+            let state = match state {
+                Ok(state) => state,
+                Err(err) => {
+                    this.rx_pos += discard;
+                    if this.rx_pos >= this.rx_cipher.len() {
+                        this.rx_cipher.clear();
+                        this.rx_pos = 0;
+                    }
+                    return Poll::Ready(Err(tls_err(err)));
+                }
+            };
+
+            let mut need_more_cipher = false;
+            match state {
+                ConnectionState::ReadTraffic(mut reader) => {
+                    while let Some(res) = reader.next_record() {
+                        let rec = match res {
+                            Ok(rec) => rec,
+                            Err(err) => {
+                                this.rx_pos += discard;
+                                return Poll::Ready(Err(tls_err(err)));
+                            }
+                        };
+                        discard += rec.discard;
+                        let payload = rec.payload;
+                        let take = payload.len().min(buf.remaining());
+                        if take > 0 {
+                            buf.put_slice(&payload[..take]);
+                        }
+                        if take < payload.len() {
+                            this.rx_plain.extend_from_slice(&payload[take..]);
+                        }
+                    }
+                }
+                ConnectionState::ReadEarlyData(mut reader) => {
+                    while let Some(res) = reader.next_record() {
+                        let rec = match res {
+                            Ok(rec) => rec,
+                            Err(err) => {
+                                this.rx_pos += discard;
+                                return Poll::Ready(Err(tls_err(err)));
+                            }
+                        };
+                        discard += rec.discard;
+                        let payload = rec.payload;
+                        let take = payload.len().min(buf.remaining());
+                        if take > 0 {
+                            buf.put_slice(&payload[..take]);
+                        }
+                        if take < payload.len() {
+                            this.rx_plain.extend_from_slice(&payload[take..]);
+                        }
+                    }
+                }
+                ConnectionState::EncodeTlsData(encoder) => {
+                    encode_tls_into(
+                        &mut this.tx_cipher,
+                        &mut this.tx_pos,
+                        &mut this.tx_filled,
+                        encoder,
+                    );
+                }
+                ConnectionState::TransmitTlsData(tx) => {
+                    tx.done();
+                    let _ = this.poll_flush_tx(cx);
+                }
+                ConnectionState::PeerClosed | ConnectionState::Closed => {
+                    this.peer_closed = true;
+                }
+                ConnectionState::WriteTraffic(_) | ConnectionState::BlockedHandshake => {
+                    need_more_cipher = true;
+                }
+                _ => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unsupported TLS stream state",
+                    )));
+                }
+            }
+
+            if discard > 0 {
+                this.rx_pos += discard;
+                if this.rx_pos >= this.rx_cipher.len() {
+                    this.rx_cipher.clear();
+                    this.rx_pos = 0;
+                    this.rx_needs_more = false;
+                } else if !this.has_complete_rx_record() {
+                    this.rx_needs_more = true;
+                }
+            }
+
+            // If caller's ReadBuf is nearly full, overflowed into `rx_plain`, or the remaining
+            // ciphertext holds only a partial TLS record, return immediately so downstream writes
+            // start without a wasted extra `process_tls_records` pass.
+            if buf.filled().len() > initial_filled
+                && (buf.remaining() < TLS_RECORD_MAX_PLAINTEXT
+                    || !this.rx_plain.is_empty()
+                    || this.rx_needs_more)
+            {
+                return Poll::Ready(Ok(()));
+            }
+
+            if this.peer_closed {
+                return Poll::Ready(Ok(()));
+            }
+
+            if need_more_cipher {
+                this.rx_needs_more = true;
+                // Best-effort flush any post-handshake control records (NewSessionTicket/KeyUpdate).
+                if this.tx_pos < this.tx_filled
+                    && let Poll::Ready(Err(err)) = this.poll_flush_tx(cx)
+                {
+                    return Poll::Ready(Err(err));
+                }
+                if buf.filled().len() > initial_filled {
+                    return Poll::Ready(Ok(()));
+                }
+                if this.peer_eof {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed connection without sending TLS close_notify",
+                    )));
+                }
+                match this.poll_read_cipher(cx) {
+                    Poll::Ready(Ok(0)) => {
+                        this.peer_eof = true;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed connection without sending TLS close_notify",
+                        )));
+                    }
+                    Poll::Ready(Ok(_)) => continue,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        let io_would_block = match this.prepare_tx_slab(cx, buf.len()) {
+            Poll::Ready(Ok(blocked)) => blocked,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        };
+
+        // Drive control states until we reach `WriteTraffic`.
+        let encrypted_plain = loop {
+            // Note: we pass an empty slice so `poll_write` never silently consumes/drops RX bytes
+            // that `poll_read` hasn't drained yet; we only drive TX / control states here.
+            let UnbufferedStatus { discard, state } = this.conn.process_tls_records(&mut []);
+            debug_assert_eq!(discard, 0);
+            let state = match state {
+                Ok(state) => state,
+                Err(err) => return Poll::Ready(Err(tls_err(err))),
+            };
+
+            match state {
+                ConnectionState::WriteTraffic(mut writer) => {
+                    reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
+                    let avail = this.tx_cipher.len() - this.tx_filled;
+                    let max_plain = max_plaintext_for_cipher_space(avail);
+                    if max_plain == 0 {
+                        // Ensure slab has room for at least one full TLS record when empty.
+                        this.tx_cipher
+                            .resize(this.tx_filled + TLS_RECORD_MAX_WIRE, 0);
+                    }
+                    let avail = this.tx_cipher.len() - this.tx_filled;
+                    let to_encrypt = buf.len().min(max_plaintext_for_cipher_space(avail).max(1));
+                    match writer.encrypt(&buf[..to_encrypt], &mut this.tx_cipher[this.tx_filled..])
+                    {
+                        Ok(written) => {
+                            this.tx_filled += written;
+                            break to_encrypt;
+                        }
+                        Err(EncryptError::InsufficientSize(req)) => {
+                            this.tx_cipher.resize(this.tx_filled + req.required_size, 0);
+                            let written = writer
+                                .encrypt(&buf[..to_encrypt], &mut this.tx_cipher[this.tx_filled..])
+                                .map_err(|e| io::Error::other(e.to_string()))?;
+                            this.tx_filled += written;
+                            break to_encrypt;
+                        }
+                        Err(EncryptError::EncryptExhausted) => {
+                            return Poll::Ready(Err(io::Error::other(
+                                "TLS traffic encrypter exhausted",
+                            )));
+                        }
+                    }
+                }
+                ConnectionState::EncodeTlsData(encoder) => {
+                    encode_tls_into(
+                        &mut this.tx_cipher,
+                        &mut this.tx_pos,
+                        &mut this.tx_filled,
+                        encoder,
+                    );
+                }
+                ConnectionState::TransmitTlsData(tx) => {
+                    tx.done();
+                    if let Poll::Ready(Err(err)) = this.poll_flush_tx(cx) {
+                        return Poll::Ready(Err(err));
+                    }
+                }
+                ConnectionState::ReadTraffic(mut reader) => {
+                    // Drain any already-decrypted plaintext sitting in `received_plaintext` into
+                    // `rx_plain` so `process_tls_records` advances to `WriteTraffic`.
+                    while let Some(res) = reader.next_record() {
+                        let rec = res.map_err(tls_err)?;
+                        this.rx_plain.extend_from_slice(rec.payload);
+                    }
+                }
+                ConnectionState::PeerClosed => {
+                    // Edge-triggered: client closed its write half, but server may continue
+                    // writing application data on the next `process_tls_records` call.
+                    this.peer_closed = true;
+                }
+                ConnectionState::Closed => {
+                    this.peer_closed = true;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "TLS connection is fully closed",
+                    )));
+                }
+                _ => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TLS connection not ready for writing",
+                    )));
+                }
+            }
+        };
+
+        if io_would_block {
+            return Poll::Ready(Ok(encrypted_plain));
+        }
+        // Immediately write the contiguous encrypted slab to the transport in one syscall.
+        match this.poll_flush_tx(cx) {
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(encrypted_plain)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let first_non_empty = match bufs.iter().position(|s| !s.is_empty()) {
+            Some(idx) => idx,
+            None => return Poll::Ready(Ok(0)),
+        };
+        if first_non_empty + 1 == bufs.len() {
+            return self.poll_write(cx, &bufs[first_non_empty]);
+        }
+
+        let this = self.as_mut().get_mut();
+        let total_plain: usize = bufs[first_non_empty..].iter().map(|s| s.len()).sum();
+        let io_would_block = match this.prepare_tx_slab(cx, total_plain) {
+            Poll::Ready(Ok(blocked)) => blocked,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        };
+
+        // Pack multiple `IoSlice`s directly into `tx_cipher` before flushing once.
+        let mut total_encrypted = 0usize;
+        for slice in &bufs[first_non_empty..] {
+            if slice.is_empty() {
+                continue;
+            }
+            if this.tx_cipher.len() - this.tx_filled < TLS_RECORD_MAX_WIRE && total_encrypted > 0 {
+                break;
+            }
+            let UnbufferedStatus { discard, state } = this.conn.process_tls_records(&mut []);
+            debug_assert_eq!(discard, 0);
+            match state {
+                Ok(ConnectionState::WriteTraffic(mut writer)) => {
+                    reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
+                    let avail = this.tx_cipher.len() - this.tx_filled;
+                    let max_plain = max_plaintext_for_cipher_space(avail);
+                    if max_plain == 0 {
+                        if total_encrypted > 0 {
+                            break;
+                        }
+                        this.tx_cipher
+                            .resize(this.tx_filled + TLS_RECORD_MAX_WIRE, 0);
+                    }
+                    let avail = this.tx_cipher.len() - this.tx_filled;
+                    let to_encrypt = slice
+                        .len()
+                        .min(max_plaintext_for_cipher_space(avail).max(1));
+                    match writer
+                        .encrypt(&slice[..to_encrypt], &mut this.tx_cipher[this.tx_filled..])
+                    {
+                        Ok(written) => {
+                            this.tx_filled += written;
+                            total_encrypted += to_encrypt;
+                        }
+                        Err(EncryptError::InsufficientSize(req)) => {
+                            this.tx_cipher.resize(this.tx_filled + req.required_size, 0);
+                            let written = writer
+                                .encrypt(
+                                    &slice[..to_encrypt],
+                                    &mut this.tx_cipher[this.tx_filled..],
+                                )
+                                .map_err(|e| io::Error::other(e.to_string()))?;
+                            this.tx_filled += written;
+                            total_encrypted += to_encrypt;
+                        }
+                        Err(EncryptError::EncryptExhausted) => {
+                            if total_encrypted > 0 {
+                                break;
+                            }
+                            return Poll::Ready(Err(io::Error::other(
+                                "TLS traffic encrypter exhausted",
+                            )));
+                        }
+                    }
+                    if to_encrypt < slice.len() {
+                        break;
+                    }
+                }
+                _ => {
+                    if total_encrypted > 0 {
+                        break;
+                    }
+                    return self.poll_write(cx, slice);
+                }
+            }
+        }
+
+        if io_would_block {
+            return Poll::Ready(Ok(total_encrypted));
+        }
+        match this.poll_flush_tx(cx) {
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(total_encrypted)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match this.poll_flush_tx(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut this.io).poll_flush(cx),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+
+        match this.poll_flush_tx(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        }
+
+        if !this.close_notify_queued {
+            loop {
+                let UnbufferedStatus { discard, state } = this.conn.process_tls_records(&mut []);
+                debug_assert_eq!(discard, 0);
+                match state {
+                    Ok(ConnectionState::WriteTraffic(mut writer)) => {
+                        reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
+                        if this.tx_cipher.len() < this.tx_filled + 128 {
+                            this.tx_cipher.resize(this.tx_filled + 128, 0);
+                        }
+                        match writer.queue_close_notify(&mut this.tx_cipher[this.tx_filled..]) {
+                            Ok(written) => this.tx_filled += written,
+                            Err(EncryptError::InsufficientSize(req)) => {
+                                this.tx_cipher.resize(this.tx_filled + req.required_size, 0);
+                                if let Ok(written) =
+                                    writer.queue_close_notify(&mut this.tx_cipher[this.tx_filled..])
+                                {
+                                    this.tx_filled += written;
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                        this.close_notify_queued = true;
+                        break;
+                    }
+                    Ok(ConnectionState::EncodeTlsData(encoder)) => {
+                        encode_tls_into(
+                            &mut this.tx_cipher,
+                            &mut this.tx_pos,
+                            &mut this.tx_filled,
+                            encoder,
+                        );
+                    }
+                    Ok(ConnectionState::TransmitTlsData(tx)) => {
+                        tx.done();
+                    }
+                    Ok(ConnectionState::ReadTraffic(mut reader)) => {
+                        while let Some(Ok(rec)) = reader.next_record() {
+                            this.rx_plain.extend_from_slice(rec.payload);
+                        }
+                    }
+                    _ => {
+                        this.close_notify_queued = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        match this.poll_flush_tx(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        }
+
+        match Pin::new(&mut this.io).poll_shutdown(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::NotConnected => {
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}

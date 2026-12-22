@@ -8,13 +8,14 @@ use std::time::Instant;
 use parking_lot::RwLock;
 use serde::Serialize;
 
-use crate::common::evict_batch_by_key;
+use crate::common::{evict_batch_by_key, truncate_detail, unix_now_secs};
+use crate::security::{BanRecord, SecurityManager};
 
 use super::connections::ActiveBytesByIp;
 
 use super::{
     MAX_SNAPSHOT_CONNECTIONS, MAX_TRACKED_CLIENTS, RECENT_CLIENT_EVENTS_CAPACITY, ServerMetrics,
-    push_bounded_front, truncate_detail, unix_now_secs,
+    push_bounded_front,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,11 +323,18 @@ impl ServerMetrics {
         let mut update = Some(update);
         let hit = TLS_CLIENT_CACHE.with(|cell| {
             // SAFETY: `update` only mutates atomic/RwLock fields of `ClientProfile` and never
-            // re-enters `TLS_CLIENT_CACHE`, so the shared reference stays valid and unaliased.
-            let slots = unsafe { &(&*cell.get()).slots };
-            for slot in slots.iter().flatten() {
-                if slot.instance_id == instance_id && slot.ip == ip && slot.generation == cur_gen {
+            // re-enters `TLS_CLIENT_CACHE`, so the mutable reference stays valid and unaliased.
+            let slots = unsafe { &mut (&mut *cell.get()).slots };
+            for i in 0..TLS_CLIENT_CACHE_SLOTS {
+                if let Some(slot) = &slots[i]
+                    && slot.instance_id == instance_id
+                    && slot.ip == ip
+                    && slot.generation == cur_gen
+                {
                     (update.take().unwrap())(&slot.profile);
+                    if i > 0 {
+                        slots.swap(0, i);
+                    }
                     return true;
                 }
             }
@@ -419,8 +427,6 @@ impl ServerMetrics {
     pub fn record_client_auth_success(&self, ip: IpAddr, protocol: &'static str) {
         let ip = ip.to_canonical();
         let now_secs = self.fast_unix_secs();
-        // Valid authentication proves the client has legitimate credentials; clear any prior auth failure window.
-        self.security.clear_failure_window(ip);
         self.with_client_fast(
             ip,
             now_secs,
@@ -439,6 +445,51 @@ impl ServerMetrics {
                 }
             },
         );
+    }
+
+    pub fn record_ban_event(&self, record: &BanRecord) {
+        let ban_event: Cow<'static, str> = Cow::Owned(format!("IP Banned: {}", record.reason));
+        if !record.auto {
+            // Ensure manually banned IPs (even if unseen) appear in the dashboard Clients tab.
+            self.with_client_mut(
+                record.ip,
+                record.now_secs,
+                "Security",
+                ban_event.clone(),
+                |entry| {
+                    entry
+                        .last_seen_secs
+                        .fetch_max(record.now_secs, Ordering::Relaxed);
+                    entry.set_last_event(ban_event);
+                },
+            );
+        } else if let Some(entry) = self.clients.get(&record.ip) {
+            entry
+                .last_seen_secs
+                .fetch_max(record.now_secs, Ordering::Relaxed);
+            entry.set_last_event(ban_event);
+        }
+
+        self.push_client_event(ClientEventSnapshot {
+            id: self.next_event_id.fetch_add(1, Ordering::Relaxed),
+            timestamp_secs: record.now_secs,
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            protocol: "Security",
+            event_type: ClientEventKind::IpBanned.as_str(),
+            client_ip: record.ip.to_string(),
+            client_addr: record.ip.to_string(),
+            detail: format!("{} (for {}s)", record.reason, record.duration_secs),
+        });
+    }
+
+    pub fn record_unban_event(&self, ip: IpAddr) {
+        let ip = ip.to_canonical();
+        if let Some(entry) = self.clients.get(&ip) {
+            entry
+                .last_seen_secs
+                .fetch_max(unix_now_secs(), Ordering::Relaxed);
+            entry.set_last_event(Cow::Borrowed("Unbanned"));
+        }
     }
 
     pub fn record_client_event(
@@ -488,12 +539,6 @@ impl ServerMetrics {
             client_addr: peer_addr.to_string(),
             detail,
         });
-
-        // Only repeated authentication failures (invalid password/token/UUID) trigger auto-ban;
-        // transient network errors (handshake timeouts/resets, request timeouts) must never ban users.
-        if kind == ClientEventKind::AuthFailed {
-            self.maybe_trigger_auto_ban(ip, now, protocol);
-        }
     }
 
     pub(super) fn snapshot_clients(
@@ -501,6 +546,7 @@ impl ServerMetrics {
         now: Instant,
         now_secs: u64,
         active_bytes_by_ip: &ActiveBytesByIp,
+        security: Option<&SecurityManager>,
     ) -> (Vec<ClientProfileSnapshot>, Vec<ClientEventSnapshot>) {
         // Pack `(is_banned, last_seen_secs, failures)` into one `u64` sort key so
         // `select_nth_unstable_by_key` + `sort_unstable_by_key` operate on compact
@@ -512,14 +558,14 @@ impl ServerMetrics {
             ban_expires: Option<u64>,
         }
 
-        let has_active_bans = self.security.has_active_bans();
+        let has_active_bans = security.is_some_and(SecurityManager::has_active_bans);
         let has_active_bytes = !active_bytes_by_ip.is_empty();
         let mut ranked: Vec<RankedClient> = Vec::with_capacity(MAX_SNAPSHOT_CONNECTIONS + 64);
         for entry in self.clients.iter() {
             let ip = *entry.key();
             let profile = Arc::clone(entry.value());
             let ban_expires = if has_active_bans {
-                self.security.ban_expires_unix(ip, now, now_secs)
+                security.and_then(|s| s.ban_expires_unix(ip, now, now_secs))
             } else {
                 None
             };

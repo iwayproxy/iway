@@ -1,0 +1,534 @@
+#[cfg(target_os = "linux")]
+mod splice_imp {
+    use super::super::adaptive::{PooledRelayBuf, copy_one_way};
+    use crate::net::util::retry_eintr;
+    use std::io;
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use tokio::io::{AsyncWriteExt, Interest};
+
+    const SPLICE_COUNTER_FLUSH_BYTES: u64 = 256 * 1024;
+    const PIPE_MIN_FREE_BYTES: usize = 64 * 1024;
+    const PIPE_DEFAULT_CAP_BYTES: usize = 64 * 1024;
+    const PIPE_TARGET_SIZES: [libc::c_int; 4] = [1024 * 1024, 512 * 1024, 256 * 1024, 128 * 1024];
+    const PIPE_POOL_MAX_PER_THREAD: usize = 8;
+    const SPLICE_COOP_BUDGET: u8 = 32;
+    const SOL_TLS: libc::c_int = 282;
+    const TLS_GET_RECORD_TYPE: libc::c_int = 1;
+    const TLS_RECORD_TYPE_ALERT: u8 = 21;
+    const TLS_RECORD_TYPE_DATA: u8 = 23;
+
+    static SPLICE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        static SPLICE_PIPE_POOL: std::cell::RefCell<Vec<KernelPipe>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    enum KtlsReadOutcome {
+        Eof,
+        Data(usize),
+        NonKtls(usize),
+    }
+
+    /// Probes a socket after `splice()` returns `EINVAL` using `recvmsg(2)` with a `SOL_TLS`
+    /// control-message buffer so kTLS control records (such as TLS `close_notify` alerts) are
+    /// handled as clean half-close EOFs rather than returning `-EIO` from plain `read(2)`.
+    fn recv_ktls_or_plain(fd: RawFd, buf: &mut [MaybeUninit<u8>]) -> io::Result<KtlsReadOutcome> {
+        #[repr(C, align(8))]
+        struct CmsgBuf([u8; 64]);
+
+        let mut cmsg_buf = CmsgBuf([0u8; 64]);
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        // SAFETY: `msghdr` is a POD C struct; zeroing handles musl padding fields safely.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1 as _;
+        msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+        msg.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
+
+        let n = retry_eintr(|| {
+            // SAFETY: `msg` points to valid stack `iov` and `cmsg_buf` for the duration of `recvmsg`.
+            unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) }
+        })?;
+        if n == 0 {
+            return Ok(KtlsReadOutcome::Eof);
+        }
+
+        // Inspect control messages for Linux kTLS `TLS_GET_RECORD_TYPE`.
+        let mut record_type: Option<u8> = None;
+        // SAFETY: `msg` was populated by `recvmsg` using our aligned `CmsgBuf`.
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == SOL_TLS
+                    && (*cmsg).cmsg_type == TLS_GET_RECORD_TYPE
+                    && ((*cmsg).cmsg_len as usize) >= (libc::CMSG_LEN(1) as usize)
+                {
+                    record_type = Some(*libc::CMSG_DATA(cmsg));
+                    break;
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+
+        match record_type {
+            None => Ok(KtlsReadOutcome::NonKtls(n)),
+            Some(TLS_RECORD_TYPE_DATA) => Ok(KtlsReadOutcome::Data(n)),
+            Some(TLS_RECORD_TYPE_ALERT) => {
+                // RFC 8446 §6: alert payload is `[level, description]`; `close_notify` has
+                // description `0` (`[1, 0]`). Fatal alerts (`level == 2` or non-`close_notify`)
+                // signal an abrupt peer abort and must tear down immediately instead of waiting
+                // out the 30s half-close drain timer.
+                if n >= 2 {
+                    // SAFETY: `recvmsg` initialized the first `n >= 2` bytes of `buf`.
+                    let (level, desc) = unsafe { (buf[0].assume_init(), buf[1].assume_init()) };
+                    if desc == 0 {
+                        Ok(KtlsReadOutcome::Eof)
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            format!("kTLS peer alert (level={level}, desc={desc})"),
+                        ))
+                    }
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "kTLS peer alert (level=0, desc=0)",
+                    ))
+                }
+            }
+            Some(other) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported kTLS control record type {other}"),
+            )),
+        }
+    }
+
+    #[inline]
+    pub(in crate::net::relay) fn total_bytes() -> u64 {
+        SPLICE_BYTES.load(Ordering::Relaxed)
+    }
+
+    struct KernelPipe {
+        read_fd: OwnedFd,
+        write_fd: OwnedFd,
+        cap: usize,
+    }
+
+    impl KernelPipe {
+        fn new() -> io::Result<Self> {
+            let mut fds = [0 as RawFd; 2];
+            // SAFETY: `pipe2` initializes both elements of `fds` on success.
+            let ret = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Negotiate the largest unprivileged pipe ring allowed by `/proc/sys/fs/pipe-max-size`
+            // (1 MiB on standard Linux kernels; gracefully steps down on restricted containers
+            // instead of failing `EPERM` and remaining stuck at 64 KiB).
+            let mut cap = 0usize;
+            for target in PIPE_TARGET_SIZES {
+                // SAFETY: `fds[1]` is a valid pipe fd; `F_SETPIPE_SZ` returns new byte capacity.
+                let res = unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, target) };
+                if res > 0 {
+                    cap = res as usize;
+                    break;
+                }
+            }
+            if cap == 0 {
+                // SAFETY: `fds[1]` is a valid pipe fd.
+                let cur = unsafe { libc::fcntl(fds[1], libc::F_GETPIPE_SZ) };
+                cap = if cur > 0 {
+                    cur as usize
+                } else {
+                    PIPE_DEFAULT_CAP_BYTES
+                };
+            }
+            Ok(Self {
+                // SAFETY: Both fds were freshly created by `pipe2`.
+                read_fd: unsafe { OwnedFd::from_raw_fd(fds[0]) },
+                write_fd: unsafe { OwnedFd::from_raw_fd(fds[1]) },
+                cap,
+            })
+        }
+    }
+
+    fn is_splice_unsupported(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+        )
+    }
+
+    #[inline]
+    fn splice_nonblocking(
+        fd_in: RawFd,
+        fd_out: RawFd,
+        len: usize,
+        flags: libc::c_uint,
+    ) -> io::Result<usize> {
+        retry_eintr(|| {
+            // SAFETY: Caller passes valid open non-blocking socket/pipe fds.
+            unsafe {
+                libc::splice(
+                    fd_in,
+                    std::ptr::null_mut(),
+                    fd_out,
+                    std::ptr::null_mut(),
+                    len,
+                    flags,
+                )
+            }
+        })
+    }
+
+    async fn drain_pipe_to_writer<F>(
+        pipe_read_fd: RawFd,
+        mut buffered: usize,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        progress: &AtomicBool,
+        on_bytes: &F,
+    ) -> io::Result<()>
+    where
+        F: Fn(u64),
+    {
+        let mut buf = PooledRelayBuf::acquire(buffered.min(256 * 1024));
+        let cap = buf.0.capacity();
+        while buffered > 0 {
+            let want = buffered.min(cap);
+            let spare = &mut buf.0.spare_capacity_mut()[..want];
+            // SAFETY: `pipe_read_fd` is a valid open non-blocking pipe fd holding `buffered` bytes.
+            let n = retry_eintr(|| unsafe {
+                libc::read(pipe_read_fd, spare.as_mut_ptr().cast(), want)
+            })?;
+            if n == 0 {
+                break;
+            }
+            // SAFETY: `read(2)` initialized the first `n` bytes of `spare`.
+            unsafe { buf.0.set_len(n) };
+            writer.write_all(&buf.0[..n]).await?;
+            buf.0.clear();
+            buffered -= n;
+            progress.store(true, Ordering::Relaxed);
+            on_bytes(n as u64);
+        }
+        Ok(())
+    }
+
+    struct PooledPipe {
+        pipe: Option<KernelPipe>,
+        is_empty: bool,
+    }
+
+    impl PooledPipe {
+        fn acquire() -> io::Result<Self> {
+            let cached = SPLICE_PIPE_POOL.with(|pool| pool.borrow_mut().pop());
+            let pipe = match cached {
+                Some(p) => p,
+                None => KernelPipe::new()?,
+            };
+            Ok(Self {
+                pipe: Some(pipe),
+                is_empty: true,
+            })
+        }
+
+        #[inline]
+        fn read_fd(&self) -> RawFd {
+            self.pipe
+                .as_ref()
+                .expect("pipe present until drop")
+                .read_fd
+                .as_raw_fd()
+        }
+
+        #[inline]
+        fn write_fd(&self) -> RawFd {
+            self.pipe
+                .as_ref()
+                .expect("pipe present until drop")
+                .write_fd
+                .as_raw_fd()
+        }
+
+        #[inline]
+        fn cap(&self) -> usize {
+            self.pipe.as_ref().expect("pipe present until drop").cap
+        }
+    }
+
+    impl Drop for PooledPipe {
+        fn drop(&mut self) {
+            // Only return empty pipes to the thread-local pool so stale unread bytes can never
+            // leak across connections; non-empty pipes are closed by the OS on drop.
+            if self.is_empty
+                && let Some(pipe) = self.pipe.take()
+            {
+                let _ = SPLICE_PIPE_POOL.try_with(|pool| {
+                    if let Ok(mut pool) = pool.try_borrow_mut()
+                        && pool.len() < PIPE_POOL_MAX_PER_THREAD
+                    {
+                        pool.push(pipe);
+                    }
+                });
+            }
+        }
+    }
+
+    pub(in crate::net::relay) async fn relay_one_way<F>(
+        reader: &mut tokio::net::tcp::ReadHalf<'_>,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        progress: &AtomicBool,
+        on_bytes: F,
+    ) -> io::Result<()>
+    where
+        F: Fn(u64),
+    {
+        let mut pipe = PooledPipe::acquire()?;
+        let pipe_cap = pipe.cap();
+        let mut buffered: usize = 0;
+        let mut eof = false;
+        let mut read_blocked = false;
+        let mut write_blocked = false;
+        let mut defer_probe = false;
+        let mut coop_steps: u8 = 0;
+        let mut pending_splice_bytes: u64 = 0;
+
+        let flush_splice_bytes = |pending: &mut u64| {
+            if *pending > 0 {
+                let delta = *pending;
+                *pending = 0;
+                SPLICE_BYTES.fetch_add(delta, Ordering::Relaxed);
+                on_bytes(delta);
+            }
+        };
+
+        loop {
+            // 1. Continuously fill the 1 MiB kernel pipe from `reader` whenever free space is
+            //    available — even while `writer` is temporarily backpressured on WAN ACKs — so
+            //    Linux `tcp_rcv_space_adjust` grows upstream `rwnd` to full BDP and kTLS TX
+            //    receives multi-page batches that pack into full 16 KiB TLS 1.3 records.
+            if !eof && !defer_probe && !read_blocked {
+                let r_sock = reader.as_ref();
+                while buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= pipe_cap {
+                    let max_pull = pipe_cap.saturating_sub(buffered).max(16 * 1024);
+                    match r_sock.try_io(Interest::READABLE, || {
+                        splice_nonblocking(
+                            r_sock.as_raw_fd(),
+                            pipe.write_fd(),
+                            max_pull,
+                            libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+                        )
+                    }) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            buffered += n;
+                            pipe.is_empty = false;
+                            progress.store(true, Ordering::Relaxed);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            read_blocked = true;
+                            break;
+                        }
+                        Err(err) if is_splice_unsupported(&err) => {
+                            if buffered > 0 {
+                                // Drain already-spliced payload bytes before consuming the
+                                // trailing kTLS control/alert record so byte ordering stays exact.
+                                defer_probe = true;
+                                break;
+                            }
+                            flush_splice_bytes(&mut pending_splice_bytes);
+                            let mut probe_buf = PooledRelayBuf::acquire(16 * 1024);
+                            let probe_res = r_sock.try_io(Interest::READABLE, || {
+                                let spare = &mut probe_buf.0.spare_capacity_mut()[..16 * 1024];
+                                recv_ktls_or_plain(r_sock.as_raw_fd(), spare)
+                            });
+                            match probe_res {
+                                Ok(KtlsReadOutcome::Eof) => {
+                                    eof = true;
+                                    break;
+                                }
+                                Ok(KtlsReadOutcome::Data(n)) => {
+                                    // SAFETY: `recvmsg` initialized the first `n` bytes.
+                                    unsafe { probe_buf.0.set_len(n) };
+                                    writer.write_all(&probe_buf.0[..n]).await?;
+                                    progress.store(true, Ordering::Relaxed);
+                                    on_bytes(n as u64);
+                                }
+                                Ok(KtlsReadOutcome::NonKtls(n)) => {
+                                    // SAFETY: `recvmsg` initialized the first `n` bytes.
+                                    unsafe { probe_buf.0.set_len(n) };
+                                    drop(pipe);
+                                    writer.write_all(&probe_buf.0[..n]).await?;
+                                    drop(probe_buf);
+                                    progress.store(true, Ordering::Relaxed);
+                                    on_bytes(n as u64);
+                                    return copy_one_way(reader, writer, progress, on_bytes).await;
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    read_blocked = true;
+                                    break;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(err) => {
+                            flush_splice_bytes(&mut pending_splice_bytes);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+
+            // 2. Drain buffered pipe pages into `writer` (`kTLS` TX or plain TCP).
+            if buffered > 0 && !write_blocked {
+                let w_sock = writer.as_ref();
+                // Never pass `SPLICE_F_MORE` here: Linux `tls_sw` (`ctx->open_rec`) has no
+                // flush timer, so `MSG_MORE` on the final byte of a >16 KiB non-multiple message
+                // permanently deadlocks keep-alive connections. Within a single `splice(2)` call
+                // of `buffered` bytes, `pipe_to_sendpage` sets `MSG_SENDPAGE_NOTLAST` on pages
+                // `0..N-2` so `tls_sw` packs full 16 KiB TLS records automatically.
+                let splice_flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
+                while buffered > 0 {
+                    match w_sock.try_io(Interest::WRITABLE, || {
+                        splice_nonblocking(
+                            pipe.read_fd(),
+                            w_sock.as_raw_fd(),
+                            buffered,
+                            splice_flags,
+                        )
+                    }) {
+                        Ok(0) => {
+                            flush_splice_bytes(&mut pending_splice_bytes);
+                            return Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "zero-copy splice wrote 0 bytes",
+                            ));
+                        }
+                        Ok(n) => {
+                            buffered -= n;
+                            if buffered == 0 {
+                                pipe.is_empty = true;
+                                defer_probe = false;
+                            }
+                            progress.store(true, Ordering::Relaxed);
+                            pending_splice_bytes += n as u64;
+                            if pending_splice_bytes >= SPLICE_COUNTER_FLUSH_BYTES {
+                                flush_splice_bytes(&mut pending_splice_bytes);
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            write_blocked = true;
+                            break;
+                        }
+                        Err(err) if is_splice_unsupported(&err) => {
+                            flush_splice_bytes(&mut pending_splice_bytes);
+                            drain_pipe_to_writer(
+                                pipe.read_fd(),
+                                buffered,
+                                writer,
+                                progress,
+                                &on_bytes,
+                            )
+                            .await?;
+                            pipe.is_empty = true;
+                            drop(pipe);
+                            if eof {
+                                let _ = writer.shutdown().await;
+                                return Ok(());
+                            }
+                            return copy_one_way(reader, writer, progress, on_bytes).await;
+                        }
+                        Err(err) => {
+                            flush_splice_bytes(&mut pending_splice_bytes);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+
+            if eof && buffered == 0 {
+                flush_splice_bytes(&mut pending_splice_bytes);
+                let _ = writer.shutdown().await;
+                return Ok(());
+            }
+
+            let room_to_read = buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= pipe_cap;
+            let can_read_now = !eof && !defer_probe && !read_blocked && room_to_read;
+            let can_write_now = buffered > 0 && !write_blocked;
+            if can_read_now || can_write_now {
+                coop_steps = coop_steps.wrapping_add(1);
+                if coop_steps >= SPLICE_COOP_BUDGET {
+                    coop_steps = 0;
+                    flush_splice_bytes(&mut pending_splice_bytes);
+                    tokio::task::yield_now().await;
+                }
+                continue;
+            }
+
+            flush_splice_bytes(&mut pending_splice_bytes);
+            coop_steps = 0;
+            let wait_read = !eof && !defer_probe && room_to_read;
+            let wait_write = buffered > 0;
+            let r_sock = reader.as_ref();
+            let w_sock = writer.as_ref();
+            match (wait_read, wait_write) {
+                (true, false) => {
+                    r_sock.readable().await?;
+                    read_blocked = false;
+                }
+                (false, true) => {
+                    w_sock.writable().await?;
+                    write_blocked = false;
+                }
+                (true, true) => {
+                    tokio::select! {
+                        res = r_sock.readable() => {
+                            res?;
+                            read_blocked = false;
+                        }
+                        res = w_sock.writable() => {
+                            res?;
+                            write_blocked = false;
+                        }
+                    }
+                }
+                (false, false) => {
+                    let _ = writer.shutdown().await;
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod splice_imp {
+    use super::super::adaptive::copy_one_way;
+    use std::io;
+    use std::sync::atomic::AtomicBool;
+
+    pub(in crate::net::relay) async fn relay_one_way<F>(
+        reader: &mut tokio::net::tcp::ReadHalf<'_>,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        progress: &AtomicBool,
+        on_bytes: F,
+    ) -> io::Result<()>
+    where
+        F: Fn(u64),
+    {
+        copy_one_way(reader, writer, progress, on_bytes).await
+    }
+}
+
+pub(super) use splice_imp::relay_one_way;
+#[cfg(target_os = "linux")]
+pub(super) use splice_imp::total_bytes;

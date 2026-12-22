@@ -10,7 +10,7 @@ server_addr = "[::]:443"
 cert_path = "server.crt"
 key_path = "server.key"
 # fallback_addr = "127.0.0.1:80" # Hot-reloadable; defaults to built-in 404 response if omitted
-# tcp_listeners = 1 # Set to 4..=cores on multi-core Linux servers for SO_REUSEPORT TCP sharding
+# tcp_listeners = 1 # Set to 4..=cores on multi-core Linux servers for SO_REUSEPORT multi-acceptor TCP sharding
 
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
@@ -25,7 +25,7 @@ enabled = true
 server_addr = "[::]:443"
 cert_path = "server.crt"
 key_path = "server.key"
-# udp_endpoints = 1 # Set to 4..=cores on multi-core Linux servers for SO_REUSEPORT QUIC sharding
+# udp_endpoints = 1 # Set to 4..=cores on multi-core Linux servers for SO_REUSEPORT QUIC sharding (2.5x+ on 4 cores, scales linearly with cores)
 # congestion_control = "bbr" # bbr (WAN loss-tolerant BBRv2-style, default) | cubic | new_reno
 
 [[tuic.users]]
@@ -43,7 +43,7 @@ socket_timeout = 10
 # max_reassembly_bytes_per_session = 1048576
 
 [runtime]
-# worker_threads = 4 # Defaults to available CPU cores
+# worker_threads = 4 # Defaults to available CPU cores (Tokio multi-thread runtime, event_interval=31)
 max_connection_tasks = 4096
 max_tasks_per_connection = 512
 max_datagrams_per_connection = 512
@@ -52,10 +52,11 @@ tcp_connect_timeout = 10
 tls_handshake_timeout = 10
 auth_timeout = 10
 shutdown_grace_period = 5
-# io_uring = true # Auto-enabled on Linux 5.10+ (falls back automatically if unavailable or non-Linux)
+# io_uring = true # Auto-enabled on Linux 5.10+ for batched UDP sends (Trojan UDP + TUIC native UDP bursts; falls back automatically)
 # ktls = false # Opt-in Linux kTLS 1.3 offload (recommended only for NICs with hardware kTLS; userspace FastTlsStream is faster than software kTLS)
 
 [monitor]
+# Requires the default `monitor` Cargo feature (disabled when built with `--no-default-features`).
 enabled = false
 listen_addr = "127.0.0.1:9090"
 # auth_token = "replace-with-strong-token" # Hot-reloadable; supports Bearer and Basic auth

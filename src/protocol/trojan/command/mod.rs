@@ -3,7 +3,6 @@ use std::fmt;
 use tokio::io::AsyncRead;
 
 use super::address::{Address, AddressType};
-use crate::authenticate::trojan::TrojanAuthenticationManager;
 use crate::protocol::wire::{BorrowedWireAddr, parse_wire_addr_body};
 
 const CRLF: &[u8] = b"\r\n";
@@ -323,17 +322,6 @@ impl TrojanRequest {
 
         read_from_with_verifier_slow(reader, &mut buf, filled, verify_opt.unwrap()).await
     }
-
-    /// Reads a Trojan request verified against `auth_manager`, returning any non-Trojan
-    /// prefix for seamless HTTPS fallback.
-    #[inline]
-    pub async fn read_from_with_fallback<R: AsyncRead + Unpin>(
-        reader: &mut R,
-        auth_manager: &TrojanAuthenticationManager,
-    ) -> Result<ReadTrojanRequest> {
-        Self::read_from_with_verifier(reader, |hash| auth_manager.verify_password_hash_bytes(hash))
-            .await
-    }
 }
 
 impl fmt::Display for TrojanRequest {
@@ -355,9 +343,12 @@ mod tests {
         hex::encode(hasher.finalize())
     }
 
+    fn verify_secret(hash: &[u8]) -> bool {
+        hash.eq_ignore_ascii_case(hash_hex("secret").as_bytes())
+    }
+
     #[tokio::test]
     async fn parses_valid_trojan_request_and_preserves_initial_payload() {
-        let auth = TrojanAuthenticationManager::new(vec!["secret".to_string()]);
         let mut wire = Vec::new();
         wire.extend_from_slice(hash_hex("secret").as_bytes());
         wire.extend_from_slice(b"\r\n");
@@ -370,7 +361,7 @@ mod tests {
         wire.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
 
         let mut cursor = Cursor::new(wire);
-        match TrojanRequest::read_from_with_fallback(&mut cursor, &auth)
+        match TrojanRequest::read_from_with_verifier(&mut cursor, verify_secret)
             .await
             .unwrap()
         {
@@ -391,14 +382,13 @@ mod tests {
 
     #[tokio::test]
     async fn short_https_probe_falls_back_without_stalling() {
-        let auth = TrojanAuthenticationManager::new(vec!["secret".to_string()]);
         let (mut client, mut server) = tokio::io::duplex(256);
         let probe = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
         client.write_all(probe).await.unwrap();
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            TrojanRequest::read_from_with_fallback(&mut server, &auth),
+            TrojanRequest::read_from_with_verifier(&mut server, verify_secret),
         )
         .await
         .expect("short HTTPS probe must not stall")
@@ -412,13 +402,12 @@ mod tests {
 
     #[tokio::test]
     async fn wrong_password_returns_full_prefix_for_fallback() {
-        let auth = TrojanAuthenticationManager::new(vec!["secret".to_string()]);
         let mut wire = Vec::new();
         wire.extend_from_slice(hash_hex("wrong").as_bytes());
         wire.extend_from_slice(b"\r\nextra");
 
         let mut cursor = Cursor::new(wire.clone());
-        match TrojanRequest::read_from_with_fallback(&mut cursor, &auth)
+        match TrojanRequest::read_from_with_verifier(&mut cursor, verify_secret)
             .await
             .unwrap()
         {
@@ -429,13 +418,12 @@ mod tests {
 
     #[tokio::test]
     async fn eof_after_valid_password_hash_errors_instead_of_leaking_hash_to_fallback() {
-        let auth = TrojanAuthenticationManager::new(vec!["secret".to_string()]);
         let mut wire = Vec::new();
         wire.extend_from_slice(hash_hex("secret").as_bytes());
         wire.extend_from_slice(b"\r\n");
 
         let mut cursor = Cursor::new(wire);
-        let err = TrojanRequest::read_from_with_fallback(&mut cursor, &auth)
+        let err = TrojanRequest::read_from_with_verifier(&mut cursor, verify_secret)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Unexpected EOF"));
@@ -443,7 +431,6 @@ mod tests {
 
     #[tokio::test]
     async fn fifty_seven_byte_hex_probe_with_bad_byte_56_falls_back_immediately() {
-        let auth = TrojanAuthenticationManager::new(vec!["secret".to_string()]);
         let (mut client, mut server) = tokio::io::duplex(256);
         let mut probe = vec![b'a'; PASSWORD_HASH_LENGTH];
         probe.push(b'X'); // byte 56 != '\r'
@@ -451,7 +438,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            TrojanRequest::read_from_with_fallback(&mut server, &auth),
+            TrojanRequest::read_from_with_verifier(&mut server, verify_secret),
         )
         .await
         .expect("57-byte non-CRLF probe must not stall")

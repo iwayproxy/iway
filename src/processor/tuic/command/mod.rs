@@ -9,13 +9,13 @@ use quinn::Connection;
 use tracing::debug;
 
 use crate::authenticate::tuic::TuicAuthenticationManager;
-use crate::metrics::ServerMetrics;
 use crate::processor::tuic::command::authenticate::AuthenticateProcessor;
 use crate::processor::tuic::command::connect::ConnectProcessor;
 use crate::processor::tuic::command::packet::PacketProcessor;
 use crate::processor::tuic::context::RuntimeContext;
 use crate::processor::tuic::session::UdpRelayMode;
 use crate::protocol::tuic::command::Command;
+use crate::runtime::AppContext;
 
 pub struct CommandUniprocessor {
     authenticate_processor: AuthenticateProcessor,
@@ -28,14 +28,14 @@ impl CommandUniprocessor {
         authentication_manager: Arc<TuicAuthenticationManager>,
         task_slots: Arc<tokio::sync::Semaphore>,
         connect_timeout: Duration,
-        metrics: Arc<ServerMetrics>,
+        app: Arc<AppContext>,
     ) -> Self {
         Self {
             authenticate_processor: AuthenticateProcessor::new(
                 authentication_manager,
-                Arc::clone(&metrics),
+                Arc::clone(&app),
             ),
-            connect_processor: ConnectProcessor::new(task_slots, connect_timeout, metrics),
+            connect_processor: ConnectProcessor::new(task_slots, connect_timeout, app),
             packet_processor: PacketProcessor::new(),
         }
     }

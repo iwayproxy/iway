@@ -24,6 +24,7 @@ async fn send_owned_via_udp_batch(
     crate::net::udp_batch::send_batch(socket, packets).await
 }
 
+#[cfg(feature = "monitor")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IoUringStats {
     pub enabled: bool,
@@ -33,7 +34,9 @@ pub struct IoUringStats {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{IoUringStats, send_owned_via_udp_batch};
+    #[cfg(feature = "monitor")]
+    use super::IoUringStats;
+    use super::send_owned_via_udp_batch;
     use crate::common::FxBuildHasher;
     use crate::net::udp_batch::socket_addr_to_sockaddr;
     use bytes::Bytes;
@@ -45,7 +48,7 @@ mod imp {
     use std::net::SocketAddr;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::ptr::{NonNull, addr_of_mut};
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
     use tokio::net::UdpSocket;
     use tokio::sync::oneshot;
@@ -54,7 +57,6 @@ mod imp {
     const RING_ENTRIES: u32 = 1024;
     const WAKE_TOKEN: u64 = 0;
 
-    static IO_URING_ACTIVE: AtomicBool = AtomicBool::new(false);
     static IO_URING_OPS: AtomicU64 = AtomicU64::new(0);
     static ENGINE: OnceLock<IoUringHandle> = OnceLock::new();
     static INIT_LOCK: Mutex<()> = Mutex::new(());
@@ -442,23 +444,20 @@ mod imp {
         Ok(IoUringHandle { queue, event_fd })
     }
 
-    pub fn init(enabled: bool) -> bool {
-        let _init_guard = INIT_LOCK.lock();
+    pub fn ensure_engine(enabled: bool) -> bool {
         if !enabled {
-            IO_URING_ACTIVE.store(false, Ordering::Release);
             return false;
         }
-        if IO_URING_ACTIVE.load(Ordering::Acquire) {
+        if ENGINE.get().is_some() {
             return true;
         }
+        let _init_guard = INIT_LOCK.lock();
         if ENGINE.get().is_some() {
-            IO_URING_ACTIVE.store(true, Ordering::Release);
             return true;
         }
         match start_driver() {
             Ok(handle) => {
                 let _ = ENGINE.set(handle);
-                IO_URING_ACTIVE.store(true, Ordering::Release);
                 info!(
                     "[io_uring] Linux io_uring data-plane engine initialized (ring_entries={})",
                     RING_ENTRIES
@@ -475,22 +474,24 @@ mod imp {
         }
     }
 
-    pub fn stats() -> IoUringStats {
+    #[cfg(feature = "monitor")]
+    pub fn stats_for(enabled: bool) -> IoUringStats {
         IoUringStats {
-            enabled: IO_URING_ACTIVE.load(Ordering::Relaxed),
+            enabled,
             ops_submitted: IO_URING_OPS.load(Ordering::Relaxed),
             splice_bytes: crate::net::relay::splice_bytes_total(),
         }
     }
 
     /// Sends a batch of UDP datagrams using the `io_uring` `IORING_OP_SENDMSG` engine when
-    /// enabled and batch size >= 2, retrying only any unsent datagrams via `sendmmsg(2)`.
-    pub async fn send_udp_batch_owned(
+    /// enabled for this instance and batch size >= 2, retrying only any unsent datagrams via `sendmmsg(2)`.
+    pub async fn send_udp_batch_owned_with(
         socket: &Arc<UdpSocket>,
         packets: &[(SocketAddr, Bytes)],
+        use_io_uring: bool,
     ) -> io::Result<usize> {
-        if packets.len() >= 2
-            && IO_URING_ACTIVE.load(Ordering::Acquire)
+        if use_io_uring
+            && packets.len() >= 2
             && let Some(engine) = ENGINE.get()
             && let Ok(outcome) = engine.send_batch(socket, packets).await
         {
@@ -517,7 +518,9 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    use super::{IoUringStats, send_owned_via_udp_batch};
+    #[cfg(feature = "monitor")]
+    use super::IoUringStats;
+    use super::send_owned_via_udp_batch;
     use bytes::Bytes;
     use std::io;
     use std::net::SocketAddr;
@@ -525,39 +528,43 @@ mod imp {
     use tokio::net::UdpSocket;
 
     #[inline]
-    pub fn init(_enabled: bool) -> bool {
+    pub fn ensure_engine(_enabled: bool) -> bool {
         false
     }
 
+    #[cfg(feature = "monitor")]
     #[inline]
-    pub fn stats() -> IoUringStats {
+    pub fn stats_for(_enabled: bool) -> IoUringStats {
         IoUringStats::default()
     }
 
-    pub async fn send_udp_batch_owned(
+    pub async fn send_udp_batch_owned_with(
         socket: &Arc<UdpSocket>,
         packets: &[(SocketAddr, Bytes)],
+        _use_io_uring: bool,
     ) -> io::Result<usize> {
         send_owned_via_udp_batch(socket, packets).await
     }
 }
 
-/// Initializes the Linux `io_uring` data-plane engine if `enabled` is true and the host kernel
-/// permits `io_uring`. Returns `true` if `io_uring` is active, `false` if using fallback.
-pub fn init(enabled: bool) -> bool {
-    imp::init(enabled)
+/// Ensures the Linux `io_uring` data-plane engine is initialized when `enabled` is true without
+/// mutating enablement for other `ServerManager` instances.
+pub fn ensure_engine(enabled: bool) -> bool {
+    imp::ensure_engine(enabled)
 }
 
-/// Returns runtime `io_uring` and zero-copy splice observability counters.
-pub fn stats() -> IoUringStats {
-    imp::stats()
+/// Returns runtime `io_uring` and zero-copy splice observability counters for an instance.
+#[cfg(feature = "monitor")]
+pub fn stats_for(enabled: bool) -> IoUringStats {
+    imp::stats_for(enabled)
 }
 
 /// Sends a batch of owned UDP datagrams via `io_uring` `IORING_OP_SENDMSG` on Linux (when
-/// active and batch size >= 2) or `sendmmsg` / `try_send_to` fallback otherwise.
-pub async fn send_udp_batch_owned(
+/// `use_io_uring` is true and batch size >= 2) or `sendmmsg` / `try_send_to` fallback otherwise.
+pub async fn send_udp_batch_owned_with(
     socket: &Arc<UdpSocket>,
     packets: &[(SocketAddr, Bytes)],
+    use_io_uring: bool,
 ) -> io::Result<usize> {
-    imp::send_udp_batch_owned(socket, packets).await
+    imp::send_udp_batch_owned_with(socket, packets, use_io_uring).await
 }

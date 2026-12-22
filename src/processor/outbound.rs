@@ -10,16 +10,13 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::metrics::{IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
-use crate::net::acl::allow_and_normalize as global_allow_and_normalize;
-use crate::net::dns::{
-    invalidate_host, lookup_cached, lookup_cached_all, lookup_cached_v4, record_tcp_winner,
-    resolve_host,
-};
+use crate::metrics::{IncomingConnEntry, OutgoingConnGuard};
+use crate::net::dns::DnsResolver;
 use crate::net::tcp as net_tcp;
 use crate::protocol::trojan::address::Address as TrojanAddress;
 use crate::protocol::tuic::address::Address as TuicAddress;
 use crate::protocol::wire::{BorrowedWireAddr, WireAddrKind, parse_wire_addr_body};
+use crate::runtime::AppContext;
 
 /// Borrowed protocol-agnostic outbound target (IP literal or domain + port).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,33 +67,33 @@ impl<'a> OutboundTarget<'a> {
     }
 
     #[inline]
-    pub(crate) fn resolve_cached(self) -> Option<SocketAddr> {
+    pub(crate) fn resolve_cached(self, dns: &DnsResolver) -> Option<SocketAddr> {
         match self {
             Self::Socket(addr) => Some(addr),
-            Self::Domain(host, port) => lookup_cached(host, port),
+            Self::Domain(host, port) => dns.lookup_cached(host, port),
         }
     }
 
     #[inline]
-    pub(crate) fn resolve_cached_all(self) -> Option<Vec<SocketAddr>> {
+    pub(crate) fn resolve_cached_all(self, dns: &DnsResolver) -> Option<Vec<SocketAddr>> {
         match self {
             Self::Socket(addr) => Some(vec![addr]),
-            Self::Domain(host, port) => lookup_cached_all(host, port),
+            Self::Domain(host, port) => dns.lookup_cached_all(host, port),
         }
     }
 
-    pub(crate) async fn resolve_all(self) -> Result<Vec<SocketAddr>> {
+    pub(crate) async fn resolve_all(self, dns: &DnsResolver) -> Result<Vec<SocketAddr>> {
         match self {
             Self::Socket(addr) => Ok(vec![addr]),
-            Self::Domain(host, port) => resolve_host(host, port).await,
+            Self::Domain(host, port) => dns.resolve_host(host, port).await,
         }
     }
 
-    pub(crate) async fn resolve_one(self) -> Result<SocketAddr> {
-        if let Some(addr) = self.resolve_cached() {
+    pub(crate) async fn resolve_one(self, dns: &DnsResolver) -> Result<SocketAddr> {
+        if let Some(addr) = self.resolve_cached(dns) {
             return Ok(addr);
         }
-        self.resolve_all()
+        self.resolve_all(dns)
             .await?
             .into_iter()
             .next()
@@ -131,7 +128,7 @@ pub(crate) fn outgoing_client_addr(
 pub(crate) fn lookup_allowed_v4_fallback(
     target: OutboundTarget<'_>,
     failed_target: SocketAddr,
-    metrics: Option<&ServerMetrics>,
+    app: Option<&AppContext>,
 ) -> Option<SocketAddr> {
     if !failed_target.is_ipv6() {
         return None;
@@ -139,30 +136,34 @@ pub(crate) fn lookup_allowed_v4_fallback(
     let OutboundTarget::Domain(host, port) = target else {
         return None;
     };
-    let candidate = lookup_cached_v4(host, port)?;
-    match metrics {
-        Some(m) => m.allow_and_normalize(candidate),
-        None => global_allow_and_normalize(candidate),
+    let dns: &DnsResolver = match app {
+        Some(ctx) => ctx.dns().as_ref(),
+        None => DnsResolver::global(),
+    };
+    let candidate = dns.lookup_cached_v4(host, port)?;
+    match app {
+        Some(ctx) => ctx.security().allow_and_normalize(candidate),
+        None => Some(crate::net::util::normalize_local_addr(candidate)),
     }
 }
 
 /// Validates a resolved UDP target against the active ACL policy, recording an ACL block
-/// event on `metrics` if rejected.
+/// event on `app` if rejected.
 #[inline]
 pub(crate) fn allow_udp_target(
     raw_addr: SocketAddr,
     protocol_label: &'static str,
     client_addr: SocketAddr,
-    metrics: Option<&ServerMetrics>,
+    app: Option<&AppContext>,
 ) -> Option<SocketAddr> {
-    let allowed = match metrics {
-        Some(m) => m.allow_and_normalize(raw_addr),
-        None => global_allow_and_normalize(raw_addr),
+    let allowed = match app {
+        Some(ctx) => ctx.security().allow_and_normalize(raw_addr),
+        None => Some(crate::net::util::normalize_local_addr(raw_addr)),
     };
     if allowed.is_none()
-        && let Some(metrics) = metrics
+        && let Some(ctx) = app
     {
-        metrics.record_acl_block(
+        ctx.record_acl_block(
             protocol_label,
             client_addr,
             format!("Blocked UDP target {raw_addr}"),
@@ -172,23 +173,27 @@ pub(crate) fn allow_udp_target(
 }
 
 /// Resolves a UDP target (using the zero-allocation DNS cache first), enforces the
-/// outbound security ACL, and records ACL blocks on `metrics`.
+/// outbound security ACL, and records ACL blocks on `app`.
 pub(crate) async fn resolve_udp_target(
     target: OutboundTarget<'_>,
     resolve_timeout: Duration,
     protocol_label: &'static str,
     client_addr: SocketAddr,
-    metrics: Option<&ServerMetrics>,
+    app: Option<&AppContext>,
 ) -> Result<SocketAddr> {
-    let raw_addr = if let Some(cached) = target.resolve_cached() {
+    let dns: &DnsResolver = match app {
+        Some(ctx) => ctx.dns().as_ref(),
+        None => DnsResolver::global(),
+    };
+    let raw_addr = if let Some(cached) = target.resolve_cached(dns) {
         cached
     } else {
-        tokio::time::timeout(resolve_timeout, target.resolve_one())
+        tokio::time::timeout(resolve_timeout, target.resolve_one(dns))
             .await
             .with_context(|| format!("Timed out resolving UDP target address {target}"))??
     };
 
-    allow_udp_target(raw_addr, protocol_label, client_addr, metrics).ok_or_else(|| {
+    allow_udp_target(raw_addr, protocol_label, client_addr, app).ok_or_else(|| {
         anyhow!("Blocked {protocol_label} UDP destination {raw_addr} by security ACL policy")
     })
 }
@@ -197,7 +202,7 @@ pub(crate) struct TcpDialContext<'a> {
     pub protocol_label: &'static str,
     pub client_addr: SocketAddr,
     pub timeout: Duration,
-    pub metrics: &'a ServerMetrics,
+    pub app: &'a AppContext,
     pub dial_failures: &'a AtomicU64,
     pub outgoing: &'a OutgoingConnGuard,
     pub shutdown: Option<&'a CancellationToken>,
@@ -239,7 +244,7 @@ async fn retry_with_fresh_dns(
     ctx: &TcpDialContext<'_>,
 ) -> Option<Result<TcpStream>> {
     if let Some(host) = target.domain_host() {
-        invalidate_host(host);
+        ctx.app.dns().invalidate_host(host);
     }
     if dial_deadline.saturating_duration_since(tokio::time::Instant::now())
         < Duration::from_millis(200)
@@ -248,13 +253,13 @@ async fn retry_with_fresh_dns(
     }
     let fresh = run_cancellable(
         ctx.shutdown,
-        tokio::time::timeout_at(dial_deadline, target.resolve_all()),
+        tokio::time::timeout_at(dial_deadline, target.resolve_all(ctx.app.dns())),
     )
     .await?;
     let Ok(Ok(fresh_addrs)) = fresh else {
         return None;
     };
-    let Ok(allowed) = ctx.metrics.filter_allowed_addrs(fresh_addrs) else {
+    let Ok(allowed) = ctx.app.security().filter_allowed_addrs(fresh_addrs) else {
         return None;
     };
     if allowed == previous_addrs {
@@ -279,8 +284,8 @@ pub(crate) async fn dial_outbound_tcp(
 
     // Fast path for IP-literal targets: skip `Vec<SocketAddr>` allocation and `filter_allowed_addrs`.
     if let OutboundTarget::Socket(raw_addr) = target {
-        let Some(allowed) = ctx.metrics.allow_and_normalize(raw_addr) else {
-            ctx.metrics.record_acl_block(
+        let Some(allowed) = ctx.app.security().allow_and_normalize(raw_addr) else {
+            ctx.app.record_acl_block(
                 ctx.protocol_label,
                 ctx.client_addr,
                 format!("Blocked TCP target {target}"),
@@ -315,12 +320,13 @@ pub(crate) async fn dial_outbound_tcp(
         };
     }
 
-    let (target_addrs, from_dns_cache) = if let Some(cached) = target.resolve_cached_all() {
+    let dns = ctx.app.dns();
+    let (target_addrs, from_dns_cache) = if let Some(cached) = target.resolve_cached_all(dns) {
         (cached, target.is_domain())
     } else {
         let Some(resolve_result) = run_cancellable(
             ctx.shutdown,
-            tokio::time::timeout_at(dial_deadline, target.resolve_all()),
+            tokio::time::timeout_at(dial_deadline, target.resolve_all(dns)),
         )
         .await
         else {
@@ -340,10 +346,10 @@ pub(crate) async fn dial_outbound_tcp(
         }
     };
 
-    let target_addrs = match ctx.metrics.filter_allowed_addrs(target_addrs) {
+    let target_addrs = match ctx.app.security().filter_allowed_addrs(target_addrs) {
         Ok(addrs) => addrs,
         Err(err) => {
-            ctx.metrics.record_acl_block(
+            ctx.app.record_acl_block(
                 ctx.protocol_label,
                 ctx.client_addr,
                 format!("Blocked TCP target {target}"),
@@ -392,7 +398,7 @@ pub(crate) async fn dial_outbound_tcp(
 
     if let Ok(peer) = server_stream.peer_addr() {
         if let Some(host) = target.domain_host() {
-            record_tcp_winner(host, peer.ip());
+            ctx.app.dns().record_tcp_winner(host, peer.ip());
         }
         ctx.outgoing.set_resolved_addr_and_state(peer, "Relaying");
     } else {

@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
@@ -270,8 +270,8 @@ impl OutboundAcl {
 }
 
 /// Lock-free, hot-reloadable outbound ACL slot with a single-atomic permissive fast path.
-/// Can be owned per `ServerManager` (isolating concurrent instances) or shared globally.
-pub(crate) struct OutboundAclSlot {
+/// Owned per `ServerManager` via `SecurityManager` to isolate concurrent server instances.
+pub struct OutboundAclSlot {
     acl: ArcSwap<OutboundAcl>,
     active: AtomicBool,
 }
@@ -283,14 +283,14 @@ impl Default for OutboundAclSlot {
 }
 
 impl OutboundAclSlot {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             acl: ArcSwap::from_pointee(OutboundAcl::default()),
             active: AtomicBool::new(false),
         }
     }
 
-    pub(crate) fn install(&self, acl: OutboundAcl) {
+    pub fn install(&self, acl: OutboundAcl) {
         let active = !acl.is_permissive();
         self.acl.store(Arc::new(acl));
         self.active.store(active, Ordering::Release);
@@ -305,18 +305,25 @@ impl OutboundAclSlot {
         (!acl.is_permissive()).then_some(acl)
     }
 
-    #[inline]
-    pub(crate) fn allow_and_normalize(&self, addr: SocketAddr) -> Option<SocketAddr> {
-        if let Some(acl) = self.active_acl() {
+    #[cold]
+    #[inline(never)]
+    fn allow_and_normalize_active(&self, addr: SocketAddr) -> Option<SocketAddr> {
+        let acl = self.acl.load();
+        if !acl.is_permissive() {
             return acl.allow_and_normalize_addr(addr);
         }
         Some(crate::net::util::normalize_local_addr(addr))
     }
 
-    pub(crate) fn filter_allowed_addrs(
-        &self,
-        mut addrs: Vec<SocketAddr>,
-    ) -> Result<Vec<SocketAddr>> {
+    #[inline(always)]
+    pub fn allow_and_normalize(&self, addr: SocketAddr) -> Option<SocketAddr> {
+        if self.active.load(Ordering::Acquire) {
+            return self.allow_and_normalize_active(addr);
+        }
+        Some(crate::net::util::normalize_local_addr(addr))
+    }
+
+    pub fn filter_allowed_addrs(&self, mut addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
         if addrs.is_empty() {
             return Ok(addrs);
         }
@@ -338,39 +345,6 @@ impl OutboundAclSlot {
         }
         Ok(addrs)
     }
-}
-
-static GLOBAL_OUTBOUND_ACL: LazyLock<OutboundAclSlot> = LazyLock::new(OutboundAclSlot::new);
-static GLOBAL_OUTBOUND_ACL_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// Installs an already-validated `OutboundAcl` atomically (lock-free, safe for SIGHUP hot-reload).
-pub fn install_outbound_acl(acl: OutboundAcl) {
-    let active = !acl.is_permissive();
-    GLOBAL_OUTBOUND_ACL.install(acl);
-    GLOBAL_OUTBOUND_ACL_ACTIVE.store(active, Ordering::Release);
-}
-
-/// Updates the global outbound ACL policy atomically (lock-free, safe for SIGHUP hot-reload).
-pub fn configure_outbound_acl(block_private: bool, cidrs: &[String]) -> Result<()> {
-    install_outbound_acl(OutboundAcl::from_raw(block_private, cidrs)?);
-    Ok(())
-}
-
-/// Validates `addr` against the active ACL policy before hairpin-normalizing local host IPs
-/// to loopback. Returns `None` if blocked, or `Some(normalized_addr)` if allowed.
-#[inline(always)]
-pub fn allow_and_normalize(addr: SocketAddr) -> Option<SocketAddr> {
-    if !GLOBAL_OUTBOUND_ACL_ACTIVE.load(Ordering::Acquire) {
-        return Some(crate::net::util::normalize_local_addr(addr));
-    }
-    GLOBAL_OUTBOUND_ACL.allow_and_normalize(addr)
-}
-
-/// Filters a list of resolved outbound socket addresses through the active ACL policy,
-/// then hairpin-normalizes allowed local host addresses to loopback.
-/// Returns an error if all resolved addresses are blocked.
-pub fn filter_allowed_addrs(addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
-    GLOBAL_OUTBOUND_ACL.filter_allowed_addrs(addrs)
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroize;
 
@@ -92,6 +92,11 @@ fn thread_counter_shard() -> usize {
     }
 }
 
+#[inline(always)]
+pub(crate) fn current_counter_shard() -> usize {
+    thread_counter_shard()
+}
+
 /// Cache-line-sharded monotonic counter that eliminates cross-core MESI cache-line bouncing
 /// and `lock xadd` RMW overhead on hot increment paths: the first 15 threads each own an
 /// exclusive cache-padded shard updated via relaxed load+store (1–2 cycles on x86_64/ARM64),
@@ -121,8 +126,13 @@ impl ShardedCounter {
 
     #[inline(always)]
     pub fn add(&self, delta: u64) {
-        let idx = thread_counter_shard();
-        // SAFETY: `thread_counter_shard()` always returns `< COUNTER_SHARDS`.
+        self.add_at_shard(thread_counter_shard(), delta);
+    }
+
+    #[inline(always)]
+    pub(crate) fn add_at_shard(&self, idx: usize, delta: u64) {
+        let idx = idx.min(SHARED_OVERFLOW_SHARD);
+        // SAFETY: `idx <= SHARED_OVERFLOW_SHARD < COUNTER_SHARDS`.
         let shard = unsafe { self.shards.get_unchecked(idx) };
         if idx < SHARED_OVERFLOW_SHARD {
             // Exclusive single-writer shard: relaxed load+store is data-race-free and
@@ -537,6 +547,75 @@ pub async fn run_dynamic_interval<F, Fut>(
     }
 }
 
+/// Fast, zero-syscall, OS-maintained monotonic coarse timestamp in nanoseconds (~1–4 ms
+/// tick resolution, ~2 ns read latency via macOS commpage or Linux vDSO).
+/// Always monotonic and never stale even across arbitrarily long thread sleeps.
+#[inline(always)]
+pub(crate) fn coarse_now_ns() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        // `_CLOCK_UPTIME_RAW_APPROX = 5` from macOS `<time.h>`: reads `_COMM_PAGE_APPROX_TIME`
+        // directly in userspace (~2 ns vs ~30-35 ns for `Instant::now()` / `mach_absolute_time`).
+        const CLOCK_UPTIME_RAW_APPROX: i32 = 5;
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock_id: i32) -> u64;
+        }
+        // SAFETY: Pure read of the macOS commpage approximate monotonic uptime clock.
+        unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX) }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: Valid pointer to initialized `libc::timespec`; `CLOCK_MONOTONIC_COARSE` is a
+        // lock-free vDSO read on Linux 2.6.32+.
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts);
+        }
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let epoch = *EPOCH.get_or_init(Instant::now);
+        epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+}
+
+#[inline(always)]
+pub(crate) fn coarse_elapsed_ms(start_ns: u64, now_ns: u64) -> u64 {
+    now_ns.saturating_sub(start_ns) / 1_000_000
+}
+
+#[inline(always)]
+pub(crate) fn coarse_elapsed_secs(start_ns: u64, now_ns: u64) -> u64 {
+    now_ns.saturating_sub(start_ns) / 1_000_000_000
+}
+
+pub(crate) fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub(crate) fn truncate_detail(mut msg: String, max_len: usize) -> String {
+    if let Some((cut, _)) = msg.char_indices().nth(max_len) {
+        if max_len <= 3 {
+            msg.truncate(cut);
+        } else {
+            let body_cut = msg.char_indices().nth(max_len - 3).map_or(0, |(i, _)| i);
+            msg.truncate(body_cut);
+            msg.push_str("...");
+        }
+    }
+    msg
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +645,18 @@ mod tests {
         let secret = SecretBytes::from_slice(b"super-secret");
         assert_eq!(format!("{secret:?}"), "[REDACTED]");
         assert_eq!(&*secret, b"super-secret");
+    }
+
+    #[test]
+    fn coarse_clock_is_monotonic_and_advances() {
+        let t0 = coarse_now_ns();
+        std::thread::sleep(Duration::from_millis(25));
+        let t1 = coarse_now_ns();
+        assert!(t1 >= t0, "coarse clock must be monotonic: {t0} -> {t1}");
+        assert!(
+            coarse_elapsed_ms(t0, t1) >= 5,
+            "coarse clock should advance over 25ms sleep (got {}ms)",
+            coarse_elapsed_ms(t0, t1)
+        );
     }
 }

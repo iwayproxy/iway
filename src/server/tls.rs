@@ -12,7 +12,7 @@ use rustls::sign::CertifiedKey;
 
 use crate::server::resolver::PeerAwareCertResolver;
 
-pub use crate::net::fast_tls::{FastTlsAcceptor, FastTlsStream};
+pub use crate::net::fast_tls::{FastTlsAcceptor, FastTlsStream, relay_fast_tls};
 
 /// Metadata snapshot of a loaded TLS certificate for observability reporting.
 #[derive(Debug, Clone, PartialEq, Eq)]

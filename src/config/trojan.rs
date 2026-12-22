@@ -1,0 +1,98 @@
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+
+use super::{
+    DEFAULT_CERT_PATH, DEFAULT_KEY_PATH, DEFAULT_SERVER_ADDR, UserConfig, trimmed_nonempty,
+    validate_tls_endpoint,
+};
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct TrojanConfig {
+    pub(super) enabled: bool,
+    pub(super) server_addr: String,
+    cert_path: String,
+    key_path: String,
+    users: Vec<UserConfig>,
+    pub(super) fallback_addr: Option<String>,
+    pub(super) tcp_listeners: usize,
+}
+
+impl Default for TrojanConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_addr: DEFAULT_SERVER_ADDR.to_string(),
+            cert_path: DEFAULT_CERT_PATH.to_string(),
+            key_path: DEFAULT_KEY_PATH.to_string(),
+            users: Vec::new(),
+            fallback_addr: None,
+            tcp_listeners: 1,
+        }
+    }
+}
+
+impl TrojanConfig {
+    config_getters! {
+        copy enabled -> bool;
+        ref server_addr -> &str;
+        ref cert_path -> &str;
+        ref key_path -> &str;
+        ref users -> &[UserConfig];
+        copy tcp_listeners -> usize;
+    }
+
+    pub fn fallback_addr(&self) -> Option<&str> {
+        trimmed_nonempty(self.fallback_addr.as_deref())
+    }
+
+    pub fn parse_fallback_addr(&self) -> Result<Option<SocketAddr>> {
+        self.fallback_addr()
+            .map(|addr| {
+                addr.parse::<SocketAddr>()
+                    .context("Invalid [trojan].fallback_addr")
+            })
+            .transpose()
+    }
+
+    pub fn parse_passwords(&self) -> Result<Vec<String>> {
+        let mut passwords = Vec::with_capacity(self.users.len());
+        for user in &self.users {
+            if user.password().is_empty() {
+                bail!("Trojan user passwords must not be empty");
+            }
+            passwords.push(user.password().to_string());
+        }
+        Ok(passwords)
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        validate_tls_endpoint(
+            "trojan",
+            &self.server_addr,
+            &self.cert_path,
+            &self.key_path,
+            "tcp_listeners",
+            self.tcp_listeners,
+        )?;
+        self.parse_fallback_addr()?;
+        self.parse_passwords()?;
+        Ok(())
+    }
+
+    pub(super) fn diff_restart_required(&self, next: &Self, out: &mut Vec<&'static str>) {
+        if self.enabled != next.enabled {
+            out.push("trojan.enabled");
+        }
+        if self.server_addr != next.server_addr {
+            out.push("trojan.server_addr");
+        }
+        if self.tcp_listeners != next.tcp_listeners {
+            out.push("trojan.tcp_listeners");
+        }
+    }
+}

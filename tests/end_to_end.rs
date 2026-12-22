@@ -10,11 +10,10 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha224};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use iway::config::Config;
-use iway::net::acl::configure_outbound_acl;
 use iway::protocol::trojan::address::{Address as TrojanAddress, AddressType as TrojanAddressType};
 use iway::protocol::trojan::command::CommandType as TrojanCommandType;
 use iway::protocol::tuic::address::Address as TuicAddress;
@@ -22,17 +21,6 @@ use iway::protocol::tuic::command::{Command as TuicCommand, CommandType as TuicC
 use iway::protocol::tuic::header::Header as TuicHeader;
 use iway::server::ServerManager;
 use iway::server::tls::{TLS_PROTOCOL_VERSIONS, build_tls_provider};
-
-/// Coordinates tests that mutate the process-global outbound ACL so permissive tests
-/// can run concurrently while ACL-enforcement tests have exclusive access.
-static ACL_TEST_LOCK: RwLock<()> = RwLock::const_new(());
-
-struct ResetAclOnDrop;
-impl Drop for ResetAclOnDrop {
-    fn drop(&mut self) {
-        let _ = configure_outbound_acl(false, &[]);
-    }
-}
 
 #[derive(Debug)]
 struct TestAcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
@@ -165,7 +153,6 @@ async fn spawn_udp_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 
 #[tokio::test]
 async fn tuic_v5_end_to_end_auth_tcp_and_native_udp_relay() {
-    let _acl_read = ACL_TEST_LOCK.read().await;
     let (cert_path, key_path) = repo_cert_paths();
     let user_uuid = Uuid::parse_str("e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b").unwrap();
     let password = "tuic-e2e-password";
@@ -258,6 +245,35 @@ password = "{password}"
     assert_eq!(pkt.payload.as_ref(), b"hello-tuic-udp");
     assert_eq!(pkt.address, TuicAddress::Socket(udp_echo_addr));
 
+    // 3b. Batched native UDP datagram burst (verifies burst draining & sendmmsg/io_uring batching).
+    const BURST_COUNT: usize = 16;
+    for i in 0..BURST_COUNT {
+        let msg = format!("burst-pkt-{i:02}");
+        let mut b = BytesMut::new();
+        TuicHeader::new(TuicCommandType::Packet).write_to(&mut b);
+        b.put_u16(1); // assoc_id
+        b.put_u16((i + 2) as u16); // pkt_id
+        b.put_u8(1); // frag_total
+        b.put_u8(0); // frag_id
+        b.put_u16(msg.len() as u16);
+        TuicAddress::Socket(udp_echo_addr).write_to_buf(&mut b);
+        b.put_slice(msg.as_bytes());
+        conn.send_datagram(b.freeze()).unwrap();
+    }
+    let mut seen_burst = std::collections::HashSet::with_capacity(BURST_COUNT);
+    for _ in 0..BURST_COUNT {
+        let reply = tokio::time::timeout(Duration::from_secs(5), conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let TuicCommand::Packet(pkt) = TuicCommand::parse_bytes(reply).unwrap() else {
+            panic!("expected TUIC Packet datagram response");
+        };
+        assert_eq!(pkt.assoc_id, 1);
+        seen_burst.insert(String::from_utf8(pkt.payload.to_vec()).unwrap());
+    }
+    assert_eq!(seen_burst.len(), BURST_COUNT);
+
     // 4. Failed TCP Connect must send QUIC RESET_STREAM promptly (not a clean 0-byte EOF or hang).
     let closed_port = {
         let tmp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -294,7 +310,6 @@ password = "{password}"
 
 #[tokio::test]
 async fn trojan_end_to_end_tcp_udp_and_fallback() {
-    let _acl_read = ACL_TEST_LOCK.read().await;
     let (cert_path, key_path) = repo_cert_paths();
     let password = "trojan-e2e-password";
 
@@ -442,8 +457,6 @@ password = "{password}"
 
 #[tokio::test]
 async fn outbound_acl_blocks_private_targets_and_hot_reloads() {
-    let _acl_write = ACL_TEST_LOCK.write().await;
-    let _reset = ResetAclOnDrop;
     let (cert_path, key_path) = repo_cert_paths();
     let password = "acl-test-password";
 
@@ -529,6 +542,7 @@ block_private_outbound = true
     tcp_echo_task.abort();
 }
 
+#[cfg(feature = "monitor")]
 async fn http_get(addr: SocketAddr, path: &str, bearer: Option<&str>) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let auth_line = bearer
@@ -545,9 +559,9 @@ async fn http_get(addr: SocketAddr, path: &str, bearer: Option<&str>) -> String 
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+#[cfg(feature = "monitor")]
 #[tokio::test]
 async fn monitor_prometheus_metrics_and_live_auth_token_reload() {
-    let _acl_read = ACL_TEST_LOCK.read().await;
     let initial_toml = r#"
 [monitor]
 enabled = true
@@ -605,7 +619,6 @@ theme = "nord"
 
 #[tokio::test]
 async fn tuic_v5_zero_rtt_resumption_and_h3_probe_never_misreport_auth_timeout() {
-    let _acl_read = ACL_TEST_LOCK.read().await;
     let (cert_path, key_path) = repo_cert_paths();
     let user_uuid = Uuid::parse_str("e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b").unwrap();
     let password = "tuic-0rtt-password";
@@ -745,7 +758,6 @@ password = "{password}"
 
 #[tokio::test]
 async fn tuic_v5_auth_succeeds_under_global_task_saturation_and_pre_auth_stream_reset() {
-    let _acl_read = ACL_TEST_LOCK.read().await;
     let (cert_path, key_path) = repo_cert_paths();
     let user_uuid = Uuid::parse_str("e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b").unwrap();
     let password = "tuic-stress-password";
@@ -880,7 +892,6 @@ auth_timeout = 2
 
 #[tokio::test]
 async fn tuic_v5_pre_auth_uni_burst_does_not_deadlock_authenticate() {
-    let _acl_read = ACL_TEST_LOCK.read().await;
     let (cert_path, key_path) = repo_cert_paths();
     let user_uuid = Uuid::parse_str("e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b").unwrap();
     let password = "tuic-burst-password";

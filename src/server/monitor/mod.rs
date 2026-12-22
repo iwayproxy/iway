@@ -3,14 +3,12 @@ mod dashboard;
 mod prometheus;
 mod routes;
 
-use std::any::Any;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Error, Result, bail};
 use arc_swap::{ArcSwap, ArcSwapOption};
-use async_trait::async_trait;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -18,15 +16,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::common::run_dynamic_interval;
-use crate::metrics::ServerMetrics;
+use crate::runtime::AppContext;
 
-use super::{Server, ServerStatus};
+use super::ServerStatus;
 use auth::{AuthRateLimiter, MonitorAuthToken};
 use routes::build_router;
 
 #[derive(Clone)]
 struct MonitorState {
-    metrics: Arc<ServerMetrics>,
+    app: Arc<AppContext>,
     tx: broadcast::Sender<Arc<str>>,
     auth_token: Arc<ArcSwapOption<MonitorAuthToken>>,
     auth_rate: Arc<AuthRateLimiter>,
@@ -46,7 +44,7 @@ pub struct MonitorServer {
     shutdown_grace_period: Duration,
     listener: Option<TcpListener>,
     status: ServerStatus,
-    metrics: Arc<ServerMetrics>,
+    app: Arc<AppContext>,
     shutdown: CancellationToken,
     sse_revocation: Arc<ArcSwap<CancellationToken>>,
     sampler_task: Option<JoinHandle<()>>,
@@ -57,7 +55,7 @@ impl MonitorServer {
     pub fn new_with_config(
         config: Arc<crate::config::Config>,
         shutdown: CancellationToken,
-        metrics: Arc<ServerMetrics>,
+        app: Arc<AppContext>,
     ) -> Result<Self, Error> {
         let monitor = config.monitor();
         let listen_addr: SocketAddr = monitor
@@ -70,7 +68,8 @@ impl MonitorServer {
                 Arc::new(MonitorAuthToken::from_bytes(token.as_bytes()))
             })));
 
-        metrics.register_server("Monitor", &listen_addr.to_string(), "Initializing");
+        app.metrics()
+            .register_server("Monitor", &listen_addr.to_string(), "Initializing");
 
         let sse_revocation = Arc::new(ArcSwap::from_pointee(shutdown.child_token()));
         let refresh_interval = monitor.refresh_interval();
@@ -87,7 +86,7 @@ impl MonitorServer {
             shutdown_grace_period: config.runtime().shutdown_grace_period(),
             listener: None,
             status: ServerStatus::Initializing(Instant::now()),
-            metrics,
+            app,
             shutdown,
             sse_revocation,
             sampler_task: None,
@@ -97,24 +96,24 @@ impl MonitorServer {
 }
 
 fn spawn_sampler_task(
-    metrics: Arc<ServerMetrics>,
+    app: Arc<AppContext>,
     tx: broadcast::Sender<Arc<str>>,
     shutdown: CancellationToken,
     refresh_interval_rx: watch::Receiver<Duration>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         run_dynamic_interval(refresh_interval_rx, shutdown, || {
-            let metrics = Arc::clone(&metrics);
+            let app = Arc::clone(&app);
             let tx = tx.clone();
             async move {
                 if tx.receiver_count() > 0 {
-                    let snapshot = metrics.sample();
+                    let snapshot = app.sample();
                     if let Ok(json) = serde_json::to_string(&snapshot) {
                         let _ = tx.send(Arc::from(json));
                     }
                 } else {
                     // Zero-allocation atomic-only history update while no browser is connected.
-                    metrics.record_history_sample();
+                    app.record_history_sample();
                 }
             }
         })
@@ -122,13 +121,12 @@ fn spawn_sampler_task(
     })
 }
 
-#[async_trait]
-impl Server for MonitorServer {
-    fn name(&self) -> &'static str {
+impl MonitorServer {
+    pub(super) fn name(&self) -> &'static str {
         self.name
     }
 
-    async fn init(&mut self) -> Result<Instant, Error> {
+    pub(super) async fn init(&mut self) -> Result<Instant, Error> {
         let instant = Instant::now();
 
         if !self.listen_addr.ip().is_loopback() && self.auth_token.load().is_none() {
@@ -143,7 +141,8 @@ impl Server for MonitorServer {
             .with_context(|| format!("Failed to bind monitor server to {}", self.listen_addr))?;
 
         let local_addr = listener.local_addr().unwrap_or(self.listen_addr);
-        self.metrics
+        self.app
+            .metrics()
             .register_server(self.name, &local_addr.to_string(), "Initialized");
         info!("[Monitor] Bound HTTP monitor on http://{}", local_addr);
 
@@ -152,7 +151,7 @@ impl Server for MonitorServer {
         Ok(instant)
     }
 
-    async fn start(&mut self) -> Result<Instant, Error> {
+    pub(super) async fn start(&mut self) -> Result<Instant, Error> {
         let instant = Instant::now();
         self.status().ensure_initialized()?;
 
@@ -163,7 +162,7 @@ impl Server for MonitorServer {
 
         let (tx, _rx) = broadcast::channel::<Arc<str>>(32);
         let state = MonitorState {
-            metrics: Arc::clone(&self.metrics),
+            app: Arc::clone(&self.app),
             tx: tx.clone(),
             auth_token: Arc::clone(&self.auth_token),
             auth_rate: Arc::new(AuthRateLimiter::new()),
@@ -173,10 +172,10 @@ impl Server for MonitorServer {
         };
 
         // Prime the history buffer with an initial sample so the page renders populated immediately.
-        self.metrics.record_history_sample();
+        self.app.record_history_sample();
 
         self.sampler_task = Some(spawn_sampler_task(
-            Arc::clone(&self.metrics),
+            Arc::clone(&self.app),
             tx,
             self.shutdown.clone(),
             self.refresh_interval_tx.subscribe(),
@@ -198,19 +197,19 @@ impl Server for MonitorServer {
         }));
 
         self.status = ServerStatus::Running(instant);
-        self.metrics.set_server_status(self.name, "Running");
+        self.app.metrics().set_server_status(self.name, "Running");
         info!("[Monitor] Monitor dashboard started");
         Ok(instant)
     }
 
-    async fn stop(&mut self) -> Result<Instant, Error> {
+    pub(super) async fn stop(&mut self) -> Result<Instant, Error> {
         let instant = Instant::now();
 
         info!("[Monitor] Stopping monitor server");
         self.shutdown.cancel();
         self.listener = None;
         self.status = ServerStatus::Stopped(instant);
-        self.metrics.set_server_status(self.name, "Stopped");
+        self.app.metrics().set_server_status(self.name, "Stopped");
 
         if let Some(sampler_task) = self.sampler_task.take() {
             let _ = sampler_task.await;
@@ -234,32 +233,29 @@ impl Server for MonitorServer {
         Ok(instant)
     }
 
-    fn status(&self) -> &ServerStatus {
+    pub(super) fn status(&self) -> &ServerStatus {
         &self.status
     }
 
-    async fn prepare_reload(
+    pub(super) async fn prepare_reload(
         &self,
         config: &crate::config::Config,
-    ) -> Result<Box<dyn Any + Send>, Error> {
+    ) -> Result<StagedMonitorReload, Error> {
         if !config.monitor().enabled() {
             bail!("Cannot disable running Monitor server via hot-reload; restart required");
         }
         config.monitor().validate_runtime_fields()?;
         let monitor = config.monitor();
-        Ok(Box::new(StagedMonitorReload {
+        Ok(StagedMonitorReload {
             auth_token: monitor
                 .auth_token()
                 .map(|token| Arc::new(MonitorAuthToken::from_bytes(token.as_bytes()))),
             theme: monitor.theme().to_string(),
             refresh_interval: monitor.refresh_interval(),
-        }))
+        })
     }
 
-    fn commit_reload(&mut self, staged: Box<dyn Any + Send>) {
-        let Ok(staged) = staged.downcast::<StagedMonitorReload>() else {
-            return;
-        };
+    pub(super) fn commit_reload(&mut self, staged: StagedMonitorReload) {
         let prev_token = self.auth_token.swap(staged.auth_token.clone());
         let token_changed = match (prev_token.as_deref(), staged.auth_token.as_deref()) {
             (Some(a), Some(b)) => !a.ct_eq_token(b),
@@ -286,7 +282,7 @@ impl Server for MonitorServer {
     }
 }
 
-struct StagedMonitorReload {
+pub(super) struct StagedMonitorReload {
     auth_token: Option<Arc<MonitorAuthToken>>,
     theme: String,
     refresh_interval: Duration,
@@ -308,13 +304,13 @@ mod tests {
     }
 
     impl TestMonitor {
-        async fn spawn(metrics: Arc<ServerMetrics>, auth_token: Option<&[u8]>) -> Self {
+        async fn spawn(app: Arc<AppContext>, auth_token: Option<&[u8]>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let shutdown = CancellationToken::new();
             let (tx, _rx) = broadcast::channel(8);
             let state = MonitorState {
-                metrics,
+                app,
                 tx,
                 auth_token: Arc::new(ArcSwapOption::new(
                     auth_token.map(|t| Arc::new(MonitorAuthToken::from_bytes(t))),
@@ -381,7 +377,8 @@ mod tests {
 
     #[tokio::test]
     async fn monitor_server_serves_dashboard_status_and_enforces_auth() {
-        let metrics = Arc::new(ServerMetrics::new());
+        let app = Arc::new(AppContext::new());
+        let metrics = app.metrics();
         metrics.register_server("TUIC v5", "[::]:443", "Running");
         let _incoming =
             metrics.track_incoming("TUIC v5", "192.0.2.55:50000".parse().unwrap(), "Active");
@@ -393,19 +390,19 @@ mod tests {
             Some(_incoming.entry()),
         );
         metrics.record_client_connection("198.51.100.99".parse().unwrap(), "TUIC v5");
-        metrics.record_client_event(
+        app.record_client_event(
             "TUIC v5",
             ClientEventKind::AuthFailed,
             "198.51.100.99:40001".parse().unwrap(),
             "Invalid authentication token",
         );
-        metrics.record_client_event(
+        app.record_client_event(
             "Trojan",
             ClientEventKind::HandshakeFailed,
             "198.51.100.99:40002".parse().unwrap(),
             "TLS handshake timed out",
         );
-        let mon = TestMonitor::spawn(Arc::clone(&metrics), Some(b"secret123")).await;
+        let mon = TestMonitor::spawn(Arc::clone(&app), Some(b"secret123")).await;
         let auth = "Host: localhost\r\nAuthorization: Bearer secret123\r\n";
 
         let unauth_resp = mon.get("/api/status", "Host: localhost\r\n").await;
@@ -444,13 +441,19 @@ mod tests {
             )
             .await;
         assert!(ban_resp.starts_with("HTTP/1.1 200"));
-        assert!(metrics.is_ip_banned("198.51.100.99".parse().unwrap()));
+        assert!(
+            app.security()
+                .is_ip_banned("198.51.100.99".parse().unwrap())
+        );
 
         let unban_resp = mon
             .post_json("/api/security/unban", auth, r#"{"ip":"198.51.100.99"}"#)
             .await;
         assert!(unban_resp.starts_with("HTTP/1.1 200"));
-        assert!(!metrics.is_ip_banned("198.51.100.99".parse().unwrap()));
+        assert!(
+            !app.security()
+                .is_ip_banned("198.51.100.99".parse().unwrap())
+        );
 
         let html_resp = mon.get("/", auth).await;
         assert!(html_resp.starts_with("HTTP/1.1 200"));
@@ -461,7 +464,7 @@ mod tests {
 
     #[tokio::test]
     async fn monitor_auth_rate_limits_repeated_failures() {
-        let mon = TestMonitor::spawn(Arc::new(ServerMetrics::new()), Some(b"real-secret")).await;
+        let mon = TestMonitor::spawn(Arc::new(AppContext::new()), Some(b"real-secret")).await;
 
         for _ in 0..MONITOR_AUTH_MAX_FAILURES {
             let resp = mon
@@ -487,7 +490,7 @@ mod tests {
 
     #[tokio::test]
     async fn monitor_allows_reverse_proxy_host_and_blocks_cross_origin_post() {
-        let mon = TestMonitor::spawn(Arc::new(ServerMetrics::new()), None).await;
+        let mon = TestMonitor::spawn(Arc::new(AppContext::new()), None).await;
 
         let r1 = mon
             .get("/api/status", "Host: monitor.example.com\r\n")
@@ -534,7 +537,8 @@ theme = "midnight"
 "#,
         )
         .unwrap();
-        let metrics = Arc::new(ServerMetrics::new());
+        let app = Arc::new(AppContext::new());
+        let metrics = app.metrics();
         metrics.register_server("TUIC v5", "[::]:443", "Running");
         metrics.register_server("Trojan", "[::]:8443", "Stopped");
         metrics
@@ -553,7 +557,7 @@ theme = "midnight"
         let mut server = MonitorServer::new_with_config(
             Arc::new(initial_cfg),
             CancellationToken::new(),
-            Arc::clone(&metrics),
+            Arc::clone(&app),
         )
         .unwrap();
         let rx = server.refresh_interval_tx.subscribe();
@@ -574,7 +578,7 @@ theme = "nord"
         assert_eq!(server.refresh_interval, Duration::from_millis(500));
         assert_eq!(*rx.borrow(), Duration::from_millis(500));
 
-        let prom = render_prometheus_metrics(&metrics);
+        let prom = render_prometheus_metrics(&app);
         assert!(prom.contains("# HELP iway_tx_bytes_per_second "));
         assert!(prom.contains("iway_tuic_max_connections 512"));
         assert!(prom.contains("iway_trojan_udp_packets_tx_total 7"));

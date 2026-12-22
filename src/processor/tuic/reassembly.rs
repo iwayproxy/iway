@@ -5,7 +5,7 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 
-use crate::common::FxBuildHasher;
+use crate::common::{FxBuildHasher, coarse_now_ns};
 use crate::protocol::tuic::{
     address::Address,
     command::packet::{MAX_UDP_PACKET_SIZE, Packet},
@@ -26,7 +26,7 @@ pub(super) struct FragmentStore {
     packets: HashMap<u16, FragmentedPacket, FxBuildHasher>,
     bytes: usize,
     total_fragments: usize,
-    oldest_created_at: Option<Instant>,
+    oldest_created_at_ns: Option<u64>,
 }
 
 impl Default for FragmentStore {
@@ -37,7 +37,7 @@ impl Default for FragmentStore {
             packets: HashMap::with_hasher(FxBuildHasher),
             bytes: 0,
             total_fragments: 0,
-            oldest_created_at: None,
+            oldest_created_at_ns: None,
         }
     }
 }
@@ -78,7 +78,7 @@ struct FragmentedPacket {
     /// shrinking `FragmentedPacket` from ~350 B down to ~80 B.
     out_of_order: Option<Box<FragmentSlots>>,
     received_bytes: usize,
-    created_at: Instant,
+    created_at_ns: u64,
     address: Option<Address>,
 }
 
@@ -134,11 +134,17 @@ impl FragmentStore {
     }
 
     #[inline]
-    pub(super) fn expire_if_needed(&mut self, now: Instant, timeout: Duration) {
-        if let Some(oldest) = self.oldest_created_at
-            && now.saturating_duration_since(oldest) >= timeout
+    pub(super) fn expire_if_needed(&mut self, _now: Instant, timeout: Duration) {
+        self.expire_if_needed_ns(coarse_now_ns(), timeout);
+    }
+
+    #[inline]
+    fn expire_if_needed_ns(&mut self, now_ns: u64, timeout: Duration) {
+        let timeout_ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
+        if let Some(oldest_ns) = self.oldest_created_at_ns
+            && now_ns.saturating_sub(oldest_ns) >= timeout_ns
         {
-            self.expire(now, timeout);
+            self.expire_ns(now_ns, timeout_ns);
         }
     }
 
@@ -184,16 +190,16 @@ impl FragmentStore {
             .total_fragments
             .saturating_sub(removed.received_bitmap.count_ones() as usize);
         if self.active.is_none() && self.packets.is_empty() {
-            self.oldest_created_at = None;
-        } else if self.oldest_created_at == Some(removed.created_at) {
-            let mut oldest = self.active.as_ref().map(|(_, p)| p.created_at);
+            self.oldest_created_at_ns = None;
+        } else if self.oldest_created_at_ns == Some(removed.created_at_ns) {
+            let mut oldest = self.active.as_ref().map(|(_, p)| p.created_at_ns);
             for p in self.packets.values() {
                 oldest = Some(match oldest {
-                    Some(prev) => prev.min(p.created_at),
-                    None => p.created_at,
+                    Some(prev) => prev.min(p.created_at_ns),
+                    None => p.created_at_ns,
                 });
             }
-            self.oldest_created_at = oldest;
+            self.oldest_created_at_ns = oldest;
         }
     }
 
@@ -290,8 +296,8 @@ impl FragmentStore {
             }
         }
 
-        let now = Instant::now();
-        self.expire_if_needed(now, reassembly_timeout);
+        let now_ns = coarse_now_ns();
+        self.expire_if_needed_ns(now_ns, reassembly_timeout);
 
         // Check inline active slot after expiry sweep.
         if let Some((active_id, existing)) = &mut self.active
@@ -323,7 +329,9 @@ impl FragmentStore {
         }
 
         // Fast path: new packet when inline slot is vacant and HashMap has no matching entry.
-        if self.active.is_none() && !self.packets.contains_key(&packet_id) {
+        if self.active.is_none()
+            && (self.packets.is_empty() || !self.packets.contains_key(&packet_id))
+        {
             if self.packets.len() >= MAX_INCOMPLETE_PACKETS_PER_SESSION {
                 anyhow::bail!("Too many incomplete TUIC packets in one session");
             }
@@ -352,15 +360,15 @@ impl FragmentStore {
                 in_order_buf,
                 out_of_order: None,
                 received_bytes: 0,
-                created_at: now,
+                created_at_ns: now_ns,
                 address: packet_address,
             };
             frag_pkt.insert_fragment(packet.frag_id, &packet.payload);
             self.active = Some((packet_id, frag_pkt));
             self.bytes += payload_size;
             self.total_fragments += 1;
-            if self.oldest_created_at.is_none() {
-                self.oldest_created_at = Some(now);
+            if self.oldest_created_at_ns.is_none() {
+                self.oldest_created_at_ns = Some(now_ns);
             }
             return Ok(None);
         }
@@ -421,15 +429,15 @@ impl FragmentStore {
                     in_order_buf: BytesMut::with_capacity(initial_cap),
                     out_of_order: None,
                     received_bytes: 0,
-                    created_at: now,
+                    created_at_ns: now_ns,
                     address: packet_address,
                 };
                 frag_pkt.insert_fragment(packet.frag_id, &packet.payload);
                 vacant.insert(frag_pkt);
                 self.bytes += payload_size;
                 self.total_fragments += 1;
-                if self.oldest_created_at.is_none() {
-                    self.oldest_created_at = Some(now);
+                if self.oldest_created_at_ns.is_none() {
+                    self.oldest_created_at_ns = Some(now_ns);
                 }
                 Ok(None)
             }
@@ -461,35 +469,35 @@ impl FragmentStore {
         Some((bytes, frag_pkt.address))
     }
 
-    pub(super) fn expire(&mut self, now: Instant, timeout: Duration) {
+    fn expire_ns(&mut self, now_ns: u64, timeout_ns: u64) {
         let mut expired_bytes = 0;
         let mut expired_fragments = 0;
-        let mut oldest: Option<Instant> = None;
+        let mut oldest: Option<u64> = None;
         if let Some((_, packet)) = &self.active {
-            if now.saturating_duration_since(packet.created_at) >= timeout {
+            if now_ns.saturating_sub(packet.created_at_ns) >= timeout_ns {
                 expired_bytes += packet.received_bytes;
                 expired_fragments += packet.received_bitmap.count_ones() as usize;
                 self.active = None;
             } else {
-                oldest = Some(packet.created_at);
+                oldest = Some(packet.created_at_ns);
             }
         }
         self.packets.retain(|_, packet| {
-            if now.saturating_duration_since(packet.created_at) >= timeout {
+            if now_ns.saturating_sub(packet.created_at_ns) >= timeout_ns {
                 expired_bytes += packet.received_bytes;
                 expired_fragments += packet.received_bitmap.count_ones() as usize;
                 false
             } else {
                 oldest = Some(match oldest {
-                    Some(prev) => prev.min(packet.created_at),
-                    None => packet.created_at,
+                    Some(prev) => prev.min(packet.created_at_ns),
+                    None => packet.created_at_ns,
                 });
                 true
             }
         });
         self.bytes -= expired_bytes;
         self.total_fragments = self.total_fragments.saturating_sub(expired_fragments);
-        self.oldest_created_at = oldest;
+        self.oldest_created_at_ns = oldest;
     }
 }
 
@@ -689,7 +697,7 @@ mod tests {
             store.accept(packet(4, 2, 0, b"a"), 16, timeout).unwrap(),
             None
         );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
 
         assert_eq!(
             store.accept(packet(4, 3, 0, b"b"), 16, timeout).unwrap(),

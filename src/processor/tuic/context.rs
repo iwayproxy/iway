@@ -9,11 +9,12 @@ use tracing::{debug, warn};
 
 use crate::common::FxBuildHasher;
 use crate::config::UdpSessionConfig;
-use crate::metrics::{ClientEventKind, IncomingConnEntry, ServerMetrics};
+use crate::metrics::{ClientEventKind, IncomingConnEntry};
 use crate::processor::tuic::{
     notifier::{AuthWaitResult, OneShotNotifier},
     session::{UdpSession, UdpSessionMap},
 };
+use crate::runtime::AppContext;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UdpSessionSettings {
@@ -39,7 +40,7 @@ pub(crate) struct RuntimeContext {
     udp_sessions: Arc<UdpSessionMap>,
     udp: UdpSessionSettings,
     task_slots: Arc<Semaphore>,
-    metrics: Option<Arc<ServerMetrics>>,
+    app: Option<Arc<AppContext>>,
     incoming: Option<Arc<IncomingConnEntry>>,
     handshake_done: Option<watch::Receiver<Option<bool>>>,
     handshake_meta: Option<Arc<str>>,
@@ -52,7 +53,7 @@ impl RuntimeContext {
         notifier: OneShotNotifier,
         udp: UdpSessionSettings,
         max_tasks_per_connection: usize,
-        metrics: Option<Arc<ServerMetrics>>,
+        app: Option<Arc<AppContext>>,
         incoming: Option<Arc<IncomingConnEntry>>,
     ) -> Self {
         Self {
@@ -62,7 +63,7 @@ impl RuntimeContext {
             udp_sessions: Arc::new(DashMap::with_hasher_and_shard_amount(FxBuildHasher, 4)),
             udp,
             task_slots: Arc::new(Semaphore::new(max_tasks_per_connection.max(1))),
-            metrics,
+            app,
             incoming,
             handshake_done: None,
             handshake_meta: None,
@@ -138,7 +139,7 @@ impl RuntimeContext {
     pub(crate) async fn fail_auth_once(
         &self,
         connection: &quinn::Connection,
-        metrics: &ServerMetrics,
+        app: &AppContext,
         kind: ClientEventKind,
         count_auth_failure: bool,
         detail: String,
@@ -147,13 +148,16 @@ impl RuntimeContext {
         self.auth_done(false).await;
         if self.mark_auth_recorded() {
             if count_auth_failure {
-                metrics.tuic.auth_failures.fetch_add(1, Ordering::Relaxed);
+                app.metrics()
+                    .tuic
+                    .auth_failures
+                    .fetch_add(1, Ordering::Relaxed);
             }
             let full_detail = match self.handshake_meta() {
                 Some(meta) => format!("{detail} [{meta}]"),
                 None => detail,
             };
-            metrics.record_client_event("TUIC v5", kind, connection.remote_address(), full_detail);
+            app.record_client_event("TUIC v5", kind, connection.remote_address(), full_detail);
         }
         connection.close(0u32.into(), close_reason);
     }
@@ -162,8 +166,8 @@ impl RuntimeContext {
         self.incoming.clone()
     }
 
-    pub fn metrics(&self) -> Option<&Arc<ServerMetrics>> {
-        self.metrics.as_ref()
+    pub fn app(&self) -> Option<&Arc<AppContext>> {
+        self.app.as_ref()
     }
 
     /// Returns `true` on the first call so authentication outcome events are recorded once.
@@ -238,7 +242,7 @@ impl RuntimeContext {
             self.udp.max_reassembly_bytes,
             self.udp.session_timeout,
             self.udp.socket_timeout,
-            self.metrics.clone(),
+            self.app.as_ref().map(|a| Arc::clone(a.metrics())),
             associate_id,
             self.incoming.clone(),
         )

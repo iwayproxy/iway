@@ -3,17 +3,16 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
 
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::Serialize;
 
-use crate::common::FxBuildHasher;
+use crate::common::{FxBuildHasher, coarse_elapsed_ms, coarse_elapsed_secs, coarse_now_ns};
 
 use super::{
-    MAX_SNAPSHOT_CONNECTIONS, RECENT_CLOSED_CAPACITY, ServerMetrics, push_bounded_front,
-    truncate_detail,
+    MAX_SNAPSHOT_CONNECTIONS, MAX_TRACKED_CLIENTS, RECENT_CLOSED_CAPACITY, ServerMetrics,
+    push_bounded_front, truncate_detail,
 };
 
 const STATE_CONNECTING: u8 = 0;
@@ -235,7 +234,7 @@ pub struct IncomingConnEntry {
     pub protocol: &'static str,
     pub peer_ip: IpAddr,
     pub peer_addr: Arc<str>,
-    pub started_at: Instant,
+    started_coarse_ns: u64,
     state_code: AtomicU8,
     pub(super) state: RwLock<Cow<'static, str>>,
     pub active_streams: AtomicUsize,
@@ -268,7 +267,7 @@ impl IncomingConnEntry {
         }
     }
 
-    pub(super) fn snapshot(&self, now: Instant) -> IncomingConnectionSnapshot {
+    pub(super) fn snapshot(&self, now_ns: u64) -> IncomingConnectionSnapshot {
         let code = self.state_code.load(Ordering::Acquire);
         let state = match decode_conn_state(code) {
             Some(s) => Cow::Borrowed(s),
@@ -282,7 +281,7 @@ impl IncomingConnEntry {
             active_streams: self.active_streams.load(Ordering::Relaxed),
             bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
-            duration_secs: now.saturating_duration_since(self.started_at).as_secs(),
+            duration_secs: coarse_elapsed_secs(self.started_coarse_ns, now_ns),
         }
     }
 }
@@ -334,7 +333,7 @@ pub struct OutgoingConnEntry {
     pub protocol: &'static str,
     pub client_addr: Arc<str>,
     initial_target: Cow<'static, str>,
-    pub started_at: Instant,
+    started_coarse_ns: u64,
     state_code: AtomicU8,
     resolved_v4: AtomicU64,
     /// Set only when `set_target`, IPv6 `set_resolved_addr`, custom state, or `mark_failed`
@@ -369,7 +368,7 @@ impl OutgoingConnEntry {
         self.has_detail.store(true, Ordering::Release);
     }
 
-    pub(super) fn snapshot(&self, now: Instant) -> OutgoingConnectionSnapshot {
+    pub(super) fn snapshot(&self, now_ns: u64) -> OutgoingConnectionSnapshot {
         let code = self.state_code.load(Ordering::Acquire);
         let packed_v4 = self.resolved_v4.load(Ordering::Acquire);
         let (target, resolved_addr, state) = if !self.has_detail.load(Ordering::Acquire) {
@@ -406,7 +405,7 @@ impl OutgoingConnEntry {
             state,
             bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
-            duration_secs: now.saturating_duration_since(self.started_at).as_secs(),
+            duration_secs: coarse_elapsed_secs(self.started_coarse_ns, now_ns),
         }
     }
 }
@@ -568,7 +567,7 @@ impl Drop for OutgoingConnGuard {
             parent.active_streams.fetch_sub(1, Ordering::Relaxed);
         }
 
-        let now = Instant::now();
+        let now_ns = coarse_now_ns();
         let packed_v4 = entry.resolved_v4.load(Ordering::Acquire);
         let has_detail = entry.has_detail.load(Ordering::Acquire);
 
@@ -598,13 +597,8 @@ impl Drop for OutgoingConnGuard {
                     failure_reason,
                     bytes_tx: owned.bytes_tx.into_inner(),
                     bytes_rx: owned.bytes_rx.into_inner(),
-                    duration_ms: now
-                        .saturating_duration_since(owned.started_at)
-                        .as_millis()
-                        .min(u64::MAX as u128) as u64,
-                    closed_uptime_secs: now
-                        .saturating_duration_since(self.metrics.started_at)
-                        .as_secs(),
+                    duration_ms: coarse_elapsed_ms(owned.started_coarse_ns, now_ns),
+                    closed_uptime_secs: coarse_elapsed_secs(self.metrics.started_coarse_ns, now_ns),
                 }
             }
             Err(shared) => {
@@ -635,13 +629,8 @@ impl Drop for OutgoingConnGuard {
                     failure_reason,
                     bytes_tx: shared.bytes_tx.load(Ordering::Relaxed),
                     bytes_rx: shared.bytes_rx.load(Ordering::Relaxed),
-                    duration_ms: now
-                        .saturating_duration_since(shared.started_at)
-                        .as_millis()
-                        .min(u64::MAX as u128) as u64,
-                    closed_uptime_secs: now
-                        .saturating_duration_since(self.metrics.started_at)
-                        .as_secs(),
+                    duration_ms: coarse_elapsed_ms(shared.started_coarse_ns, now_ns),
+                    closed_uptime_secs: coarse_elapsed_secs(self.metrics.started_coarse_ns, now_ns),
                 }
             }
         };
@@ -706,7 +695,7 @@ impl ServerMetrics {
             protocol,
             peer_ip: canonical_ip,
             peer_addr: Arc::from(format_socket_addr_fast(canonical_addr)),
-            started_at: Instant::now(),
+            started_coarse_ns: coarse_now_ns(),
             state_code: AtomicU8::new(state_code),
             state: RwLock::new(custom_state),
             active_streams: AtomicUsize::new(0),
@@ -755,7 +744,7 @@ impl ServerMetrics {
             protocol,
             client_addr: client_addr.into(),
             initial_target: target.into(),
-            started_at: Instant::now(),
+            started_coarse_ns: coarse_now_ns(),
             state_code: AtomicU8::new(state_code),
             resolved_v4: AtomicU64::new(0),
             has_detail: AtomicBool::new(has_detail),
@@ -784,10 +773,14 @@ impl ServerMetrics {
         drop(evicted);
     }
 
-    pub(super) fn snapshot_connections(&self, now: Instant) -> ConnectionsSnapshot {
-        let mut active_bytes_by_ip = ActiveBytesByIp::with_hasher(FxBuildHasher);
+    pub(super) fn snapshot_connections(&self, now_ns: u64) -> ConnectionsSnapshot {
+        let incoming_len = self.incoming_connections.len();
+        let mut active_bytes_by_ip = ActiveBytesByIp::with_capacity_and_hasher(
+            incoming_len.min(MAX_TRACKED_CLIENTS),
+            FxBuildHasher,
+        );
         let mut incoming_entries: Vec<(u64, Arc<IncomingConnEntry>)> =
-            Vec::with_capacity(MAX_SNAPSHOT_CONNECTIONS + 64);
+            Vec::with_capacity(incoming_len.max(MAX_SNAPSHOT_CONNECTIONS));
         for entry in self.incoming_connections.iter() {
             let e = entry.value();
             let tx = e.bytes_tx.load(Ordering::Relaxed);
@@ -799,8 +792,8 @@ impl ServerMetrics {
             }
             incoming_entries.push((*entry.key(), Arc::clone(e)));
         }
-        let incoming = top_entries_by_id(incoming_entries, |e| e.snapshot(now));
-        let outgoing = snapshot_top_by_id(&self.outgoing_connections, |e| e.snapshot(now));
+        let incoming = top_entries_by_id(incoming_entries, |e| e.snapshot(now_ns));
+        let outgoing = snapshot_top_by_id(&self.outgoing_connections, |e| e.snapshot(now_ns));
 
         let recent_closed = if self.recent_closed_count.load(Ordering::Acquire) == 0 {
             Vec::new()

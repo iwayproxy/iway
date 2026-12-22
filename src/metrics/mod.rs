@@ -3,19 +3,19 @@ mod connections;
 mod history;
 mod process;
 mod protocol;
-mod security;
 mod stream;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 
+pub use crate::security::{BannedIpSnapshot, SecuritySnapshot};
 pub use clients::{ClientEventKind, ClientEventSnapshot, ClientProfileSnapshot};
 pub use connections::{
     ClosedConnectionSnapshot, IncomingConnEntry, IncomingConnGuard, IncomingConnectionSnapshot,
@@ -30,28 +30,23 @@ pub use protocol::{
     ActiveGuard, ProtocolMetrics, ProtocolSnapshot, TrojanMetrics, TrojanSnapshot, TuicMetrics,
     TuicSnapshot,
 };
-pub use security::{BannedIpSnapshot, SecuritySnapshot};
 pub(crate) use stream::BatchedByteCounter;
 pub use stream::CountingStream;
 
-use crate::common::FxBuildHasher;
+use crate::common::{
+    FxBuildHasher, coarse_elapsed_secs, coarse_now_ns, truncate_detail, unix_now_secs,
+};
+use crate::net::dns::DnsCacheStats;
+use crate::security::SecurityManager;
 use clients::ClientProfile;
 use connections::ClosedConnectionRecord;
 use history::HistoryState;
 use process::ProcessHealthCache;
-use security::SecurityState;
 
 pub const RECENT_CLOSED_CAPACITY: usize = 100;
 pub const RECENT_CLIENT_EVENTS_CAPACITY: usize = 200;
 pub const MAX_TRACKED_CLIENTS: usize = 1024;
 pub const MAX_SNAPSHOT_CONNECTIONS: usize = 200;
-
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 pub(super) fn serialize_arc_str<S: serde::Serializer>(
     val: &Arc<str>,
@@ -68,19 +63,6 @@ pub(super) fn push_bounded_front<T>(ring: &mut VecDeque<T>, capacity: usize, ite
     };
     ring.push_front(item);
     evicted
-}
-
-pub(super) fn truncate_detail(mut msg: String, max_len: usize) -> String {
-    if let Some((cut, _)) = msg.char_indices().nth(max_len) {
-        if max_len <= 3 {
-            msg.truncate(cut);
-        } else {
-            let body_cut = msg.char_indices().nth(max_len - 3).map_or(0, |(i, _)| i);
-            msg.truncate(body_cut);
-            msg.push_str("...");
-        }
-    }
-    msg
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,6 +145,7 @@ pub struct StatusPayload {
 pub struct ServerMetrics {
     pub(super) instance_id: u64,
     started_at: Instant,
+    pub(super) started_coarse_ns: u64,
     started_unix_secs: u64,
     worker_threads: AtomicUsize,
     next_conn_id: AtomicU64,
@@ -173,7 +156,6 @@ pub struct ServerMetrics {
     certs_count: AtomicUsize,
     last_tx_bps: AtomicU64,
     last_rx_bps: AtomicU64,
-    security: SecurityState,
     process_health: ProcessHealthCache,
     incoming_connections: DashMap<u64, Arc<IncomingConnEntry>, FxBuildHasher>,
     outgoing_connections: DashMap<u64, Arc<OutgoingConnEntry>, FxBuildHasher>,
@@ -205,6 +187,7 @@ impl ServerMetrics {
         Self {
             instance_id: NEXT_METRICS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             started_at: now,
+            started_coarse_ns: coarse_now_ns(),
             started_unix_secs: unix_now_secs(),
             worker_threads: AtomicUsize::new(default_workers),
             next_conn_id: AtomicU64::new(1),
@@ -215,7 +198,6 @@ impl ServerMetrics {
             certs_count: AtomicUsize::new(0),
             last_tx_bps: AtomicU64::new(0),
             last_rx_bps: AtomicU64::new(0),
-            security: SecurityState::new(),
             process_health: ProcessHealthCache::new(),
             incoming_connections: DashMap::with_hasher(FxBuildHasher),
             outgoing_connections: DashMap::with_hasher(FxBuildHasher),
@@ -233,10 +215,10 @@ impl ServerMetrics {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn fast_unix_secs(&self) -> u64 {
         self.started_unix_secs
-            .saturating_add(self.started_at.elapsed().as_secs())
+            .saturating_add(coarse_elapsed_secs(self.started_coarse_ns, coarse_now_ns()))
     }
 
     pub fn set_worker_threads(&self, threads: usize) {
@@ -308,7 +290,6 @@ impl ServerMetrics {
     /// Zero-allocation atomic-only history tick for idle background sampling when no
     /// monitor clients are subscribed to SSE broadcasts.
     pub fn record_history_sample(&self) -> (u64, u64) {
-        crate::net::local_ip::refresh_if_due();
         let now = Instant::now();
         let total_tx = self
             .trojan
@@ -361,13 +342,26 @@ impl ServerMetrics {
     /// Fast scalar-only snapshot for Prometheus `/metrics` scrapes: avoids locking or
     /// cloning `incoming_connections`, `outgoing_connections`, `clients`, and event rings.
     #[inline]
-    pub fn prometheus_snapshot(&self) -> PrometheusSnapshot {
-        let now = Instant::now();
-        let uptime_secs = now.saturating_duration_since(self.started_at).as_secs();
+    pub fn prometheus_snapshot_with(
+        &self,
+        security: Option<&SecurityManager>,
+    ) -> PrometheusSnapshot {
+        let now_ns = coarse_now_ns();
+        let uptime_secs = coarse_elapsed_secs(self.started_coarse_ns, now_ns);
         let now_secs = self.started_unix_secs.saturating_add(uptime_secs);
-        if self.security.has_active_bans() {
-            self.prune_expired_bans(now);
-        }
+        let (active_bans, banned_rejections, acl_blocks) = match security {
+            Some(sec) => {
+                if sec.has_active_bans() {
+                    sec.prune_expired_bans(Instant::now());
+                }
+                (
+                    sec.active_bans_count(),
+                    sec.banned_rejections(),
+                    sec.acl_blocks(),
+                )
+            }
+            None => (0, 0, 0),
+        };
         PrometheusSnapshot {
             version: crate::VERSION,
             git_commit: crate::GIT_COMMIT,
@@ -376,33 +370,46 @@ impl ServerMetrics {
             servers: self.snapshot_servers(),
             tx_bps: self.last_tx_bps.load(Ordering::Relaxed),
             rx_bps: self.last_rx_bps.load(Ordering::Relaxed),
-            active_bans: self.security.active_bans.load(Ordering::Acquire),
-            banned_rejections: self.security.banned_rejections.load(Ordering::Relaxed),
-            acl_blocks: self.security.acl_blocks.load(Ordering::Relaxed),
+            active_bans,
+            banned_rejections,
+            acl_blocks,
             trojan: self.trojan.snapshot(),
             tuic: self.tuic.snapshot(),
-            process: self.process_health.snapshot(now),
+            process: self.process_health.snapshot_coarse(now_ns),
             certificates: self.snapshot_certificates(now_secs),
         }
     }
 
-    pub fn snapshot(&self) -> MetricsSnapshot {
+    #[inline]
+    pub fn prometheus_snapshot(&self) -> PrometheusSnapshot {
+        self.prometheus_snapshot_with(None)
+    }
+
+    pub fn snapshot_with(
+        &self,
+        security: Option<&SecurityManager>,
+        dns: DnsCacheStats,
+    ) -> MetricsSnapshot {
         let now = Instant::now();
-        let uptime_secs = now.saturating_duration_since(self.started_at).as_secs();
+        let now_ns = coarse_now_ns();
+        let uptime_secs = coarse_elapsed_secs(self.started_coarse_ns, now_ns);
         let now_secs = self.started_unix_secs.saturating_add(uptime_secs);
         let trojan = self.trojan.snapshot();
         let tuic = self.tuic.snapshot();
         let tx_bps = self.last_tx_bps.load(Ordering::Relaxed);
         let rx_bps = self.last_rx_bps.load(Ordering::Relaxed);
-        let (security, banned_ips) = self.snapshot_security(now, now_secs);
+        let (security_snap, banned_ips) = match security {
+            Some(sec) => sec.snapshot(now, now_secs),
+            None => (SecuritySnapshot::default(), Vec::new()),
+        };
         let connections::ConnectionsSnapshot {
             incoming: incoming_connections,
             outgoing: outgoing_connections,
             recent_closed,
             active_bytes_by_ip,
-        } = self.snapshot_connections(now);
+        } = self.snapshot_connections(now_ns);
         let (clients, recent_client_events) =
-            self.snapshot_clients(now, now_secs, &active_bytes_by_ip);
+            self.snapshot_clients(now, now_secs, &active_bytes_by_ip, security);
         MetricsSnapshot {
             version: crate::VERSION,
             git_commit: crate::GIT_COMMIT,
@@ -410,10 +417,10 @@ impl ServerMetrics {
             uptime_secs,
             worker_threads: self.worker_threads.load(Ordering::Relaxed),
             servers: self.snapshot_servers(),
-            process: self.process_health.snapshot(now),
-            dns: crate::net::dns::cache_stats(),
+            process: self.process_health.snapshot_coarse(now_ns),
+            dns,
             certificates: self.snapshot_certificates(now_secs),
-            security,
+            security: security_snap,
             banned_ips,
             total_active_connections: trojan.active_connections + tuic.active_connections,
             total_active_relays: trojan.active_tcp_relays + tuic.active_tcp_relays,
@@ -432,10 +439,22 @@ impl ServerMetrics {
         }
     }
 
-    pub fn status_payload(&self) -> StatusPayload {
-        let snapshot = self.snapshot();
+    pub fn snapshot(&self) -> MetricsSnapshot {
+        self.snapshot_with(None, DnsCacheStats::default())
+    }
+
+    pub fn status_payload_with(
+        &self,
+        security: Option<&SecurityManager>,
+        dns: DnsCacheStats,
+    ) -> StatusPayload {
+        let snapshot = self.snapshot_with(security, dns);
         let history = self.history.read().points_vec();
         StatusPayload { snapshot, history }
+    }
+
+    pub fn status_payload(&self) -> StatusPayload {
+        self.status_payload_with(None, DnsCacheStats::default())
     }
 
     pub fn history_payload(&self, range: HistoryRange) -> HistoryPayload {
@@ -443,7 +462,7 @@ impl ServerMetrics {
     }
 
     pub fn uptime_secs(&self) -> u64 {
-        self.started_at.elapsed().as_secs()
+        coarse_elapsed_secs(self.started_coarse_ns, coarse_now_ns())
     }
 
     pub fn all_servers_running(&self) -> bool {
@@ -459,7 +478,8 @@ mod tests {
 
     #[test]
     fn prometheus_snapshot_matches_full_snapshot_and_client_batch_eviction_bounds_size() {
-        let metrics = Arc::new(ServerMetrics::new());
+        let app = crate::runtime::AppContext::new();
+        let metrics = app.metrics();
         let mut guards = Vec::new();
         for i in 0..32u16 {
             let peer: SocketAddr = format!("198.51.100.{}:{}", (i % 250) + 1, 10000 + i)
@@ -468,15 +488,15 @@ mod tests {
             metrics.record_client_connection(peer.ip(), "TUIC v5");
             guards.push(metrics.track_incoming("TUIC v5", peer, "Active"));
         }
-        metrics.ban_ip("203.0.113.77".parse().unwrap(), 300, "test", false);
-        metrics.record_acl_block(
+        app.ban_ip("203.0.113.77".parse().unwrap(), 300, "test", false);
+        app.record_acl_block(
             "Trojan",
             "198.51.100.1:1234".parse().unwrap(),
             "Blocked 10.0.0.1:80",
         );
 
-        let prom = metrics.prometheus_snapshot();
-        let full = metrics.snapshot();
+        let prom = app.prometheus_snapshot();
+        let full = app.snapshot();
         assert_eq!(prom.active_bans, full.banned_ips.len());
         assert_eq!(prom.banned_rejections, full.security.banned_rejections);
         assert_eq!(prom.acl_blocks, full.security.acl_blocks);

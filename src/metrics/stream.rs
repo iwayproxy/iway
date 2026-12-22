@@ -97,27 +97,35 @@ impl BatchedByteCounter {
         )
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn record(&mut self, delta: u64) {
         self.pending += delta;
         if self.pending >= COUNTER_FLUSH_THRESHOLD || delta < INTERACTIVE_CHUNK_THRESHOLD {
-            self.flush();
+            self.flush_slow();
         }
     }
 
     /// Bulk-stream variant for TUIC QUIC loops where 1.4–7 KiB packet bursts arrive continuously;
     /// avoids flushing shared per-connection atomics on every QUIC read while still flushing
     /// single-packet interactive traffic (`< 1400 B`) promptly.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn record_bulk(&mut self, delta: u64) {
         self.pending += delta;
         if self.pending >= COUNTER_FLUSH_THRESHOLD || delta < BULK_INTERACTIVE_THRESHOLD {
-            self.flush();
+            self.flush_slow();
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn flush(&mut self) {
+        if self.pending != 0 {
+            self.flush_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_slow(&mut self) {
         let delta = self.pending;
         if delta == 0 {
             return;

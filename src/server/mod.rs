@@ -1,5 +1,4 @@
 use std::{
-    any::Any,
     net::SocketAddr,
     path::Path,
     sync::Arc,
@@ -7,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Error, Result, bail};
-use async_trait::async_trait;
+#[cfg(feature = "monitor")]
 use monitor::MonitorServer;
 use tokio::sync::{Mutex, Semaphore, watch::Receiver};
 use tokio::task::{JoinHandle, JoinSet};
@@ -17,8 +16,12 @@ use trojan::TrojanServer;
 use tuic::TuicServer;
 
 use crate::metrics::ServerMetrics;
+use crate::net::dns::DnsResolver;
+use crate::runtime::AppContext;
+use crate::security::SecurityManager;
 use crate::server::tls::{TlsCertManager, cert_remaining_days};
 
+#[cfg(feature = "monitor")]
 mod monitor;
 pub mod resolver;
 pub mod tls;
@@ -145,39 +148,159 @@ pub(super) async fn join_all_first_error<T>(
     }
 }
 
-#[async_trait]
-pub(crate) trait Server: Send + Sync {
-    fn name(&self) -> &'static str;
+/// Typed staged hot-reload state returned by `ManagedServer::prepare_reload` and consumed
+/// infallibly by `ManagedServer::commit_reload` (compile-time exhaustiveness, no `Any` downcasts).
+enum StagedReload {
+    Tuic(tuic::StagedTuicReload),
+    Trojan(trojan::StagedTrojanReload),
+    #[cfg(feature = "monitor")]
+    Monitor(monitor::StagedMonitorReload),
+    #[cfg(test)]
+    Mock,
+}
 
-    async fn init(&mut self) -> Result<Instant, Error>;
+#[cfg(test)]
+struct MockServer {
+    name: &'static str,
+    fail_init: bool,
+    fail_start: bool,
+    fail_stop: bool,
+    stop_delay: Option<Duration>,
+    status: ServerStatus,
+}
 
-    async fn start(&mut self) -> Result<Instant, Error>;
+/// Closed set of concrete server subsystems managed by `ServerManager`.
+/// Static enum dispatch avoids `async-trait` future boxing and `Box<dyn Any>` reload downcasts.
+enum ManagedServer {
+    Tuic(Box<TuicServer>),
+    Trojan(Box<TrojanServer>),
+    #[cfg(feature = "monitor")]
+    Monitor(Box<MonitorServer>),
+    #[cfg(test)]
+    Mock(MockServer),
+}
 
-    async fn stop(&mut self) -> Result<Instant, Error>;
-
-    #[allow(dead_code)]
-    fn status(&self) -> &ServerStatus;
-
-    /// Phase 1 of atomic hot-reload: validates config and pre-loads any external resources
-    /// (such as TLS certificates) once, returning an opaque staged update for `commit_reload`.
-    async fn prepare_reload(
-        &self,
-        _config: &crate::config::Config,
-    ) -> Result<Box<dyn Any + Send>, Error> {
-        Ok(Box::new(()))
+impl ManagedServer {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Tuic(s) => s.name(),
+            Self::Trojan(s) => s.name(),
+            #[cfg(feature = "monitor")]
+            Self::Monitor(s) => s.name(),
+            #[cfg(test)]
+            Self::Mock(s) => s.name,
+        }
     }
 
-    /// Phase 2 of atomic hot-reload: infallibly applies the staged state from `prepare_reload`.
-    fn commit_reload(&mut self, _staged: Box<dyn Any + Send>) {}
+    async fn init(&mut self) -> Result<Instant, Error> {
+        match self {
+            Self::Tuic(s) => s.init().await,
+            Self::Trojan(s) => s.init().await,
+            #[cfg(feature = "monitor")]
+            Self::Monitor(s) => s.init().await,
+            #[cfg(test)]
+            Self::Mock(s) => {
+                if s.fail_init {
+                    bail!("init failed");
+                }
+                let now = Instant::now();
+                s.status = ServerStatus::Initialized(now);
+                Ok(now)
+            }
+        }
+    }
+
+    async fn start(&mut self) -> Result<Instant, Error> {
+        match self {
+            Self::Tuic(s) => s.start().await,
+            Self::Trojan(s) => s.start().await,
+            #[cfg(feature = "monitor")]
+            Self::Monitor(s) => s.start().await,
+            #[cfg(test)]
+            Self::Mock(s) => {
+                if s.fail_start {
+                    bail!("start failed");
+                }
+                let now = Instant::now();
+                s.status = ServerStatus::Running(now);
+                Ok(now)
+            }
+        }
+    }
+
+    async fn stop(&mut self) -> Result<Instant, Error> {
+        match self {
+            Self::Tuic(s) => s.stop().await,
+            Self::Trojan(s) => s.stop().await,
+            #[cfg(feature = "monitor")]
+            Self::Monitor(s) => s.stop().await,
+            #[cfg(test)]
+            Self::Mock(s) => {
+                if let Some(delay) = s.stop_delay {
+                    tokio::time::sleep(delay).await;
+                }
+                if s.fail_stop {
+                    bail!("stop failed");
+                }
+                let now = Instant::now();
+                s.status = ServerStatus::Stopped(now);
+                Ok(now)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn status(&self) -> &ServerStatus {
+        match self {
+            Self::Tuic(s) => s.status(),
+            Self::Trojan(s) => s.status(),
+            #[cfg(feature = "monitor")]
+            Self::Monitor(s) => s.status(),
+            #[cfg(test)]
+            Self::Mock(s) => &s.status,
+        }
+    }
+
+    async fn prepare_reload(&self, config: &crate::config::Config) -> Result<StagedReload, Error> {
+        match self {
+            Self::Tuic(s) => s.prepare_reload(config).await.map(StagedReload::Tuic),
+            Self::Trojan(s) => s.prepare_reload(config).await.map(StagedReload::Trojan),
+            #[cfg(feature = "monitor")]
+            Self::Monitor(s) => s.prepare_reload(config).await.map(StagedReload::Monitor),
+            #[cfg(test)]
+            Self::Mock(_) => Ok(StagedReload::Mock),
+        }
+    }
+
+    fn commit_reload(&mut self, staged: StagedReload) {
+        match (self, staged) {
+            (Self::Tuic(s), StagedReload::Tuic(u)) => s.commit_reload(u),
+            (Self::Trojan(s), StagedReload::Trojan(u)) => s.commit_reload(u),
+            #[cfg(feature = "monitor")]
+            (Self::Monitor(s), StagedReload::Monitor(u)) => s.commit_reload(u),
+            #[cfg(test)]
+            (Self::Mock(_), StagedReload::Mock) => {}
+            _ => unreachable!(
+                "ServerManager::reload_config zips each server with its own staged reload"
+            ),
+        }
+    }
 
     async fn reload_cert_if_changed(&mut self) -> Result<bool, Error> {
-        Ok(false)
+        match self {
+            Self::Tuic(s) => s.reload_cert_if_changed().await,
+            Self::Trojan(s) => s.reload_cert_if_changed().await,
+            #[cfg(feature = "monitor")]
+            Self::Monitor(_) => Ok(false),
+            #[cfg(test)]
+            Self::Mock(_) => Ok(false),
+        }
     }
 }
 
 pub struct ServerManager {
-    servers: Vec<Arc<Mutex<dyn Server>>>,
-    metrics: Arc<ServerMetrics>,
+    servers: Vec<Arc<Mutex<ManagedServer>>>,
+    app: Arc<AppContext>,
     active_config: parking_lot::RwLock<Arc<crate::config::Config>>,
     control_lock: Mutex<()>,
     shutdown: CancellationToken,
@@ -280,48 +403,59 @@ impl ServerManager {
         .context("Failed to configure outbound ACL")?;
 
         let shutdown = CancellationToken::new();
-        let metrics = Arc::new(ServerMetrics::new());
-        let mut servers: Vec<Arc<Mutex<dyn Server>>> = Vec::new();
+        let app = Arc::new(AppContext::from_runtime_config(config.runtime()));
+        let mut servers: Vec<Arc<Mutex<ManagedServer>>> = Vec::new();
 
         if config.tuic().enabled() {
             let server = TuicServer::new_with_config(
                 Arc::clone(&config),
                 shutdown.child_token(),
-                Arc::clone(&metrics),
+                Arc::clone(&app),
             )
             .context("Failed to create TUIC server")?;
-            servers.push(Arc::new(Mutex::new(server)));
+            servers.push(Arc::new(Mutex::new(ManagedServer::Tuic(Box::new(server)))));
         }
 
         if config.trojan().enabled() {
             let server = TrojanServer::new_with_config(
                 Arc::clone(&config),
                 shutdown.child_token(),
-                Arc::clone(&metrics),
+                Arc::clone(&app),
             )
             .context("Failed to create Trojan server")?;
-            servers.push(Arc::new(Mutex::new(server)));
+            servers.push(Arc::new(Mutex::new(ManagedServer::Trojan(Box::new(
+                server,
+            )))));
         }
 
         if config.monitor().enabled() {
-            let server = MonitorServer::new_with_config(
-                Arc::clone(&config),
-                shutdown.child_token(),
-                Arc::clone(&metrics),
-            )
-            .context("Failed to create Monitor server")?;
-            servers.push(Arc::new(Mutex::new(server)));
+            #[cfg(feature = "monitor")]
+            {
+                let server = MonitorServer::new_with_config(
+                    Arc::clone(&config),
+                    shutdown.child_token(),
+                    Arc::clone(&app),
+                )
+                .context("Failed to create Monitor server")?;
+                servers.push(Arc::new(Mutex::new(ManagedServer::Monitor(Box::new(
+                    server,
+                )))));
+            }
+            #[cfg(not(feature = "monitor"))]
+            {
+                bail!(
+                    "Monitor server is enabled in configuration, but this binary was compiled without the 'monitor' feature"
+                );
+            }
         }
 
-        // Only install runtime/security subsystems after every server has been constructed cleanly.
-        metrics.configure_security(config.security());
-        metrics.install_outbound_acl(acl);
-        crate::net::io_uring_engine::init(config.runtime().io_uring());
-        crate::net::ktls::init(config.runtime().ktls());
+        // Only install security subsystems after every server has been constructed cleanly.
+        app.configure_security(config.security());
+        app.install_outbound_acl(acl);
 
         Ok(Self {
             servers,
-            metrics,
+            app,
             active_config: parking_lot::RwLock::new(config),
             control_lock: Mutex::new(()),
             shutdown,
@@ -330,8 +464,20 @@ impl ServerManager {
         })
     }
 
+    pub fn context(&self) -> Arc<AppContext> {
+        Arc::clone(&self.app)
+    }
+
     pub fn metrics(&self) -> Arc<ServerMetrics> {
-        Arc::clone(&self.metrics)
+        Arc::clone(self.app.metrics())
+    }
+
+    pub fn security(&self) -> Arc<SecurityManager> {
+        Arc::clone(self.app.security())
+    }
+
+    pub fn dns(&self) -> Arc<DnsResolver> {
+        Arc::clone(self.app.dns())
     }
 
     pub fn shutdown_token(&self) -> CancellationToken {
@@ -371,8 +517,8 @@ impl ServerManager {
 
         // Phase 2: Infallibly commit validated changes atomically across ACL, security policy,
         // and all servers.
-        self.metrics.install_outbound_acl(acl);
-        self.metrics.configure_security(config.security());
+        self.app.install_outbound_acl(acl);
+        self.app.configure_security(config.security());
         for (server, staged) in self.servers.iter().zip(staged_updates) {
             let mut server = server.lock().await;
             server.commit_reload(staged);
@@ -502,51 +648,11 @@ impl ServerStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::anyhow;
 
-    struct TestServer {
-        fail_init: bool,
-        fail_start: bool,
-        fail_stop: bool,
-        status: ServerStatus,
-    }
-
-    #[async_trait]
-    impl Server for TestServer {
-        fn name(&self) -> &'static str {
-            "test"
-        }
-
-        async fn init(&mut self) -> Result<Instant, Error> {
-            if self.fail_init {
-                return Err(anyhow!("init failed"));
-            }
-            Ok(Instant::now())
-        }
-
-        async fn start(&mut self) -> Result<Instant, Error> {
-            if self.fail_start {
-                return Err(anyhow!("start failed"));
-            }
-            Ok(Instant::now())
-        }
-
-        async fn stop(&mut self) -> Result<Instant, Error> {
-            if self.fail_stop {
-                return Err(anyhow!("stop failed"));
-            }
-            Ok(Instant::now())
-        }
-
-        fn status(&self) -> &ServerStatus {
-            &self.status
-        }
-    }
-
-    fn manager_with_servers(servers: Vec<Arc<Mutex<dyn Server>>>) -> ServerManager {
+    fn manager_with_servers(servers: Vec<Arc<Mutex<ManagedServer>>>) -> ServerManager {
         ServerManager {
             servers,
-            metrics: Arc::new(ServerMetrics::new()),
+            app: Arc::new(AppContext::new()),
             active_config: parking_lot::RwLock::new(Arc::new(crate::config::Config::default())),
             control_lock: Mutex::new(()),
             shutdown: CancellationToken::new(),
@@ -555,15 +661,17 @@ mod tests {
         }
     }
 
-    fn manager_with(server: TestServer) -> ServerManager {
-        manager_with_servers(vec![Arc::new(Mutex::new(server))])
+    fn manager_with(server: MockServer) -> ServerManager {
+        manager_with_servers(vec![Arc::new(Mutex::new(ManagedServer::Mock(server)))])
     }
 
-    fn test_server(fail_init: bool, fail_start: bool, fail_stop: bool) -> TestServer {
-        TestServer {
+    fn test_server(fail_init: bool, fail_start: bool, fail_stop: bool) -> MockServer {
+        MockServer {
+            name: "test",
             fail_init,
             fail_start,
             fail_stop,
+            stop_delay: None,
             status: ServerStatus::Initializing(Instant::now()),
         }
     }
@@ -611,40 +719,17 @@ mod tests {
 
     #[tokio::test]
     async fn stop_runs_servers_concurrently() {
-        struct SlowStopServer {
-            name: &'static str,
-            delay: std::time::Duration,
-            status: ServerStatus,
-        }
-
-        #[async_trait]
-        impl Server for SlowStopServer {
-            fn name(&self) -> &'static str {
-                self.name
-            }
-            async fn init(&mut self) -> Result<Instant, Error> {
-                Ok(Instant::now())
-            }
-            async fn start(&mut self) -> Result<Instant, Error> {
-                Ok(Instant::now())
-            }
-            async fn stop(&mut self) -> Result<Instant, Error> {
-                tokio::time::sleep(self.delay).await;
-                Ok(Instant::now())
-            }
-            fn status(&self) -> &ServerStatus {
-                &self.status
-            }
-        }
-
-        let servers: Vec<Arc<Mutex<dyn Server>>> = ["s1", "s2", "s3"]
+        let servers: Vec<Arc<Mutex<ManagedServer>>> = ["s1", "s2", "s3"]
             .into_iter()
             .map(|name| {
-                Arc::new(Mutex::new(SlowStopServer {
+                Arc::new(Mutex::new(ManagedServer::Mock(MockServer {
                     name,
-                    delay: std::time::Duration::from_millis(80),
+                    fail_init: false,
+                    fail_start: false,
+                    fail_stop: false,
+                    stop_delay: Some(std::time::Duration::from_millis(80)),
                     status: ServerStatus::Running(Instant::now()),
-                })) as Arc<Mutex<dyn Server>>
+                })))
             })
             .collect();
         let manager = manager_with_servers(servers);
@@ -659,12 +744,14 @@ mod tests {
     }
 
     #[test]
-    fn server_managers_isolate_outbound_acl_instances() {
+    fn server_managers_isolate_outbound_acl_and_dns_instances() {
         let strict_cfg: crate::config::Config = toml::from_str(
             r#"
-[monitor]
+[tuic]
 enabled = true
-listen_addr = "127.0.0.1:0"
+server_addr = "127.0.0.1:0"
+cert_path = "server.crt"
+key_path = "server.key"
 
 [security]
 block_private_outbound = true
@@ -673,9 +760,11 @@ block_private_outbound = true
         .unwrap();
         let open_cfg: crate::config::Config = toml::from_str(
             r#"
-[monitor]
+[tuic]
 enabled = true
-listen_addr = "127.0.0.1:0"
+server_addr = "127.0.0.1:0"
+cert_path = "server.crt"
+key_path = "server.key"
 
 [security]
 block_private_outbound = false
@@ -689,25 +778,28 @@ block_private_outbound = false
         let private_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         assert!(
             strict_mgr
-                .metrics()
+                .security()
                 .allow_and_normalize(private_addr)
                 .is_none()
         );
         assert!(
             open_mgr
-                .metrics()
+                .security()
                 .allow_and_normalize(private_addr)
                 .is_some()
         );
+        assert!(!Arc::ptr_eq(&strict_mgr.dns(), &open_mgr.dns()));
     }
 
     #[test]
     fn construction_validates_config_before_creating_servers() {
         let invalid_cfg: crate::config::Config = toml::from_str(
             r#"
-[monitor]
+[tuic]
 enabled = true
-listen_addr = "127.0.0.1:0"
+server_addr = "127.0.0.1:0"
+cert_path = "server.crt"
+key_path = "server.key"
 
 [runtime]
 max_tuic_connections = 0

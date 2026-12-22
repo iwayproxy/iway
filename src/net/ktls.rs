@@ -10,20 +10,24 @@
 //! - On **non-Linux** platforms or kernels without the `tls` ULP module, probes cleanly to
 //!   `enabled = false` at startup and falls back transparently to userspace `tokio-rustls`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(target_os = "linux", feature = "monitor"))]
+use std::sync::atomic::AtomicU64;
+#[cfg(feature = "monitor")]
+use std::sync::atomic::Ordering;
 
 #[cfg(any(target_os = "linux", test))]
 use rustls::ConnectionTrafficSecrets;
 #[cfg(any(target_os = "linux", test))]
 use zeroize::ZeroizeOnDrop;
 
+#[cfg(feature = "monitor")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KtlsStats {
     pub enabled: bool,
     pub offloaded_connections: u64,
 }
 
-static KTLS_AVAILABLE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "linux", feature = "monitor"))]
 static KTLS_OFFLOADED_CONNS: AtomicU64 = AtomicU64::new(0);
 
 /// Linux `<linux/tls.h>` wire-format constants (identical across glibc and musl).
@@ -355,9 +359,7 @@ where
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{
-        KTLS_AVAILABLE, KTLS_OFFLOADED_CONNS, KernelCryptoInfo, handshake_and_extract_secrets,
-    };
+    use super::{KTLS_OFFLOADED_CONNS, KernelCryptoInfo, handshake_and_extract_secrets};
     use anyhow::{Context, Result};
     use std::io;
     use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
@@ -373,14 +375,12 @@ mod imp {
 
     static PROBED: OnceLock<bool> = OnceLock::new();
 
-    pub(super) fn init(enabled: bool) -> bool {
+    pub(super) fn probe_for_instance(enabled: bool) -> bool {
         if !enabled {
-            KTLS_AVAILABLE.store(false, std::sync::atomic::Ordering::Release);
             info!("[kTLS] Disabled by configuration (ktls=false); using userspace rustls TLS 1.3");
             return false;
         }
         let ok = *PROBED.get_or_init(probe_kernel_ktls);
-        KTLS_AVAILABLE.store(ok, std::sync::atomic::Ordering::Release);
         if ok {
             info!(
                 "[kTLS] Enabled: Linux kernel TLS 1.3 offload active (SOL_TLS TX+RX + zero-copy splice)"
@@ -470,12 +470,13 @@ mod imp {
     }
 }
 
-/// Probes Linux kernel TLS 1.3 offload support once at startup when `enabled` is true.
-/// Returns `true` when `SOL_TLS` TX+RX offload is active.
-pub fn init(enabled: bool) -> bool {
+/// Probes Linux kernel TLS 1.3 offload support for a `ServerManager` instance without
+/// mutating process-global enable state. Returns `true` when `enabled` is true and the host
+/// kernel supports `SOL_TLS` TX+RX offload.
+pub fn probe_for_instance(enabled: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
-        imp::init(enabled)
+        imp::probe_for_instance(enabled)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -492,14 +493,10 @@ pub fn init(enabled: bool) -> bool {
     }
 }
 
-#[inline]
-pub fn is_available() -> bool {
-    KTLS_AVAILABLE.load(Ordering::Acquire)
-}
-
-pub fn stats() -> KtlsStats {
+#[cfg(feature = "monitor")]
+pub fn stats_for(enabled: bool) -> KtlsStats {
     KtlsStats {
-        enabled: KTLS_AVAILABLE.load(Ordering::Relaxed),
+        enabled,
         offloaded_connections: KTLS_OFFLOADED_CONNS.load(Ordering::Relaxed),
     }
 }

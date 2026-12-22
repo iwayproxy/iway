@@ -1,0 +1,462 @@
+macro_rules! config_getters {
+    ($($kind:ident $name:ident -> $ret:ty;)*) => {
+        $(config_getters!(@one $kind $name -> $ret);)*
+    };
+    (@one copy $name:ident -> $ret:ty) => {
+        pub fn $name(&self) -> $ret {
+            self.$name
+        }
+    };
+    (@one ref $name:ident -> $ret:ty) => {
+        pub fn $name(&self) -> $ret {
+            &self.$name
+        }
+    };
+    (@one secs $name:ident -> $ret:ty) => {
+        pub fn $name(&self) -> $ret {
+            std::time::Duration::from_secs(self.$name)
+        }
+    };
+}
+
+mod monitor;
+mod runtime;
+mod security;
+mod trojan;
+mod tuic;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use zeroize::ZeroizeOnDrop;
+
+pub use monitor::MonitorConfig;
+pub use runtime::{RuntimeConfig, UdpSessionConfig};
+pub use security::SecurityConfig;
+pub use trojan::TrojanConfig;
+pub use tuic::{TuicConfig, TuicCongestionControl};
+
+#[cfg(feature = "monitor")]
+pub(crate) use monitor::{DEFAULT_MONITOR_THEME, VALID_MONITOR_THEMES};
+pub(crate) use runtime::DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION;
+#[cfg(test)]
+pub(crate) use runtime::DEFAULT_MAX_TASKS_PER_CONNECTION;
+#[cfg(test)]
+pub(crate) use security::DEFAULT_CERT_CHECK_INTERVAL_SECS;
+pub(crate) use security::{
+    DEFAULT_SECURITY_BAN_DURATION_SECS, DEFAULT_SECURITY_MAX_FAILURES, DEFAULT_SECURITY_WINDOW_SECS,
+};
+
+pub(super) const DEFAULT_SERVER_ADDR: &str = "[::]:443";
+pub(super) const DEFAULT_CERT_PATH: &str = "server.crt";
+pub(super) const DEFAULT_KEY_PATH: &str = "server.key";
+
+/// String wrapper that redacts itself in `Debug` output and zeroizes its heap buffer on drop.
+#[derive(Clone, Default, Serialize, Deserialize, ZeroizeOnDrop)]
+#[serde(transparent)]
+pub(super) struct SecretString(String);
+
+impl SecretString {
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+#[inline]
+pub(super) fn trimmed_nonempty(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+#[inline]
+pub(super) fn ensure_nonzero(name: &str, value: u64) -> Result<()> {
+    if value == 0 {
+        bail!("{name} must be greater than zero");
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_all_nonzero(fields: &[(&str, u64)]) -> Result<()> {
+    for &(name, value) in fields {
+        ensure_nonzero(name, value)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_tls_endpoint(
+    section: &str,
+    server_addr: &str,
+    cert_path: &str,
+    key_path: &str,
+    shard_field: &str,
+    shards: usize,
+) -> Result<()> {
+    server_addr
+        .parse::<SocketAddr>()
+        .with_context(|| format!("Invalid [{section}].server_addr"))?;
+    if cert_path.trim().is_empty() {
+        bail!("[{section}].cert_path must not be empty");
+    }
+    if key_path.trim().is_empty() {
+        bail!("[{section}].key_path must not be empty");
+    }
+    if shards == 0 || shards > 64 {
+        bail!("[{section}].{shard_field} must be between 1 and 64");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct UserConfig {
+    uuid: String,
+    password: SecretString,
+}
+
+impl UserConfig {
+    pub fn uuid(&self) -> &str {
+        &self.uuid
+    }
+
+    pub fn password(&self) -> &str {
+        self.password.as_str()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Config {
+    trojan: TrojanConfig,
+    tuic: TuicConfig,
+    udp_session: UdpSessionConfig,
+    runtime: RuntimeConfig,
+    monitor: MonitorConfig,
+    security: SecurityConfig,
+}
+
+impl Config {
+    config_getters! {
+        ref trojan -> &TrojanConfig;
+        ref tuic -> &TuicConfig;
+        ref udp_session -> &UdpSessionConfig;
+        ref runtime -> &RuntimeConfig;
+        ref monitor -> &MonitorConfig;
+        ref security -> &SecurityConfig;
+    }
+
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let content = fs::read_to_string(path).context("Failed to read config file")?;
+        let config: Self = toml::from_str(&content).context("Failed to parse config file")?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        let content = toml::to_string_pretty(self).context("Failed to serialize config")?;
+        fs::write(path, content).context("Failed to write config file")?;
+        Ok(())
+    }
+
+    pub fn any_server_enabled(&self) -> bool {
+        self.tuic.enabled() || self.trojan.enabled() || self.monitor.enabled()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.trojan.validate()?;
+        self.tuic.validate()?;
+        self.monitor.validate()?;
+        self.security.validate()?;
+        self.udp_session.validate()?;
+        self.runtime.validate()?;
+        Ok(())
+    }
+
+    /// Returns config keys that changed between `self` and `next` but require a full
+    /// process restart to take effect (so SIGHUP hot-reload can warn operators explicitly).
+    pub fn restart_required_changes(&self, next: &Self) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        self.tuic.diff_restart_required(&next.tuic, &mut changed);
+        self.trojan
+            .diff_restart_required(&next.trojan, &mut changed);
+        self.monitor
+            .diff_restart_required(&next.monitor, &mut changed);
+        self.udp_session
+            .diff_restart_required(&next.udp_session, &mut changed);
+        self.runtime
+            .diff_restart_required(&next.runtime, &mut changed);
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn rejects_zero_udp_limits() {
+        let mut config = Config::default();
+        config.udp_session.max_sessions = 0;
+
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("[udp_session].max_sessions"));
+    }
+
+    #[test]
+    fn rejects_invalid_runtime_worker_count() {
+        let mut config = Config::default();
+        config.runtime.worker_threads = Some(0);
+
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("[runtime].worker_threads"));
+    }
+
+    #[test]
+    fn rejects_zero_connection_limits_and_timeouts() {
+        let mut config = Config::default();
+        config.runtime.max_tuic_connections = 0;
+
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[runtime].max_tuic_connections")
+        );
+
+        config.runtime.max_tuic_connections = 1;
+        config.runtime.tcp_connect_timeout = 0;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[runtime].tcp_connect_timeout")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_enabled_tuic_uuid() {
+        let mut config = Config::default();
+        config.tuic.enabled = true;
+        config.tuic.users = vec![UserConfig {
+            uuid: "not-a-uuid".to_string(),
+            password: "password".into(),
+        }];
+
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("Invalid TUIC user UUID"));
+    }
+
+    #[test]
+    fn rejects_duplicate_tuic_uuids_and_redacts_password_debug() {
+        let user = UserConfig {
+            uuid: "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b".to_string(),
+            password: "super-secret-password".into(),
+        };
+        let debug_str = format!("{user:?}");
+        assert!(!debug_str.contains("super-secret-password"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        let mut config = Config::default();
+        config.tuic.enabled = true;
+        config.tuic.users = vec![user.clone(), user];
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("Duplicate TUIC user UUID"));
+    }
+
+    #[test]
+    fn validates_monitor_config_and_redacts_token_debug() {
+        let mut config = Config::default();
+        config.monitor.enabled = true;
+        config.monitor.auth_token = Some("my-secret-token".into());
+        let debug_str = format!("{:?}", config.monitor);
+        assert!(!debug_str.contains("my-secret-token"));
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(config.validate().is_ok());
+
+        config.monitor.refresh_interval_ms = 50;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[monitor].refresh_interval_ms")
+        );
+
+        config.monitor.refresh_interval_ms = 1000;
+        config.monitor.theme = "daylight".to_string();
+        assert!(config.validate().is_ok());
+
+        config.monitor.theme = "neon-invalid".to_string();
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[monitor].theme")
+        );
+    }
+
+    #[test]
+    fn allows_optional_trojan_fallback_addr() {
+        let mut config = Config::default();
+        config.trojan.enabled = true;
+        config.trojan.fallback_addr = None;
+        assert!(config.validate().is_ok());
+        assert_eq!(config.trojan().fallback_addr(), None);
+
+        config.trojan.fallback_addr = Some("  ".to_string());
+        assert!(config.validate().is_ok());
+        assert_eq!(config.trojan().fallback_addr(), None);
+
+        config.trojan.fallback_addr = Some("127.0.0.1:8080".to_string());
+        assert!(config.validate().is_ok());
+        assert_eq!(config.trojan().fallback_addr(), Some("127.0.0.1:8080"));
+
+        config.trojan.fallback_addr = Some("not-an-addr".to_string());
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[trojan].fallback_addr")
+        );
+    }
+
+    #[test]
+    fn repo_config_template_parses_and_validates() {
+        let template_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml");
+        let config = Config::from_file(&template_path).expect("config.toml should parse cleanly");
+        assert!(config.tuic().enabled());
+        assert_eq!(config.tuic().udp_endpoints(), 1);
+        assert!(config.security().auto_ban_enabled());
+        assert_eq!(
+            config.security().max_failures(),
+            DEFAULT_SECURITY_MAX_FAILURES
+        );
+        assert_eq!(
+            config.security().cert_check_interval(),
+            Duration::from_secs(DEFAULT_CERT_CHECK_INTERVAL_SECS)
+        );
+    }
+
+    #[test]
+    fn validates_tuic_udp_endpoints_bounds() {
+        let mut config = Config::default();
+        config.tuic.enabled = true;
+        config.tuic.udp_endpoints = 0;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[tuic].udp_endpoints")
+        );
+
+        config.tuic.udp_endpoints = 65;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[tuic].udp_endpoints")
+        );
+
+        config.tuic.udp_endpoints = 4;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_trojan_tcp_listeners_bounds() {
+        let mut config = Config::default();
+        config.trojan.enabled = true;
+        config.trojan.tcp_listeners = 0;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[trojan].tcp_listeners")
+        );
+
+        config.trojan.tcp_listeners = 65;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("[trojan].tcp_listeners")
+        );
+
+        config.trojan.tcp_listeners = 4;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn restart_required_changes_detects_static_fields_and_ignores_hot_reloadable_fields() {
+        let base = Config::default();
+
+        let mut hot_only = base.clone();
+        hot_only.trojan.fallback_addr = Some("127.0.0.1:8080".to_string());
+        hot_only.monitor.theme = "daylight".to_string();
+        hot_only.monitor.refresh_interval_ms = 2000;
+        hot_only.security.max_failures = 5;
+        hot_only.security.block_private_outbound = true;
+        assert!(base.restart_required_changes(&hot_only).is_empty());
+
+        let mut static_changed = base.clone();
+        static_changed.tuic.enabled = true;
+        static_changed.trojan.server_addr = "127.0.0.1:8443".to_string();
+        static_changed.runtime.ktls = true;
+        static_changed.udp_session.max_sessions = 2048;
+        let diffs = base.restart_required_changes(&static_changed);
+        assert_eq!(
+            diffs,
+            vec![
+                "tuic.enabled",
+                "trojan.server_addr",
+                "udp_session.max_sessions",
+                "runtime.ktls",
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_tuic_congestion_control_modes() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            default_cfg.tuic().congestion_control(),
+            TuicCongestionControl::Bbr
+        );
+
+        let cubic_cfg: Config = toml::from_str("[tuic]\ncongestion_control = \"cubic\"\n").unwrap();
+        assert_eq!(
+            cubic_cfg.tuic().congestion_control(),
+            TuicCongestionControl::Cubic
+        );
+
+        let reno_cfg: Config =
+            toml::from_str("[tuic]\ncongestion_control = \"new_reno\"\n").unwrap();
+        assert_eq!(
+            reno_cfg.tuic().congestion_control(),
+            TuicCongestionControl::NewReno
+        );
+
+        assert!(toml::from_str::<Config>("[tuic]\ncongestion_control = \"invalid\"\n").is_err());
+    }
+}

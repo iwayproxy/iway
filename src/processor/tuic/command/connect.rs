@@ -10,6 +10,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use quinn::{Connection, RecvStream, SendStream};
 use std::future::Future;
 use std::io::IoSlice;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
@@ -21,6 +22,7 @@ use tracing::debug;
 use crate::processor::tuic::context::{RuntimeContext, TaskGroup};
 use crate::processor::tuic::notifier::AuthWaitResult;
 use crate::protocol::tuic::command::Command;
+use crate::runtime::AppContext;
 
 /// Maximum idle time (with zero bytes transferred) to wait for the upstream server's
 /// response after the client half-closes. Active slow downloads reset this timer.
@@ -108,19 +110,19 @@ impl<F: Future> Future for GuardedStopped<F> {
 pub struct ConnectProcessor {
     task_slots: Arc<tokio::sync::Semaphore>,
     connect_timeout: Duration,
-    metrics: Arc<ServerMetrics>,
+    app: Arc<AppContext>,
 }
 
 impl ConnectProcessor {
     pub fn new(
         task_slots: Arc<tokio::sync::Semaphore>,
         connect_timeout: Duration,
-        metrics: Arc<ServerMetrics>,
+        app: Arc<AppContext>,
     ) -> Self {
         Self {
             task_slots,
             connect_timeout,
-            metrics,
+            app,
         }
     }
 
@@ -142,7 +144,7 @@ impl ConnectProcessor {
                 context
                     .fail_auth_once(
                         connection,
-                        &self.metrics,
+                        &self.app,
                         ClientEventKind::RequestTimeout,
                         true,
                         format!(
@@ -201,7 +203,7 @@ impl ConnectProcessor {
             let cfg = ConnectStreamConfig {
                 connection: Arc::clone(&connection),
                 connect_timeout: self.connect_timeout,
-                metrics: Arc::clone(&self.metrics),
+                app: Arc::clone(&self.app),
                 incoming: incoming.clone(),
             };
             relay_tasks.spawn(async move {
@@ -219,7 +221,7 @@ impl ConnectProcessor {
 struct ConnectStreamConfig {
     connection: Arc<Connection>,
     connect_timeout: Duration,
-    metrics: Arc<ServerMetrics>,
+    app: Arc<AppContext>,
     incoming: Option<Arc<IncomingConnEntry>>,
 }
 
@@ -273,7 +275,7 @@ where
     };
 
     let client_addr = outgoing_client_addr(cfg.incoming.as_ref(), remote);
-    let outgoing = cfg.metrics.track_outgoing(
+    let outgoing = cfg.app.metrics().track_outgoing(
         "TUIC TCP",
         client_addr,
         connect.address().to_string(),
@@ -282,7 +284,8 @@ where
     );
 
     let Some(target) = OutboundTarget::from_tuic(connect.address()) else {
-        cfg.metrics
+        cfg.app
+            .metrics()
             .tuic
             .tcp_dial_failures
             .fetch_add(1, Ordering::Relaxed);
@@ -294,8 +297,8 @@ where
         protocol_label: "TUIC v5",
         client_addr: remote,
         timeout: cfg.connect_timeout,
-        metrics: &cfg.metrics,
-        dial_failures: &cfg.metrics.tuic.tcp_dial_failures,
+        app: &cfg.app,
+        dial_failures: &cfg.app.metrics().tuic.tcp_dial_failures,
         outgoing: &outgoing,
         shutdown: None,
     };
@@ -344,13 +347,13 @@ async fn handle_connect_stream(
             }
         };
 
-    let _relay_guard = cfg.metrics.tuic.track_tcp_relay();
+    let _relay_guard = cfg.app.metrics().tuic.track_tcp_relay();
     relay_quic_tcp(
         send,
         recv,
         send_stopped,
         tcp_stream,
-        &cfg.metrics,
+        cfg.app.metrics(),
         &outgoing,
     )
     .await;
@@ -498,11 +501,11 @@ async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
             total += len;
             break;
         }
-        let mut slices = [IoSlice::new(&[]); WRITEV_BATCH_SLOTS];
+        let mut slices = [const { MaybeUninit::<IoSlice<'_>>::uninit() }; WRITEV_BATCH_SLOTS];
         let mut count = 0;
         for chunk in &chunks[idx..] {
             if !chunk.is_empty() {
-                slices[count] = IoSlice::new(chunk);
+                slices[count].write(IoSlice::new(chunk));
                 count += 1;
                 if count == WRITEV_BATCH_SLOTS {
                     break;
@@ -512,10 +515,13 @@ async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
         if count == 0 {
             break;
         }
+        // SAFETY: `slices[..count]` were initialized in the loop above.
+        let init_slices =
+            unsafe { std::slice::from_raw_parts(slices.as_ptr().cast::<IoSlice<'_>>(), count) };
         let written = if count == 1 {
-            writer.write(&slices[0]).await?
+            writer.write(&init_slices[0]).await?
         } else {
-            writer.write_vectored(&slices[..count]).await?
+            writer.write_vectored(init_slices).await?
         };
         if written == 0 {
             return Err(std::io::Error::new(
@@ -540,13 +546,26 @@ async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
     Ok(total)
 }
 
+struct PooledCoalesceBuf(Vec<u8>);
+
+impl Drop for PooledCoalesceBuf {
+    fn drop(&mut self) {
+        if self.0.capacity() > 0 {
+            crate::net::relay::release_relay_buf(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
     quic_recv: &mut RecvStream,
     tcp_write: &mut W,
     mut counters: BatchedByteCounter,
     progress: &AtomicBool,
 ) -> Result<u64> {
+    const COALESCE_MAX_BYTES: usize = 256 * 1024;
+    const COALESCE_AVG_CHUNK_LIMIT: usize = 8 * 1024;
     let mut chunks = [const { Bytes::new() }; QUIC_READ_CHUNK_BATCH];
+    let mut coalesce = PooledCoalesceBuf(Vec::new());
     let mut total = 0u64;
 
     loop {
@@ -556,7 +575,37 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
         if n == 0 {
             continue;
         }
-        let written = write_all_vectored(tcp_write, &mut chunks[..n]).await?;
+        let written = if n >= 2 {
+            let batch_bytes: usize = chunks[..n].iter().map(Bytes::len).sum();
+            if batch_bytes > 0
+                && batch_bytes <= COALESCE_MAX_BYTES
+                && batch_bytes < n * COALESCE_AVG_CHUNK_LIMIT
+            {
+                // Coalesce many small (~1.35 KiB MTU) QUIC packet chunks into a pooled contiguous
+                // slab so upstream TCP receives one contiguous `write(2)` instead of a 64-128
+                // descriptor `writev(2)` scatter-gather, while releasing Quinn's `Bytes` refs
+                // immediately so QUIC flow control advances even if TCP partially blocks.
+                if coalesce.0.capacity() < batch_bytes {
+                    if coalesce.0.capacity() == 0 {
+                        coalesce.0 =
+                            crate::net::relay::acquire_relay_buf(batch_bytes.max(64 * 1024));
+                    } else {
+                        coalesce.0.reserve(batch_bytes - coalesce.0.len());
+                    }
+                }
+                coalesce.0.clear();
+                for chunk in &mut chunks[..n] {
+                    coalesce.0.extend_from_slice(chunk);
+                    *chunk = Bytes::new();
+                }
+                tcp_write.write_all(&coalesce.0).await?;
+                batch_bytes
+            } else {
+                write_all_vectored(tcp_write, &mut chunks[..n]).await?
+            }
+        } else {
+            write_all_vectored(tcp_write, &mut chunks[..n]).await?
+        };
         if written > 0 {
             progress.store(true, Ordering::Relaxed);
             let delta = written as u64;
@@ -622,7 +671,7 @@ async fn copy_tcp_to_quic_counted(
     mut counters: BatchedByteCounter,
     progress: &AtomicBool,
 ) -> Result<u64> {
-    const START_SLAB_CAPACITY: usize = 16 * 1024;
+    const START_SLAB_CAPACITY: usize = 64 * 1024;
     const BULK_SLAB_CAPACITY: usize = 256 * 1024;
     const MAX_SLAB_CAPACITY: usize = 1024 * 1024;
     const MIN_READ_CAPACITY: usize = 64 * 1024;
@@ -647,24 +696,30 @@ async fn copy_tcp_to_quic_counted(
         if buf.capacity() < min_read_capacity {
             buf.reserve(slab_capacity);
         }
+        let space_before = buf.capacity() - buf.len();
         let n = tcp_read.read_buf(buf).await?;
         if n == 0 {
             break;
         }
-        // Coalesce immediately-ready TCP chunks into one QUIC write_chunk() to cut
-        // Quinn `conn.state.lock()` acquisitions and Bytes refcount splits on bulk flows.
+        // Only run speculative `try_read_buf` coalescing when the kernel filled our spare space
+        // or returned a small <= 16 KiB burst; when `read_buf` already returned a medium/large
+        // short read (`16 KiB < n < space_before`), the kernel recv buffer is already drained and
+        // an extra `try_read_buf` would only incur a guaranteed `EAGAIN` syscall and clear Tokio's
+        // READABLE readiness bit.
         let mut pending_err = None;
-        while buf.len() < min_read_capacity && buf.capacity() - buf.len() >= 16 * 1024 {
-            match tcp_read.as_ref().try_read_buf(buf) {
-                Ok(0) => {
-                    eof = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(err) => {
-                    pending_err = Some(err);
-                    break;
+        if n >= space_before || n <= 16 * 1024 {
+            while buf.len() < min_read_capacity && buf.capacity() - buf.len() >= 16 * 1024 {
+                match tcp_read.as_ref().try_read_buf(buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) => {
+                        pending_err = Some(err);
+                        break;
+                    }
                 }
             }
         }
@@ -798,7 +853,7 @@ mod tests {
     async fn client_stop_sending_immediately_aborts_silent_upstream_relay() {
         let (server_ep, client_ep, server_conn, client_conn) = make_quic_pair().await;
         let server_conn = Arc::new(server_conn);
-        let metrics = Arc::new(ServerMetrics::new());
+        let app = Arc::new(AppContext::new());
 
         // Silent upstream that accepts the TCP connection and never sends any bytes.
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -827,7 +882,7 @@ mod tests {
             ConnectStreamConfig {
                 connection: Arc::clone(&server_conn),
                 connect_timeout: Duration::from_secs(5),
-                metrics: Arc::clone(&metrics),
+                app: Arc::clone(&app),
                 incoming: None,
             },
         ));
@@ -862,7 +917,7 @@ mod tests {
     async fn client_abort_before_connect_header_completes_exits_promptly_without_failure() {
         let (server_ep, client_ep, server_conn, client_conn) = make_quic_pair().await;
         let server_conn = Arc::new(server_conn);
-        let metrics = Arc::new(ServerMetrics::new());
+        let app = Arc::new(AppContext::new());
 
         let (mut client_send, mut client_recv) = client_conn.open_bi().await.unwrap();
         // Send only 1 byte of the TUIC header so the server blocks reading the Connect header.
@@ -875,7 +930,7 @@ mod tests {
             ConnectStreamConfig {
                 connection: Arc::clone(&server_conn),
                 connect_timeout: Duration::from_secs(5),
-                metrics: Arc::clone(&metrics),
+                app: Arc::clone(&app),
                 incoming: None,
             },
         ));
@@ -889,7 +944,10 @@ mod tests {
             .expect("aborted pre-header TUIC Connect must exit immediately")
             .unwrap()
             .unwrap();
-        assert_eq!(metrics.tuic.tcp_dial_failures.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            app.metrics().tuic.tcp_dial_failures.load(Ordering::Relaxed),
+            0
+        );
 
         client_conn.close(0u32.into(), b"done");
         server_conn.close(0u32.into(), b"done");

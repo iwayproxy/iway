@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use parking_lot::Mutex;
 use serde::Serialize;
+
+use crate::common::{coarse_elapsed_ms, coarse_now_ns};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProcessHealthSnapshot {
@@ -14,8 +15,8 @@ pub struct ProcessHealthSnapshot {
 const NONE_SENTINEL: u64 = u64::MAX;
 
 pub(super) struct ProcessHealthCache {
-    epoch: Instant,
-    /// Milliseconds since `epoch` when the cached snapshot expires (`0` = never sampled).
+    epoch_ns: u64,
+    /// Milliseconds since `epoch_ns` when the cached snapshot expires (`0` = never sampled).
     valid_until_ms: AtomicU64,
     rss_bytes: AtomicU64,
     open_fds: AtomicU64,
@@ -28,7 +29,7 @@ impl ProcessHealthCache {
 
     pub(super) fn new() -> Self {
         Self {
-            epoch: Instant::now(),
+            epoch_ns: coarse_now_ns(),
             valid_until_ms: AtomicU64::new(0),
             rss_bytes: AtomicU64::new(NONE_SENTINEL),
             open_fds: AtomicU64::new(NONE_SENTINEL),
@@ -52,12 +53,9 @@ impl ProcessHealthCache {
         }
     }
 
-    #[inline]
-    pub(super) fn snapshot(&self, now: Instant) -> ProcessHealthSnapshot {
-        let now_ms = now
-            .saturating_duration_since(self.epoch)
-            .as_millis()
-            .min(u64::MAX as u128) as u64;
+    #[inline(always)]
+    pub(super) fn snapshot_coarse(&self, now_ns: u64) -> ProcessHealthSnapshot {
+        let now_ms = coarse_elapsed_ms(self.epoch_ns, now_ns);
         let valid_until = self.valid_until_ms.load(Ordering::Acquire);
         if valid_until != 0 && now_ms < valid_until {
             return self.read_cached();

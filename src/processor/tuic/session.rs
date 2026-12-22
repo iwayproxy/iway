@@ -200,6 +200,10 @@ impl UdpSession {
     }
 
     fn record_tx(&self, remote_addr: SocketAddr, bytes: u64) {
+        self.record_tx_packets(remote_addr, 1, bytes);
+    }
+
+    fn record_tx_packets(&self, remote_addr: SocketAddr, packets: u64, bytes: u64) {
         if let Some(outgoing) = &self.inner.outgoing {
             let key = Self::pack_v4_key(remote_addr);
             if key == 0 || self.inner.last_tx_v4.load(Ordering::Relaxed) != key {
@@ -212,10 +216,29 @@ impl UdpSession {
         if let Some(metrics) = &self.inner.metrics {
             metrics
                 .tuic
-                .record_udp_tx(1, bytes, self.inner.outgoing.as_ref());
+                .record_udp_tx(packets, bytes, self.inner.outgoing.as_ref());
         } else if let Some(outgoing) = &self.inner.outgoing {
             outgoing.add_tx(bytes);
         }
+    }
+
+    /// Returns the initialized dual-stack UDP socket for batched `sendmmsg`/`io_uring`
+    /// transmission when this association is open and already initialized.
+    #[inline]
+    pub(crate) fn dual_socket_if_ready(&self) -> Option<&Arc<UdpSocket>> {
+        if self.is_closed() {
+            return None;
+        }
+        self.inner.sockets.get()?.dual_socket()
+    }
+
+    /// Touches session activity and records a completed batched UDP transmit.
+    #[inline]
+    pub(crate) fn record_tx_batch(&self, last_remote_addr: SocketAddr, packets: u64, bytes: u64) {
+        self.inner
+            .activity
+            .touch_coalesced(self.inner.reassembly_timeout);
+        self.record_tx_packets(last_remote_addr, packets, bytes);
     }
 
     /// Attempts a non-blocking, zero-spawn send on an already-initialized persistent UDP socket.

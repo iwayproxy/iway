@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-const INLINE_V4_CAP: usize = 8;
+const INLINE_V4_CAP: usize = 15;
 const LOCALHOST_V4_U32: u32 = u32::from_be_bytes([127, 0, 0, 1]);
 
 /// Cache-line-compact flat local IP tables; linear scan over 2–8 integers beats SipHash
@@ -34,8 +34,8 @@ impl LocalIpSet {
 /// `thread_local!` (`__tlv_get_addr`) calls and hot-path writes completely.
 #[repr(align(64))]
 struct LocalV4FastTable {
-    /// `0` = uninitialized, `1..=9` = initialized with `len - 1` non-loopback IPv4 entries,
-    /// `u8::MAX` = spill to `LOCAL_IPS`.
+    /// `0` = uninitialized, `1..=16` = initialized with `len - 1` non-loopback IPv4 entries,
+    /// `u8::MAX` = spill to `LOCAL_IPS`. Fits with `addrs` in one exact 64-byte cache line.
     state: AtomicU8,
     addrs: [AtomicU32; INLINE_V4_CAP],
 }
@@ -135,6 +135,17 @@ fn is_local_v4_fast(ip: Ipv4Addr) -> bool {
         0 => false,
         1 => a[0].load(Ordering::Relaxed) == needle,
         2 => (a[0].load(Ordering::Relaxed) == needle) | (a[1].load(Ordering::Relaxed) == needle),
+        3 => {
+            (a[0].load(Ordering::Relaxed) == needle)
+                | (a[1].load(Ordering::Relaxed) == needle)
+                | (a[2].load(Ordering::Relaxed) == needle)
+        }
+        4 => {
+            (a[0].load(Ordering::Relaxed) == needle)
+                | (a[1].load(Ordering::Relaxed) == needle)
+                | (a[2].load(Ordering::Relaxed) == needle)
+                | (a[3].load(Ordering::Relaxed) == needle)
+        }
         _ => {
             let mut i = 0;
             while i < count {

@@ -181,6 +181,8 @@ fn run_server(config_path: PathBuf) -> Result<()> {
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(num_threads)
+        .thread_name("iway-worker")
+        .event_interval(31)
         .enable_all()
         .build()
         .context("Failed to build tokio runtime")?;

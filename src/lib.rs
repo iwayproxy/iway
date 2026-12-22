@@ -5,6 +5,8 @@ pub mod metrics;
 pub mod net;
 pub mod processor;
 pub mod protocol;
+pub mod runtime;
+pub mod security;
 pub mod server;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

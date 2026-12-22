@@ -13,7 +13,6 @@ use sha2::{Digest, Sha224};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use iway::authenticate::trojan::TrojanAuthenticationManager;
-use iway::metrics::ServerMetrics;
 use iway::net::acl::{IpCidr, OutboundAcl, is_private_or_reserved};
 use iway::net::dns::lookup_cached;
 use iway::net::util::{normalize_local_addr, unmap_ipv4_mapped};
@@ -450,7 +449,9 @@ async fn prop_trojan_request_chunked_delivery_and_short_probe_fallback() {
 
         let parsed = tokio::time::timeout(
             Duration::from_secs(2),
-            TrojanRequest::read_from_with_fallback(&mut reader, &auth),
+            TrojanRequest::read_from_with_verifier(&mut reader, |hash| {
+                auth.verify_password_hash_bytes(hash)
+            }),
         )
         .await
         .expect("chunked valid request must not stall")
@@ -482,7 +483,9 @@ async fn prop_trojan_request_chunked_delivery_and_short_probe_fallback() {
         // Keep `writer` open to prove the parser does NOT wait for EOF or 58 bytes.
         let res = tokio::time::timeout(
             Duration::from_secs(1),
-            TrojanRequest::read_from_with_fallback(&mut reader, &auth),
+            TrojanRequest::read_from_with_verifier(&mut reader, |hash| {
+                auth.verify_password_hash_bytes(hash)
+            }),
         )
         .await
         .expect("short non-Trojan probe must fall back without stalling")
@@ -684,7 +687,7 @@ async fn prop_oneshot_notifier_immutable_under_concurrent_races() {
 #[test]
 fn prop_server_metrics_ban_state_and_fast_path_exactness() {
     let mut rng = Rng::seeded(0xBB0B);
-    let metrics = ServerMetrics::new();
+    let security = iway::security::SecurityManager::new();
     let pool: Vec<Ipv4Addr> = (1..=16).map(|i| Ipv4Addr::new(198, 51, 100, i)).collect();
     let mut expected = std::collections::HashSet::<Ipv4Addr>::new();
 
@@ -698,26 +701,26 @@ fn prop_server_metrics_ban_state_and_fast_path_exactness() {
 
         match rng.next_usize(3) {
             0 => {
-                metrics.ban_ip(query_ip, 600, "prop-ban", false);
+                security.ban_ip(query_ip, 600, "prop-ban", false);
                 expected.insert(ip4);
             }
             1 => {
-                let removed = metrics.unban_ip(query_ip);
+                let removed = security.unban_ip(query_ip);
                 assert_eq!(removed, expected.remove(&ip4));
             }
             _ => {
-                assert_eq!(metrics.is_ip_banned(query_ip), expected.contains(&ip4));
+                assert_eq!(security.is_ip_banned(query_ip), expected.contains(&ip4));
             }
         }
     }
 
     for ip4 in &pool {
         assert_eq!(
-            metrics.is_ip_banned(IpAddr::V4(*ip4)),
+            security.is_ip_banned(IpAddr::V4(*ip4)),
             expected.contains(ip4)
         );
         assert_eq!(
-            metrics.is_ip_banned(IpAddr::V6(ip4.to_ipv6_mapped())),
+            security.is_ip_banned(IpAddr::V6(ip4.to_ipv6_mapped())),
             expected.contains(ip4)
         );
     }

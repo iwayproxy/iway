@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 
-use crate::metrics::{ProtocolSnapshot, ServerMetrics};
+use crate::metrics::ProtocolSnapshot;
+use crate::runtime::AppContext;
 
 fn escape_prom_label(input: &str) -> Cow<'_, str> {
     if !input.bytes().any(|b| matches!(b, b'\\' | b'"' | b'\n')) {
@@ -182,11 +183,11 @@ fn write_protocol_series(
     }
 }
 
-pub(super) fn render_prometheus_metrics(metrics: &ServerMetrics) -> String {
-    let snap = metrics.prometheus_snapshot();
-    let dns = crate::net::dns::cache_stats();
-    let uring = crate::net::io_uring_engine::stats();
-    let ktls = crate::net::ktls::stats();
+pub(super) fn render_prometheus_metrics(app: &AppContext) -> String {
+    let snap = app.prometheus_snapshot();
+    let dns = app.dns().stats();
+    let uring = crate::net::io_uring_engine::stats_for(app.io_uring_enabled());
+    let ktls = crate::net::ktls::stats_for(app.ktls_enabled());
     let mut out = String::with_capacity(10 * 1024);
 
     let _ = writeln!(out, "# HELP iway_info iWay build metadata.");
@@ -413,11 +414,11 @@ mod tests {
 
     #[test]
     fn prometheus_metrics_includes_security_acl_and_dns_cache_series() {
-        let metrics = ServerMetrics::new();
+        let app = AppContext::new();
         let peer: SocketAddr = "198.51.100.12:12345".parse().unwrap();
-        metrics.record_acl_block("Trojan", peer, "Blocked TCP target 10.0.0.1:80");
+        app.record_acl_block("Trojan", peer, "Blocked TCP target 10.0.0.1:80");
 
-        let body = render_prometheus_metrics(&metrics);
+        let body = render_prometheus_metrics(&app);
         assert!(body.contains("iway_security_banned_rejections_total 0"));
         assert!(body.contains("iway_security_acl_blocks_total 1"));
         assert!(body.contains("iway_dns_cache_hits_total "));

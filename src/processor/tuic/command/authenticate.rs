@@ -6,25 +6,21 @@ use quinn::Connection;
 use zeroize::Zeroize;
 
 use crate::{
-    authenticate::tuic::TuicAuthenticationManager,
-    metrics::{ClientEventKind, ServerMetrics},
-    processor::tuic::context::RuntimeContext,
-    protocol::tuic::command::authenticate::Authenticate,
+    authenticate::tuic::TuicAuthenticationManager, metrics::ClientEventKind,
+    processor::tuic::context::RuntimeContext, protocol::tuic::command::authenticate::Authenticate,
+    runtime::AppContext,
 };
 
 pub struct AuthenticateProcessor {
     authenticate_manager: Arc<TuicAuthenticationManager>,
-    metrics: Arc<ServerMetrics>,
+    app: Arc<AppContext>,
 }
 
 impl AuthenticateProcessor {
-    pub fn new(
-        authenticate_manager: Arc<TuicAuthenticationManager>,
-        metrics: Arc<ServerMetrics>,
-    ) -> Self {
+    pub fn new(authenticate_manager: Arc<TuicAuthenticationManager>, app: Arc<AppContext>) -> Self {
         Self {
             authenticate_manager,
-            metrics,
+            app,
         }
     }
 
@@ -72,7 +68,7 @@ impl AuthenticateProcessor {
             context
                 .fail_auth_once(
                     &connection,
-                    &self.metrics,
+                    &self.app,
                     ClientEventKind::AuthFailed,
                     true,
                     format!("Keying export failed (UUID {})", authenticate.uuid()),
@@ -93,12 +89,12 @@ impl AuthenticateProcessor {
         if password_opt.is_some() && matches!(verified, Ok(true)) {
             if context.auth_done(true).await {
                 if context.mark_auth_recorded() {
-                    self.metrics
+                    self.app
+                        .metrics()
                         .tuic
                         .auth_successes
                         .fetch_add(1, Ordering::Relaxed);
-                    self.metrics
-                        .record_client_auth_success(peer_addr.ip(), "TUIC v5");
+                    self.app.record_auth_success(peer_addr.ip(), "TUIC v5");
                 }
                 if let Some(incoming) = context.incoming() {
                     incoming.set_state("Active");
@@ -114,7 +110,7 @@ impl AuthenticateProcessor {
             context
                 .fail_auth_once(
                     &connection,
-                    &self.metrics,
+                    &self.app,
                     ClientEventKind::AuthFailed,
                     true,
                     detail,

@@ -4,13 +4,13 @@ mod udp;
 use crate::authenticate::trojan::TrojanAuthenticationManager;
 use crate::metrics::{
     ActiveGuard, ClientEventKind, CountingStream, IncomingConnEntry, OutgoingConnGuard,
-    ServerMetrics,
 };
 use crate::net::relay::is_peer_abort_error;
 use crate::processor::outbound::{
     OutboundTarget, TcpDialContext, dial_outbound_tcp, outgoing_client_addr, run_cancellable,
 };
 use crate::protocol::trojan::command::{CommandType, ReadTrojanRequest, TrojanRequest};
+use crate::runtime::AppContext;
 use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
 use std::net::SocketAddr;
@@ -52,11 +52,11 @@ pub(crate) struct TrojanConnectionProcessor {
     request_timeout: Duration,
     udp_idle_timeout: Duration,
     udp_socket_timeout: Duration,
-    metrics: Arc<ServerMetrics>,
+    app: Arc<AppContext>,
 }
 
 impl TrojanConnectionProcessor {
-    pub(crate) fn new(auth: Arc<TrojanAuthenticationManager>, metrics: Arc<ServerMetrics>) -> Self {
+    pub(crate) fn new(auth: Arc<TrojanAuthenticationManager>, app: Arc<AppContext>) -> Self {
         Self {
             auth,
             fallback_addr: Arc::new(ArcSwap::from_pointee(None)),
@@ -64,7 +64,7 @@ impl TrojanConnectionProcessor {
             request_timeout: Duration::from_secs(10),
             udp_idle_timeout: Duration::from_secs(30),
             udp_socket_timeout: Duration::from_secs(10),
-            metrics,
+            app,
         }
     }
 
@@ -120,8 +120,8 @@ impl TrojanConnectionProcessor {
                 if !remaining_prefix.is_empty() {
                     initial_payload.extend_from_slice(&remaining_prefix);
                 }
-                let tx_global = Arc::clone(&self.metrics.trojan.bytes_tx);
-                let rx_global = Arc::clone(&self.metrics.trojan.bytes_rx);
+                let tx_global = Arc::clone(&self.app.metrics().trojan.bytes_tx);
+                let rx_global = Arc::clone(&self.app.metrics().trojan.bytes_rx);
                 self.run_connect_relay(
                     &trojan_request,
                     &initial_payload,
@@ -173,8 +173,8 @@ impl TrojanConnectionProcessor {
 
         match trojan_request.command {
             CommandType::Connect => {
-                let bytes_rx = Arc::clone(&self.metrics.trojan.bytes_rx);
-                let bytes_tx = Arc::clone(&self.metrics.trojan.bytes_tx);
+                let bytes_rx = Arc::clone(&self.app.metrics().trojan.bytes_rx);
+                let bytes_tx = Arc::clone(&self.app.metrics().trojan.bytes_tx);
                 self.run_connect_relay(
                     &trojan_request,
                     &initial_payload,
@@ -216,8 +216,8 @@ impl TrojanConnectionProcessor {
 
         match trojan_request.command {
             CommandType::Connect => {
-                let bytes_rx = Arc::clone(&self.metrics.trojan.bytes_rx);
-                let bytes_tx = Arc::clone(&self.metrics.trojan.bytes_tx);
+                let bytes_rx = Arc::clone(&self.app.metrics().trojan.bytes_rx);
+                let bytes_tx = Arc::clone(&self.app.metrics().trojan.bytes_tx);
                 self.run_connect_relay(
                     &trojan_request,
                     &initial_payload,
@@ -256,7 +256,7 @@ impl TrojanConnectionProcessor {
                 dns_timeout: self.udp_socket_timeout,
                 idle_timeout: self.udp_idle_timeout,
                 shutdown,
-                metrics: Arc::clone(&self.metrics),
+                app: Arc::clone(&self.app),
                 client_addr: context.client_addr,
                 incoming: context.incoming.clone(),
             },
@@ -277,7 +277,9 @@ impl TrojanConnectionProcessor {
             Some(shutdown),
             tokio::time::timeout(
                 self.request_timeout,
-                TrojanRequest::read_from_with_fallback(&mut *stream, &self.auth),
+                TrojanRequest::read_from_with_verifier(&mut *stream, |hash| {
+                    self.auth.verify_password_hash_bytes(hash)
+                }),
             ),
         )
         .await
@@ -287,7 +289,7 @@ impl TrojanConnectionProcessor {
 
         match read_result {
             Err(_) => {
-                self.metrics.record_client_event(
+                self.app.record_client_event(
                     "Trojan",
                     ClientEventKind::RequestTimeout,
                     context.client_addr,
@@ -308,12 +310,13 @@ impl TrojanConnectionProcessor {
                 request,
                 initial_payload,
             })) => {
-                self.metrics
+                self.app
+                    .metrics()
                     .trojan
                     .auth_successes
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
-                    .record_client_auth_success(context.client_addr.ip(), "Trojan");
+                self.app
+                    .record_auth_success(context.client_addr.ip(), "Trojan");
                 if let Some(incoming) = &context.incoming {
                     incoming.set_state("Active");
                 }
@@ -341,7 +344,8 @@ impl TrojanConnectionProcessor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.metrics
+        self.app
+            .metrics()
             .trojan
             .tls_fallbacks
             .fetch_add(1, Ordering::Relaxed);
@@ -349,14 +353,14 @@ impl TrojanConnectionProcessor {
             && &prefix[56..58] == b"\r\n"
             && prefix[..56].iter().all(u8::is_ascii_hexdigit);
         if is_hash_mismatch {
-            self.metrics.record_client_event(
+            self.app.record_client_event(
                 "Trojan",
                 ClientEventKind::AuthFailed,
                 context.client_addr,
                 "Invalid Trojan password hash",
             );
         } else {
-            self.metrics.record_client_event(
+            self.app.record_client_event(
                 "Trojan",
                 ClientEventKind::TlsFallback,
                 context.client_addr,
@@ -374,7 +378,7 @@ impl TrojanConnectionProcessor {
             return fallback::handle_default_response(stream).await;
         };
         let client_addr = outgoing_client_addr(context.incoming.as_ref(), context.client_addr);
-        let outgoing = self.metrics.track_outgoing(
+        let outgoing = self.app.metrics().track_outgoing(
             "Trojan Fallback",
             client_addr,
             fallback_addr.to_string(),
@@ -420,7 +424,7 @@ impl TrojanConnectionProcessor {
         shutdown: &CancellationToken,
     ) -> Result<Option<(TcpStream, OutgoingConnGuard, ActiveGuard)>> {
         let client_addr = outgoing_client_addr(context.incoming.as_ref(), context.client_addr);
-        let outgoing = self.metrics.track_outgoing(
+        let outgoing = self.app.metrics().track_outgoing(
             "Trojan TCP",
             client_addr,
             request.address.to_string(),
@@ -432,8 +436,8 @@ impl TrojanConnectionProcessor {
             protocol_label: "Trojan",
             client_addr: context.client_addr,
             timeout: self.connect_timeout,
-            metrics: &self.metrics,
-            dial_failures: &self.metrics.trojan.tcp_dial_failures,
+            app: &self.app,
+            dial_failures: &self.app.metrics().trojan.tcp_dial_failures,
             outgoing: &outgoing,
             shutdown: Some(shutdown),
         };
@@ -443,11 +447,11 @@ impl TrojanConnectionProcessor {
             return Ok(None);
         };
 
-        let relay_guard = self.metrics.trojan.track_tcp_relay();
+        let relay_guard = self.app.metrics().trojan.track_tcp_relay();
         if !initial_payload.is_empty() {
             server_stream.write_all(initial_payload).await?;
             let initial_len = initial_payload.len() as u64;
-            self.metrics.trojan.bytes_tx.add(initial_len);
+            self.app.metrics().trojan.bytes_tx.add(initial_len);
             outgoing.add_tx(initial_len);
         }
         Ok(Some((server_stream, outgoing, relay_guard)))
@@ -632,8 +636,9 @@ mod tests {
         let auth = Arc::new(TrojanAuthenticationManager::new(vec![
             "ktls-secret".to_string(),
         ]));
-        let metrics = Arc::new(ServerMetrics::new());
-        let processor = TrojanConnectionProcessor::new(auth, Arc::clone(&metrics));
+        let app = Arc::new(AppContext::new());
+        let metrics = Arc::clone(app.metrics());
+        let processor = TrojanConnectionProcessor::new(auth, app);
 
         let mut hasher = Sha224::new();
         hasher.update(b"ktls-secret");
@@ -752,8 +757,9 @@ mod tests {
         let auth = Arc::new(TrojanAuthenticationManager::new(vec![
             "abort-secret".to_string(),
         ]));
-        let metrics = Arc::new(ServerMetrics::new());
-        let processor = TrojanConnectionProcessor::new(auth, Arc::clone(&metrics));
+        let app = Arc::new(AppContext::new());
+        let metrics = Arc::clone(app.metrics());
+        let processor = TrojanConnectionProcessor::new(auth, app);
 
         let mut hasher = Sha224::new();
         hasher.update(b"abort-secret");
