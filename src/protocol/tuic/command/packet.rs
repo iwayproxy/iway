@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::fmt::Display;
 use std::net::SocketAddr;
 
@@ -69,7 +69,7 @@ fn write_frame_header<B: BufMut>(
     address.write_to_buf(buf);
 }
 
-#[inline]
+#[inline(always)]
 fn parse_fixed_header(fixed: &[u8]) -> Result<(u16, u16, u8, u8, u16)> {
     let assoc_id = u16::from_be_bytes([fixed[0], fixed[1]]);
     let pkt_id = u16::from_be_bytes([fixed[2], fixed[3]]);
@@ -156,6 +156,7 @@ impl Packet {
     /// as one or more TUIC `Packet` frames sized for `max_datagram_size`, invoking `on_frame`
     /// with each frozen zero-copy `Bytes` slice. Avoids intermediate `Vec<Packet>`, `Arc`,
     /// and double payload copies on the hot UDP receive path.
+    #[inline]
     pub fn encode_socket_packets_into<F>(
         full_payload: &[u8],
         assoc_id: u16,
@@ -176,91 +177,139 @@ impl Packet {
         let assoc_be = assoc_id.to_be_bytes();
         let pkt_be = pkt_id.to_be_bytes();
 
-        // Pre-pack the full stack header (up to 10 + 19 = 29 bytes) once per fragment so each
-        // frame needs only 2 `BytesMut::put_slice` calls instead of 10 individual `BufMut` writes.
-        let mut hdr = [0u8; FIXED_HEADER_LEN + 19];
-        hdr[0] = 0x05; // TUIC v5
-        hdr[1] = CommandType::Packet as u8;
-        hdr[2] = assoc_be[0];
-        hdr[3] = assoc_be[1];
-        hdr[4] = pkt_be[0];
-        hdr[5] = pkt_be[1];
-
-        let mut emit = |frag_total: u8, frag_id: u8, chunk: &[u8]| {
-            let size_be = (chunk.len() as u16).to_be_bytes();
-            hdr[6] = frag_total;
-            hdr[7] = frag_id;
-            hdr[8] = size_be[0];
-            hdr[9] = size_be[1];
-            let hdr_len = if frag_id == 0 {
-                match src {
-                    SocketAddr::V4(v4) => {
-                        hdr[10] = crate::protocol::tuic::address::AddressType::IpV4 as u8;
-                        hdr[11..15].copy_from_slice(&v4.ip().octets());
-                        hdr[15..17].copy_from_slice(&v4.port().to_be_bytes());
-                        FIXED_HEADER_LEN + 7
-                    }
-                    SocketAddr::V6(v6) => {
-                        hdr[10] = crate::protocol::tuic::address::AddressType::IpV6 as u8;
-                        hdr[11..27].copy_from_slice(&v6.ip().octets());
-                        hdr[27..29].copy_from_slice(&v6.port().to_be_bytes());
-                        FIXED_HEADER_LEN + 19
-                    }
-                }
-            } else {
-                hdr[10] = crate::protocol::tuic::address::AddressType::None as u8;
-                FIXED_HEADER_LEN + 1
-            };
-            let needed = hdr_len + chunk.len();
-            if slab.capacity() < needed {
+        // Single-fragment fast path (99% of UDP datagrams): one upfront capacity check,
+        // direct header + payload write into `slab` spare capacity, and zero division/chunks loop.
+        if full_payload.len() <= max_payload {
+            let hdr_len = FIXED_HEADER_LEN + addr_len;
+            let needed = hdr_len + full_payload.len();
+            if slab.capacity() - slab.len() < needed {
                 slab.reserve(needed.max(64 * 1024));
             }
-            slab.put_slice(&hdr[..hdr_len]);
-            slab.put_slice(chunk);
+            let size_be = (full_payload.len() as u16).to_be_bytes();
+            let spare = slab.spare_capacity_mut();
+            // SAFETY: `reserve` guaranteed `spare.len() >= needed`, and every byte in
+            // `0..needed` is written before `advance_mut(needed)`.
+            unsafe {
+                let dst = spare.as_mut_ptr().cast::<u8>();
+                *dst = 0x05;
+                *dst.add(1) = CommandType::Packet as u8;
+                std::ptr::copy_nonoverlapping(assoc_be.as_ptr(), dst.add(2), 2);
+                std::ptr::copy_nonoverlapping(pkt_be.as_ptr(), dst.add(4), 2);
+                *dst.add(6) = 1;
+                *dst.add(7) = 0;
+                std::ptr::copy_nonoverlapping(size_be.as_ptr(), dst.add(8), 2);
+                match src {
+                    SocketAddr::V4(v4) => {
+                        *dst.add(10) = crate::protocol::tuic::address::AddressType::IpV4 as u8;
+                        let octets = v4.ip().octets();
+                        let port_be = v4.port().to_be_bytes();
+                        std::ptr::copy_nonoverlapping(octets.as_ptr(), dst.add(11), 4);
+                        std::ptr::copy_nonoverlapping(port_be.as_ptr(), dst.add(15), 2);
+                    }
+                    SocketAddr::V6(v6) => {
+                        *dst.add(10) = crate::protocol::tuic::address::AddressType::IpV6 as u8;
+                        let octets = v6.ip().octets();
+                        let port_be = v6.port().to_be_bytes();
+                        std::ptr::copy_nonoverlapping(octets.as_ptr(), dst.add(11), 16);
+                        std::ptr::copy_nonoverlapping(port_be.as_ptr(), dst.add(27), 2);
+                    }
+                }
+                std::ptr::copy_nonoverlapping(
+                    full_payload.as_ptr(),
+                    dst.add(hdr_len),
+                    full_payload.len(),
+                );
+                slab.advance_mut(needed);
+            }
             on_frame(slab.split().freeze());
-        };
-
-        if full_payload.is_empty() {
-            emit(1, 0, &[]);
             return Ok(());
         }
 
         let frag_total = compute_frag_total(full_payload.len(), max_payload)?;
-        for (frag_id, chunk) in full_payload.chunks(max_payload).enumerate() {
-            emit(frag_total, frag_id as u8, chunk);
+        let total_wire = (FIXED_HEADER_LEN + addr_len)
+            + (frag_total as usize - 1) * (FIXED_HEADER_LEN + 1)
+            + full_payload.len();
+        if slab.capacity() - slab.len() < total_wire {
+            slab.reserve(total_wire.max(64 * 1024));
         }
+
+        // Pack all fragments directly into `slab`'s spare capacity in one pass (single
+        // capacity check, single `advance_mut`, single freeze) and emit zero-copy slices.
+        let mut frame_lens = [0usize; MAX_FRAGMENT_COUNT as usize];
+        let spare = slab.spare_capacity_mut();
+        // SAFETY: `reserve` guaranteed `spare.len() >= total_wire`, and every byte in
+        // `0..total_wire` is written sequentially before `advance_mut(total_wire)`.
+        unsafe {
+            let mut dst = spare.as_mut_ptr().cast::<u8>();
+            for (frag_id, chunk) in full_payload.chunks(max_payload).enumerate() {
+                let size_be = (chunk.len() as u16).to_be_bytes();
+                *dst = 0x05; // TUIC v5
+                *dst.add(1) = CommandType::Packet as u8;
+                std::ptr::copy_nonoverlapping(assoc_be.as_ptr(), dst.add(2), 2);
+                std::ptr::copy_nonoverlapping(pkt_be.as_ptr(), dst.add(4), 2);
+                *dst.add(6) = frag_total;
+                *dst.add(7) = frag_id as u8;
+                std::ptr::copy_nonoverlapping(size_be.as_ptr(), dst.add(8), 2);
+                let hdr_len = if frag_id == 0 {
+                    match src {
+                        SocketAddr::V4(v4) => {
+                            *dst.add(10) = crate::protocol::tuic::address::AddressType::IpV4 as u8;
+                            let octets = v4.ip().octets();
+                            let port_be = v4.port().to_be_bytes();
+                            std::ptr::copy_nonoverlapping(octets.as_ptr(), dst.add(11), 4);
+                            std::ptr::copy_nonoverlapping(port_be.as_ptr(), dst.add(15), 2);
+                            FIXED_HEADER_LEN + 7
+                        }
+                        SocketAddr::V6(v6) => {
+                            *dst.add(10) = crate::protocol::tuic::address::AddressType::IpV6 as u8;
+                            let octets = v6.ip().octets();
+                            let port_be = v6.port().to_be_bytes();
+                            std::ptr::copy_nonoverlapping(octets.as_ptr(), dst.add(11), 16);
+                            std::ptr::copy_nonoverlapping(port_be.as_ptr(), dst.add(27), 2);
+                            FIXED_HEADER_LEN + 19
+                        }
+                    }
+                } else {
+                    *dst.add(10) = crate::protocol::tuic::address::AddressType::None as u8;
+                    FIXED_HEADER_LEN + 1
+                };
+                std::ptr::copy_nonoverlapping(chunk.as_ptr(), dst.add(hdr_len), chunk.len());
+                let frame_len = hdr_len + chunk.len();
+                frame_lens[frag_id] = frame_len;
+                dst = dst.add(frame_len);
+            }
+            slab.advance_mut(total_wire);
+        }
+        let mut block = slab.split().freeze();
+        let last_idx = frag_total as usize - 1;
+        for &len in &frame_lens[..last_idx] {
+            on_frame(block.split_to(len));
+        }
+        on_frame(block);
 
         Ok(())
     }
 
     /// Zero-copy parser for a TUIC `Packet` already residing in a `Bytes` buffer
-    /// (e.g., an incoming QUIC datagram), slicing the payload without copying or
-    /// heap-allocating an `Arc<Address>`.
-    #[inline]
-    pub fn parse_bytes(header: Header, bytes: Bytes, offset: usize) -> Result<Self> {
-        let slice = bytes
-            .get(offset..)
-            .ok_or_else(|| anyhow::anyhow!("Packet offset out of bounds"))?;
+    /// (e.g., an incoming QUIC datagram), advancing the owned `Bytes` in place with
+    /// zero atomic refcount operations.
+    #[inline(always)]
+    pub fn parse_bytes(header: Header, mut bytes: Bytes, offset: usize) -> Result<Self> {
+        let Some(slice) = bytes.get(offset..) else {
+            return Err(err_packet("Packet offset out of bounds"));
+        };
         if slice.len() < 8 {
-            anyhow::bail!("Truncated TUIC Packet header");
+            return Err(err_packet("Truncated TUIC Packet header"));
         }
         let (assoc_id, pkt_id, frag_total, frag_id, size) = parse_fixed_header(&slice[..8])?;
 
         let (address, addr_consumed) = Address::parse_slice(&slice[8..])?;
         let payload_start = offset + 8 + addr_consumed;
-        let payload_end = payload_start
-            .checked_add(size as usize)
-            .ok_or_else(|| anyhow::anyhow!("TUIC Packet payload length overflow"))?;
-        if payload_end > bytes.len() {
-            anyhow::bail!("Truncated TUIC Packet payload");
-        }
+        let payload_end = payload_start + size as usize;
         if payload_end != bytes.len() {
-            anyhow::bail!(
-                "Trailing bytes in TUIC Packet datagram ({} unexpected byte(s))",
-                bytes.len() - payload_end
-            );
+            return Err(err_packet_len(payload_end, bytes.len()));
         }
-        let payload = bytes.slice(payload_start..payload_end);
+        bytes.advance(payload_start);
 
         Ok(Self {
             header,
@@ -270,7 +319,7 @@ impl Packet {
             frag_id,
             size,
             address,
-            payload,
+            payload: bytes,
         })
     }
 
@@ -342,16 +391,47 @@ impl Packet {
     }
 }
 
-#[inline]
-fn validate_fragment_metadata(frag_total: u8, frag_id: u8, payload_size: usize) -> Result<()> {
+#[cold]
+#[inline(never)]
+fn err_packet(msg: &'static str) -> anyhow::Error {
+    anyhow::anyhow!("{msg}")
+}
+
+#[cold]
+#[inline(never)]
+fn err_packet_len(payload_end: usize, actual: usize) -> anyhow::Error {
+    if payload_end > actual {
+        anyhow::anyhow!("Truncated TUIC Packet payload")
+    } else {
+        anyhow::anyhow!(
+            "Trailing bytes in TUIC Packet datagram ({} unexpected byte(s))",
+            actual - payload_end
+        )
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_frag_meta(frag_total: u8, frag_id: u8, payload_size: usize) -> anyhow::Error {
     if frag_total == 0 || frag_id >= frag_total {
-        anyhow::bail!("Invalid TUIC fragment index {frag_id} for {frag_total} fragments");
+        anyhow::anyhow!("Invalid TUIC fragment index {frag_id} for {frag_total} fragments")
+    } else if frag_total > MAX_FRAGMENT_COUNT {
+        anyhow::anyhow!("TUIC packet exceeds the maximum fragment count")
+    } else {
+        anyhow::anyhow!(
+            "TUIC UDP payload exceeds the maximum size ({payload_size} > {MAX_UDP_PACKET_SIZE})"
+        )
     }
-    if frag_total > MAX_FRAGMENT_COUNT {
-        anyhow::bail!("TUIC packet exceeds the maximum fragment count");
-    }
-    if payload_size > MAX_UDP_PACKET_SIZE {
-        anyhow::bail!("TUIC UDP payload exceeds the maximum size");
+}
+
+#[inline(always)]
+fn validate_fragment_metadata(frag_total: u8, frag_id: u8, payload_size: usize) -> Result<()> {
+    if frag_total == 0
+        || frag_id >= frag_total
+        || frag_total > MAX_FRAGMENT_COUNT
+        || payload_size > MAX_UDP_PACKET_SIZE
+    {
+        return Err(err_frag_meta(frag_total, frag_id, payload_size));
     }
     Ok(())
 }

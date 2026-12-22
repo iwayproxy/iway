@@ -78,16 +78,22 @@ impl PacketProcessor {
         };
 
         session.set_last_target_resolved(&address, remote_addr);
-        if let Err(err) = session
-            .send_packet(
-                assoc_id,
-                remote_addr,
-                &payload,
-                relay_mode,
-                Arc::clone(&connection),
-            )
-            .await
-        {
+        let send_res = match session.try_send_packet_fast(remote_addr, &payload) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                session
+                    .send_packet(
+                        assoc_id,
+                        remote_addr,
+                        &payload,
+                        relay_mode,
+                        Arc::clone(&connection),
+                    )
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = send_res {
             // On IPv4-only hosts where DNS returned IPv6 first, fall back to a cached IPv4
             // address for the same domain when the kernel reports IPv6 unreachable.
             if crate::net::util::is_udp_unreachable_error(&err)

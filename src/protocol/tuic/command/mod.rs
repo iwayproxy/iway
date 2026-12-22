@@ -16,7 +16,6 @@ use crate::protocol::tuic::{
         packet::Packet,
     },
     header::Header,
-    version::Version,
 };
 
 #[derive(Debug)]
@@ -28,38 +27,54 @@ pub enum Command {
     Dissociate(Dissociate),
 }
 
+#[cold]
+#[inline(never)]
+fn err_parse_bytes(msg: &'static str) -> anyhow::Error {
+    anyhow::anyhow!("{msg}")
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_version(v: u8) -> anyhow::Error {
+    anyhow::anyhow!("Failed to parse version from value: 0x{v:02X}")
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_cmd(c: u8) -> anyhow::Error {
+    anyhow::anyhow!("Failed to parse CommandType from byte: 0x{c:02x}")
+}
+
 impl Command {
     /// Synchronously parses a TUIC command from an in-memory `Bytes` datagram,
-    /// slicing packet payloads zero-copy without allocating a second buffer.
+    /// slicing packet payloads zero-copy in place without atomic refcount churn.
+    #[inline(always)]
     pub fn parse_bytes(bytes: Bytes) -> Result<Self> {
         if bytes.len() < 2 {
-            anyhow::bail!("Truncated TUIC command header");
+            return Err(err_parse_bytes("Truncated TUIC command header"));
         }
-        let _version = Version::try_from(bytes[0])
-            .with_context(|| format!("Failed to parse version from value: 0x{:02X}", bytes[0]))?;
-        let command_type = CommandType::try_from(bytes[1]).with_context(|| {
-            format!("Failed to parse CommandType from byte: 0x{:02x}", bytes[1])
-        })?;
-        let header = Header::new(command_type);
-
-        match header.command_type() {
-            CommandType::Packet => Packet::parse_bytes(header, bytes, 2)
-                .map(Command::Packet)
-                .context("Failed to parse Packet command"),
-            CommandType::Dissociate => {
+        if bytes[0] != 0x05 {
+            return Err(err_invalid_version(bytes[0]));
+        }
+        match bytes[1] {
+            0x02 => {
+                Packet::parse_bytes(Header::new(CommandType::Packet), bytes, 2).map(Command::Packet)
+            }
+            0x03 => {
                 if bytes.len() < 4 {
-                    anyhow::bail!("Truncated TUIC Dissociate command");
+                    return Err(err_parse_bytes("Truncated TUIC Dissociate command"));
                 }
                 let assoc_id = u16::from_be_bytes([bytes[2], bytes[3]]);
-                Ok(Command::Dissociate(Dissociate::new(header, assoc_id)))
+                Ok(Command::Dissociate(Dissociate::new(
+                    Header::new(CommandType::Dissociate),
+                    assoc_id,
+                )))
             }
-            CommandType::Heartbeat => Ok(Command::Heartbeat(Heartbeat::new(header))),
-            CommandType::Authenticate | CommandType::Connect => {
-                anyhow::bail!(
-                    "Command {} is not valid in datagram mode",
-                    header.command_type()
-                )
-            }
+            0x04 => Ok(Command::Heartbeat(Heartbeat::new(Header::new(
+                CommandType::Heartbeat,
+            )))),
+            0x00 | 0x01 => Err(err_parse_bytes("Command is not valid in datagram mode")),
+            other => Err(err_invalid_cmd(other)),
         }
     }
 

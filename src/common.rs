@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::ops::{Deref, DerefMut};
@@ -69,8 +70,25 @@ const COUNTER_SHARDS: usize = 8;
 static NEXT_COUNTER_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    static THREAD_COUNTER_SHARD: usize =
-        NEXT_COUNTER_SHARD.fetch_add(1, Ordering::Relaxed) & (COUNTER_SHARDS - 1);
+    static THREAD_COUNTER_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+#[cold]
+#[inline(never)]
+fn init_thread_counter_shard() -> usize {
+    let idx = NEXT_COUNTER_SHARD.fetch_add(1, Ordering::Relaxed) & (COUNTER_SHARDS - 1);
+    THREAD_COUNTER_SHARD.set(idx);
+    idx
+}
+
+#[inline(always)]
+fn thread_counter_shard() -> usize {
+    let idx = THREAD_COUNTER_SHARD.get();
+    if idx < COUNTER_SHARDS {
+        idx
+    } else {
+        init_thread_counter_shard()
+    }
 }
 
 /// Cache-line-sharded monotonic counter that eliminates cross-core MESI cache-line bouncing
@@ -101,14 +119,16 @@ impl ShardedCounter {
 
     #[inline(always)]
     pub fn add(&self, delta: u64) {
-        let idx = THREAD_COUNTER_SHARD.with(|&i| i);
-        self.shards[idx].fetch_add(delta, Ordering::Relaxed);
+        let idx = thread_counter_shard();
+        // SAFETY: `thread_counter_shard()` always returns `< COUNTER_SHARDS`.
+        unsafe { self.shards.get_unchecked(idx) }.fetch_add(delta, Ordering::Relaxed);
     }
 
     #[inline(always)]
     pub fn fetch_add(&self, delta: u64, _order: Ordering) -> u64 {
-        let idx = THREAD_COUNTER_SHARD.with(|&i| i);
-        self.shards[idx].fetch_add(delta, Ordering::Relaxed)
+        let idx = thread_counter_shard();
+        // SAFETY: `thread_counter_shard()` always returns `< COUNTER_SHARDS`.
+        unsafe { self.shards.get_unchecked(idx) }.fetch_add(delta, Ordering::Relaxed)
     }
 
     #[inline]

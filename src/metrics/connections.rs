@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use dashmap::DashMap;
@@ -16,12 +16,147 @@ use super::{
     truncate_detail,
 };
 
+const STATE_CONNECTING: u8 = 0;
+const STATE_RELAYING: u8 = 1;
+const STATE_ACTIVE: u8 = 2;
+const STATE_HANDSHAKING: u8 = 3;
+const STATE_AUTHENTICATING: u8 = 4;
+const STATE_FAILED: u8 = 5;
+const STATE_CUSTOM: u8 = 6;
+
+#[inline(always)]
+fn encode_conn_state(s: &str) -> u8 {
+    match s {
+        "Connecting" => STATE_CONNECTING,
+        "Relaying" => STATE_RELAYING,
+        "Active" => STATE_ACTIVE,
+        "Handshaking" => STATE_HANDSHAKING,
+        "Authenticating" => STATE_AUTHENTICATING,
+        "Failed" => STATE_FAILED,
+        _ => STATE_CUSTOM,
+    }
+}
+
+#[inline(always)]
+fn decode_conn_state(code: u8) -> Option<&'static str> {
+    match code {
+        STATE_CONNECTING => Some("Connecting"),
+        STATE_RELAYING => Some("Relaying"),
+        STATE_ACTIVE => Some("Active"),
+        STATE_HANDSHAKING => Some("Handshaking"),
+        STATE_AUTHENTICATING => Some("Authenticating"),
+        STATE_FAILED => Some("Failed"),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn pack_resolved_v4(addr: SocketAddr) -> u64 {
+    match addr {
+        SocketAddr::V4(v4) => {
+            (1u64 << 48) | (u64::from(u32::from(*v4.ip())) << 16) | u64::from(v4.port())
+        }
+        SocketAddr::V6(_) => 0,
+    }
+}
+
+#[inline(always)]
+fn unpack_resolved_v4(packed: u64) -> Option<SocketAddr> {
+    if packed == 0 {
+        return None;
+    }
+    let ip = Ipv4Addr::from((packed >> 16) as u32);
+    let port = packed as u16;
+    Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+}
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+#[inline(always)]
+fn format_u8_into(buf: &mut [u8], pos: &mut usize, n: u8) {
+    if n >= 100 {
+        let hundreds = n / 100;
+        let rem = (n - hundreds * 100) as usize * 2;
+        buf[*pos] = b'0' + hundreds;
+        buf[*pos + 1] = DEC_DIGITS_LUT[rem];
+        buf[*pos + 2] = DEC_DIGITS_LUT[rem + 1];
+        *pos += 3;
+    } else if n >= 10 {
+        let idx = (n as usize) * 2;
+        buf[*pos] = DEC_DIGITS_LUT[idx];
+        buf[*pos + 1] = DEC_DIGITS_LUT[idx + 1];
+        *pos += 2;
+    } else {
+        buf[*pos] = b'0' + n;
+        *pos += 1;
+    }
+}
+
+#[inline(always)]
+fn format_u16_into(buf: &mut [u8], pos: &mut usize, n: u16) {
+    if n < 100 {
+        format_u8_into(buf, pos, n as u8);
+        return;
+    }
+    if n < 10_000 {
+        let hi = (n / 100) as u8;
+        let lo = (n % 100) as usize * 2;
+        format_u8_into(buf, pos, hi);
+        buf[*pos] = DEC_DIGITS_LUT[lo];
+        buf[*pos + 1] = DEC_DIGITS_LUT[lo + 1];
+        *pos += 2;
+        return;
+    }
+    let top = (n / 10_000) as u8;
+    let rem = n - u16::from(top) * 10_000;
+    let mid = (rem / 100) as usize * 2;
+    let lo = (rem % 100) as usize * 2;
+    buf[*pos] = b'0' + top;
+    buf[*pos + 1] = DEC_DIGITS_LUT[mid];
+    buf[*pos + 2] = DEC_DIGITS_LUT[mid + 1];
+    buf[*pos + 3] = DEC_DIGITS_LUT[lo];
+    buf[*pos + 4] = DEC_DIGITS_LUT[lo + 1];
+    *pos += 5;
+}
+
+#[inline]
+fn format_socket_addr_fast(addr: SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let octets = v4.ip().octets();
+            let mut buf = [0u8; 22];
+            let mut pos = 0usize;
+            format_u8_into(&mut buf, &mut pos, octets[0]);
+            buf[pos] = b'.';
+            pos += 1;
+            format_u8_into(&mut buf, &mut pos, octets[1]);
+            buf[pos] = b'.';
+            pos += 1;
+            format_u8_into(&mut buf, &mut pos, octets[2]);
+            buf[pos] = b'.';
+            pos += 1;
+            format_u8_into(&mut buf, &mut pos, octets[3]);
+            buf[pos] = b':';
+            pos += 1;
+            format_u16_into(&mut buf, &mut pos, v4.port());
+            // SAFETY: `buf[..pos]` contains strictly ASCII digits, '.', and ':'.
+            unsafe { std::str::from_utf8_unchecked(&buf[..pos]) }.to_owned()
+        }
+        SocketAddr::V6(_) => addr.to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct IncomingConnectionSnapshot {
     pub id: u64,
     pub protocol: &'static str,
-    pub peer_addr: String,
-    pub state: String,
+    #[serde(serialize_with = "super::serialize_arc_str")]
+    pub peer_addr: Arc<str>,
+    pub state: Cow<'static, str>,
     pub active_streams: usize,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
@@ -33,10 +168,11 @@ pub struct OutgoingConnectionSnapshot {
     pub id: u64,
     pub incoming_id: Option<u64>,
     pub protocol: &'static str,
-    pub client_addr: String,
-    pub target: String,
+    #[serde(serialize_with = "super::serialize_arc_str")]
+    pub client_addr: Arc<str>,
+    pub target: Cow<'static, str>,
     pub resolved_addr: Option<String>,
-    pub state: String,
+    pub state: Cow<'static, str>,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
     pub duration_secs: u64,
@@ -47,10 +183,11 @@ pub struct ClosedConnectionSnapshot {
     pub id: u64,
     pub incoming_id: Option<u64>,
     pub protocol: &'static str,
-    pub client_addr: String,
-    pub target: String,
+    #[serde(serialize_with = "super::serialize_arc_str")]
+    pub client_addr: Arc<str>,
+    pub target: Cow<'static, str>,
     pub resolved_addr: Option<String>,
-    pub outcome: String,
+    pub outcome: Cow<'static, str>,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
     pub duration_ms: u64,
@@ -74,16 +211,16 @@ pub(super) struct ClosedConnectionRecord {
 impl ClosedConnectionRecord {
     fn to_snapshot(&self) -> ClosedConnectionSnapshot {
         let outcome = match self.failure_reason.as_deref() {
-            Some(reason) => format!("Failed: {reason}"),
-            None => "Closed".to_string(),
+            Some(reason) => Cow::Owned(format!("Failed: {reason}")),
+            None => Cow::Borrowed("Closed"),
         };
         ClosedConnectionSnapshot {
             id: self.id,
             incoming_id: self.incoming_id,
             protocol: self.protocol,
-            client_addr: self.client_addr.to_string(),
-            target: self.target.to_string(),
-            resolved_addr: self.resolved_addr.map(|addr| addr.to_string()),
+            client_addr: Arc::clone(&self.client_addr),
+            target: self.target.clone(),
+            resolved_addr: self.resolved_addr.map(format_socket_addr_fast),
             outcome,
             bytes_tx: self.bytes_tx,
             bytes_rx: self.bytes_rx,
@@ -99,6 +236,7 @@ pub struct IncomingConnEntry {
     pub peer_ip: IpAddr,
     pub peer_addr: Arc<str>,
     pub started_at: Instant,
+    state_code: AtomicU8,
     pub(super) state: RwLock<Cow<'static, str>>,
     pub active_streams: AtomicUsize,
     pub bytes_tx: AtomicU64,
@@ -106,8 +244,16 @@ pub struct IncomingConnEntry {
 }
 
 impl IncomingConnEntry {
+    #[inline]
     pub fn set_state(&self, state: impl Into<Cow<'static, str>>) {
-        *self.state.write() = state.into();
+        let state = state.into();
+        let code = encode_conn_state(state.as_ref());
+        if code != STATE_CUSTOM {
+            self.state_code.store(code, Ordering::Release);
+            return;
+        }
+        *self.state.write() = state;
+        self.state_code.store(STATE_CUSTOM, Ordering::Release);
     }
 
     pub fn add_tx(&self, bytes: u64) {
@@ -123,11 +269,16 @@ impl IncomingConnEntry {
     }
 
     pub(super) fn snapshot(&self, now: Instant) -> IncomingConnectionSnapshot {
+        let code = self.state_code.load(Ordering::Acquire);
+        let state = match decode_conn_state(code) {
+            Some(s) => Cow::Borrowed(s),
+            None => self.state.read().clone(),
+        };
         IncomingConnectionSnapshot {
             id: self.id,
             protocol: self.protocol,
-            peer_addr: self.peer_addr.to_string(),
-            state: self.state.read().to_string(),
+            peer_addr: Arc::clone(&self.peer_addr),
+            state,
             active_streams: self.active_streams.load(Ordering::Relaxed),
             bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
@@ -169,10 +320,11 @@ impl Drop for IncomingConnGuard {
     }
 }
 
+#[derive(Default)]
 struct OutgoingConnDetail {
-    target: Cow<'static, str>,
-    resolved_addr: Option<SocketAddr>,
-    state: Cow<'static, str>,
+    target_override: Option<Cow<'static, str>>,
+    resolved_v6: Option<SocketAddr>,
+    custom_state: Cow<'static, str>,
     failure_reason: Option<String>,
 }
 
@@ -181,8 +333,15 @@ pub struct OutgoingConnEntry {
     pub incoming_id: Option<u64>,
     pub protocol: &'static str,
     pub client_addr: Arc<str>,
+    initial_target: Cow<'static, str>,
     pub started_at: Instant,
-    detail: RwLock<OutgoingConnDetail>,
+    state_code: AtomicU8,
+    resolved_v4: AtomicU64,
+    /// Set only when `set_target`, IPv6 `set_resolved_addr`, custom state, or `mark_failed`
+    /// populates `detail`. On 99.9% of TCP connections this stays `false`, allowing both
+    /// `snapshot()` and `Drop` to skip `detail` locking completely.
+    has_detail: AtomicBool,
+    detail: RwLock<Option<Box<OutgoingConnDetail>>>,
     pub bytes_tx: AtomicU64,
     pub bytes_rx: AtomicU64,
 }
@@ -202,16 +361,49 @@ impl OutgoingConnEntry {
         }
     }
 
+    #[cold]
+    fn with_detail_mut(&self, f: impl FnOnce(&mut OutgoingConnDetail)) {
+        let mut guard = self.detail.write();
+        let detail = guard.get_or_insert_with(|| Box::new(OutgoingConnDetail::default()));
+        f(detail);
+        self.has_detail.store(true, Ordering::Release);
+    }
+
     pub(super) fn snapshot(&self, now: Instant) -> OutgoingConnectionSnapshot {
-        let detail = self.detail.read();
+        let code = self.state_code.load(Ordering::Acquire);
+        let packed_v4 = self.resolved_v4.load(Ordering::Acquire);
+        let (target, resolved_addr, state) = if !self.has_detail.load(Ordering::Acquire) {
+            (
+                self.initial_target.clone(),
+                unpack_resolved_v4(packed_v4).map(format_socket_addr_fast),
+                Cow::Borrowed(decode_conn_state(code).unwrap_or("")),
+            )
+        } else {
+            let guard = self.detail.read();
+            let detail = guard.as_deref();
+            let target = detail
+                .and_then(|d| d.target_override.as_ref())
+                .unwrap_or(&self.initial_target)
+                .clone();
+            let resolved_addr = unpack_resolved_v4(packed_v4)
+                .or_else(|| detail.and_then(|d| d.resolved_v6))
+                .map(format_socket_addr_fast);
+            let state = match decode_conn_state(code) {
+                Some(s) => Cow::Borrowed(s),
+                None => detail
+                    .map(|d| d.custom_state.clone())
+                    .unwrap_or(Cow::Borrowed("")),
+            };
+            (target, resolved_addr, state)
+        };
         OutgoingConnectionSnapshot {
             id: self.id,
             incoming_id: self.incoming_id,
             protocol: self.protocol,
-            client_addr: self.client_addr.to_string(),
-            target: detail.target.to_string(),
-            resolved_addr: detail.resolved_addr.map(|addr| addr.to_string()),
-            state: detail.state.to_string(),
+            client_addr: Arc::clone(&self.client_addr),
+            target,
+            resolved_addr,
+            state,
             bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
             duration_secs: now.saturating_duration_since(self.started_at).as_secs(),
@@ -221,66 +413,134 @@ impl OutgoingConnEntry {
 
 pub struct OutgoingConnGuard {
     pub(super) metrics: Arc<ServerMetrics>,
-    pub(super) entry: Arc<OutgoingConnEntry>,
+    pub(super) entry: Option<Arc<OutgoingConnEntry>>,
     pub(super) parent: Option<Arc<IncomingConnEntry>>,
 }
 
 impl OutgoingConnGuard {
+    #[inline(always)]
+    fn entry_ref(&self) -> &Arc<OutgoingConnEntry> {
+        self.entry
+            .as_ref()
+            .expect("OutgoingConnGuard entry must be present until Drop")
+    }
+
+    #[inline(always)]
     pub fn id(&self) -> u64 {
-        self.entry.id
+        self.entry_ref().id
     }
 
     pub fn entry(&self) -> Arc<OutgoingConnEntry> {
-        Arc::clone(&self.entry)
+        Arc::clone(self.entry_ref())
     }
 
     pub fn parent(&self) -> Option<Arc<IncomingConnEntry>> {
         self.parent.as_ref().map(Arc::clone)
     }
 
+    #[inline(always)]
     pub fn set_state(&self, state: impl Into<Cow<'static, str>>) {
-        self.entry.detail.write().state = state.into();
+        let entry = self.entry_ref();
+        let state = state.into();
+        let code = encode_conn_state(state.as_ref());
+        if code != STATE_CUSTOM {
+            entry.state_code.store(code, Ordering::Release);
+            return;
+        }
+        entry.with_detail_mut(|d| d.custom_state = state);
+        entry.state_code.store(STATE_CUSTOM, Ordering::Release);
     }
 
     pub fn set_target(&self, target: impl Into<Cow<'static, str>>) {
+        let entry = self.entry_ref();
         let target = target.into();
-        if self.entry.detail.read().target.as_ref() == target.as_ref() {
+        if !entry.has_detail.load(Ordering::Acquire)
+            && entry.initial_target.as_ref() == target.as_ref()
+        {
             return;
         }
-        self.entry.detail.write().target = target;
+        if entry.has_detail.load(Ordering::Acquire) {
+            let guard = entry.detail.read();
+            let current = guard
+                .as_deref()
+                .and_then(|d| d.target_override.as_deref())
+                .unwrap_or(entry.initial_target.as_ref());
+            if current == target.as_ref() {
+                return;
+            }
+        }
+        entry.with_detail_mut(|d| d.target_override = Some(target));
     }
 
+    #[inline(always)]
     pub fn resolved_addr_matches(&self, addr: SocketAddr) -> bool {
-        self.entry.detail.read().resolved_addr == Some(addr)
+        let entry = self.entry_ref();
+        let packed = pack_resolved_v4(addr);
+        if packed != 0 {
+            return entry.resolved_v4.load(Ordering::Acquire) == packed;
+        }
+        entry.resolved_v4.load(Ordering::Acquire) == 0
+            && entry.has_detail.load(Ordering::Acquire)
+            && entry
+                .detail
+                .read()
+                .as_deref()
+                .is_some_and(|d| d.resolved_v6 == Some(addr))
     }
 
+    #[inline(always)]
     pub fn set_resolved_addr(&self, addr: SocketAddr) {
-        if self.resolved_addr_matches(addr) {
+        let entry = self.entry_ref();
+        let packed = pack_resolved_v4(addr);
+        if packed != 0 {
+            entry.resolved_v4.store(packed, Ordering::Release);
             return;
         }
-        self.entry.detail.write().resolved_addr = Some(addr);
+        entry.with_detail_mut(|d| d.resolved_v6 = Some(addr));
+        entry.resolved_v4.store(0, Ordering::Release);
     }
 
+    #[inline(always)]
     pub fn set_resolved_addr_and_state(
         &self,
         addr: SocketAddr,
         state: impl Into<Cow<'static, str>>,
     ) {
-        let mut detail = self.entry.detail.write();
-        detail.resolved_addr = Some(addr);
-        detail.state = state.into();
+        let entry = self.entry_ref();
+        let state = state.into();
+        let code = encode_conn_state(state.as_ref());
+        let packed = pack_resolved_v4(addr);
+        if packed != 0 && code != STATE_CUSTOM {
+            entry.resolved_v4.store(packed, Ordering::Release);
+            entry.state_code.store(code, Ordering::Release);
+            return;
+        }
+        entry.with_detail_mut(|d| {
+            if packed != 0 {
+                entry.resolved_v4.store(packed, Ordering::Release);
+            } else {
+                d.resolved_v6 = Some(addr);
+                entry.resolved_v4.store(0, Ordering::Release);
+            }
+            if code != STATE_CUSTOM {
+                entry.state_code.store(code, Ordering::Release);
+            } else {
+                d.custom_state = state;
+                entry.state_code.store(STATE_CUSTOM, Ordering::Release);
+            }
+        });
     }
 
     pub fn mark_failed(&self, reason: impl Into<String>) {
+        let entry = self.entry_ref();
         let msg = truncate_detail(reason.into(), 96);
-        let mut detail = self.entry.detail.write();
-        detail.state = Cow::Borrowed("Failed");
-        detail.failure_reason = Some(msg);
+        entry.with_detail_mut(|d| d.failure_reason = Some(msg));
+        entry.state_code.store(STATE_FAILED, Ordering::Release);
     }
 
     pub fn add_tx(&self, bytes: u64) {
         if bytes > 0 {
-            self.entry.add_tx(bytes);
+            self.entry_ref().add_tx(bytes);
             if let Some(parent) = &self.parent {
                 parent.add_tx(bytes);
             }
@@ -289,7 +549,7 @@ impl OutgoingConnGuard {
 
     pub fn add_rx(&self, bytes: u64) {
         if bytes > 0 {
-            self.entry.add_rx(bytes);
+            self.entry_ref().add_rx(bytes);
             if let Some(parent) = &self.parent {
                 parent.add_rx(bytes);
             }
@@ -299,50 +559,97 @@ impl OutgoingConnGuard {
 
 impl Drop for OutgoingConnGuard {
     fn drop(&mut self) {
-        self.metrics.outgoing_connections.remove(&self.entry.id);
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        let id = entry.id;
+        self.metrics.outgoing_connections.remove(&id);
         if let Some(parent) = &self.parent {
             parent.active_streams.fetch_sub(1, Ordering::Relaxed);
         }
 
         let now = Instant::now();
-        let (target, resolved_addr, failure_reason) =
-            if let Some(entry) = Arc::get_mut(&mut self.entry) {
-                let detail = entry.detail.get_mut();
-                (
-                    std::mem::replace(&mut detail.target, Cow::Borrowed("")),
-                    detail.resolved_addr,
-                    detail.failure_reason.take(),
-                )
-            } else {
-                let mut detail = self.entry.detail.write();
-                (
-                    std::mem::replace(&mut detail.target, Cow::Borrowed("")),
-                    detail.resolved_addr,
-                    detail.failure_reason.take(),
-                )
-            };
-        let record = ClosedConnectionRecord {
-            id: self.entry.id,
-            incoming_id: self.entry.incoming_id,
-            protocol: self.entry.protocol,
-            client_addr: Arc::clone(&self.entry.client_addr),
-            target,
-            resolved_addr,
-            failure_reason,
-            bytes_tx: self.entry.bytes_tx.load(Ordering::Relaxed),
-            bytes_rx: self.entry.bytes_rx.load(Ordering::Relaxed),
-            duration_ms: now
-                .saturating_duration_since(self.entry.started_at)
-                .as_millis()
-                .min(u64::MAX as u128) as u64,
-            closed_uptime_secs: now
-                .saturating_duration_since(self.metrics.started_at)
-                .as_secs(),
+        let packed_v4 = entry.resolved_v4.load(Ordering::Acquire);
+        let has_detail = entry.has_detail.load(Ordering::Acquire);
+
+        let record = match Arc::try_unwrap(entry) {
+            Ok(mut owned) => {
+                let (target, resolved_v6, failure_reason) = if !has_detail {
+                    (owned.initial_target, None, None)
+                } else if let Some(mut detail) = owned.detail.get_mut().take() {
+                    (
+                        detail
+                            .target_override
+                            .take()
+                            .unwrap_or(owned.initial_target),
+                        detail.resolved_v6,
+                        detail.failure_reason.take(),
+                    )
+                } else {
+                    (owned.initial_target, None, None)
+                };
+                ClosedConnectionRecord {
+                    id: owned.id,
+                    incoming_id: owned.incoming_id,
+                    protocol: owned.protocol,
+                    client_addr: owned.client_addr,
+                    target,
+                    resolved_addr: unpack_resolved_v4(packed_v4).or(resolved_v6),
+                    failure_reason,
+                    bytes_tx: owned.bytes_tx.into_inner(),
+                    bytes_rx: owned.bytes_rx.into_inner(),
+                    duration_ms: now
+                        .saturating_duration_since(owned.started_at)
+                        .as_millis()
+                        .min(u64::MAX as u128) as u64,
+                    closed_uptime_secs: now
+                        .saturating_duration_since(self.metrics.started_at)
+                        .as_secs(),
+                }
+            }
+            Err(shared) => {
+                let (target, resolved_v6, failure_reason) = if !has_detail {
+                    (shared.initial_target.clone(), None, None)
+                } else {
+                    let mut guard = shared.detail.write();
+                    if let Some(detail) = guard.as_deref_mut() {
+                        (
+                            detail
+                                .target_override
+                                .take()
+                                .unwrap_or_else(|| shared.initial_target.clone()),
+                            detail.resolved_v6,
+                            detail.failure_reason.take(),
+                        )
+                    } else {
+                        (shared.initial_target.clone(), None, None)
+                    }
+                };
+                ClosedConnectionRecord {
+                    id: shared.id,
+                    incoming_id: shared.incoming_id,
+                    protocol: shared.protocol,
+                    client_addr: Arc::clone(&shared.client_addr),
+                    target,
+                    resolved_addr: unpack_resolved_v4(packed_v4).or(resolved_v6),
+                    failure_reason,
+                    bytes_tx: shared.bytes_tx.load(Ordering::Relaxed),
+                    bytes_rx: shared.bytes_rx.load(Ordering::Relaxed),
+                    duration_ms: now
+                        .saturating_duration_since(shared.started_at)
+                        .as_millis()
+                        .min(u64::MAX as u128) as u64,
+                    closed_uptime_secs: now
+                        .saturating_duration_since(self.metrics.started_at)
+                        .as_secs(),
+                }
+            }
         };
         self.metrics.push_closed_connection(record);
     }
 }
 
+#[inline]
 fn top_entries_by_id<E, S>(
     mut entries: Vec<(u64, Arc<E>)>,
     to_snapshot: impl Fn(&E) -> S,
@@ -356,14 +663,15 @@ fn top_entries_by_id<E, S>(
     entries.into_iter().map(|(_, e)| to_snapshot(&e)).collect()
 }
 
+#[inline]
 fn snapshot_top_by_id<E, S>(
     map: &DashMap<u64, Arc<E>, FxBuildHasher>,
     to_snapshot: impl Fn(&E) -> S,
 ) -> Vec<S> {
-    let entries: Vec<(u64, Arc<E>)> = map
-        .iter()
-        .map(|entry| (*entry.key(), Arc::clone(entry.value())))
-        .collect();
+    let mut entries: Vec<(u64, Arc<E>)> = Vec::with_capacity(MAX_SNAPSHOT_CONNECTIONS + 64);
+    for entry in map.iter() {
+        entries.push((*entry.key(), Arc::clone(entry.value())));
+    }
     top_entries_by_id(entries, to_snapshot)
 }
 
@@ -386,13 +694,21 @@ impl ServerMetrics {
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let canonical_ip = peer_addr.ip().to_canonical();
         let canonical_addr = SocketAddr::new(canonical_ip, peer_addr.port());
+        let state = initial_state.into();
+        let state_code = encode_conn_state(state.as_ref());
+        let custom_state = if state_code == STATE_CUSTOM {
+            state
+        } else {
+            Cow::Borrowed("")
+        };
         let entry = Arc::new(IncomingConnEntry {
             id,
             protocol,
             peer_ip: canonical_ip,
-            peer_addr: Arc::from(canonical_addr.to_string()),
+            peer_addr: Arc::from(format_socket_addr_fast(canonical_addr)),
             started_at: Instant::now(),
-            state: RwLock::new(initial_state.into()),
+            state_code: AtomicU8::new(state_code),
+            state: RwLock::new(custom_state),
             active_streams: AtomicUsize::new(0),
             bytes_tx: AtomicU64::new(0),
             bytes_rx: AtomicU64::new(0),
@@ -404,6 +720,7 @@ impl ServerMetrics {
         }
     }
 
+    #[inline]
     pub fn track_outgoing(
         self: &Arc<Self>,
         protocol: &'static str,
@@ -417,40 +734,60 @@ impl ServerMetrics {
             p.active_streams.fetch_add(1, Ordering::Relaxed);
             p.id
         });
+        let state = initial_state.into();
+        let state_code = encode_conn_state(state.as_ref());
+        let (has_detail, detail) = if state_code == STATE_CUSTOM {
+            (
+                true,
+                Some(Box::new(OutgoingConnDetail {
+                    target_override: None,
+                    resolved_v6: None,
+                    custom_state: state,
+                    failure_reason: None,
+                })),
+            )
+        } else {
+            (false, None)
+        };
         let entry = Arc::new(OutgoingConnEntry {
             id,
             incoming_id,
             protocol,
             client_addr: client_addr.into(),
+            initial_target: target.into(),
             started_at: Instant::now(),
-            detail: RwLock::new(OutgoingConnDetail {
-                target: target.into(),
-                resolved_addr: None,
-                state: initial_state.into(),
-                failure_reason: None,
-            }),
+            state_code: AtomicU8::new(state_code),
+            resolved_v4: AtomicU64::new(0),
+            has_detail: AtomicBool::new(has_detail),
+            detail: RwLock::new(detail),
             bytes_tx: AtomicU64::new(0),
             bytes_rx: AtomicU64::new(0),
         });
         self.outgoing_connections.insert(id, Arc::clone(&entry));
         OutgoingConnGuard {
             metrics: Arc::clone(self),
-            entry,
+            entry: Some(entry),
             parent,
         }
     }
 
+    #[inline]
     pub(super) fn push_closed_connection(&self, record: ClosedConnectionRecord) {
-        push_bounded_front(
-            &mut self.recent_closed.write(),
-            RECENT_CLOSED_CAPACITY,
-            record,
-        );
+        // Drop any evicted `ClosedConnectionRecord` (and its heap strings) outside the write lock.
+        let evicted = {
+            let mut ring = self.recent_closed.write();
+            let ev = push_bounded_front(&mut ring, RECENT_CLOSED_CAPACITY, record);
+            self.recent_closed_count
+                .store(ring.len(), Ordering::Release);
+            ev
+        };
+        drop(evicted);
     }
 
     pub(super) fn snapshot_connections(&self, now: Instant) -> ConnectionsSnapshot {
         let mut active_bytes_by_ip = ActiveBytesByIp::with_hasher(FxBuildHasher);
-        let mut incoming_entries: Vec<(u64, Arc<IncomingConnEntry>)> = Vec::new();
+        let mut incoming_entries: Vec<(u64, Arc<IncomingConnEntry>)> =
+            Vec::with_capacity(MAX_SNAPSHOT_CONNECTIONS + 64);
         for entry in self.incoming_connections.iter() {
             let e = entry.value();
             let tx = e.bytes_tx.load(Ordering::Relaxed);
@@ -464,12 +801,16 @@ impl ServerMetrics {
         }
         let incoming = top_entries_by_id(incoming_entries, |e| e.snapshot(now));
         let outgoing = snapshot_top_by_id(&self.outgoing_connections, |e| e.snapshot(now));
-        let recent_closed = self
-            .recent_closed
-            .read()
-            .iter()
-            .map(ClosedConnectionRecord::to_snapshot)
-            .collect();
+
+        let recent_closed = if self.recent_closed_count.load(Ordering::Acquire) == 0 {
+            Vec::new()
+        } else {
+            self.recent_closed
+                .read()
+                .iter()
+                .map(ClosedConnectionRecord::to_snapshot)
+                .collect()
+        };
         ConnectionsSnapshot {
             incoming,
             outgoing,

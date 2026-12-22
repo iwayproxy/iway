@@ -104,12 +104,197 @@ fn is_valid_hash_prefix(slice: &[u8], checked_up_to: usize) -> bool {
         && (slice.len() <= PASSWORD_HASH_LENGTH || slice[PASSWORD_HASH_LENGTH] == CRLF[0])
 }
 
+#[inline]
+fn try_parse_complete_request<F>(data: &[u8], verify_hash: F) -> Option<Result<ReadTrojanRequest>>
+where
+    F: FnOnce(&[u8]) -> bool,
+{
+    // Minimum valid Trojan header: 56 (hash) + 2 (CRLF) + 1 (cmd) + 1 (atyp) + 6 (IPv4+port) + 2 (CRLF) = 68 bytes.
+    if data.len() < PASSWORD_HASH_LENGTH + CRLF.len() + 2 {
+        return None;
+    }
+    if &data[PASSWORD_HASH_LENGTH..PASSWORD_HASH_LENGTH + CRLF.len()] != CRLF {
+        return Some(Ok(ReadTrojanRequest::Fallback(data.to_vec())));
+    }
+    let pos = PASSWORD_HASH_LENGTH + CRLF.len();
+    let command = match CommandType::from_u8(data[pos]) {
+        Ok(c) => c,
+        Err(_) if !verify_hash(&data[..PASSWORD_HASH_LENGTH]) => {
+            return Some(Ok(ReadTrojanRequest::Fallback(data.to_vec())));
+        }
+        Err(e) => return Some(Err(e)),
+    };
+    let addr_type = match AddressType::from_u8(data[pos + 1]) {
+        Ok(a) => a,
+        Err(_) if !verify_hash(&data[..PASSWORD_HASH_LENGTH]) => {
+            return Some(Ok(ReadTrojanRequest::Fallback(data.to_vec())));
+        }
+        Err(e) => return Some(Err(e)),
+    };
+    let addr_pos = pos + 2;
+    let needed_addr_bytes = match addr_type {
+        AddressType::IPv4 => 6,
+        AddressType::IPv6 => 18,
+        AddressType::DomainName => {
+            if data.len() < addr_pos + 1 {
+                return None;
+            }
+            let domain_len = data[addr_pos] as usize;
+            if domain_len == 0 {
+                return if !verify_hash(&data[..PASSWORD_HASH_LENGTH]) {
+                    Some(Ok(ReadTrojanRequest::Fallback(data.to_vec())))
+                } else {
+                    Some(Err(anyhow::anyhow!("Domain name must not be empty")))
+                };
+            }
+            1 + domain_len + 2
+        }
+    };
+    let crlf_pos = addr_pos + needed_addr_bytes;
+    if data.len() < crlf_pos + CRLF.len() {
+        return None;
+    }
+    if !verify_hash(&data[..PASSWORD_HASH_LENGTH]) {
+        return Some(Ok(ReadTrojanRequest::Fallback(data.to_vec())));
+    }
+    let (wire_addr, consumed) = match parse_wire_addr_body(addr_type.wire_kind(), &data[addr_pos..])
+    {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let end_pos = addr_pos + consumed;
+    if &data[end_pos..end_pos + CRLF.len()] != CRLF {
+        return Some(Err(anyhow::anyhow!(
+            "Invalid trailing CRLF in Trojan request"
+        )));
+    }
+    let payload_start = end_pos + CRLF.len();
+    let address = match wire_addr {
+        BorrowedWireAddr::Socket(sa) => Address::Socket(sa),
+        BorrowedWireAddr::Domain(d, p) => Address::Domain(d.to_string(), p),
+    };
+    let initial_payload = if payload_start < data.len() {
+        data[payload_start..].to_vec()
+    } else {
+        Vec::new()
+    };
+    Some(Ok(ReadTrojanRequest::Request {
+        request: TrojanRequest { command, address },
+        initial_payload,
+    }))
+}
+
+#[cold]
+async fn read_from_with_verifier_slow<R, F>(
+    reader: &mut R,
+    buf: &mut [std::mem::MaybeUninit<u8>; INITIAL_STACK_BUF],
+    mut filled: usize,
+    verify_hash: F,
+) -> Result<ReadTrojanRequest>
+where
+    R: AsyncRead + Unpin,
+    F: FnOnce(&[u8]) -> bool,
+{
+    if filled < PASSWORD_HASH_LENGTH + CRLF.len() {
+        let mut checked = 0;
+        loop {
+            let data = initialized_slice(buf, filled);
+            if !is_valid_hash_prefix(data, checked) {
+                return Ok(ReadTrojanRequest::Fallback(data.to_vec()));
+            }
+            if filled >= PASSWORD_HASH_LENGTH + CRLF.len() {
+                break;
+            }
+            checked = filled.min(PASSWORD_HASH_LENGTH);
+            let n = read_into_uninit(reader, &mut buf[filled..])
+                .await
+                .context("Failed to read Trojan password hash")?;
+            if n == 0 {
+                return Ok(ReadTrojanRequest::Fallback(
+                    initialized_slice(buf, filled).to_vec(),
+                ));
+            }
+            filled += n;
+        }
+    }
+
+    {
+        let data = initialized_slice(buf, filled);
+        if &data[PASSWORD_HASH_LENGTH..PASSWORD_HASH_LENGTH + CRLF.len()] != CRLF
+            || !verify_hash(&data[..PASSWORD_HASH_LENGTH])
+        {
+            return Ok(ReadTrojanRequest::Fallback(data.to_vec()));
+        }
+    }
+
+    let mut pos = PASSWORD_HASH_LENGTH + CRLF.len();
+
+    if filled < pos + 2 && !ensure_stack_bytes(reader, buf, &mut filled, pos + 2).await? {
+        bail!("Unexpected EOF while reading Trojan command and address type");
+    }
+
+    let command = CommandType::from_u8(initialized_slice(buf, filled)[pos])?;
+    let addr_type = AddressType::from_u8(initialized_slice(buf, filled)[pos + 1])?;
+    pos += 2;
+
+    let needed_addr_bytes = match addr_type {
+        AddressType::IPv4 => 6,
+        AddressType::IPv6 => 18,
+        AddressType::DomainName => {
+            if filled < pos + 1 && !ensure_stack_bytes(reader, buf, &mut filled, pos + 1).await? {
+                bail!("Unexpected EOF while reading Trojan domain length");
+            }
+            let domain_len = initialized_slice(buf, filled)[pos] as usize;
+            if domain_len == 0 {
+                bail!("Domain name must not be empty");
+            }
+            1 + domain_len + 2
+        }
+    };
+    if filled < pos + needed_addr_bytes
+        && !ensure_stack_bytes(reader, buf, &mut filled, pos + needed_addr_bytes).await?
+    {
+        bail!("Unexpected EOF while reading Trojan address");
+    }
+    let (wire_addr, consumed) = parse_wire_addr_body(
+        addr_type.wire_kind(),
+        &initialized_slice(buf, filled)[pos..],
+    )?;
+    pos += consumed;
+    let address = match wire_addr {
+        BorrowedWireAddr::Socket(sa) => Address::Socket(sa),
+        BorrowedWireAddr::Domain(d, p) => Address::Domain(d.to_string(), p),
+    };
+
+    if filled < pos + CRLF.len()
+        && !ensure_stack_bytes(reader, buf, &mut filled, pos + CRLF.len()).await?
+    {
+        bail!("Unexpected EOF while reading trailing CRLF");
+    }
+    let data = initialized_slice(buf, filled);
+    if &data[pos..pos + CRLF.len()] != CRLF {
+        bail!("Invalid trailing CRLF in Trojan request");
+    }
+    pos += CRLF.len();
+
+    let initial_payload = if pos < filled {
+        data[pos..filled].to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok(ReadTrojanRequest::Request {
+        request: TrojanRequest { command, address },
+        initial_payload,
+    })
+}
+
 impl TrojanRequest {
     /// Reads a Trojan request using an uninitialized stack buffer to avoid upfront heap
     /// allocation and stack zero-fill while buffering any non-Trojan prefix for seamless
     /// HTTPS fallback and preserving trailing payload bytes delivered in the initial read.
     ///
     /// Decoupled from concrete authentication stores via the `verify_hash` predicate.
+    #[inline]
     pub async fn read_from_with_verifier<R, F>(
         reader: &mut R,
         verify_hash: F,
@@ -120,106 +305,28 @@ impl TrojanRequest {
     {
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); INITIAL_STACK_BUF];
 
-        let mut filled = read_into_uninit(reader, &mut buf)
+        let filled = read_into_uninit(reader, &mut buf)
             .await
             .context("Failed to read initial Trojan bytes")?;
         if filled == 0 {
             return Ok(ReadTrojanRequest::Eof);
         }
 
-        // Slow path only when fewer than 58 bytes arrived in the first read: fail fast on
-        // short non-hex HTTPS probes (e.g. `GET / HTTP/1.1\r\n\r\n`) so they never stall.
-        if filled < PASSWORD_HASH_LENGTH + CRLF.len() {
-            let mut checked = 0;
-            loop {
-                let data = initialized_slice(&buf, filled);
-                if !is_valid_hash_prefix(data, checked) {
-                    return Ok(ReadTrojanRequest::Fallback(data.to_vec()));
-                }
-                if filled >= PASSWORD_HASH_LENGTH + CRLF.len() {
-                    break;
-                }
-                checked = filled.min(PASSWORD_HASH_LENGTH);
-                let n = read_into_uninit(reader, &mut buf[filled..])
-                    .await
-                    .context("Failed to read Trojan password hash")?;
-                if n == 0 {
-                    return Ok(ReadTrojanRequest::Fallback(
-                        initialized_slice(&buf, filled).to_vec(),
-                    ));
-                }
-                filled += n;
-            }
+        // Fast path (99.9% of connections): complete Trojan header arrived in the first read.
+        // Parses synchronously without constructing or polling any extra async sub-futures.
+        let mut verify_opt = Some(verify_hash);
+        if let Some(res) = try_parse_complete_request(initialized_slice(&buf, filled), |h| {
+            (verify_opt.take().unwrap())(h)
+        }) {
+            return res;
         }
 
-        {
-            let data = initialized_slice(&buf, filled);
-            if &data[PASSWORD_HASH_LENGTH..PASSWORD_HASH_LENGTH + CRLF.len()] != CRLF
-                || !verify_hash(&data[..PASSWORD_HASH_LENGTH])
-            {
-                return Ok(ReadTrojanRequest::Fallback(data.to_vec()));
-            }
-        }
-
-        let mut pos = PASSWORD_HASH_LENGTH + CRLF.len();
-
-        if !ensure_stack_bytes(reader, &mut buf, &mut filled, pos + 2).await? {
-            bail!("Unexpected EOF while reading Trojan command and address type");
-        }
-
-        let command = CommandType::from_u8(initialized_slice(&buf, filled)[pos])?;
-        let addr_type = AddressType::from_u8(initialized_slice(&buf, filled)[pos + 1])?;
-        pos += 2;
-
-        let needed_addr_bytes = match addr_type {
-            AddressType::IPv4 => 6,
-            AddressType::IPv6 => 18,
-            AddressType::DomainName => {
-                if !ensure_stack_bytes(reader, &mut buf, &mut filled, pos + 1).await? {
-                    bail!("Unexpected EOF while reading Trojan domain length");
-                }
-                let domain_len = initialized_slice(&buf, filled)[pos] as usize;
-                if domain_len == 0 {
-                    bail!("Domain name must not be empty");
-                }
-                1 + domain_len + 2
-            }
-        };
-        if !ensure_stack_bytes(reader, &mut buf, &mut filled, pos + needed_addr_bytes).await? {
-            bail!("Unexpected EOF while reading Trojan address");
-        }
-        let (wire_addr, consumed) = parse_wire_addr_body(
-            addr_type.wire_kind(),
-            &initialized_slice(&buf, filled)[pos..],
-        )?;
-        pos += consumed;
-        let address = match wire_addr {
-            BorrowedWireAddr::Socket(sa) => Address::Socket(sa),
-            BorrowedWireAddr::Domain(d, p) => Address::Domain(d.to_string(), p),
-        };
-
-        if !ensure_stack_bytes(reader, &mut buf, &mut filled, pos + CRLF.len()).await? {
-            bail!("Unexpected EOF while reading trailing CRLF");
-        }
-        let data = initialized_slice(&buf, filled);
-        if &data[pos..pos + CRLF.len()] != CRLF {
-            bail!("Invalid trailing CRLF in Trojan request");
-        }
-        pos += CRLF.len();
-
-        let initial_payload = if pos < filled {
-            data[pos..filled].to_vec()
-        } else {
-            Vec::new()
-        };
-        Ok(ReadTrojanRequest::Request {
-            request: TrojanRequest { command, address },
-            initial_payload,
-        })
+        read_from_with_verifier_slow(reader, &mut buf, filled, verify_opt.unwrap()).await
     }
 
     /// Reads a Trojan request verified against `auth_manager`, returning any non-Trojan
     /// prefix for seamless HTTPS fallback.
+    #[inline]
     pub async fn read_from_with_fallback<R: AsyncRead + Unpin>(
         reader: &mut R,
         auth_manager: &TrojanAuthenticationManager,

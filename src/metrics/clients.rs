@@ -1,8 +1,11 @@
 use std::borrow::Cow;
+use std::cell::UnsafeCell;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
+use parking_lot::RwLock;
 use serde::Serialize;
 
 use crate::common::evict_batch_by_key;
@@ -53,8 +56,9 @@ pub struct ClientEventSnapshot {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClientProfileSnapshot {
-    pub ip: String,
-    pub protocols: Vec<&'static str>,
+    #[serde(serialize_with = "super::serialize_arc_str")]
+    pub ip: Arc<str>,
+    pub protocols: &'static [&'static str],
     pub first_seen_secs: u64,
     pub last_seen_secs: u64,
     pub total_connections: u64,
@@ -66,55 +70,109 @@ pub struct ClientProfileSnapshot {
     pub bytes_rx: u64,
     pub is_banned: bool,
     pub ban_expires_secs: Option<u64>,
-    pub last_event: String,
+    pub last_event: Cow<'static, str>,
 }
 
-const PROTO_BITS: [(&str, u8); 2] = [("TUIC v5", 1 << 0), ("Trojan", 1 << 1)];
+const PROTO_TABLE: [&[&str]; 4] = [&[], &["TUIC v5"], &["Trojan"], &["TUIC v5", "Trojan"]];
+
+const CLIENT_EVENT_CONNECTED: u8 = 0;
+const CLIENT_EVENT_AUTHENTICATED: u8 = 1;
+const CLIENT_EVENT_CLOSED: u8 = 2;
+const CLIENT_EVENT_UNBANNED: u8 = 3;
+const CLIENT_EVENT_CUSTOM: u8 = 4;
+
+#[inline(always)]
+fn encode_client_event_code(s: &str) -> u8 {
+    match s {
+        "Connected" => CLIENT_EVENT_CONNECTED,
+        "Authenticated" => CLIENT_EVENT_AUTHENTICATED,
+        "Closed" => CLIENT_EVENT_CLOSED,
+        "Unbanned" => CLIENT_EVENT_UNBANNED,
+        _ => CLIENT_EVENT_CUSTOM,
+    }
+}
+
+#[inline(always)]
+fn decode_client_event_code(code: u8) -> Option<&'static str> {
+    match code {
+        CLIENT_EVENT_CONNECTED => Some("Connected"),
+        CLIENT_EVENT_AUTHENTICATED => Some("Authenticated"),
+        CLIENT_EVENT_CLOSED => Some("Closed"),
+        CLIENT_EVENT_UNBANNED => Some("Unbanned"),
+        _ => None,
+    }
+}
 
 pub(super) struct ClientProfile {
+    pub(super) ip_str: Arc<str>,
     protocols_mask: AtomicU8,
     pub(super) first_seen_secs: u64,
     pub(super) last_seen_secs: AtomicU64,
     pub(super) total_connections: AtomicU64,
     pub(super) auth_successes: AtomicU64,
-    pub(super) auth_failures: u64,
-    pub(super) handshake_failures: u64,
-    pub(super) fallbacks: u64,
+    pub(super) auth_failures: AtomicU64,
+    pub(super) handshake_failures: AtomicU64,
+    pub(super) fallbacks: AtomicU64,
     pub(super) closed_bytes_tx: AtomicU64,
     pub(super) closed_bytes_rx: AtomicU64,
-    pub(super) last_event: Cow<'static, str>,
+    last_event_code: AtomicU8,
+    last_event_custom: RwLock<Cow<'static, str>>,
 }
 
 impl ClientProfile {
-    #[inline]
+    #[inline(always)]
     fn proto_bit(protocol: &str) -> u8 {
-        PROTO_BITS
-            .iter()
-            .find_map(|&(name, bit)| (name == protocol).then_some(bit))
-            .unwrap_or(0)
+        if protocol == "TUIC v5" {
+            1 << 0
+        } else if protocol == "Trojan" {
+            1 << 1
+        } else {
+            0
+        }
     }
 
     pub(super) fn new(
+        ip: IpAddr,
         now_secs: u64,
         protocol: &'static str,
         last_event: Cow<'static, str>,
     ) -> Self {
+        let code = encode_client_event_code(last_event.as_ref());
+        let custom = if code == CLIENT_EVENT_CUSTOM {
+            last_event
+        } else {
+            Cow::Borrowed("")
+        };
         Self {
+            ip_str: Arc::from(ip.to_string()),
             protocols_mask: AtomicU8::new(Self::proto_bit(protocol)),
             first_seen_secs: now_secs,
             last_seen_secs: AtomicU64::new(now_secs),
             total_connections: AtomicU64::new(0),
             auth_successes: AtomicU64::new(0),
-            auth_failures: 0,
-            handshake_failures: 0,
-            fallbacks: 0,
+            auth_failures: AtomicU64::new(0),
+            handshake_failures: AtomicU64::new(0),
+            fallbacks: AtomicU64::new(0),
             closed_bytes_tx: AtomicU64::new(0),
             closed_bytes_rx: AtomicU64::new(0),
-            last_event,
+            last_event_code: AtomicU8::new(code),
+            last_event_custom: RwLock::new(custom),
         }
     }
 
     #[inline]
+    pub(super) fn set_last_event(&self, event: Cow<'static, str>) {
+        let code = encode_client_event_code(event.as_ref());
+        if code != CLIENT_EVENT_CUSTOM {
+            self.last_event_code.store(code, Ordering::Release);
+            return;
+        }
+        *self.last_event_custom.write() = event;
+        self.last_event_code
+            .store(CLIENT_EVENT_CUSTOM, Ordering::Release);
+    }
+
+    #[inline(always)]
     pub(super) fn mark_protocol(&self, protocol: &'static str) {
         let bit = Self::proto_bit(protocol);
         if bit != 0 && (self.protocols_mask.load(Ordering::Relaxed) & bit) == 0 {
@@ -122,7 +180,7 @@ impl ClientProfile {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn touch_connection(&self, now_secs: u64, protocol: &'static str) {
         self.mark_protocol(protocol);
         if self.last_seen_secs.load(Ordering::Relaxed) < now_secs {
@@ -133,28 +191,27 @@ impl ClientProfile {
 
     pub(super) fn snapshot(
         &self,
-        ip: IpAddr,
         active_tx: u64,
         active_rx: u64,
         ban_expires_secs: Option<u64>,
     ) -> ClientProfileSnapshot {
         let mask = self.protocols_mask.load(Ordering::Relaxed);
-        let mut protocols = Vec::with_capacity(mask.count_ones() as usize);
-        for &(name, bit) in &PROTO_BITS {
-            if (mask & bit) != 0 {
-                protocols.push(name);
-            }
-        }
+        let protocols = PROTO_TABLE[(mask & 0b11) as usize];
+        let code = self.last_event_code.load(Ordering::Acquire);
+        let last_event = match decode_client_event_code(code) {
+            Some(s) => Cow::Borrowed(s),
+            None => self.last_event_custom.read().clone(),
+        };
         ClientProfileSnapshot {
-            ip: ip.to_string(),
+            ip: Arc::clone(&self.ip_str),
             protocols,
             first_seen_secs: self.first_seen_secs,
             last_seen_secs: self.last_seen_secs.load(Ordering::Relaxed),
             total_connections: self.total_connections.load(Ordering::Relaxed),
             auth_successes: self.auth_successes.load(Ordering::Relaxed),
-            auth_failures: self.auth_failures,
-            handshake_failures: self.handshake_failures,
-            fallbacks: self.fallbacks,
+            auth_failures: self.auth_failures.load(Ordering::Relaxed),
+            handshake_failures: self.handshake_failures.load(Ordering::Relaxed),
+            fallbacks: self.fallbacks.load(Ordering::Relaxed),
             bytes_tx: self
                 .closed_bytes_tx
                 .load(Ordering::Relaxed)
@@ -165,18 +222,47 @@ impl ClientProfile {
                 .saturating_add(active_rx),
             is_banned: ban_expires_secs.is_some(),
             ban_expires_secs,
-            last_event: self.last_event.clone().into_owned(),
+            last_event,
         }
     }
 }
 
+const TLS_CLIENT_CACHE_SLOTS: usize = 4;
+
+struct TlsClientSlot {
+    instance_id: u64,
+    generation: u64,
+    ip: IpAddr,
+    profile: Arc<ClientProfile>,
+}
+
+struct TlsClientCache {
+    slots: [Option<TlsClientSlot>; TLS_CLIENT_CACHE_SLOTS],
+    next: usize,
+}
+
+impl TlsClientCache {
+    const EMPTY: Self = Self {
+        slots: [const { None }; TLS_CLIENT_CACHE_SLOTS],
+        next: 0,
+    };
+}
+
+thread_local! {
+    static TLS_CLIENT_CACHE: UnsafeCell<TlsClientCache> =
+        const { UnsafeCell::new(TlsClientCache::EMPTY) };
+}
+
 impl ServerMetrics {
     pub(super) fn push_client_event(&self, event: ClientEventSnapshot) {
-        push_bounded_front(
-            &mut self.recent_client_events.write(),
-            RECENT_CLIENT_EVENTS_CAPACITY,
-            event,
-        );
+        let evicted = {
+            let mut ring = self.recent_client_events.write();
+            let ev = push_bounded_front(&mut ring, RECENT_CLIENT_EVENTS_CAPACITY, event);
+            self.recent_events_count
+                .store(ring.len(), Ordering::Release);
+            ev
+        };
+        drop(evicted);
     }
 
     pub(super) fn ensure_client_capacity(&self, ip: IpAddr) {
@@ -185,52 +271,118 @@ impl ServerMetrics {
         }
         // Amortized O(1) batch eviction: remove the oldest ~5% (at least 1) so sustained
         // unique-IP churn does not scan all 1,024 entries on every single insert.
-        evict_batch_by_key(&self.clients, MAX_TRACKED_CLIENTS, |profile| {
+        let evicted = evict_batch_by_key(&self.clients, MAX_TRACKED_CLIENTS, |profile| {
             profile.last_seen_secs.load(Ordering::Relaxed)
+        });
+        if evicted > 0 {
+            self.clients_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[cold]
+    fn cache_tls_client(&self, ip: IpAddr, profile: &Arc<ClientProfile>, generation: u64) {
+        let instance_id = self.instance_id;
+        let _ = TLS_CLIENT_CACHE.try_with(|cell| {
+            // SAFETY: Leaf thread-local mutation; no re-entrancy into `TLS_CLIENT_CACHE`.
+            let cache = unsafe { &mut *cell.get() };
+            for slot in cache.slots.iter_mut() {
+                if let Some(s) = slot
+                    && s.instance_id == instance_id
+                    && s.ip == ip
+                {
+                    s.generation = generation;
+                    s.profile = Arc::clone(profile);
+                    return;
+                }
+            }
+            let idx = cache.next;
+            cache.next = (idx + 1) & (TLS_CLIENT_CACHE_SLOTS - 1);
+            cache.slots[idx] = Some(TlsClientSlot {
+                instance_id,
+                generation,
+                ip,
+                profile: Arc::clone(profile),
+            });
         });
     }
 
-    /// Fast read-lock upsert helper for repeat clients where updates are purely atomic.
+    /// Lock-free thread-local fast path for repeat clients, falling back to `DashMap` only on
+    /// TLS cache miss or after eviction bumps `clients_gen`.
     #[inline(always)]
-    fn with_client_read(
+    fn with_client_fast(
         &self,
         ip: IpAddr,
+        now_secs: u64,
         protocol: &'static str,
-        initial_event: &'static str,
-        update: impl Fn(&ClientProfile, u64),
+        initial_event: Cow<'static, str>,
+        update: impl FnOnce(&ClientProfile),
     ) {
-        let ip = ip.to_canonical();
-        let now_secs = self.fast_unix_secs();
+        let instance_id = self.instance_id;
+        let cur_gen = self.clients_gen.load(Ordering::Acquire);
+        let mut update = Some(update);
+        let hit = TLS_CLIENT_CACHE.with(|cell| {
+            // SAFETY: `update` only mutates atomic/RwLock fields of `ClientProfile` and never
+            // re-enters `TLS_CLIENT_CACHE`, so the shared reference stays valid and unaliased.
+            let slots = unsafe { &(&*cell.get()).slots };
+            for slot in slots.iter().flatten() {
+                if slot.instance_id == instance_id && slot.ip == ip && slot.generation == cur_gen {
+                    (update.take().unwrap())(&slot.profile);
+                    return true;
+                }
+            }
+            false
+        });
+        if hit {
+            return;
+        }
+        self.with_client_slow(
+            ip,
+            now_secs,
+            protocol,
+            initial_event,
+            cur_gen,
+            update.unwrap(),
+        );
+    }
+
+    #[cold]
+    fn with_client_slow(
+        &self,
+        ip: IpAddr,
+        now_secs: u64,
+        protocol: &'static str,
+        initial_event: Cow<'static, str>,
+        cur_gen: u64,
+        update: impl FnOnce(&ClientProfile),
+    ) {
         if let Some(entry) = self.clients.get(&ip) {
-            update(&entry, now_secs);
+            let profile = Arc::clone(entry.value());
+            drop(entry);
+            update(&profile);
+            self.cache_tls_client(ip, &profile, cur_gen);
             return;
         }
         self.ensure_client_capacity(ip);
-        let entry = self.clients.entry(ip).or_insert_with(|| {
-            ClientProfile::new(now_secs, protocol, Cow::Borrowed(initial_event))
-        });
-        update(&entry, now_secs);
+        let gen_after = self.clients_gen.load(Ordering::Acquire);
+        let profile = {
+            let entry = self.clients.entry(ip).or_insert_with(|| {
+                Arc::new(ClientProfile::new(ip, now_secs, protocol, initial_event))
+            });
+            Arc::clone(entry.value())
+        };
+        update(&profile);
+        self.cache_tls_client(ip, &profile, gen_after);
     }
 
-    /// Mutable upsert helper for client updates that touch non-atomic fields like `last_event`.
     pub(super) fn with_client_mut(
         &self,
         ip: IpAddr,
         now_secs: u64,
         protocol: &'static str,
         initial_event: Cow<'static, str>,
-        update: impl FnOnce(&mut ClientProfile),
+        update: impl FnOnce(&ClientProfile),
     ) {
-        if let Some(mut entry) = self.clients.get_mut(&ip) {
-            update(&mut entry);
-            return;
-        }
-        self.ensure_client_capacity(ip);
-        let mut entry = self
-            .clients
-            .entry(ip)
-            .or_insert_with(|| ClientProfile::new(now_secs, protocol, initial_event));
-        update(&mut entry);
+        self.with_client_fast(ip, now_secs, protocol, initial_event, update);
     }
 
     pub(super) fn add_client_closed_bytes(
@@ -240,17 +392,28 @@ impl ServerMetrics {
         tx: u64,
         rx: u64,
     ) {
-        self.with_client_read(ip, protocol, "Closed", |entry, _| {
+        let ip = ip.to_canonical();
+        let now_secs = self.fast_unix_secs();
+        self.with_client_fast(ip, now_secs, protocol, Cow::Borrowed("Closed"), |entry| {
             entry.mark_protocol(protocol);
             entry.closed_bytes_tx.fetch_add(tx, Ordering::Relaxed);
             entry.closed_bytes_rx.fetch_add(rx, Ordering::Relaxed);
         });
     }
 
+    #[inline(always)]
     pub fn record_client_connection(&self, ip: IpAddr, protocol: &'static str) {
-        self.with_client_read(ip, protocol, "Connected", |entry, now_secs| {
-            entry.touch_connection(now_secs, protocol);
-        });
+        let ip = ip.to_canonical();
+        let now_secs = self.fast_unix_secs();
+        self.with_client_fast(
+            ip,
+            now_secs,
+            protocol,
+            Cow::Borrowed("Connected"),
+            |entry| {
+                entry.touch_connection(now_secs, protocol);
+            },
+        );
     }
 
     pub fn record_client_auth_success(&self, ip: IpAddr, protocol: &'static str) {
@@ -258,25 +421,7 @@ impl ServerMetrics {
         let now_secs = self.fast_unix_secs();
         // Valid authentication proves the client has legitimate credentials; clear any prior auth failure window.
         self.security.clear_failure_window(ip);
-        // Shared-read fast path: steady-state repeat authentications only touch atomic fields
-        // when `last_event` is already `"Authenticated"`, avoiding shard write locks and
-        // `ensure_client_capacity()`'s full-table `len()` scan.
-        if let Some(entry) = self.clients.get(&ip) {
-            entry.mark_protocol(protocol);
-            if entry.last_seen_secs.load(Ordering::Relaxed) < now_secs {
-                entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
-            }
-            entry.auth_successes.fetch_add(1, Ordering::Relaxed);
-            if entry.last_event.as_ref() == "Authenticated" {
-                return;
-            }
-            drop(entry);
-            if let Some(mut entry) = self.clients.get_mut(&ip) {
-                entry.last_event = Cow::Borrowed("Authenticated");
-                return;
-            }
-        }
-        self.with_client_mut(
+        self.with_client_fast(
             ip,
             now_secs,
             protocol,
@@ -287,7 +432,11 @@ impl ServerMetrics {
                     entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
                 }
                 entry.auth_successes.fetch_add(1, Ordering::Relaxed);
-                entry.last_event = Cow::Borrowed("Authenticated");
+                if entry.last_event_code.load(Ordering::Relaxed) != CLIENT_EVENT_AUTHENTICATED {
+                    entry
+                        .last_event_code
+                        .store(CLIENT_EVENT_AUTHENTICATED, Ordering::Release);
+                }
             },
         );
     }
@@ -306,26 +455,27 @@ impl ServerMetrics {
         let event_type = kind.as_str();
         let ip = peer_addr.ip().to_canonical();
 
-        self.with_client_mut(ip, now_secs, protocol, Cow::Borrowed(event_type), |entry| {
+        self.with_client_fast(ip, now_secs, protocol, Cow::Borrowed(event_type), |entry| {
             entry.mark_protocol(protocol);
             entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
             match kind {
                 ClientEventKind::HandshakeFailed => {
-                    entry.handshake_failures = entry.handshake_failures.saturating_add(1);
+                    entry.handshake_failures.fetch_add(1, Ordering::Relaxed);
                 }
                 ClientEventKind::AuthFailed | ClientEventKind::RequestTimeout => {
-                    entry.auth_failures = entry.auth_failures.saturating_add(1);
+                    entry.auth_failures.fetch_add(1, Ordering::Relaxed);
                 }
                 ClientEventKind::PlaintextProbe | ClientEventKind::TlsFallback => {
-                    entry.fallbacks = entry.fallbacks.saturating_add(1);
+                    entry.fallbacks.fetch_add(1, Ordering::Relaxed);
                 }
                 ClientEventKind::AclBlocked | ClientEventKind::IpBanned => {}
             }
-            entry.last_event = if detail.is_empty() {
+            let event_msg = if detail.is_empty() {
                 Cow::Borrowed(event_type)
             } else {
                 Cow::Owned(format!("{event_type}: {detail}"))
             };
+            entry.set_last_event(event_msg);
         });
 
         self.push_client_event(ClientEventSnapshot {
@@ -352,52 +502,68 @@ impl ServerMetrics {
         now_secs: u64,
         active_bytes_by_ip: &ActiveBytesByIp,
     ) -> (Vec<ClientProfileSnapshot>, Vec<ClientEventSnapshot>) {
-        let has_active_bans = self.security.has_active_bans();
-        let mut ranked: Vec<(IpAddr, Option<u64>, u64, u64)> = self
-            .clients
-            .iter()
-            .map(|entry| {
-                let ip = *entry.key();
-                let profile = entry.value();
-                let ban_expires_secs = if has_active_bans {
-                    self.security.ban_expires_unix(ip, now, now_secs)
-                } else {
-                    None
-                };
-                let last_seen = profile.last_seen_secs.load(Ordering::Relaxed);
-                let failures = profile.auth_failures + profile.handshake_failures;
-                (ip, ban_expires_secs, last_seen, failures)
-            })
-            .collect();
+        // Pack `(is_banned, last_seen_secs, failures)` into one `u64` sort key so
+        // `select_nth_unstable_by_key` + `sort_unstable_by_key` operate on compact
+        // cache-friendly entries without moving full `ClientProfileSnapshot` structs.
+        struct RankedClient {
+            sort_key: u64,
+            profile: Arc<ClientProfile>,
+            ip: IpAddr,
+            ban_expires: Option<u64>,
+        }
 
-        let sort_key =
-            |&(_, ban_expires, last_seen, failures): &(IpAddr, Option<u64>, u64, u64)| {
-                (
-                    std::cmp::Reverse(ban_expires.is_some()),
-                    std::cmp::Reverse(last_seen),
-                    std::cmp::Reverse(failures),
-                )
+        let has_active_bans = self.security.has_active_bans();
+        let has_active_bytes = !active_bytes_by_ip.is_empty();
+        let mut ranked: Vec<RankedClient> = Vec::with_capacity(MAX_SNAPSHOT_CONNECTIONS + 64);
+        for entry in self.clients.iter() {
+            let ip = *entry.key();
+            let profile = Arc::clone(entry.value());
+            let ban_expires = if has_active_bans {
+                self.security.ban_expires_unix(ip, now, now_secs)
+            } else {
+                None
             };
+            let last_seen = profile.last_seen_secs.load(Ordering::Relaxed);
+            let failures = profile
+                .auth_failures
+                .load(Ordering::Relaxed)
+                .saturating_add(profile.handshake_failures.load(Ordering::Relaxed));
+            let sort_key = (u64::from(ban_expires.is_some()) << 63)
+                | ((last_seen & 0x3FFF_FFFF_FFFF) << 17)
+                | failures.min(0x1_FFFF);
+            ranked.push(RankedClient {
+                sort_key,
+                profile,
+                ip,
+                ban_expires,
+            });
+        }
+
         if ranked.len() > MAX_SNAPSHOT_CONNECTIONS {
-            ranked.select_nth_unstable_by_key(MAX_SNAPSHOT_CONNECTIONS, sort_key);
+            ranked.select_nth_unstable_by_key(MAX_SNAPSHOT_CONNECTIONS, |c| {
+                std::cmp::Reverse(c.sort_key)
+            });
             ranked.truncate(MAX_SNAPSHOT_CONNECTIONS);
         }
-        ranked.sort_unstable_by_key(sort_key);
+        ranked.sort_unstable_by_key(|c| std::cmp::Reverse(c.sort_key));
 
         let clients: Vec<ClientProfileSnapshot> = ranked
             .into_iter()
-            .filter_map(|(ip, ban_expires_secs, _, _)| {
-                let entry = self.clients.get(&ip)?;
-                let (active_tx, active_rx) = active_bytes_by_ip.get(&ip).copied().unwrap_or((0, 0));
-                Some(
-                    entry
-                        .value()
-                        .snapshot(ip, active_tx, active_rx, ban_expires_secs),
-                )
+            .map(|c| {
+                let (active_tx, active_rx) = if has_active_bytes {
+                    active_bytes_by_ip.get(&c.ip).copied().unwrap_or((0, 0))
+                } else {
+                    (0, 0)
+                };
+                c.profile.snapshot(active_tx, active_rx, c.ban_expires)
             })
             .collect();
 
-        let recent_client_events = self.recent_client_events.read().iter().cloned().collect();
+        let recent_client_events = if self.recent_events_count.load(Ordering::Acquire) == 0 {
+            Vec::new()
+        } else {
+            self.recent_client_events.read().iter().cloned().collect()
+        };
         (clients, recent_client_events)
     }
 }
@@ -438,12 +604,12 @@ mod tests {
         let attacker_profile = snap
             .clients
             .iter()
-            .find(|c| c.ip == "203.0.113.42")
+            .find(|c| &*c.ip == "203.0.113.42")
             .unwrap();
         assert_eq!(attacker_profile.handshake_failures, 1);
         assert_eq!(attacker_profile.auth_failures, 1);
         assert_eq!(attacker_profile.auth_successes, 0);
-        assert_eq!(attacker_profile.protocols, vec!["TUIC v5"]);
+        assert_eq!(attacker_profile.protocols, &["TUIC v5"]);
     }
 
     #[test]
@@ -459,7 +625,7 @@ mod tests {
             let cli = live
                 .clients
                 .iter()
-                .find(|c| c.ip == "198.51.100.88")
+                .find(|c| &*c.ip == "198.51.100.88")
                 .unwrap();
             assert_eq!(cli.bytes_tx, 1500);
             assert_eq!(cli.bytes_rx, 3200);
@@ -468,7 +634,7 @@ mod tests {
         let cli = after
             .clients
             .iter()
-            .find(|c| c.ip == "198.51.100.88")
+            .find(|c| &*c.ip == "198.51.100.88")
             .unwrap();
         assert_eq!(cli.bytes_tx, 1500);
         assert_eq!(cli.bytes_rx, 3200);

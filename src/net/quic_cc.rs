@@ -41,9 +41,9 @@ const INFLIGHT_HI_BETA: f64 = 0.85;
 /// bytes are actually ACKed and measured, then gently drains at 1.75x.
 const PROBE_BW_CWND_GAINS: [f64; 8] = [2.50, 1.75, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0];
 /// Floor used for BDP math on ultra-low-RTT loopback/LAN links so `cwnd` never collapses to tiny
-/// values when `min_rtt` is tens of microseconds, without overflowing shared OS UDP RX buffers
-/// under multi-connection fan-in.
-const MIN_EFFECTIVE_RTT: Duration = Duration::from_micros(600);
+/// values when `min_rtt` is tens of microseconds and OS scheduling / ACK batching leaves Quinn's
+/// `1.25 * cwnd / smoothed_rtt` pacer starved, while having zero effect on >= 6 ms WAN links.
+const MIN_EFFECTIVE_RTT: Duration = Duration::from_millis(6);
 /// Floor for bandwidth sampling intervals so batched GSO/`sendmsg_x` bursts are averaged cleanly.
 const MIN_BW_SAMPLE_WINDOW: Duration = Duration::from_millis(2);
 const DEFAULT_INITIAL_WINDOW: u64 = 512 * 1024;

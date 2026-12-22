@@ -95,13 +95,25 @@ impl AsyncUdpSocket for FastQuicUdpSocket {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [quinn_udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        // Fast path: attempt non-blocking `recvmsg_x` / `recvmmsg` directly before touching
+        // Tokio's readiness registration. Only on `WouldBlock` do we retry inside `try_io`
+        // (capturing the readiness epoch before clearing READABLE) and park on `poll_recv_ready`.
         loop {
-            match self.io.try_io(tokio::io::Interest::READABLE, || {
-                self.inner.recv((&self.io).into(), bufs, meta)
-            }) {
+            match self.inner.recv((&self.io).into(), bufs, meta) {
                 Ok(n) => return Poll::Ready(Ok(n)),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    std::task::ready!(self.io.poll_recv_ready(cx))?;
+                    match self.io.try_io(tokio::io::Interest::READABLE, || {
+                        self.inner.recv((&self.io).into(), bufs, meta)
+                    }) {
+                        Ok(n) => return Poll::Ready(Ok(n)),
+                        Err(retry_err) if retry_err.kind() == io::ErrorKind::WouldBlock => {
+                            std::task::ready!(self.io.poll_recv_ready(cx))?;
+                        }
+                        Err(retry_err) if is_transient_quic_recv_error(&retry_err) => {
+                            tracing::debug!("Ignoring transient QUIC UDP recv error: {retry_err}");
+                        }
+                        Err(retry_err) => return Poll::Ready(Err(retry_err)),
+                    }
                 }
                 Err(err) if is_transient_quic_recv_error(&err) => {
                     // Mirror Quinn's built-in `TokioRuntime::poll_recv`: per-datagram / transient

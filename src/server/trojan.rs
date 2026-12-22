@@ -652,7 +652,7 @@ async fn handle_connection(
 
     if let Err(e) = ctx
         .processor
-        .process_stream(tls_stream, context, shutdown)
+        .process_fast_tls_stream(tls_stream, context, shutdown)
         .await
     {
         debug!("[Trojan] Connection processing error: {}", e);

@@ -1,40 +1,121 @@
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{collections::hash_map::RandomState, fmt, hash::BuildHasher, sync::Arc};
 
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
 use uuid::Uuid;
 
-use crate::common::FxBuildHasher;
 pub use crate::common::SecretBytes;
 
+#[inline(always)]
+fn hash_uuid_slot(seed: u64, raw: u128) -> usize {
+    let lo = raw as u64;
+    let hi = (raw >> 64) as u64;
+    let mixed = (lo ^ hi.rotate_left(17) ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed ^ (mixed >> 32)) as usize
+}
+
+type UuidSlot = Option<(u128, Arc<SecretBytes>)>;
+
+/// Compact open-addressed power-of-2 UUID lookup table (<= 25% load factor) eliminating
+/// `HashMap` bucket indirection and `LazyLock` hasher seeding on the TUIC auth hot path.
+struct FlatUuidTable {
+    seed: u64,
+    mask: usize,
+    len: usize,
+    slots: Box<[UuidSlot]>,
+}
+
+impl FlatUuidTable {
+    fn from_entries<I>(user_entries: I) -> Self
+    where
+        I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
+    {
+        let entries: Vec<(Uuid, Arc<SecretBytes>)> = user_entries.into_iter().collect();
+        let count = entries.len();
+        if count == 0 {
+            return Self {
+                seed: 0,
+                mask: 0,
+                len: 0,
+                slots: Box::new([]),
+            };
+        }
+        let seed = RandomState::new().hash_one(count as u64 ^ 0x5A5A_A5A5_8765_4321);
+        let cap = (count.saturating_mul(4)).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut slots: Vec<Option<(u128, Arc<SecretBytes>)>> = vec![None; cap];
+        let mut inserted = 0usize;
+
+        for (uuid, secret) in entries {
+            let key = uuid.as_u128();
+            let mut idx = hash_uuid_slot(seed, key) & mask;
+            loop {
+                match &mut slots[idx] {
+                    None => {
+                        slots[idx] = Some((key, secret));
+                        inserted += 1;
+                        break;
+                    }
+                    Some((existing_key, existing_secret)) if *existing_key == key => {
+                        *existing_secret = secret;
+                        break;
+                    }
+                    Some(_) => idx = (idx + 1) & mask,
+                }
+            }
+        }
+
+        Self {
+            seed,
+            mask,
+            len: inserted,
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, uuid: &Uuid) -> Option<&Arc<SecretBytes>> {
+        if self.len == 0 {
+            return None;
+        }
+        let key = uuid.as_u128();
+        let mut idx = hash_uuid_slot(self.seed, key) & self.mask;
+        loop {
+            // SAFETY: `self.slots.len()` is a non-zero power of two and `self.mask = len - 1`.
+            match unsafe { self.slots.get_unchecked(idx) } {
+                None => return None,
+                Some((k, secret)) if *k == key => return Some(secret),
+                Some(_) => idx = (idx + 1) & self.mask,
+            }
+        }
+    }
+}
+
 pub struct TuicAuthenticationManager {
-    users: ArcSwap<HashMap<Uuid, Arc<SecretBytes>, FxBuildHasher>>,
+    users: ArcSwap<FlatUuidTable>,
 }
 
 impl fmt::Debug for TuicAuthenticationManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TuicAuthenticationManager")
-            .field("user_count", &self.users.load().len())
+            .field("user_count", &self.users.load().len)
             .finish()
     }
 }
 
-impl TuicAuthenticationManager {
-    fn build_user_map<I>(user_entries: I) -> Arc<HashMap<Uuid, Arc<SecretBytes>, FxBuildHasher>>
-    where
-        I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
-    {
-        let mut users = HashMap::with_hasher(FxBuildHasher);
-        users.extend(user_entries);
-        Arc::new(users)
-    }
+#[cold]
+#[inline(never)]
+fn err_illegal_uuid(uuid: &Uuid) -> anyhow::Error {
+    anyhow!("Illegal UUID {uuid} tries to access the server.")
+}
 
+impl TuicAuthenticationManager {
     pub fn new<I>(user_entries: I) -> Self
     where
         I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
     {
         TuicAuthenticationManager {
-            users: ArcSwap::from(Self::build_user_map(user_entries)),
+            users: ArcSwap::from(Arc::new(FlatUuidTable::from_entries(user_entries))),
         }
     }
 
@@ -42,15 +123,16 @@ impl TuicAuthenticationManager {
     where
         I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
     {
-        self.users.store(Self::build_user_map(user_entries));
+        self.users
+            .store(Arc::new(FlatUuidTable::from_entries(user_entries)));
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn password(&self, uuid: &Uuid) -> Result<Arc<SecretBytes>> {
-        self.users
-            .load()
-            .get(uuid)
-            .map(Arc::clone)
-            .ok_or_else(|| anyhow!("Illegal UUID {uuid} tries to access the server."))
+        let guard = self.users.load();
+        match guard.get(uuid) {
+            Some(secret) => Ok(Arc::clone(secret)),
+            None => Err(err_illegal_uuid(uuid)),
+        }
     }
 }

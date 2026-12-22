@@ -12,20 +12,69 @@ const HEX_HASH_LEN: usize = 56;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 #[inline(always)]
-fn hash_digest_slot(seed: u64, digest: &[u8; HEX_HASH_LEN]) -> usize {
-    let lo = u64::from_le_bytes(digest[0..8].try_into().unwrap());
-    let hi = u64::from_le_bytes(digest[8..16].try_into().unwrap());
-    let mixed = (lo ^ hi.rotate_left(17) ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+fn hash_words_slot(seed: u64, words: &[u64; 7]) -> usize {
+    let mixed = (words[0] ^ words[1].rotate_left(17) ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     (mixed ^ (mixed >> 32)) as usize
 }
 
-fn encode_sha224_lower_hex(digest: &[u8; 28]) -> [u8; HEX_HASH_LEN] {
+/// Branchlessly normalizes 8 ASCII hex bytes to lowercase in 3 bitwise ops:
+/// for every byte `b`, `b | ((b & 0x40) >> 1)` maps `'A'..='F'` (`0x41..=0x46`) to `'a'..='f'`
+/// (`0x61..=0x66`), leaves `'0'..='9'` and `'a'..='f'` untouched, and mathematically cannot map
+/// any non-hex byte onto a lowercase hex digit (`'0'..='9'` has bit 6 = 0; `'a'..='f'` has
+/// bit 7 = 0, bit 6 = 1).
+#[inline(always)]
+fn swar_lower_hex_u64(w: u64) -> u64 {
+    w | ((w & 0x4040_4040_4040_4040) >> 1)
+}
+
+#[inline(always)]
+fn load_lowered_words(bytes: &[u8; HEX_HASH_LEN]) -> [u64; 7] {
+    let (chunks, _) = bytes.as_chunks::<8>();
+    [
+        swar_lower_hex_u64(u64::from_ne_bytes(chunks[0])),
+        swar_lower_hex_u64(u64::from_ne_bytes(chunks[1])),
+        swar_lower_hex_u64(u64::from_ne_bytes(chunks[2])),
+        swar_lower_hex_u64(u64::from_ne_bytes(chunks[3])),
+        swar_lower_hex_u64(u64::from_ne_bytes(chunks[4])),
+        swar_lower_hex_u64(u64::from_ne_bytes(chunks[5])),
+        swar_lower_hex_u64(u64::from_ne_bytes(chunks[6])),
+    ]
+}
+
+fn encode_sha224_lower_hex_words(digest: &[u8; 28]) -> [u64; 7] {
     let mut out = [0u8; HEX_HASH_LEN];
     for (idx, &b) in digest.iter().enumerate() {
         out[idx * 2] = HEX_LOWER[(b >> 4) as usize];
         out[idx * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
     }
-    out
+    let (chunks, _) = out.as_chunks::<8>();
+    let words = [
+        u64::from_ne_bytes(chunks[0]),
+        u64::from_ne_bytes(chunks[1]),
+        u64::from_ne_bytes(chunks[2]),
+        u64::from_ne_bytes(chunks[3]),
+        u64::from_ne_bytes(chunks[4]),
+        u64::from_ne_bytes(chunks[5]),
+        u64::from_ne_bytes(chunks[6]),
+    ];
+    out.zeroize();
+    words
+}
+
+/// Cache-line-aligned (64-byte) slot holding one 56-byte lowercase ASCII hex SHA-224 digest
+/// as seven aligned `u64` words so every open-addressed probe hits a single L1 cache line.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct DigestSlot {
+    words: [u64; 7],
+    occupied: u8,
+}
+
+impl DigestSlot {
+    const EMPTY: Self = Self {
+        words: [0u64; 7],
+        occupied: 0,
+    };
 }
 
 /// Open-addressed, per-instance random-keyed hash table of 56-byte lowercase ASCII hex
@@ -35,7 +84,7 @@ struct ZeroizingHashTable {
     seed: u64,
     mask: usize,
     user_count: usize,
-    slots: Box<[Option<[u8; HEX_HASH_LEN]>]>,
+    slots: Box<[DigestSlot]>,
 }
 
 impl ZeroizingHashTable {
@@ -52,7 +101,7 @@ impl ZeroizingHashTable {
         let seed = RandomState::new().hash_one(count as u64 ^ 0xA5A5_5A5A_1234_5678);
         let cap = (count.saturating_mul(4)).next_power_of_two().max(16);
         let mask = cap - 1;
-        let mut slots = vec![None; cap].into_boxed_slice();
+        let mut slots = vec![DigestSlot::EMPTY; cap].into_boxed_slice();
         let mut inserted = 0usize;
 
         for mut pwd in passwords {
@@ -60,20 +109,20 @@ impl ZeroizingHashTable {
             hasher.update(pwd.as_bytes());
             pwd.zeroize();
             let mut raw: [u8; 28] = hasher.finalize().into();
-            let hex_digest = encode_sha224_lower_hex(&raw);
+            let words = encode_sha224_lower_hex_words(&raw);
             raw.zeroize();
 
-            let mut idx = hash_digest_slot(seed, &hex_digest) & mask;
+            let mut idx = hash_words_slot(seed, &words) & mask;
             loop {
-                match &slots[idx] {
-                    None => {
-                        slots[idx] = Some(hex_digest);
-                        inserted += 1;
-                        break;
-                    }
-                    Some(existing) if existing == &hex_digest => break,
-                    Some(_) => idx = (idx + 1) & mask,
+                if slots[idx].occupied == 0 {
+                    slots[idx] = DigestSlot { words, occupied: 1 };
+                    inserted += 1;
+                    break;
                 }
+                if slots[idx].words == words {
+                    break;
+                }
+                idx = (idx + 1) & mask;
             }
         }
 
@@ -85,30 +134,34 @@ impl ZeroizingHashTable {
         }
     }
 
-    /// Constant-time equality over a 56-byte ASCII SHA-224 hex digest using seven `u64`
-    /// XOR-accumulated words and a single `subtle::ConstantTimeEq` barrier (56x fewer
-    /// compiler barriers than byte-by-byte `subtle` comparison with identical branch-free
-    /// constant-time guarantees).
+    /// Constant-time equality over a 56-byte ASCII SHA-224 hex digest using seven aligned
+    /// `u64` XOR-accumulated words and a single `subtle::ConstantTimeEq` barrier.
     #[inline(always)]
-    fn ct_eq_56(a: &[u8; HEX_HASH_LEN], b: &[u8; HEX_HASH_LEN]) -> Choice {
-        let (a_chunks, _) = a.as_chunks::<8>();
-        let (b_chunks, _) = b.as_chunks::<8>();
-        let mut diff = 0u64;
-        for (ca, cb) in a_chunks.iter().zip(b_chunks.iter()) {
-            diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
-        }
+    fn ct_eq_words(a: &[u64; 7], b: &[u64; 7]) -> Choice {
+        let diff = (a[0] ^ b[0])
+            | (a[1] ^ b[1])
+            | (a[2] ^ b[2])
+            | (a[3] ^ b[3])
+            | (a[4] ^ b[4])
+            | (a[5] ^ b[5])
+            | (a[6] ^ b[6]);
         diff.ct_eq(&0u64)
     }
 
-    #[inline]
-    fn contains(&self, candidate: &[u8; HEX_HASH_LEN]) -> bool {
+    #[inline(always)]
+    fn contains_words(&self, candidate: &[u64; 7]) -> bool {
         if self.user_count == 0 {
             return false;
         }
-        let mut idx = hash_digest_slot(self.seed, candidate) & self.mask;
+        let mut idx = hash_words_slot(self.seed, candidate) & self.mask;
         let mut matched = Choice::from(0u8);
-        while let Some(slot) = &self.slots[idx] {
-            matched |= Self::ct_eq_56(slot, candidate);
+        loop {
+            // SAFETY: `self.slots.len()` is a non-zero power of two and `self.mask = len - 1`.
+            let slot = unsafe { self.slots.get_unchecked(idx) };
+            if slot.occupied == 0 {
+                break;
+            }
+            matched |= Self::ct_eq_words(&slot.words, candidate);
             idx = (idx + 1) & self.mask;
         }
         bool::from(matched)
@@ -117,8 +170,11 @@ impl ZeroizingHashTable {
 
 impl Drop for ZeroizingHashTable {
     fn drop(&mut self) {
-        for slot in self.slots.iter_mut().flatten() {
-            slot.zeroize();
+        for slot in self.slots.iter_mut() {
+            if slot.occupied != 0 {
+                slot.words.zeroize();
+                slot.occupied = 0;
+            }
         }
     }
 }
@@ -151,28 +207,35 @@ impl TrojanAuthenticationManager {
         self.verify_password_hash_bytes(received_hash.as_bytes())
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn verify_password_hash_bytes(&self, received_hash: &[u8]) -> bool {
         let Ok(received_arr): Result<&[u8; HEX_HASH_LEN], _> = received_hash.try_into() else {
-            tracing::warn!("[Trojan Auth] Received password hash with invalid length");
+            log_invalid_hash_len();
             return false;
         };
 
+        let candidate = load_lowered_words(received_arr);
         let table = self.valid_hashes.load();
-        let result = if received_arr.iter().any(u8::is_ascii_uppercase) {
-            let mut lowered = *received_arr;
-            lowered.make_ascii_lowercase();
-            table.contains(&lowered)
-        } else {
-            table.contains(received_arr)
-        };
+        let result = table.contains_words(&candidate);
 
         if !result {
-            tracing::warn!("[Trojan Auth] No matching password hash found");
+            log_no_matching_hash();
         }
 
         result
     }
+}
+
+#[cold]
+#[inline(never)]
+fn log_invalid_hash_len() {
+    tracing::warn!("[Trojan Auth] Received password hash with invalid length");
+}
+
+#[cold]
+#[inline(never)]
+fn log_no_matching_hash() {
+    tracing::warn!("[Trojan Auth] No matching password hash found");
 }
 
 #[cfg(test)]

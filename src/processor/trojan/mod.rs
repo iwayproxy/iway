@@ -153,6 +153,51 @@ impl TrojanConnectionProcessor {
         }
     }
 
+    /// Processes a Trojan connection backed by [`crate::net::fast_tls::FastTlsStream`],
+    /// using the zero-copy-upload `relay_fast_tls` data plane for TCP `CONNECT` relays.
+    pub async fn process_fast_tls_stream<S>(
+        &self,
+        mut stream: crate::net::fast_tls::FastTlsStream<S>,
+        context: Arc<RuntimeContext>,
+        shutdown: CancellationToken,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Some((trojan_request, initial_payload)) = self
+            .read_request_or_fallback(&mut stream, &context, &shutdown)
+            .await?
+        else {
+            return Ok(());
+        };
+
+        match trojan_request.command {
+            CommandType::Connect => {
+                let bytes_rx = Arc::clone(&self.metrics.trojan.bytes_rx);
+                let bytes_tx = Arc::clone(&self.metrics.trojan.bytes_tx);
+                self.run_connect_relay(
+                    &trojan_request,
+                    &initial_payload,
+                    &context,
+                    &shutdown,
+                    |server_stream, outgoing| async move {
+                        let counted_upstream =
+                            CountingStream::with_sharded(server_stream, bytes_rx, bytes_tx)
+                                .with_outgoing(&outgoing);
+                        crate::net::fast_tls::relay_fast_tls(stream, counted_upstream, 256 * 1024)
+                            .await
+                    },
+                )
+                .await
+            }
+            CommandType::UdpAssociate => {
+                self.handle_udp_associate(stream, initial_payload, &context, shutdown)
+                    .await
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub async fn process_stream<S>(
         &self,
         mut stream: S,

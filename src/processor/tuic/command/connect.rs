@@ -574,7 +574,7 @@ async fn copy_tcp_to_quic_counted(
     progress: &AtomicBool,
 ) -> Result<u64> {
     const INITIAL_SLAB_CAPACITY: usize = 256 * 1024;
-    const MAX_SLAB_CAPACITY: usize = 512 * 1024;
+    const MAX_SLAB_CAPACITY: usize = 1024 * 1024;
     const MIN_READ_CAPACITY: usize = 64 * 1024;
     const MAX_READ_CAPACITY: usize = 256 * 1024;
 
@@ -582,6 +582,7 @@ async fn copy_tcp_to_quic_counted(
     let mut min_read_capacity = MIN_READ_CAPACITY;
     let mut buf = BytesMut::with_capacity(slab_capacity);
     let mut total = 0u64;
+    let mut eof = false;
 
     loop {
         if buf.capacity() < min_read_capacity {
@@ -591,16 +592,41 @@ async fn copy_tcp_to_quic_counted(
         if n == 0 {
             break;
         }
-        if n >= min_read_capacity {
+        // Coalesce immediately-ready TCP chunks into one QUIC write_chunk() to cut
+        // Quinn `conn.state.lock()` acquisitions and Bytes refcount splits on bulk flows.
+        let mut pending_err = None;
+        while buf.len() < min_read_capacity && buf.capacity() - buf.len() >= 16 * 1024 {
+            match tcp_read.as_ref().try_read_buf(&mut buf) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    pending_err = Some(err);
+                    break;
+                }
+            }
+        }
+        let chunk_len = buf.len();
+        if chunk_len >= min_read_capacity {
             slab_capacity = (slab_capacity * 2).min(MAX_SLAB_CAPACITY);
             min_read_capacity = (min_read_capacity * 2).min(MAX_READ_CAPACITY);
         }
         let chunk = buf.split().freeze();
         quic_send.write_chunk(chunk).await?;
         progress.store(true, Ordering::Relaxed);
-        let delta = n as u64;
+        let delta = chunk_len as u64;
         counters.record_bulk(delta);
         total += delta;
+        if let Some(err) = pending_err {
+            counters.flush();
+            return Err(err.into());
+        }
+        if eof {
+            break;
+        }
     }
 
     counters.flush();

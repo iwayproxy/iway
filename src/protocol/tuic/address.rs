@@ -1,6 +1,6 @@
 use std::{fmt, net::SocketAddr, result};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use bytes::BufMut;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -70,18 +70,22 @@ impl Address {
     }
 
     /// Synchronously parses a TUIC address from a byte slice, returning `(Address, bytes_consumed)`.
-    #[inline]
+    #[inline(always)]
     pub fn parse_slice(buf: &[u8]) -> Result<(Self, usize)> {
-        let &type_byte = buf
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("Unexpected EOF reading TUIC address type"))?;
-        let Some(kind) = AddressType::try_from(type_byte)?.wire_kind() else {
-            return Ok((Address::None, 1));
+        let Some(&type_byte) = buf.first() else {
+            return Err(err_eof_addr_type());
+        };
+        let kind = match type_byte {
+            0x01 => WireAddrKind::IpV4,
+            0x00 => WireAddrKind::Domain,
+            0x02 => WireAddrKind::IpV6,
+            0xFF => return Ok((Address::None, 1)),
+            other => return Err(err_invalid_addr_type(other)),
         };
         let (wire_addr, consumed) = parse_wire_addr_body(kind, &buf[1..])?;
         let addr = match wire_addr {
             BorrowedWireAddr::Socket(sa) => Address::Socket(sa),
-            BorrowedWireAddr::Domain(d, p) => Address::Domain(d.to_string(), p),
+            BorrowedWireAddr::Domain(d, p) => Address::Domain(d.to_owned(), p),
         };
         Ok((addr, 1 + consumed))
     }
@@ -139,20 +143,29 @@ impl AddressType {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn err_eof_addr_type() -> anyhow::Error {
+    anyhow::anyhow!("Unexpected EOF reading TUIC address type")
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_addr_type(value: u8) -> anyhow::Error {
+    anyhow::anyhow!("Try to convert Address Type from invalid address type value: {value}!")
+}
+
 impl TryFrom<u8> for AddressType {
     type Error = anyhow::Error;
 
-    #[inline]
+    #[inline(always)]
     fn try_from(value: u8) -> result::Result<Self, Self::Error> {
         match value {
             0x00 => Ok(AddressType::Domain),
             0x01 => Ok(AddressType::IpV4),
             0x02 => Ok(AddressType::IpV6),
             0xFF => Ok(AddressType::None),
-            _ => bail!(
-                "Try to convert Address Type from invalid address type value: {}!",
-                value
-            ),
+            _ => Err(err_invalid_addr_type(value)),
         }
     }
 }

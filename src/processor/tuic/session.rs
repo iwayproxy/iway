@@ -9,7 +9,7 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use quinn::Connection;
 use tokio::net::UdpSocket;
 use tokio::sync::OnceCell;
@@ -46,7 +46,7 @@ pub struct UdpSession {
 }
 
 struct UdpSessionInner {
-    fragments: RwLock<FragmentStore>,
+    fragments: Mutex<FragmentStore>,
     max_reassembly_bytes: usize,
     reassembly_timeout: Duration,
     #[cfg(test)]
@@ -118,7 +118,7 @@ impl UdpSession {
         });
         Self {
             inner: Arc::new(UdpSessionInner {
-                fragments: RwLock::new(FragmentStore::default()),
+                fragments: Mutex::new(FragmentStore::default()),
                 max_reassembly_bytes,
                 reassembly_timeout,
                 #[cfg(test)]
@@ -319,18 +319,19 @@ impl UdpSession {
     pub fn expire_fragments(&self, now: Instant) {
         self.inner
             .fragments
-            .write()
+            .lock()
             .expire_if_needed(now, self.inner.reassembly_timeout);
     }
 
     /// Inserts a fragment and, if this completes the packet, extracts and reassembles it
-    /// atomically under the same write lock so no concurrent packet or expiration sweep can
+    /// atomically under the same lock so no concurrent packet or expiration sweep can
     /// race between completion and extraction.
+    #[inline]
     pub fn accept_and_take(
         &self,
         packet: Packet,
     ) -> anyhow::Result<Option<(Bytes, Option<Address>)>> {
-        let mut fragments = self.inner.fragments.write();
+        let mut fragments = self.inner.fragments.lock();
         let Some(completed_id) = fragments.accept(
             packet,
             self.inner.max_reassembly_bytes,
@@ -342,8 +343,9 @@ impl UdpSession {
         Ok(fragments.take(completed_id))
     }
 
+    #[inline]
     pub fn accept(&self, packet: Packet) -> anyhow::Result<Option<u16>> {
-        let mut fragments = self.inner.fragments.write();
+        let mut fragments = self.inner.fragments.lock();
         fragments.accept(
             packet,
             self.inner.max_reassembly_bytes,
@@ -351,8 +353,9 @@ impl UdpSession {
         )
     }
 
+    #[inline]
     pub fn take_fragmented_packet(&self, pkt_id: u16) -> Option<(Bytes, Option<Address>)> {
-        self.inner.fragments.write().take(pkt_id)
+        self.inner.fragments.lock().take(pkt_id)
     }
 }
 

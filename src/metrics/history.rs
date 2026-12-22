@@ -239,10 +239,6 @@ impl HistoryState {
         }
     }
 
-    pub(super) fn last_bps(&self) -> (u64, u64) {
-        (self.last_tx_bps, self.last_rx_bps)
-    }
-
     pub(super) fn points_vec(&self) -> Vec<HistoryPoint> {
         self.points.iter().copied().collect()
     }

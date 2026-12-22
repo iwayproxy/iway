@@ -12,9 +12,10 @@ pub const UDP_PROXY_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// lower than requested. On Linux, attempts `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` first so
 /// `CAP_NET_ADMIN` deployments bypass the default 208 KiB `rmem_max` ceiling.
 pub fn tune_udp_socket_buffers(socket: &socket2::Socket, desired_bytes: usize) {
-    const FALLBACK_SIZES: [usize; 7] = [
+    const FALLBACK_SIZES: [usize; 8] = [
         16 * 1024 * 1024,
         8 * 1024 * 1024,
+        6 * 1024 * 1024,
         4 * 1024 * 1024,
         2 * 1024 * 1024,
         1024 * 1024,

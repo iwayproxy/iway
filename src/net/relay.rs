@@ -39,7 +39,7 @@ pub fn is_peer_abort_error(err: &anyhow::Error) -> bool {
 }
 
 const RELAY_BUF_POOL_MAX_PER_THREAD: usize = 8;
-const RELAY_BUF_POOL_MAX_CAP: usize = 512 * 1024;
+pub(crate) const RELAY_BUF_POOL_MAX_CAP: usize = 512 * 1024;
 const READAHEAD_MIN_FREE_BYTES: usize = 64 * 1024;
 const TLS_RECORD_MAX_PLAINTEXT: usize = 16 * 1024;
 
@@ -142,17 +142,17 @@ impl Drop for PooledRelayBuf {
     }
 }
 
-struct AdaptiveCopyBuf {
+pub(crate) struct AdaptiveCopyBuf {
     buf: Vec<u8>,
     max_cap: usize,
     pos: usize,
     cap: usize,
-    bytes_copied: u64,
+    pub(crate) bytes_copied: u64,
     read_done: bool,
     pending_read_err: Option<io::Error>,
     need_flush: bool,
-    flushing: bool,
-    shutdown_done: bool,
+    pub(crate) flushing: bool,
+    pub(crate) shutdown_done: bool,
 }
 
 impl Drop for AdaptiveCopyBuf {
@@ -162,7 +162,7 @@ impl Drop for AdaptiveCopyBuf {
 }
 
 impl AdaptiveCopyBuf {
-    fn new(max_cap: usize) -> Self {
+    pub(crate) fn new(max_cap: usize) -> Self {
         Self {
             // Acquire lazily on first read so unidirectional/idle directions hold 0 bytes,
             // then borrow a full `max_cap` uninitialized buffer directly from the thread-local
@@ -209,7 +209,7 @@ impl AdaptiveCopyBuf {
         }
     }
 
-    fn poll_copy<R, W>(
+    pub(crate) fn poll_copy<R, W>(
         &mut self,
         cx: &mut Context<'_>,
         reader: &mut R,
@@ -355,6 +355,66 @@ pub async fn relay_tcp(
     relay_tcp_with_half_close_timeout(left, right, buf_size, DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT).await
 }
 
+/// Tracks the bounded progress-aware half-close idle timer shared by bidirectional relays.
+pub(crate) struct HalfCloseDrainTimer {
+    timeout: Duration,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    progress_since_check: bool,
+}
+
+impl HalfCloseDrainTimer {
+    pub(crate) fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            sleep: None,
+            progress_since_check: false,
+        }
+    }
+
+    /// Returns `Poll::Ready(Ok(()))` when the sibling direction has stalled without progress
+    /// for a full `timeout` window, or `Poll::Pending` while still draining.
+    #[inline(always)]
+    pub(crate) fn poll_drain(
+        &mut self,
+        cx: &mut Context<'_>,
+        made_progress: bool,
+        was_flushing: bool,
+    ) -> Poll<io::Result<()>> {
+        if let Some(sleep) = self.sleep.as_mut() {
+            if made_progress {
+                self.progress_since_check = true;
+            }
+            if sleep.as_mut().poll(cx).is_ready() {
+                if self.progress_since_check {
+                    self.progress_since_check = false;
+                    sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + self.timeout);
+                    // Re-poll immediately so the current task waker is registered
+                    // with the timer wheel for the new deadline.
+                    if sleep.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Ok(()));
+                    }
+                } else {
+                    return Poll::Ready(Ok(()));
+                }
+            } else if was_flushing {
+                // Woken by writer readiness before the half-close deadline while flushing a
+                // buffered writer: count as progress so actively draining slow downloads
+                // are not truncated prematurely.
+                self.progress_since_check = true;
+            }
+        } else {
+            let mut sleep = Box::pin(tokio::time::sleep(self.timeout));
+            if sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Ok(()));
+            }
+            self.sleep = Some(sleep);
+        }
+        Poll::Pending
+    }
+}
+
 async fn relay_tcp_with_half_close_timeout(
     mut left: impl AsyncRead + AsyncWrite + Unpin,
     mut right: impl AsyncRead + AsyncWrite + Unpin,
@@ -364,8 +424,7 @@ async fn relay_tcp_with_half_close_timeout(
     let max_buf = buf_size.clamp(1024, RELAY_BUF_POOL_MAX_CAP);
     let mut left_to_right = AdaptiveCopyBuf::new(max_buf);
     let mut right_to_left = AdaptiveCopyBuf::new(max_buf);
-    let mut half_close_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
-    let mut progress_since_half_close_check = false;
+    let mut half_close = HalfCloseDrainTimer::new(half_close_timeout);
 
     std::future::poll_fn(|cx| {
         let before = left_to_right
@@ -389,37 +448,7 @@ async fn relay_tcp_with_half_close_timeout(
             let after = left_to_right
                 .bytes_copied
                 .wrapping_add(right_to_left.bytes_copied);
-            if let Some(sleep) = half_close_sleep.as_mut() {
-                if after != before {
-                    progress_since_half_close_check = true;
-                }
-                if sleep.as_mut().poll(cx).is_ready() {
-                    if progress_since_half_close_check {
-                        progress_since_half_close_check = false;
-                        sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + half_close_timeout);
-                        // Re-poll immediately so the current task waker is registered
-                        // with the timer wheel for the new deadline.
-                        if sleep.as_mut().poll(cx).is_ready() {
-                            return Poll::Ready(Ok(()));
-                        }
-                    } else {
-                        return Poll::Ready(Ok(()));
-                    }
-                } else if was_flushing {
-                    // Woken by writer readiness before the half-close deadline while flushing a
-                    // buffered writer (e.g. rustls's 1 MiB ciphertext buffer): count as progress
-                    // so actively draining slow downloads are not truncated prematurely.
-                    progress_since_half_close_check = true;
-                }
-            } else {
-                let mut sleep = Box::pin(tokio::time::sleep(half_close_timeout));
-                if sleep.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(Ok(()));
-                }
-                half_close_sleep = Some(sleep);
-            }
+            return half_close.poll_drain(cx, after != before, was_flushing);
         }
         Poll::Pending
     })

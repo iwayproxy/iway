@@ -311,6 +311,7 @@ impl FastTlsAcceptor {
                     tx_bytes: 0,
                     peer_closed,
                     peer_eof: false,
+                    rx_needs_more: false,
                     close_notify_queued: false,
                     bulk_rx_promoted: false,
                     bulk_tx_promoted: false,
@@ -369,6 +370,7 @@ pub struct FastTlsStream<S> {
     tx_bytes: usize,
     peer_closed: bool,
     peer_eof: bool,
+    rx_needs_more: bool,
     close_notify_queued: bool,
     bulk_rx_promoted: bool,
     bulk_tx_promoted: bool,
@@ -565,6 +567,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
         }
     }
 
+    /// Returns `true` when `rx_cipher[rx_pos..]` contains at least one complete TLS record
+    /// (5-byte record header + declared payload length) or an oversized record header that
+    /// should be handed to `rustls` immediately for `RecordOverflow` rejection.
+    #[inline(always)]
+    fn has_complete_rx_record(&self) -> bool {
+        let rem = self.rx_cipher.len() - self.rx_pos;
+        if rem < 5 {
+            return false;
+        }
+        let rec_len = u16::from_be_bytes([
+            self.rx_cipher[self.rx_pos + 3],
+            self.rx_cipher[self.rx_pos + 4],
+        ]) as usize;
+        rec_len > TLS_RECORD_MAX_WIRE + 256 || rem >= 5 + rec_len
+    }
+
     /// Reads encrypted bytes from `self.io` directly into `rx_cipher`'s uninitialized spare
     /// capacity (up to 256 KiB in a single syscall).
     fn poll_read_cipher(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
@@ -587,6 +605,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
                     unsafe {
                         self.rx_cipher.set_len(new_len);
                     }
+                    self.rx_needs_more = false;
                     if !self.bulk_rx_promoted {
                         self.rx_bytes = self.rx_bytes.saturating_add(n);
                         if self.rx_bytes >= BULK_PROMOTE_BYTES {
@@ -636,9 +655,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
-            // Fast path: when `rx_cipher` is completely drained, pull fresh ciphertext from the
-            // socket immediately rather than running an empty `process_tls_records(&mut [])` pass.
-            if this.rx_pos >= this.rx_cipher.len() {
+            // Fast path: when `rx_cipher` is empty or holds only an already-known incomplete
+            // trailing TLS record, pull fresh ciphertext from the socket immediately rather than
+            // running a wasted `process_tls_records` pass.
+            if this.rx_pos >= this.rx_cipher.len() || this.rx_needs_more {
                 if this.tx_pos < this.tx_filled
                     && let Poll::Ready(Err(err)) = this.poll_flush_tx(cx)
                 {
@@ -755,13 +775,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
                 if this.rx_pos >= this.rx_cipher.len() {
                     this.rx_cipher.clear();
                     this.rx_pos = 0;
+                    this.rx_needs_more = false;
+                } else if !this.has_complete_rx_record() {
+                    this.rx_needs_more = true;
                 }
             }
 
-            // If caller's ReadBuf is nearly full or overflowed into `rx_plain`, return immediately
-            // so downstream writes start without waiting for another read.
+            // If caller's ReadBuf is nearly full, overflowed into `rx_plain`, or the remaining
+            // ciphertext holds only a partial TLS record, return immediately so downstream writes
+            // start without a wasted extra `process_tls_records` pass.
             if buf.filled().len() > initial_filled
-                && (buf.remaining() < TLS_RECORD_MAX_PLAINTEXT || !this.rx_plain.is_empty())
+                && (buf.remaining() < TLS_RECORD_MAX_PLAINTEXT
+                    || !this.rx_plain.is_empty()
+                    || this.rx_needs_more)
             {
                 return Poll::Ready(Ok(()));
             }
@@ -771,6 +797,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
             }
 
             if need_more_cipher {
+                this.rx_needs_more = true;
                 // Best-effort flush any post-handshake control records (NewSessionTicket/KeyUpdate).
                 if this.tx_pos < this.tx_filled
                     && let Poll::Ready(Err(err)) = this.poll_flush_tx(cx)
@@ -1102,6 +1129,512 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlushOutcome {
+    /// All slices were accepted by `upstream` immediately.
+    Complete,
+    /// `upstream` accepted a partial write (`Poll::Ready(Ok(n))`) and the remainder was
+    /// spilled to `rx_plain`. No waker was registered yet; caller must continue and poll
+    /// `upstream` again before returning `Poll::Pending`.
+    PartialSpilled,
+    /// `upstream` returned `Poll::Pending` (waker registered) and slices were spilled to
+    /// `rx_plain`.
+    PendingSpilled,
+}
+
+/// Flushes a batch of in-place decrypted TLS record slices directly into `upstream` via a
+/// single `write_vectored` (`writev(2)`) syscall, spilling only any unwritten tail on
+/// backpressure into `rx_plain`.
+fn flush_decrypted_slices_to_upstream<U: AsyncWrite + Unpin>(
+    cx: &mut Context<'_>,
+    upstream: &mut U,
+    slices: &[io::IoSlice<'_>],
+    rx_plain: &mut Vec<u8>,
+    bytes_forwarded: &mut u64,
+    need_flush: &mut bool,
+) -> io::Result<FlushOutcome> {
+    if slices.is_empty() {
+        return Ok(FlushOutcome::Complete);
+    }
+    let write_res = if slices.len() == 1 {
+        Pin::new(&mut *upstream).poll_write(cx, &slices[0])
+    } else {
+        Pin::new(&mut *upstream).poll_write_vectored(cx, slices)
+    };
+    match write_res {
+        Poll::Ready(Ok(0)) => Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "write zero byte into upstream during FastTls relay",
+        )),
+        Poll::Ready(Ok(n)) => {
+            *bytes_forwarded = bytes_forwarded.wrapping_add(n as u64);
+            *need_flush = true;
+            let mut skip = n;
+            let mut spilled = false;
+            for slice in slices {
+                let len = slice.len();
+                if skip >= len {
+                    skip -= len;
+                } else {
+                    rx_plain.extend_from_slice(&slice[skip..]);
+                    skip = 0;
+                    spilled = true;
+                }
+            }
+            Ok(if spilled {
+                FlushOutcome::PartialSpilled
+            } else {
+                FlushOutcome::Complete
+            })
+        }
+        Poll::Ready(Err(err)) => Err(err),
+        Poll::Pending => {
+            for slice in slices {
+                rx_plain.extend_from_slice(slice);
+            }
+            Ok(FlushOutcome::PendingSpilled)
+        }
+    }
+}
+
+struct FastTlsUploadState {
+    bytes_forwarded: u64,
+    need_flush: bool,
+    flushing: bool,
+    shutdown_done: bool,
+}
+
+impl FastTlsUploadState {
+    fn new() -> Self {
+        Self {
+            bytes_forwarded: 0,
+            need_flush: false,
+            flushing: false,
+            shutdown_done: false,
+        }
+    }
+
+    fn poll_forward<S, U>(
+        &mut self,
+        cx: &mut Context<'_>,
+        tls: &mut FastTlsStream<S>,
+        upstream: &mut U,
+    ) -> Poll<io::Result<()>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        U: AsyncWrite + Unpin,
+    {
+        const MAX_IOV: usize = 32;
+        self.flushing = false;
+
+        loop {
+            // 1. Drain any spillover plaintext from a prior partial write or handshake pipelining.
+            while tls.rx_plain_pos < tls.rx_plain.len() {
+                match Pin::new(&mut *upstream).poll_write(cx, &tls.rx_plain[tls.rx_plain_pos..]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "write zero byte into upstream during FastTls relay",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        tls.rx_plain_pos += n;
+                        self.bytes_forwarded = self.bytes_forwarded.wrapping_add(n as u64);
+                        self.need_flush = true;
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            if tls.rx_plain_pos > 0 {
+                tls.rx_plain.clear();
+                tls.rx_plain_pos = 0;
+            }
+
+            if tls.peer_closed {
+                if self.need_flush {
+                    match Pin::new(&mut *upstream).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => self.need_flush = false,
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Pending => {
+                            self.flushing = true;
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                match Pin::new(&mut *upstream).poll_shutdown(cx) {
+                    Poll::Ready(Ok(())) => {
+                        self.shutdown_done = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+
+            // 2. Pull fresh ciphertext from client TCP if rx_cipher is empty or holds only an
+            //    already-known incomplete trailing TLS record.
+            if tls.rx_pos >= tls.rx_cipher.len() || tls.rx_needs_more {
+                if tls.tx_pos < tls.tx_filled
+                    && let Poll::Ready(Err(err)) = tls.poll_flush_tx(cx)
+                {
+                    return Poll::Ready(Err(err));
+                }
+                if tls.peer_eof {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed connection without sending TLS close_notify",
+                    )));
+                }
+                match tls.poll_read_cipher(cx) {
+                    Poll::Ready(Ok(0)) => {
+                        tls.peer_eof = true;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed connection without sending TLS close_notify",
+                        )));
+                    }
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => {
+                        if self.need_flush {
+                            match Pin::new(&mut *upstream).poll_flush(cx) {
+                                Poll::Ready(Ok(())) => self.need_flush = false,
+                                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                                Poll::Pending => {
+                                    self.flushing = true;
+                                    return Poll::Pending;
+                                }
+                            }
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            }
+
+            // 3. Decrypt in-place inside `tls.rx_cipher` and record `(offset, len)` spans
+            //    without borrowing `reader`, then writev directly from `tls.rx_cipher` into
+            //    `upstream` with zero intermediate plaintext buffer allocation or memcpy.
+            //    If rustls yields a payload outside `tls.rx_cipher` (e.g. an internal buffer),
+            //    write it directly to `upstream` (zero-copy when no prior spans are queued) or
+            //    preserve exact byte ordering via `external_buf`.
+            #[derive(Clone, Copy)]
+            enum DecryptedSpan {
+                Cipher(usize, usize),
+                External(usize, usize),
+            }
+
+            let base_ptr = tls.rx_cipher.as_ptr() as usize;
+            let base_end = base_ptr + tls.rx_cipher.len();
+            let mut spans = [DecryptedSpan::Cipher(0, 0); MAX_IOV];
+            let mut span_count = 0usize;
+            let mut overflow_spans: Vec<DecryptedSpan> = Vec::new();
+            let mut external_buf: Vec<u8> = Vec::new();
+            let mut flush_outcome = FlushOutcome::Complete;
+            let mut write_err: Option<io::Error> = None;
+
+            let UnbufferedStatus { mut discard, state } = tls
+                .conn
+                .process_tls_records(&mut tls.rx_cipher[tls.rx_pos..]);
+            let state = match state {
+                Ok(state) => state,
+                Err(err) => {
+                    tls.rx_pos += discard;
+                    if tls.rx_pos >= tls.rx_cipher.len() {
+                        tls.rx_cipher.clear();
+                        tls.rx_pos = 0;
+                    }
+                    return Poll::Ready(Err(tls_err(err)));
+                }
+            };
+
+            let mut handle_payload = |payload: &[u8]| -> bool {
+                if payload.is_empty() {
+                    return true;
+                }
+                let ptr = payload.as_ptr() as usize;
+                let in_rx_cipher = ptr >= base_ptr
+                    && ptr
+                        .checked_add(payload.len())
+                        .is_some_and(|end| end <= base_end);
+                if in_rx_cipher && flush_outcome == FlushOutcome::Complete {
+                    let span = DecryptedSpan::Cipher(ptr - base_ptr, payload.len());
+                    if span_count < MAX_IOV {
+                        spans[span_count] = span;
+                        span_count += 1;
+                    } else {
+                        overflow_spans.push(span);
+                    }
+                } else if span_count == 0 {
+                    if flush_outcome != FlushOutcome::Complete {
+                        tls.rx_plain.extend_from_slice(payload);
+                    } else {
+                        match flush_decrypted_slices_to_upstream(
+                            cx,
+                            upstream,
+                            &[io::IoSlice::new(payload)],
+                            &mut tls.rx_plain,
+                            &mut self.bytes_forwarded,
+                            &mut self.need_flush,
+                        ) {
+                            Ok(outcome) => flush_outcome = outcome,
+                            Err(err) => {
+                                write_err = Some(err);
+                                return false;
+                            }
+                        }
+                    }
+                } else {
+                    let off = external_buf.len();
+                    external_buf.extend_from_slice(payload);
+                    let span = DecryptedSpan::External(off, payload.len());
+                    if span_count < MAX_IOV {
+                        spans[span_count] = span;
+                        span_count += 1;
+                    } else {
+                        overflow_spans.push(span);
+                    }
+                }
+                true
+            };
+
+            let mut need_more_cipher = false;
+            match state {
+                ConnectionState::ReadTraffic(mut reader) => {
+                    while let Some(res) = reader.next_record() {
+                        let rec = match res {
+                            Ok(rec) => rec,
+                            Err(err) => {
+                                tls.rx_pos += discard;
+                                return Poll::Ready(Err(tls_err(err)));
+                            }
+                        };
+                        discard += rec.discard;
+                        if !handle_payload(rec.payload) {
+                            break;
+                        }
+                    }
+                }
+                ConnectionState::ReadEarlyData(mut reader) => {
+                    while let Some(res) = reader.next_record() {
+                        let rec = match res {
+                            Ok(rec) => rec,
+                            Err(err) => {
+                                tls.rx_pos += discard;
+                                return Poll::Ready(Err(tls_err(err)));
+                            }
+                        };
+                        discard += rec.discard;
+                        if !handle_payload(rec.payload) {
+                            break;
+                        }
+                    }
+                }
+                ConnectionState::EncodeTlsData(encoder) => {
+                    encode_tls_into(
+                        &mut tls.tx_cipher,
+                        &mut tls.tx_pos,
+                        &mut tls.tx_filled,
+                        encoder,
+                    );
+                }
+                ConnectionState::TransmitTlsData(tx) => {
+                    tx.done();
+                    let _ = tls.poll_flush_tx(cx);
+                }
+                ConnectionState::PeerClosed | ConnectionState::Closed => {
+                    tls.peer_closed = true;
+                }
+                ConnectionState::WriteTraffic(_) | ConnectionState::BlockedHandshake => {
+                    need_more_cipher = true;
+                }
+                _ => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unsupported TLS stream state",
+                    )));
+                }
+            }
+
+            if let Some(err) = write_err {
+                tls.rx_pos += discard;
+                return Poll::Ready(Err(err));
+            }
+
+            if span_count > 0 {
+                let mut slices = [io::IoSlice::new(&[]); MAX_IOV];
+                for (dst, &span) in slices.iter_mut().zip(&spans[..span_count]) {
+                    *dst = match span {
+                        DecryptedSpan::Cipher(off, len) => {
+                            io::IoSlice::new(&tls.rx_cipher[off..off + len])
+                        }
+                        DecryptedSpan::External(off, len) => {
+                            io::IoSlice::new(&external_buf[off..off + len])
+                        }
+                    };
+                }
+                match flush_decrypted_slices_to_upstream(
+                    cx,
+                    upstream,
+                    &slices[..span_count],
+                    &mut tls.rx_plain,
+                    &mut self.bytes_forwarded,
+                    &mut self.need_flush,
+                ) {
+                    Ok(outcome) => flush_outcome = outcome,
+                    Err(err) => {
+                        tls.rx_pos += discard;
+                        return Poll::Ready(Err(err));
+                    }
+                }
+            }
+            if !overflow_spans.is_empty() {
+                for chunk in overflow_spans.chunks(MAX_IOV) {
+                    if flush_outcome != FlushOutcome::Complete {
+                        for &span in chunk {
+                            let bytes = match span {
+                                DecryptedSpan::Cipher(off, len) => &tls.rx_cipher[off..off + len],
+                                DecryptedSpan::External(off, len) => &external_buf[off..off + len],
+                            };
+                            tls.rx_plain.extend_from_slice(bytes);
+                        }
+                    } else {
+                        let mut slices = [io::IoSlice::new(&[]); MAX_IOV];
+                        for (dst, &span) in slices.iter_mut().zip(chunk) {
+                            *dst = match span {
+                                DecryptedSpan::Cipher(off, len) => {
+                                    io::IoSlice::new(&tls.rx_cipher[off..off + len])
+                                }
+                                DecryptedSpan::External(off, len) => {
+                                    io::IoSlice::new(&external_buf[off..off + len])
+                                }
+                            };
+                        }
+                        match flush_decrypted_slices_to_upstream(
+                            cx,
+                            upstream,
+                            &slices[..chunk.len()],
+                            &mut tls.rx_plain,
+                            &mut self.bytes_forwarded,
+                            &mut self.need_flush,
+                        ) {
+                            Ok(outcome) => flush_outcome = outcome,
+                            Err(err) => {
+                                tls.rx_pos += discard;
+                                return Poll::Ready(Err(err));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if discard > 0 {
+                tls.rx_pos += discard;
+                if tls.rx_pos >= tls.rx_cipher.len() {
+                    tls.rx_cipher.clear();
+                    tls.rx_pos = 0;
+                    tls.rx_needs_more = false;
+                } else if !tls.has_complete_rx_record() {
+                    tls.rx_needs_more = true;
+                }
+            }
+
+            match flush_outcome {
+                FlushOutcome::PendingSpilled => return Poll::Pending,
+                FlushOutcome::PartialSpilled => continue,
+                FlushOutcome::Complete => {}
+            }
+            if tls.peer_closed {
+                continue;
+            }
+            if need_more_cipher {
+                tls.rx_needs_more = true;
+                if tls.tx_pos < tls.tx_filled
+                    && let Poll::Ready(Err(err)) = tls.poll_flush_tx(cx)
+                {
+                    return Poll::Ready(Err(err));
+                }
+                if tls.peer_eof {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed connection without sending TLS close_notify",
+                    )));
+                }
+                match tls.poll_read_cipher(cx) {
+                    Poll::Ready(Ok(0)) => {
+                        tls.peer_eof = true;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed connection without sending TLS close_notify",
+                        )));
+                    }
+                    Poll::Ready(Ok(_)) => continue,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => {
+                        if self.need_flush {
+                            match Pin::new(&mut *upstream).poll_flush(cx) {
+                                Poll::Ready(Ok(())) => self.need_flush = false,
+                                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                                Poll::Pending => {
+                                    self.flushing = true;
+                                    return Poll::Pending;
+                                }
+                            }
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Zero-copy-upload bidirectional relay between a [`FastTlsStream`] and an upstream stream.
+/// Decrypts incoming TLS 1.3 records in-place inside `tls.rx_cipher` and writes them directly
+/// to `upstream` via `write_vectored` (`writev(2)`), eliminating the intermediate upload buffer
+/// and memcpy while reusing pooled `AdaptiveCopyBuf` for the download direction.
+pub async fn relay_fast_tls<S, U>(
+    mut tls: FastTlsStream<S>,
+    mut upstream: U,
+    buf_size: usize,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let max_buf = buf_size.clamp(1024, crate::net::relay::RELAY_BUF_POOL_MAX_CAP);
+    let mut upload = FastTlsUploadState::new();
+    let mut download = crate::net::relay::AdaptiveCopyBuf::new(max_buf);
+    let mut half_close = crate::net::relay::HalfCloseDrainTimer::new(
+        crate::net::relay::DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT,
+    );
+
+    std::future::poll_fn(|cx| {
+        let before = upload.bytes_forwarded.wrapping_add(download.bytes_copied);
+        let was_flushing = upload.flushing || download.flushing;
+        if !upload.shutdown_done
+            && let Poll::Ready(Err(err)) = upload.poll_forward(cx, &mut tls, &mut upstream)
+        {
+            return Poll::Ready(Err(err));
+        }
+        if !download.shutdown_done
+            && let Poll::Ready(Err(err)) = download.poll_copy(cx, &mut upstream, &mut tls)
+        {
+            return Poll::Ready(Err(err));
+        }
+        if upload.shutdown_done && download.shutdown_done {
+            return Poll::Ready(Ok(()));
+        }
+        if upload.shutdown_done || download.shutdown_done {
+            let after = upload.bytes_forwarded.wrapping_add(download.bytes_copied);
+            return half_close.poll_drain(cx, after != before, was_flushing);
+        }
+        Poll::Pending
+    })
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1309,5 +1842,57 @@ mod tests {
         server_task.await.unwrap();
         assert_eq!(got.len(), expected.len());
         assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn relay_fast_tls_zero_copy_upload_and_download_under_backpressure() {
+        let (server_cfg, client_cfg) = test_configs();
+        let acceptor = FastTlsAcceptor::new(server_cfg);
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        // Narrow 4 KiB upstream pipe forces partial vectored writes and spillover into rx_plain.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (proxy_right, mut upstream) = tokio::io::duplex(4 * 1024);
+        let upload: Vec<u8> = (0..(1024 * 1024))
+            .map(|i| ((i * 23 + 7) % 251) as u8)
+            .collect();
+        let download: Vec<u8> = (0..(512 * 1024))
+            .map(|i| ((i * 31 + 11) % 251) as u8)
+            .collect();
+        let expected_up = upload.clone();
+        let send_down = download.clone();
+
+        let upstream_task = tokio::spawn(async move {
+            let mut got_up = Vec::with_capacity(expected_up.len());
+            let mut buf = [0u8; 3000];
+            loop {
+                let n = upstream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got_up.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(got_up, expected_up);
+            upstream.write_all(&send_down).await.unwrap();
+            upstream.shutdown().await.unwrap();
+        });
+
+        let server_task = tokio::spawn(async move {
+            let tls = acceptor.accept(server_io).await.unwrap();
+            relay_fast_tls(tls, proxy_right, 256 * 1024).await.unwrap();
+        });
+
+        let mut client = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .unwrap();
+        client.write_all(&upload).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut got_down = Vec::with_capacity(download.len());
+        client.read_to_end(&mut got_down).await.unwrap();
+
+        upstream_task.await.unwrap();
+        server_task.await.unwrap();
+        assert_eq!(got_down, download);
     }
 }

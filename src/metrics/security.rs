@@ -112,7 +112,7 @@ impl SecurityState {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn has_active_bans(&self) -> bool {
         self.active_bans.load(Ordering::Acquire) > 0
     }
@@ -171,11 +171,17 @@ impl ServerMetrics {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
         if !self.security.has_active_bans() {
             return false;
         }
+        self.is_ip_banned_slow(ip)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_ip_banned_slow(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
         let now = Instant::now();
         if let Some(entry) = self.security.banned_ips.get(&ip) {
@@ -196,9 +202,18 @@ impl ServerMetrics {
         false
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn check_and_count_banned(&self, ip: IpAddr) -> bool {
-        if self.is_ip_banned(ip) {
+        if !self.security.has_active_bans() {
+            return false;
+        }
+        self.check_and_count_banned_slow(ip)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_and_count_banned_slow(&self, ip: IpAddr) -> bool {
+        if self.is_ip_banned_slow(ip) {
             self.security
                 .banned_rejections
                 .fetch_add(1, Ordering::Relaxed);
@@ -267,11 +282,11 @@ impl ServerMetrics {
             // Ensure manually banned IPs (even if unseen) appear in the dashboard Clients tab.
             self.with_client_mut(ip, now_secs, "Security", ban_event.clone(), |entry| {
                 entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
-                entry.last_event = ban_event;
+                entry.set_last_event(ban_event);
             });
-        } else if let Some(mut entry) = self.clients.get_mut(&ip) {
+        } else if let Some(entry) = self.clients.get(&ip) {
             entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
-            entry.last_event = ban_event;
+            entry.set_last_event(ban_event);
         }
 
         self.push_client_event(ClientEventSnapshot {
@@ -292,11 +307,11 @@ impl ServerMetrics {
         let removed = self.security.banned_ips.remove(&ip).is_some();
         if removed {
             self.security.active_bans.fetch_sub(1, Ordering::AcqRel);
-            if let Some(mut entry) = self.clients.get_mut(&ip) {
+            if let Some(entry) = self.clients.get(&ip) {
                 entry
                     .last_seen_secs
                     .fetch_max(unix_now_secs(), Ordering::Relaxed);
-                entry.last_event = Cow::Borrowed("Unbanned");
+                entry.set_last_event(Cow::Borrowed("Unbanned"));
             }
         }
         removed
@@ -485,7 +500,7 @@ mod tests {
         assert!(
             snap.clients
                 .iter()
-                .find(|c| c.ip == "203.0.113.77")
+                .find(|c| &*c.ip == "203.0.113.77")
                 .unwrap()
                 .is_banned
         );
@@ -592,7 +607,7 @@ ban_duration_secs = 300
         assert!(
             snap.clients
                 .iter()
-                .any(|c| c.ip == "203.0.113.88" && c.is_banned),
+                .any(|c| &*c.ip == "203.0.113.88" && c.is_banned),
             "manually banned unseen IP must be visible in snapshot.clients"
         );
 

@@ -23,9 +23,15 @@ pub(crate) enum OwnedWireAddr {
     Domain(String, u16),
 }
 
+#[cold]
+#[inline(never)]
+fn err_wire_addr(msg: &'static str) -> anyhow::Error {
+    anyhow::anyhow!("{msg}")
+}
+
 /// Parses the body of a wire-encoded address (immediately after the 1-byte address type tag)
 /// from `body`, returning `(address, bytes_consumed)`.
-#[inline]
+#[inline(always)]
 pub(crate) fn parse_wire_addr_body(
     kind: WireAddrKind,
     body: &[u8],
@@ -33,7 +39,7 @@ pub(crate) fn parse_wire_addr_body(
     match kind {
         WireAddrKind::IpV4 => {
             if body.len() < 6 {
-                bail!("Unexpected EOF reading IPv4 address");
+                return Err(err_wire_addr("Unexpected EOF reading IPv4 address"));
             }
             let ip = Ipv4Addr::new(body[0], body[1], body[2], body[3]);
             let port = u16::from_be_bytes([body[4], body[5]]);
@@ -44,7 +50,7 @@ pub(crate) fn parse_wire_addr_body(
         }
         WireAddrKind::IpV6 => {
             if body.len() < 18 {
-                bail!("Unexpected EOF reading IPv6 address");
+                return Err(err_wire_addr("Unexpected EOF reading IPv6 address"));
             }
             let octets: [u8; 16] = body[..16].try_into().expect("16 bytes");
             let port = u16::from_be_bytes([body[16], body[17]]);
@@ -54,19 +60,27 @@ pub(crate) fn parse_wire_addr_body(
             ))
         }
         WireAddrKind::Domain => {
-            let &len_u8 = body
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("Unexpected EOF reading domain length"))?;
+            let Some(&len_u8) = body.first() else {
+                return Err(err_wire_addr("Unexpected EOF reading domain length"));
+            };
             let len = len_u8 as usize;
             if len == 0 {
-                bail!("Domain name must not be empty");
+                return Err(err_wire_addr("Domain name must not be empty"));
             }
             let total = 1 + len + 2;
             if body.len() < total {
-                bail!("Unexpected EOF reading domain address");
+                return Err(err_wire_addr("Unexpected EOF reading domain address"));
             }
-            let domain =
-                std::str::from_utf8(&body[1..1 + len]).context("Invalid domain name encoding")?;
+            let raw = &body[1..1 + len];
+            let domain = if raw.is_ascii() {
+                // SAFETY: Pure ASCII bytes are always valid UTF-8.
+                unsafe { std::str::from_utf8_unchecked(raw) }
+            } else {
+                match std::str::from_utf8(raw) {
+                    Ok(s) => s,
+                    Err(_) => return Err(err_wire_addr("Invalid domain name encoding")),
+                }
+            };
             let port = u16::from_be_bytes([body[1 + len], body[2 + len]]);
             Ok((BorrowedWireAddr::Domain(domain, port), total))
         }

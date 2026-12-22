@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::UnsafeCell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const INLINE_V4_CAP: usize = 8;
 
 /// Cache-line-compact flat local IP tables; linear scan over 2–8 integers beats SipHash
 /// by >15x with zero hashing overhead.
@@ -27,21 +28,25 @@ impl LocalIpSet {
     }
 }
 
+/// Top-level generation counter so the hot path avoids `LazyLock` initialization checks
+/// once a thread has populated its inline local-IP cache.
+static LOCAL_IPS_GEN: AtomicU64 = AtomicU64::new(0);
+
 struct LocalIpCache {
     ips: ArcSwap<LocalIpSet>,
-    generation: AtomicU64,
     epoch: Instant,
     last_refresh_ms: AtomicU64,
 }
 
 impl LocalIpCache {
     fn new() -> Self {
-        Self {
+        let cache = Self {
             ips: ArcSwap::from_pointee(build_local_ips()),
-            generation: AtomicU64::new(1),
             epoch: Instant::now(),
             last_refresh_ms: AtomicU64::new(0),
-        }
+        };
+        LOCAL_IPS_GEN.store(1, Ordering::Release);
+        cache
     }
 
     #[cold]
@@ -58,56 +63,164 @@ impl LocalIpCache {
             && let Some(fresh) = try_build_local_ips()
         {
             self.ips.store(Arc::new(fresh));
-            self.generation.fetch_add(1, Ordering::Release);
+            LOCAL_IPS_GEN.fetch_add(1, Ordering::Release);
         }
     }
 }
 
-struct ThreadLocalIps {
+const LOCALHOST_V4_U32: u32 = u32::from_be_bytes([127, 0, 0, 1]);
+
+/// Pure-`Copy` (no `Drop`) thread-local IPv4 cache so Rust emits direct zero-overhead
+/// `const` TLS (`%gs:` / `tp` access) without `LocalKey` destructor-registration guards.
+/// Unused lanes are padded with `127.0.0.1` (already matched by `canonical.is_loopback()`
+/// before this cache is consulted), enabling a branchless 8-lane SIMD equality scan.
+#[derive(Clone, Copy)]
+struct LocalIpV4FastTls {
+    ticks: u32,
     generation: u64,
-    ips: Arc<LocalIpSet>,
+    inline_len: u8,
+    addrs: [u32; INLINE_V4_CAP],
 }
 
-struct LocalIpThreadCache {
-    ticks: Cell<u32>,
-    cached: RefCell<Option<ThreadLocalIps>>,
+impl LocalIpV4FastTls {
+    const EMPTY: Self = Self {
+        ticks: 0,
+        generation: 0,
+        inline_len: 0,
+        addrs: [LOCALHOST_V4_U32; INLINE_V4_CAP],
+    };
+}
+
+struct LocalIpSpillTls {
+    generation: u64,
+    ips: Option<Arc<LocalIpSet>>,
 }
 
 thread_local! {
-    static LOCAL_IP_CACHE: LocalIpThreadCache = const {
-        LocalIpThreadCache {
-            ticks: Cell::new(0),
-            cached: RefCell::new(None),
-        }
+    static LOCAL_IP_V4_TLS: UnsafeCell<LocalIpV4FastTls> =
+        const { UnsafeCell::new(LocalIpV4FastTls::EMPTY) };
+    static LOCAL_IP_SPILL_TLS: UnsafeCell<LocalIpSpillTls> = const {
+        UnsafeCell::new(LocalIpSpillTls {
+            generation: 0,
+            ips: None,
+        })
     };
 }
 
 static LOCAL_IPS: LazyLock<LocalIpCache> = LazyLock::new(LocalIpCache::new);
 
-#[inline(always)]
-fn with_local_ips<R>(f: impl FnOnce(&LocalIpSet) -> R) -> R {
-    LOCAL_IP_CACHE.with(|tls| {
-        let next = tls.ticks.get().wrapping_add(1);
-        tls.ticks.set(next);
-        if (next & 0xFF) == 0 || next == 1 {
-            LOCAL_IPS.maybe_refresh();
-        }
-        let current_gen = LOCAL_IPS.generation.load(Ordering::Acquire);
-        {
-            let slot = tls.cached.borrow();
-            if let Some(cached) = slot.as_ref()
-                && cached.generation == current_gen
-            {
-                return f(&cached.ips);
-            }
-        }
-        let fresh = LOCAL_IPS.ips.load_full();
-        let result = f(&fresh);
-        *tls.cached.borrow_mut() = Some(ThreadLocalIps {
-            generation: current_gen,
-            ips: fresh,
+#[cold]
+#[inline(never)]
+fn refresh_v4_tls(cell: &UnsafeCell<LocalIpV4FastTls>, force_probe: bool) {
+    let cache = &*LOCAL_IPS;
+    if force_probe {
+        cache.maybe_refresh();
+    }
+    let current_gen = LOCAL_IPS_GEN.load(Ordering::Acquire);
+    // SAFETY: `cell` is thread-local and `refresh_v4_tls` is never re-entered.
+    let st = unsafe { &mut *cell.get() };
+    if st.generation == current_gen {
+        return;
+    }
+    let fresh = cache.ips.load_full();
+    st.addrs = [LOCALHOST_V4_U32; INLINE_V4_CAP];
+    if fresh.v4.len() <= INLINE_V4_CAP {
+        st.inline_len = fresh.v4.len() as u8;
+        st.addrs[..fresh.v4.len()].copy_from_slice(&fresh.v4);
+    } else {
+        st.inline_len = u8::MAX;
+        let _ = LOCAL_IP_SPILL_TLS.try_with(|spill| {
+            // SAFETY: Leaf thread-local mutation; no re-entrancy.
+            let sp = unsafe { &mut *spill.get() };
+            sp.generation = current_gen;
+            sp.ips = Some(Arc::clone(&fresh));
         });
-        result
+    }
+    st.generation = current_gen;
+}
+
+#[cold]
+#[inline(never)]
+fn is_local_v4_spill(ip: Ipv4Addr) -> bool {
+    LOCAL_IP_SPILL_TLS.with(|spill| {
+        let cur_gen = LOCAL_IPS_GEN.load(Ordering::Acquire);
+        // SAFETY: Leaf thread-local access; no re-entrancy.
+        let sp = unsafe { &mut *spill.get() };
+        if sp.generation != cur_gen || sp.ips.is_none() {
+            let cache = &*LOCAL_IPS;
+            sp.ips = Some(cache.ips.load_full());
+            sp.generation = LOCAL_IPS_GEN.load(Ordering::Acquire);
+        }
+        sp.ips.as_deref().is_some_and(|ips| ips.contains_v4(ip))
+    })
+}
+
+#[inline(always)]
+fn is_local_v4_fast(ip: Ipv4Addr) -> bool {
+    let needle = u32::from(ip);
+    LOCAL_IP_V4_TLS.with(|cell| {
+        // SAFETY: `cell` is thread-local and only accessed as a pure leaf check here.
+        let st = unsafe { &mut *cell.get() };
+        let next = st.ticks.wrapping_add(1);
+        st.ticks = next;
+        let cur_gen = LOCAL_IPS_GEN.load(Ordering::Acquire);
+        if cur_gen == 0 || st.generation != cur_gen || (next & 0xFFF) == 0 {
+            refresh_v4_tls(cell, (next & 0xFFF) == 0);
+        }
+        // SAFETY: `cell` is initialized above; no re-entrancy possible.
+        let st = unsafe { &*cell.get() };
+        if st.inline_len <= INLINE_V4_CAP as u8 {
+            let a = st.addrs;
+            (a[0] == needle)
+                | (a[1] == needle)
+                | (a[2] == needle)
+                | (a[3] == needle)
+                | (a[4] == needle)
+                | (a[5] == needle)
+                | (a[6] == needle)
+                | (a[7] == needle)
+        } else {
+            is_local_v4_spill(ip)
+        }
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn refresh_v6_spill(spill: &UnsafeCell<LocalIpSpillTls>, force_probe: bool) {
+    let cache = &*LOCAL_IPS;
+    if force_probe {
+        cache.maybe_refresh();
+    }
+    let current_gen = LOCAL_IPS_GEN.load(Ordering::Acquire);
+    // SAFETY: Leaf thread-local mutation; no re-entrancy.
+    let sp = unsafe { &mut *spill.get() };
+    if sp.generation == current_gen && sp.ips.is_some() {
+        return;
+    }
+    sp.ips = Some(cache.ips.load_full());
+    sp.generation = current_gen;
+}
+
+#[inline(always)]
+fn is_local_v6_fast(ip: Ipv6Addr) -> bool {
+    let force_probe = LOCAL_IP_V4_TLS.with(|cell| {
+        // SAFETY: Leaf thread-local tick update.
+        let st = unsafe { &mut *cell.get() };
+        let next = st.ticks.wrapping_add(1);
+        st.ticks = next;
+        (next & 0xFFF) == 0
+    });
+    LOCAL_IP_SPILL_TLS.with(|spill| {
+        let cur_gen = LOCAL_IPS_GEN.load(Ordering::Acquire);
+        // SAFETY: Leaf thread-local read.
+        let cached_gen = unsafe { (*spill.get()).generation };
+        if cur_gen == 0 || cached_gen != cur_gen || force_probe {
+            refresh_v6_spill(spill, force_probe);
+        }
+        // SAFETY: Initialized above; no re-entrancy.
+        let sp = unsafe { &*spill.get() };
+        sp.ips.as_deref().is_some_and(|ips| ips.contains_v6(ip))
     })
 }
 
@@ -147,15 +260,15 @@ fn build_local_ips() -> LocalIpSet {
 
 /// Checks whether a canonicalized IP address (`IpAddr::to_canonical`) belongs to loopback
 /// or any local network interface on this host.
-#[inline]
+#[inline(always)]
 pub fn is_local_canonical_ip(canonical: IpAddr) -> bool {
     if canonical.is_loopback() {
         return true;
     }
 
     match canonical {
-        IpAddr::V4(v4) => with_local_ips(|ips| ips.contains_v4(v4)),
-        IpAddr::V6(v6) => with_local_ips(|ips| ips.contains_v6(v6)),
+        IpAddr::V4(v4) => is_local_v4_fast(v4),
+        IpAddr::V6(v6) => is_local_v6_fast(v6),
     }
 }
 
@@ -166,7 +279,7 @@ pub fn is_local_addr(addr: &SocketAddr) -> bool {
 
 /// Normalizes a socket address to loopback when `is_local` is true, reusing an already-computed
 /// canonical IP and local-host check to avoid redundant TLS table lookups.
-#[inline]
+#[inline(always)]
 pub(crate) fn normalize_local_addr_with(
     addr: SocketAddr,
     canonical: IpAddr,
@@ -185,7 +298,7 @@ pub(crate) fn normalize_local_addr_with(
 
 /// Normalize local host addresses to loopback so hairpin traffic stays local,
 /// preserving IPv4 for IPv4-mapped IPv6 addresses.
-#[inline]
+#[inline(always)]
 pub fn normalize_local_addr(addr: SocketAddr) -> SocketAddr {
     let canonical = addr.ip().to_canonical();
     let is_local = is_local_canonical_ip(canonical);

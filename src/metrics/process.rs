@@ -1,6 +1,7 @@
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -10,35 +11,85 @@ pub struct ProcessHealthSnapshot {
     pub fd_limit: Option<u64>,
 }
 
-struct CachedProcessHealth {
-    sampled_at: Instant,
-    snapshot: ProcessHealthSnapshot,
-}
+const NONE_SENTINEL: u64 = u64::MAX;
 
 pub(super) struct ProcessHealthCache {
-    cached: RwLock<Option<CachedProcessHealth>>,
+    epoch: Instant,
+    /// Milliseconds since `epoch` when the cached snapshot expires (`0` = never sampled).
+    valid_until_ms: AtomicU64,
+    rss_bytes: AtomicU64,
+    open_fds: AtomicU64,
+    fd_limit: AtomicU64,
+    refresh_lock: Mutex<()>,
 }
 
 impl ProcessHealthCache {
-    const REFRESH_TTL: Duration = Duration::from_secs(10);
+    const REFRESH_TTL_MS: u64 = 10_000;
 
     pub(super) fn new() -> Self {
         Self {
-            cached: RwLock::new(None),
+            epoch: Instant::now(),
+            valid_until_ms: AtomicU64::new(0),
+            rss_bytes: AtomicU64::new(NONE_SENTINEL),
+            open_fds: AtomicU64::new(NONE_SENTINEL),
+            fd_limit: AtomicU64::new(NONE_SENTINEL),
+            refresh_lock: Mutex::new(()),
         }
     }
 
+    #[inline]
+    fn decode_opt_u64(raw: u64) -> Option<u64> {
+        (raw != NONE_SENTINEL).then_some(raw)
+    }
+
+    #[inline]
+    fn read_cached(&self) -> ProcessHealthSnapshot {
+        ProcessHealthSnapshot {
+            rss_bytes: Self::decode_opt_u64(self.rss_bytes.load(Ordering::Relaxed)),
+            open_fds: Self::decode_opt_u64(self.open_fds.load(Ordering::Relaxed))
+                .map(|v| v as usize),
+            fd_limit: Self::decode_opt_u64(self.fd_limit.load(Ordering::Relaxed)),
+        }
+    }
+
+    #[inline]
     pub(super) fn snapshot(&self, now: Instant) -> ProcessHealthSnapshot {
-        if let Some(cached) = self.cached.read().as_ref()
-            && now.saturating_duration_since(cached.sampled_at) < Self::REFRESH_TTL
-        {
-            return cached.snapshot.clone();
+        let now_ms = now
+            .saturating_duration_since(self.epoch)
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let valid_until = self.valid_until_ms.load(Ordering::Acquire);
+        if valid_until != 0 && now_ms < valid_until {
+            return self.read_cached();
+        }
+        self.refresh_slow(now_ms)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_slow(&self, now_ms: u64) -> ProcessHealthSnapshot {
+        let _guard = self.refresh_lock.lock();
+        let valid_until = self.valid_until_ms.load(Ordering::Acquire);
+        if valid_until != 0 && now_ms < valid_until {
+            return self.read_cached();
         }
         let snapshot = collect_process_health();
-        *self.cached.write() = Some(CachedProcessHealth {
-            sampled_at: now,
-            snapshot: snapshot.clone(),
-        });
+        self.rss_bytes.store(
+            snapshot.rss_bytes.unwrap_or(NONE_SENTINEL),
+            Ordering::Relaxed,
+        );
+        self.open_fds.store(
+            snapshot.open_fds.map_or(NONE_SENTINEL, |v| v as u64),
+            Ordering::Relaxed,
+        );
+        self.fd_limit.store(
+            snapshot.fd_limit.unwrap_or(NONE_SENTINEL),
+            Ordering::Relaxed,
+        );
+        self.valid_until_ms.store(
+            now_ms.saturating_add(Self::REFRESH_TTL_MS).max(1),
+            Ordering::Release,
+        );
         snapshot
     }
 }

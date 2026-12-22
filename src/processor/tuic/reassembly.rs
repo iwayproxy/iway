@@ -14,8 +14,15 @@ use crate::protocol::tuic::{
 const MAX_INCOMPLETE_PACKETS_PER_SESSION: usize = 64;
 const MAX_TOTAL_FRAGMENTS_PER_SESSION: usize = 512;
 const INLINE_FRAGMENT_SLOTS: usize = 8;
+const REASSEMBLY_SLAB_CAP: usize = 64 * 1024;
 
 pub(super) struct FragmentStore {
+    /// Inline 1-slot cache for the active packet so 99% sequential fragment arrivals
+    /// bypass `HashMap` hashing/probing completely.
+    active: Option<(u16, FragmentedPacket)>,
+    /// Reusable slab backing `active`'s contiguous `in_order_buf` so sequential UDP
+    /// reassembly amortizes heap allocation to ~0 once warmed up.
+    slab: BytesMut,
     packets: HashMap<u16, FragmentedPacket, FxBuildHasher>,
     bytes: usize,
     total_fragments: usize,
@@ -25,6 +32,8 @@ pub(super) struct FragmentStore {
 impl Default for FragmentStore {
     fn default() -> Self {
         Self {
+            active: None,
+            slab: BytesMut::new(),
             packets: HashMap::with_hasher(FxBuildHasher),
             bytes: 0,
             total_fragments: 0,
@@ -60,13 +69,14 @@ impl FragmentSlots {
 
 struct FragmentedPacket {
     fragment_count: u8,
+    in_order_next: u8,
     received_bitmap: u128,
     /// Contiguous in-order prefix (`0..in_order_next`) accumulated directly into one `BytesMut`
     /// so the 99% in-order arrival path does 1 allocation + 1 copy total (zero copy on `take()`).
     in_order_buf: BytesMut,
-    in_order_next: u8,
-    /// Lazily populated only when an out-of-order fragment arrives ahead of `in_order_next`.
-    out_of_order: Option<FragmentSlots>,
+    /// Boxed cold path populated only when an out-of-order fragment arrives ahead of `in_order_next`,
+    /// shrinking `FragmentedPacket` from ~350 B down to ~80 B.
+    out_of_order: Option<Box<FragmentSlots>>,
     received_bytes: usize,
     created_at: Instant,
     address: Option<Address>,
@@ -108,7 +118,7 @@ impl FragmentedPacket {
             };
             let slots = self
                 .out_of_order
-                .get_or_insert_with(|| FragmentSlots::with_count(frag_count));
+                .get_or_insert_with(|| Box::new(FragmentSlots::with_count(frag_count)));
             slots.as_mut_slice(frag_count)[frag_id as usize] = Some(detached);
         }
         self.received_bitmap |= 1u128 << frag_id;
@@ -117,6 +127,13 @@ impl FragmentedPacket {
 }
 
 impl FragmentStore {
+    #[inline]
+    #[cfg(test)]
+    fn packet_count(&self) -> usize {
+        self.packets.len() + usize::from(self.active.is_some())
+    }
+
+    #[inline]
     pub(super) fn expire_if_needed(&mut self, now: Instant, timeout: Duration) {
         if let Some(oldest) = self.oldest_created_at
             && now.saturating_duration_since(oldest) >= timeout
@@ -125,22 +142,99 @@ impl FragmentStore {
         }
     }
 
+    /// Reserves a scratch slice of `self.slab` (reclaiming the existing allocation in place
+    /// whenever previously frozen `Bytes` have already been dropped) for a new `active` packet.
+    #[inline]
+    fn acquire_slab(&mut self, needed: usize) -> BytesMut {
+        let reserve = needed.max(REASSEMBLY_SLAB_CAP);
+        if self.slab.capacity() < needed {
+            self.slab.reserve(reserve);
+        }
+        // Detach `self.slab` into `active` so `active` appends in place; on `take()` or drop
+        // we reclaim the remaining spare capacity back into `self.slab` with zero malloc/free!
+        std::mem::take(&mut self.slab)
+    }
+
+    #[inline]
+    fn reclaim_slab(&mut self, mut buf: BytesMut) {
+        buf.clear();
+        if buf.capacity() > self.slab.capacity() {
+            self.slab = buf;
+        }
+    }
+
+    #[inline]
     fn remove_packet(&mut self, packet_id: u16) -> Option<FragmentedPacket> {
+        if let Some((active_id, _)) = &self.active
+            && *active_id == packet_id
+        {
+            let (_, removed) = self.active.take().unwrap();
+            self.on_removed(&removed);
+            return Some(removed);
+        }
         let removed = self.packets.remove(&packet_id)?;
         self.on_removed(&removed);
         Some(removed)
     }
 
+    #[inline]
     fn on_removed(&mut self, removed: &FragmentedPacket) {
         self.bytes -= removed.received_bytes;
         self.total_fragments = self
             .total_fragments
             .saturating_sub(removed.received_bitmap.count_ones() as usize);
-        if self.packets.is_empty() {
+        if self.active.is_none() && self.packets.is_empty() {
             self.oldest_created_at = None;
         } else if self.oldest_created_at == Some(removed.created_at) {
-            self.oldest_created_at = self.packets.values().map(|p| p.created_at).min();
+            let mut oldest = self.active.as_ref().map(|(_, p)| p.created_at);
+            for p in self.packets.values() {
+                oldest = Some(match oldest {
+                    Some(prev) => prev.min(p.created_at),
+                    None => p.created_at,
+                });
+            }
+            self.oldest_created_at = oldest;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn accept_into_existing(
+        existing: &mut FragmentedPacket,
+        packet_id: u16,
+        frag_total: u8,
+        frag_id: u8,
+        payload: &[u8],
+        packet_address: Option<Address>,
+        current_bytes: usize,
+        current_total_frags: usize,
+        max_reassembly_bytes: usize,
+    ) -> std::result::Result<Option<bool>, String> {
+        if existing.fragment_count != frag_total {
+            return Err(format!(
+                "Inconsistent fragment count for TUIC packet {packet_id}"
+            ));
+        }
+        if existing.address.is_none()
+            && let Some(address) = packet_address
+        {
+            existing.address = Some(address);
+        }
+        if existing.has_fragment(frag_id) {
+            return Ok(None); // duplicate fragment
+        }
+        let payload_size = payload.len();
+        if existing.received_bytes.saturating_add(payload_size) > MAX_UDP_PACKET_SIZE {
+            return Err("Reassembled TUIC UDP payload exceeds the maximum size".into());
+        }
+        if current_bytes.saturating_add(payload_size) > max_reassembly_bytes {
+            return Err("TUIC reassembly byte limit exceeded".into());
+        }
+        if current_total_frags >= MAX_TOTAL_FRAGMENTS_PER_SESSION {
+            return Err("TUIC reassembly fragment count limit exceeded".into());
+        }
+        existing.insert_fragment(frag_id, payload);
+        Ok(Some(existing.is_complete()))
     }
 
     pub(super) fn accept(
@@ -161,53 +255,146 @@ impl FragmentStore {
         let packet_address = (packet.frag_id == 0 && !matches!(packet.address, Address::None))
             .then_some(packet.address);
 
-        let now = Instant::now();
-        self.expire_if_needed(now, reassembly_timeout);
-
         let packet_id = packet.pkt_id;
         let payload_size = packet.payload.len();
 
-        let existing_len = self.packets.len();
+        // Fast path: continuation fragment (frag_id > 0) for the inline active packet with
+        // matching fragment count — skips both `Instant::now()` and `HashMap` completely.
+        if packet.frag_id > 0
+            && let Some((active_id, existing)) = &mut self.active
+            && *active_id == packet_id
+            && existing.fragment_count == packet.frag_total
+        {
+            match Self::accept_into_existing(
+                existing,
+                packet_id,
+                packet.frag_total,
+                packet.frag_id,
+                &packet.payload,
+                packet_address,
+                self.bytes,
+                self.total_fragments,
+                max_reassembly_bytes,
+            ) {
+                Ok(None) => return Ok(existing.is_complete().then_some(packet_id)),
+                Ok(Some(completed)) => {
+                    self.bytes += payload_size;
+                    self.total_fragments += 1;
+                    return Ok(completed.then_some(packet_id));
+                }
+                Err(reason) => {
+                    let (_, removed) = self.active.take().unwrap();
+                    self.on_removed(&removed);
+                    anyhow::bail!("{reason}");
+                }
+            }
+        }
+
+        let now = Instant::now();
+        self.expire_if_needed(now, reassembly_timeout);
+
+        // Check inline active slot after expiry sweep.
+        if let Some((active_id, existing)) = &mut self.active
+            && *active_id == packet_id
+        {
+            match Self::accept_into_existing(
+                existing,
+                packet_id,
+                packet.frag_total,
+                packet.frag_id,
+                &packet.payload,
+                packet_address,
+                self.bytes,
+                self.total_fragments,
+                max_reassembly_bytes,
+            ) {
+                Ok(None) => return Ok(existing.is_complete().then_some(packet_id)),
+                Ok(Some(completed)) => {
+                    self.bytes += payload_size;
+                    self.total_fragments += 1;
+                    return Ok(completed.then_some(packet_id));
+                }
+                Err(reason) => {
+                    let (_, removed) = self.active.take().unwrap();
+                    self.on_removed(&removed);
+                    anyhow::bail!("{reason}");
+                }
+            }
+        }
+
+        // Fast path: new packet when inline slot is vacant and HashMap has no matching entry.
+        if self.active.is_none() && !self.packets.contains_key(&packet_id) {
+            if self.packets.len() >= MAX_INCOMPLETE_PACKETS_PER_SESSION {
+                anyhow::bail!("Too many incomplete TUIC packets in one session");
+            }
+            if self.bytes.saturating_add(payload_size) > max_reassembly_bytes {
+                anyhow::bail!("TUIC reassembly byte limit exceeded");
+            }
+            if self.total_fragments >= MAX_TOTAL_FRAGMENTS_PER_SESSION {
+                anyhow::bail!("TUIC reassembly fragment count limit exceeded");
+            }
+            let initial_cap = if packet.frag_id == 0 {
+                payload_size
+                    .saturating_mul(packet.frag_total as usize)
+                    .min(MAX_UDP_PACKET_SIZE)
+            } else {
+                0
+            };
+            let in_order_buf = if initial_cap > 0 {
+                self.acquire_slab(initial_cap)
+            } else {
+                BytesMut::new()
+            };
+            let mut frag_pkt = FragmentedPacket {
+                fragment_count: packet.frag_total,
+                in_order_next: 0,
+                received_bitmap: 0,
+                in_order_buf,
+                out_of_order: None,
+                received_bytes: 0,
+                created_at: now,
+                address: packet_address,
+            };
+            frag_pkt.insert_fragment(packet.frag_id, &packet.payload);
+            self.active = Some((packet_id, frag_pkt));
+            self.bytes += payload_size;
+            self.total_fragments += 1;
+            if self.oldest_created_at.is_none() {
+                self.oldest_created_at = Some(now);
+            }
+            return Ok(None);
+        }
+
+        let existing_len = self.packets.len() + usize::from(self.active.is_some());
         let current_bytes = self.bytes;
         let current_total_frags = self.total_fragments;
 
         match self.packets.entry(packet_id) {
             Entry::Occupied(mut occupied) => {
                 let existing = occupied.get_mut();
-                let mismatch_err = if existing.fragment_count != packet.frag_total {
-                    Some(format!(
-                        "Inconsistent fragment count for TUIC packet {packet_id}"
-                    ))
-                } else {
-                    if existing.address.is_none()
-                        && let Some(address) = packet_address
-                    {
-                        existing.address = Some(address);
+                match Self::accept_into_existing(
+                    existing,
+                    packet_id,
+                    packet.frag_total,
+                    packet.frag_id,
+                    &packet.payload,
+                    packet_address,
+                    current_bytes,
+                    current_total_frags,
+                    max_reassembly_bytes,
+                ) {
+                    Ok(None) => Ok(existing.is_complete().then_some(packet_id)),
+                    Ok(Some(completed)) => {
+                        self.bytes += payload_size;
+                        self.total_fragments += 1;
+                        Ok(completed.then_some(packet_id))
                     }
-                    if existing.has_fragment(packet.frag_id) {
-                        return Ok(existing.is_complete().then_some(packet_id));
+                    Err(reason) => {
+                        let removed = occupied.remove();
+                        self.on_removed(&removed);
+                        anyhow::bail!("{reason}");
                     }
-                    if existing.received_bytes.saturating_add(payload_size) > MAX_UDP_PACKET_SIZE {
-                        Some("Reassembled TUIC UDP payload exceeds the maximum size".into())
-                    } else if current_bytes.saturating_add(payload_size) > max_reassembly_bytes {
-                        Some("TUIC reassembly byte limit exceeded".into())
-                    } else if current_total_frags >= MAX_TOTAL_FRAGMENTS_PER_SESSION {
-                        Some("TUIC reassembly fragment count limit exceeded".into())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(reason) = mismatch_err {
-                    let removed = occupied.remove();
-                    self.on_removed(&removed);
-                    anyhow::bail!("{reason}");
                 }
-
-                existing.insert_fragment(packet.frag_id, &packet.payload);
-                let completed = existing.is_complete();
-                self.bytes += payload_size;
-                self.total_fragments += 1;
-                Ok(completed.then_some(packet_id))
             }
             Entry::Vacant(vacant) => {
                 if existing_len >= MAX_INCOMPLETE_PACKETS_PER_SESSION {
@@ -229,9 +416,9 @@ impl FragmentStore {
                 };
                 let mut frag_pkt = FragmentedPacket {
                     fragment_count: packet.frag_total,
+                    in_order_next: 0,
                     received_bitmap: 0,
                     in_order_buf: BytesMut::with_capacity(initial_cap),
-                    in_order_next: 0,
                     out_of_order: None,
                     received_bytes: 0,
                     created_at: now,
@@ -249,11 +436,16 @@ impl FragmentStore {
         }
     }
 
+    #[inline]
     pub(super) fn take(&mut self, pkt_id: u16) -> Option<(Bytes, Option<Address>)> {
         let mut frag_pkt = self.remove_packet(pkt_id)?;
         // Fast path: all fragments were assembled in order into `in_order_buf` (zero copy!).
+        // Split out just the assembled bytes and keep the remaining slab capacity in `self.slab`
+        // so consecutive packets allocate zero times!
         if frag_pkt.in_order_next == frag_pkt.fragment_count {
-            return Some((frag_pkt.in_order_buf.freeze(), frag_pkt.address));
+            let bytes = frag_pkt.in_order_buf.split().freeze();
+            self.reclaim_slab(frag_pkt.in_order_buf);
+            return Some((bytes, frag_pkt.address));
         }
         let count = frag_pkt.fragment_count as usize;
         let mut assembled = frag_pkt.in_order_buf;
@@ -264,13 +456,24 @@ impl FragmentStore {
                 }
             }
         }
-        Some((assembled.freeze(), frag_pkt.address))
+        let bytes = assembled.split().freeze();
+        self.reclaim_slab(assembled);
+        Some((bytes, frag_pkt.address))
     }
 
     pub(super) fn expire(&mut self, now: Instant, timeout: Duration) {
         let mut expired_bytes = 0;
         let mut expired_fragments = 0;
         let mut oldest: Option<Instant> = None;
+        if let Some((_, packet)) = &self.active {
+            if now.saturating_duration_since(packet.created_at) >= timeout {
+                expired_bytes += packet.received_bytes;
+                expired_fragments += packet.received_bitmap.count_ones() as usize;
+                self.active = None;
+            } else {
+                oldest = Some(packet.created_at);
+            }
+        }
         self.packets.retain(|_, packet| {
             if now.saturating_duration_since(packet.created_at) >= timeout {
                 expired_bytes += packet.received_bytes;
@@ -338,7 +541,7 @@ mod tests {
             .validate_fragmentation()
             .is_err()
         );
-        assert!(store.packets.is_empty());
+        assert_eq!(store.packet_count(), 0);
     }
 
     #[test]
@@ -351,7 +554,7 @@ mod tests {
             None
         );
         assert!(store.accept(packet(11, 2, 0, b"def"), 5, timeout).is_err());
-        assert_eq!(store.packets.len(), 1);
+        assert_eq!(store.packet_count(), 1);
         assert_eq!(store.bytes, 3);
     }
 
@@ -432,7 +635,7 @@ mod tests {
             None
         );
         assert!(store.accept(packet(3, 2, 1, b"c"), 2, timeout).is_err());
-        assert!(store.packets.is_empty());
+        assert_eq!(store.packet_count(), 0);
         assert_eq!(store.bytes, 0);
     }
 
@@ -453,7 +656,7 @@ mod tests {
                 .accept(packet(5, 2, 1, &payload), 100_000, timeout)
                 .is_err()
         );
-        assert!(store.packets.is_empty());
+        assert_eq!(store.packet_count(), 0);
         assert_eq!(store.bytes, 0);
     }
 
@@ -473,7 +676,7 @@ mod tests {
                 .accept(packet(6, 3, 1, b"b"), 1024 * 1024, timeout)
                 .is_err()
         );
-        assert!(store.packets.is_empty());
+        assert_eq!(store.packet_count(), 0);
         assert_eq!(store.bytes, 0);
     }
 
@@ -492,7 +695,7 @@ mod tests {
             store.accept(packet(4, 3, 0, b"b"), 16, timeout).unwrap(),
             None
         );
-        assert_eq!(store.packets.len(), 1);
+        assert_eq!(store.packet_count(), 1);
         assert_eq!(store.bytes, 1);
     }
 }

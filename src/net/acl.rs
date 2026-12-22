@@ -341,10 +341,13 @@ impl OutboundAclSlot {
 }
 
 static GLOBAL_OUTBOUND_ACL: LazyLock<OutboundAclSlot> = LazyLock::new(OutboundAclSlot::new);
+static GLOBAL_OUTBOUND_ACL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Installs an already-validated `OutboundAcl` atomically (lock-free, safe for SIGHUP hot-reload).
 pub fn install_outbound_acl(acl: OutboundAcl) {
+    let active = !acl.is_permissive();
     GLOBAL_OUTBOUND_ACL.install(acl);
+    GLOBAL_OUTBOUND_ACL_ACTIVE.store(active, Ordering::Release);
 }
 
 /// Updates the global outbound ACL policy atomically (lock-free, safe for SIGHUP hot-reload).
@@ -355,8 +358,11 @@ pub fn configure_outbound_acl(block_private: bool, cidrs: &[String]) -> Result<(
 
 /// Validates `addr` against the active ACL policy before hairpin-normalizing local host IPs
 /// to loopback. Returns `None` if blocked, or `Some(normalized_addr)` if allowed.
-#[inline]
+#[inline(always)]
 pub fn allow_and_normalize(addr: SocketAddr) -> Option<SocketAddr> {
+    if !GLOBAL_OUTBOUND_ACL_ACTIVE.load(Ordering::Acquire) {
+        return Some(crate::net::util::normalize_local_addr(addr));
+    }
     GLOBAL_OUTBOUND_ACL.allow_and_normalize(addr)
 }
 

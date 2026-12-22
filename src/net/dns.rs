@@ -1,7 +1,11 @@
 use std::borrow::Cow;
+use std::cell::UnsafeCell;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -113,43 +117,68 @@ fn parse_ip_literal_fast(host: &str) -> Option<IpAddr> {
     None
 }
 
-#[inline]
+#[inline(always)]
+fn parse_ipv4_octet(bytes: &[u8], i: &mut usize, expect_dot: bool) -> Option<u8> {
+    let b0 = *bytes.get(*i)?;
+    let d0 = b0.wrapping_sub(b'0');
+    if d0 > 9 {
+        return None;
+    }
+    let mut val = d0 as u16;
+    *i += 1;
+
+    if let Some(&b1) = bytes.get(*i) {
+        if expect_dot && b1 == b'.' {
+            *i += 1;
+            return Some(val as u8);
+        }
+        let d1 = b1.wrapping_sub(b'0');
+        if d1 > 9 || val == 0 {
+            return None;
+        }
+        val = val * 10 + d1 as u16;
+        *i += 1;
+
+        if let Some(&b2) = bytes.get(*i) {
+            if expect_dot && b2 == b'.' {
+                *i += 1;
+                return Some(val as u8);
+            }
+            let d2 = b2.wrapping_sub(b'0');
+            if d2 > 9 {
+                return None;
+            }
+            val = val * 10 + d2 as u16;
+            if val > 255 {
+                return None;
+            }
+            *i += 1;
+        }
+    }
+
+    if expect_dot {
+        if *bytes.get(*i)? != b'.' {
+            return None;
+        }
+        *i += 1;
+    }
+    Some(val as u8)
+}
+
+#[inline(always)]
 fn parse_ipv4_fast(bytes: &[u8]) -> Option<Ipv4Addr> {
     if bytes.len() < 7 || bytes.len() > 15 {
         return None;
     }
-    let mut octets = [0u8; 4];
-    let mut part = 0usize;
-    let mut val = 0u16;
-    let mut digits = 0u8;
-    for &b in bytes {
-        if b == b'.' {
-            if digits == 0 || part >= 3 {
-                return None;
-            }
-            octets[part] = val as u8;
-            part += 1;
-            val = 0;
-            digits = 0;
-        } else if b.is_ascii_digit() {
-            if digits > 0 && val == 0 {
-                // Reject leading zeros (e.g. "01.2.3.4") to match std::net::Ipv4Addr::from_str.
-                return None;
-            }
-            val = val * 10 + (b - b'0') as u16;
-            if val > 255 {
-                return None;
-            }
-            digits += 1;
-        } else {
-            return None;
-        }
-    }
-    if part != 3 || digits == 0 {
+    let mut i = 0usize;
+    let a = parse_ipv4_octet(bytes, &mut i, true)?;
+    let b = parse_ipv4_octet(bytes, &mut i, true)?;
+    let c = parse_ipv4_octet(bytes, &mut i, true)?;
+    let d = parse_ipv4_octet(bytes, &mut i, false)?;
+    if i != bytes.len() {
         return None;
     }
-    octets[3] = val as u8;
-    Some(Ipv4Addr::from(octets))
+    Some(Ipv4Addr::new(a, b, c, d))
 }
 
 #[inline]
@@ -284,22 +313,11 @@ impl DnsCache {
     }
 
     #[inline]
-    fn lookup_socket_addrs(
-        &self,
-        key: &str,
-        port: u16,
-        now: Instant,
-    ) -> CacheLookup<Vec<SocketAddr>> {
-        self.lookup_with(key, now, |ips| {
-            Some(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
-        })
-    }
-
-    #[inline]
     fn lookup(&self, key: &str, now: Instant) -> CacheLookup<Arc<[IpAddr]>> {
         self.lookup_with(key, now, |ips| Some(Arc::clone(ips)))
     }
 
+    #[cfg(test)]
     fn lookup_first_ip(&self, key: &str, now: Instant) -> CacheLookup<IpAddr> {
         self.lookup_with(key, now, |ips| ips.first().copied())
     }
@@ -549,17 +567,137 @@ impl DnsCache {
 static GLOBAL_DNS_CACHE: LazyLock<DnsCache> =
     LazyLock::new(|| DnsCache::new(DEFAULT_DNS_CACHE_TTL, MAX_DNS_CACHE_ENTRIES));
 
+/// Direct const-initialized hit counter for the thread-local L1 DNS fast path, avoiding
+/// `LazyLock` dereferencing on every cache hit while still aggregating into `cache_stats()`.
+static GLOBAL_DNS_TLS_HITS: ShardedCounter = ShardedCounter::new();
+
+/// Monotonic generation bumped on every mutation to `GLOBAL_DNS_CACHE` so thread-local
+/// L1 DNS slots never observe stale/invalidated entries after `invalidate_host`,
+/// `record_tcp_winner`, `lookup_cached_v4` promotion, or fresh DNS inserts.
+static GLOBAL_DNS_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline(always)]
+fn bump_global_dns_gen() {
+    GLOBAL_DNS_GEN.fetch_add(1, Ordering::Release);
+}
+
+const TLS_DNS_SLOTS: usize = 16;
+const TLS_DNS_INLINE_KEY_LEN: usize = 64;
+const TLS_DNS_INLINE_IPS: usize = 4;
+const EMPTY_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+/// Pure-`Copy` (no `Drop`) thread-local L1 DNS slot so Rust emits direct zero-overhead
+/// `const` TLS access without `LocalKey` destructor-guard overhead. Domains > 64 bytes or
+/// with > 4 resolved IPs transparently fall back to `GLOBAL_DNS_CACHE`.
+#[derive(Clone, Copy)]
+struct TlsDnsSlot {
+    generation: u64,
+    hash: u64,
+    key_len: u8,
+    ips_len: u8,
+    key_inline: [u8; TLS_DNS_INLINE_KEY_LEN],
+    ips_inline: [IpAddr; TLS_DNS_INLINE_IPS],
+    fresh_until: Option<Instant>,
+}
+
+impl TlsDnsSlot {
+    const EMPTY: Self = Self {
+        generation: 0,
+        hash: 0,
+        key_len: 0,
+        ips_len: 0,
+        key_inline: [0u8; TLS_DNS_INLINE_KEY_LEN],
+        ips_inline: [EMPTY_IP; TLS_DNS_INLINE_IPS],
+        fresh_until: None,
+    };
+
+    #[inline(always)]
+    fn key_matches(&self, host: &str) -> bool {
+        let len = self.key_len as usize;
+        let host_bytes = host.as_bytes();
+        let stored = &self.key_inline[..len];
+        stored == host_bytes || stored.eq_ignore_ascii_case(host_bytes)
+    }
+
+    #[inline(always)]
+    fn ips_slice(&self) -> &[IpAddr] {
+        &self.ips_inline[..self.ips_len as usize]
+    }
+}
+
+thread_local! {
+    static TLS_DNS_CACHE: UnsafeCell<[TlsDnsSlot; TLS_DNS_SLOTS]> =
+        const { UnsafeCell::new([const { TlsDnsSlot::EMPTY }; TLS_DNS_SLOTS]) };
+}
+
+/// Word-at-a-time case-insensitive FxHash for ASCII hostnames: setting bit 5 (`0x20`)
+/// collapses `'A'..='Z'` and `'a'..='z'` to identical hash inputs in 1 cycle per 8 bytes,
+/// while exact ASCII case-insensitive equality is always verified by `TlsDnsSlot::key_matches`.
+#[inline(always)]
+fn hash_host_ci(host: &str) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut bytes = host.as_bytes();
+    let mut h = bytes.len() as u64;
+    while bytes.len() >= 8 {
+        let chunk: [u8; 8] = bytes[..8].try_into().unwrap();
+        let word = u64::from_ne_bytes(chunk) | 0x2020_2020_2020_2020;
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        bytes = &bytes[8..];
+    }
+    if bytes.len() >= 4 {
+        let chunk: [u8; 4] = bytes[..4].try_into().unwrap();
+        let word = u64::from(u32::from_ne_bytes(chunk) | 0x2020_2020);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        bytes = &bytes[4..];
+    }
+    if bytes.len() >= 2 {
+        let chunk: [u8; 2] = bytes[..2].try_into().unwrap();
+        let word = u64::from(u16::from_ne_bytes(chunk) | 0x2020);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        bytes = &bytes[2..];
+    }
+    if let Some(&b) = bytes.first() {
+        h = (h.rotate_left(5) ^ u64::from(b | 0x20)).wrapping_mul(K);
+    }
+    h ^ (h >> 32)
+}
+
+#[cold]
+fn tls_dns_insert(hash: u64, key: &str, ips: &[IpAddr], fresh_until: Instant, generation: u64) {
+    let key_bytes = key.as_bytes();
+    if ips.is_empty() || key_bytes.len() > TLS_DNS_INLINE_KEY_LEN || ips.len() > TLS_DNS_INLINE_IPS
+    {
+        return;
+    }
+    let slot_idx = (hash as usize) & (TLS_DNS_SLOTS - 1);
+    let _ = TLS_DNS_CACHE.try_with(|cell| {
+        // SAFETY: Leaf thread-local access; no re-entrancy into `TLS_DNS_CACHE` inside this block.
+        let slot = unsafe { &mut (&mut *cell.get())[slot_idx] };
+        slot.generation = generation;
+        slot.hash = hash;
+        slot.fresh_until = Some(fresh_until);
+        slot.key_len = key_bytes.len() as u8;
+        slot.key_inline[..key_bytes.len()].copy_from_slice(key_bytes);
+        slot.ips_len = ips.len() as u8;
+        slot.ips_inline[..ips.len()].copy_from_slice(ips);
+    });
+}
+
 fn spawn_global_refresh(host: &str, key: String, port: u16) {
     let host_owned = host.to_owned();
     GLOBAL_DNS_CACHE.try_spawn_refresh(key, move || async move {
         let resolved = tokio::net::lookup_host((host_owned.as_str(), port)).await?;
-        Ok(resolved.map(|addr| addr.ip()).collect())
+        let ips: Vec<IpAddr> = resolved.map(|addr| addr.ip()).collect();
+        bump_global_dns_gen();
+        Ok(ips)
     });
 }
 
 /// Returns current global DNS cache hit/miss/entry counters for observability.
 pub fn cache_stats() -> DnsCacheStats {
-    GLOBAL_DNS_CACHE.stats()
+    let mut stats = GLOBAL_DNS_CACHE.stats();
+    stats.hits = stats.hits.saturating_add(GLOBAL_DNS_TLS_HITS.load());
+    stats
 }
 
 /// Evicts a hostname from both the positive and negative DNS caches (e.g. after an outbound
@@ -571,6 +709,7 @@ pub fn invalidate_host(host: &str) {
     let key = normalize_host_key(host);
     GLOBAL_DNS_CACHE.entries.remove(key.as_ref());
     GLOBAL_DNS_CACHE.remove_negative(key.as_ref());
+    bump_global_dns_gen();
 }
 
 /// Records which resolved IP won a TCP Happy Eyeballs dial for `host`.
@@ -611,6 +750,7 @@ pub fn record_tcp_winner(host: &str, winning_ip: IpAddr) {
     let reordered = reorder_ips_by_family(&entry.ips, Some(winning_ip), winning_ip.is_ipv4());
     if reordered.as_slice() != entry.ips.as_ref() {
         entry.ips = Arc::from(reordered.as_slice());
+        bump_global_dns_gen();
     }
 }
 
@@ -643,69 +783,228 @@ pub fn lookup_cached_v4(host: &str, port: u16) -> Option<SocketAddr> {
     {
         let reordered = reorder_ips_by_family(&entry.ips, None, true);
         entry.ips = Arc::from(reordered.as_slice());
+        bump_global_dns_gen();
     }
     Some(SocketAddr::new(needs_promote, port))
-}
-
-#[inline]
-fn lookup_global_swr<T>(
-    host: &str,
-    port: u16,
-    lookup_fn: impl FnOnce(&str, Instant) -> CacheLookup<T>,
-) -> Option<T> {
-    let key = normalize_host_key(host);
-    match lookup_fn(key.as_ref(), Instant::now()) {
-        CacheLookup::Fresh(val) => Some(val),
-        CacheLookup::Stale(val) => {
-            spawn_global_refresh(host, key.into_owned(), port);
-            Some(val)
-        }
-        CacheLookup::Miss => None,
-    }
 }
 
 /// Zero-allocation synchronous lookup for IP literals and cached hostnames.
 /// Returns the first pre-normalized `SocketAddr` if immediately available (serving stale
 /// entries within the SWR window while triggering a background refresh).
-#[inline]
+#[inline(always)]
 pub fn lookup_cached(host: &str, port: u16) -> Option<SocketAddr> {
     if let Some(ip) = parse_ip_literal_fast(host) {
         return Some(SocketAddr::new(ip, port));
     }
-    lookup_global_swr(host, port, |key, now| {
-        GLOBAL_DNS_CACHE.lookup_first_ip(key, now)
-    })
-    .map(|ip| SocketAddr::new(ip, port))
+    let hash = hash_host_ci(host);
+    let slot_idx = (hash as usize) & (TLS_DNS_SLOTS - 1);
+    let cur_gen = GLOBAL_DNS_GEN.load(Ordering::Acquire);
+    let now = Instant::now();
+
+    let tls_hit = TLS_DNS_CACHE.with(|cell| {
+        // SAFETY: Leaf thread-local read; no mutable borrow or re-entrancy can occur.
+        let slot = unsafe { &(&*cell.get())[slot_idx] };
+        if slot.generation == cur_gen
+            && slot.hash == hash
+            && slot.fresh_until.is_some_and(|exp| now < exp)
+            && slot.key_matches(host)
+        {
+            slot.ips_slice().first().copied()
+        } else {
+            None
+        }
+    });
+    if let Some(ip) = tls_hit {
+        GLOBAL_DNS_TLS_HITS.inc();
+        return Some(SocketAddr::new(ip, port));
+    }
+
+    lookup_cached_slow(host, port, hash, cur_gen, now)
+}
+
+#[cold]
+fn lookup_cached_slow(
+    host: &str,
+    port: u16,
+    hash: u64,
+    cur_gen: u64,
+    now: Instant,
+) -> Option<SocketAddr> {
+    let key = normalize_host_key(host);
+    let (res, populate) = {
+        let entry = GLOBAL_DNS_CACHE.entries.get(key.as_ref())?;
+        if now < entry.fresh_until {
+            let first = *entry.ips.first()?;
+            GLOBAL_DNS_CACHE.hits.inc();
+            (
+                CacheLookup::Fresh(first),
+                Some((Arc::clone(&entry.ips), entry.fresh_until)),
+            )
+        } else if now < entry.stale_until {
+            let first = *entry.ips.first()?;
+            GLOBAL_DNS_CACHE.stale_hits.inc();
+            let lookup = if now >= entry.next_refresh_at {
+                CacheLookup::Stale(first)
+            } else {
+                CacheLookup::Fresh(first)
+            };
+            (lookup, None)
+        } else {
+            drop(entry);
+            GLOBAL_DNS_CACHE
+                .entries
+                .remove_if(key.as_ref(), |_, e| now >= e.stale_until);
+            return None;
+        }
+    };
+    if let Some((ips, fresh_until)) = populate {
+        tls_dns_insert(hash, key.as_ref(), &ips, fresh_until, cur_gen);
+    }
+    match res {
+        CacheLookup::Fresh(ip) => Some(SocketAddr::new(ip, port)),
+        CacheLookup::Stale(ip) => {
+            spawn_global_refresh(host, key.into_owned(), port);
+            Some(SocketAddr::new(ip, port))
+        }
+        CacheLookup::Miss => None,
+    }
 }
 
 /// Synchronous lookup returning all cached pre-normalized `SocketAddr`s for Happy Eyeballs
 /// dialing without registering a timeout future on cache hits.
-#[inline]
+#[inline(always)]
 pub fn lookup_cached_all(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     if let Some(ip) = parse_ip_literal_fast(host) {
         return Some(vec![SocketAddr::new(ip, port)]);
     }
-    lookup_global_swr(host, port, |key, now| {
-        GLOBAL_DNS_CACHE.lookup_socket_addrs(key, port, now)
-    })
-}
+    let hash = hash_host_ci(host);
+    let slot_idx = (hash as usize) & (TLS_DNS_SLOTS - 1);
+    let cur_gen = GLOBAL_DNS_GEN.load(Ordering::Acquire);
+    let now = Instant::now();
 
-/// Resolves a hostname and port using a short-TTL bounded in-memory DNS cache
-/// with stale-while-revalidate, negative caching, and singleflight deduplication,
-/// normalizing local host addresses to loopback.
-pub async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    if let Some(addrs) = lookup_cached_all(host, port) {
-        return Ok(addrs);
+    let tls_hit = TLS_DNS_CACHE.with(|cell| {
+        // SAFETY: Leaf thread-local read; no mutable borrow or re-entrancy can occur.
+        let slot = unsafe { &(&*cell.get())[slot_idx] };
+        if slot.generation == cur_gen
+            && slot.hash == hash
+            && slot.fresh_until.is_some_and(|exp| now < exp)
+            && slot.key_matches(host)
+        {
+            let ips = slot.ips_slice();
+            let mut addrs = Vec::with_capacity(ips.len());
+            for &ip in ips {
+                addrs.push(SocketAddr::new(ip, port));
+            }
+            Some(addrs)
+        } else {
+            None
+        }
+    });
+    if let Some(addrs) = tls_hit {
+        GLOBAL_DNS_TLS_HITS.inc();
+        return Some(addrs);
     }
 
+    lookup_cached_all_slow(host, port, hash, cur_gen, now)
+}
+
+#[cold]
+fn lookup_cached_all_slow(
+    host: &str,
+    port: u16,
+    hash: u64,
+    cur_gen: u64,
+    now: Instant,
+) -> Option<Vec<SocketAddr>> {
+    let key = normalize_host_key(host);
+    let (res, populate) = {
+        let entry = GLOBAL_DNS_CACHE.entries.get(key.as_ref())?;
+        if now < entry.fresh_until {
+            let addrs: Vec<SocketAddr> = entry
+                .ips
+                .iter()
+                .map(|&ip| SocketAddr::new(ip, port))
+                .collect();
+            GLOBAL_DNS_CACHE.hits.inc();
+            (
+                CacheLookup::Fresh(addrs),
+                Some((Arc::clone(&entry.ips), entry.fresh_until)),
+            )
+        } else if now < entry.stale_until {
+            let addrs: Vec<SocketAddr> = entry
+                .ips
+                .iter()
+                .map(|&ip| SocketAddr::new(ip, port))
+                .collect();
+            GLOBAL_DNS_CACHE.stale_hits.inc();
+            let lookup = if now >= entry.next_refresh_at {
+                CacheLookup::Stale(addrs)
+            } else {
+                CacheLookup::Fresh(addrs)
+            };
+            (lookup, None)
+        } else {
+            drop(entry);
+            GLOBAL_DNS_CACHE
+                .entries
+                .remove_if(key.as_ref(), |_, e| now >= e.stale_until);
+            return None;
+        }
+    };
+    if let Some((ips, fresh_until)) = populate {
+        tls_dns_insert(hash, key.as_ref(), &ips, fresh_until, cur_gen);
+    }
+    match res {
+        CacheLookup::Fresh(addrs) => Some(addrs),
+        CacheLookup::Stale(addrs) => {
+            spawn_global_refresh(host, key.into_owned(), port);
+            Some(addrs)
+        }
+        CacheLookup::Miss => None,
+    }
+}
+
+/// Future returned by [`resolve_host`] that completes in-place on cache hits without
+/// initializing the heavy async DNS lookup state machine.
+pub enum ResolveHostFuture<'a> {
+    Ready(Option<Vec<SocketAddr>>),
+    Pending(Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>>> + Send + 'a>>),
+}
+
+impl Future for ResolveHostFuture<'_> {
+    type Output = Result<Vec<SocketAddr>>;
+
+    #[inline(always)]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.get_mut() {
+            Self::Ready(addrs) => Poll::Ready(Ok(addrs.take().unwrap_or_default())),
+            Self::Pending(fut) => fut.as_mut().poll(cx),
+        }
+    }
+}
+
+#[cold]
+async fn resolve_host_slow(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     let ips = GLOBAL_DNS_CACHE
         .resolve_with(host, port, || async move {
             let resolved = tokio::net::lookup_host((host, port)).await?;
             Ok(resolved.map(|addr| addr.ip()).collect())
         })
         .await?;
+    bump_global_dns_gen();
 
     Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
+}
+
+/// Resolves a hostname and port using a short-TTL bounded in-memory DNS cache
+/// with stale-while-revalidate, negative caching, and singleflight deduplication,
+/// normalizing local host addresses to loopback.
+#[inline(always)]
+pub fn resolve_host<'a>(host: &'a str, port: u16) -> ResolveHostFuture<'a> {
+    if let Some(addrs) = lookup_cached_all(host, port) {
+        return ResolveHostFuture::Ready(Some(addrs));
+    }
+    ResolveHostFuture::Pending(Box::pin(resolve_host_slow(host, port)))
 }
 
 #[cfg(test)]
