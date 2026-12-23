@@ -6,6 +6,7 @@ use rustls::server::UnbufferedServerConnection;
 use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, UnbufferedStatus};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use super::direct::DirectTlsEngine;
 use super::{
     BULK_PROMOTE_BYTES, BULK_RX_CIPHER_CAP, BULK_TX_CIPHER_CAP, TLS_RECORD_MAX_PLAINTEXT,
     TLS_RECORD_MAX_WIRE, TLS_RECORD_OVERHEAD, acquire_rx_slab, acquire_tx_slab,
@@ -13,11 +14,18 @@ use super::{
     tls_err,
 };
 
-/// High-throughput TLS 1.3 stream backed by `rustls::server::UnbufferedServerConnection`
-/// and thread-local 256 KiB / 320 KiB slab buffers.
+pub(super) enum TlsEngine {
+    Direct(Box<DirectTlsEngine>),
+    Rustls(Box<UnbufferedServerConnection>),
+}
+
+/// High-throughput TLS 1.3 stream backed by a zero-copy `aws-lc-rs` record engine (extracted
+/// from `rustls::server::UnbufferedServerConnection` after handshake, with automatic fallback
+/// to `UnbufferedServerConnection` if secret extraction is disabled) and thread-local 256 KiB /
+/// 320 KiB slab buffers.
 pub struct FastTlsStream<S> {
     pub(super) io: S,
-    pub(super) conn: UnbufferedServerConnection,
+    pub(super) engine: TlsEngine,
     pub(super) rx_cipher: Vec<u8>,
     pub(super) rx_pos: usize,
     pub(super) tx_cipher: Vec<u8>,
@@ -59,12 +67,23 @@ impl<S> Drop for FastTlsStream<S> {
 impl<S> FastTlsStream<S> {
     #[inline]
     pub fn negotiated_kx(&self) -> Option<rustls::NamedGroup> {
-        self.conn.negotiated_key_exchange_group().map(|g| g.name())
+        match &self.engine {
+            TlsEngine::Direct(d) => d.negotiated_kx(),
+            TlsEngine::Rustls(c) => c.negotiated_key_exchange_group().map(|g| g.name()),
+        }
     }
 
     #[inline]
     pub fn negotiated_cipher(&self) -> Option<rustls::CipherSuite> {
-        self.conn.negotiated_cipher_suite().map(|s| s.suite())
+        match &self.engine {
+            TlsEngine::Direct(d) => d.negotiated_cipher(),
+            TlsEngine::Rustls(c) => c.negotiated_cipher_suite().map(|s| s.suite()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_direct_engine(&self) -> bool {
+        matches!(self.engine, TlsEngine::Direct(_))
     }
 
     pub fn negotiated_kx_name(&self) -> String {
@@ -294,6 +313,110 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
             Poll::Pending => Poll::Pending,
         }
     }
+
+    /// Zero-copy read into an initialized contiguous output slice `dst` (used by
+    /// `relay_fast_tls` with a pre-initialized pooled upload slab). When the direct
+    /// `aws-lc-rs` engine is active, decrypts directly from `rx_cipher` into `dst` via
+    /// `LessSafeKey::open_separate_gather` with zero `memcpy` and zero heap allocations.
+    pub(super) fn poll_read_into_slice(
+        &mut self,
+        cx: &mut Context<'_>,
+        dst: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if dst.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        if matches!(self.engine, TlsEngine::Rustls(_)) {
+            let mut rb = ReadBuf::new(dst);
+            return match Pin::new(self).poll_read(cx, &mut rb) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Pending => Poll::Pending,
+            };
+        }
+
+        let mut written = 0usize;
+        if self.rx_plain_pos < self.rx_plain.len() {
+            let avail = &self.rx_plain[self.rx_plain_pos..];
+            let take = avail.len().min(dst.len());
+            dst[..take].copy_from_slice(&avail[..take]);
+            self.rx_plain_pos += take;
+            written += take;
+            if self.rx_plain_pos >= self.rx_plain.len() {
+                self.rx_plain.clear();
+                self.rx_plain_pos = 0;
+            }
+            if written == dst.len() || (self.rx_pos >= self.rx_cipher.len() && !self.peer_closed) {
+                return Poll::Ready(Ok(written));
+            }
+        }
+
+        loop {
+            if self.peer_closed {
+                return Poll::Ready(Ok(written));
+            }
+
+            if self.rx_pos >= self.rx_cipher.len() || self.rx_needs_more {
+                if self.tx_pos < self.tx_filled
+                    && let Poll::Ready(Err(err)) = self.poll_flush_tx(cx)
+                {
+                    return Poll::Ready(Err(err));
+                }
+                if written > 0 {
+                    return Poll::Ready(Ok(written));
+                }
+                if self.peer_eof {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed connection without sending TLS close_notify",
+                    )));
+                }
+                match self.poll_read_cipher(cx) {
+                    Poll::Ready(Ok(0)) => {
+                        self.peer_eof = true;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed connection without sending TLS close_notify",
+                        )));
+                    }
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+
+            let TlsEngine::Direct(direct) = &mut self.engine else {
+                unreachable!();
+            };
+            let n = match direct.decrypt_into_slice(
+                &mut self.rx_cipher,
+                &mut self.rx_pos,
+                &mut dst[written..],
+                &mut self.tx_cipher,
+                &mut self.tx_pos,
+                &mut self.tx_filled,
+                &mut self.rx_plain,
+                &mut self.peer_closed,
+                &mut self.rx_needs_more,
+            ) {
+                Ok(n) => n,
+                Err(err) => return Poll::Ready(Err(err)),
+            };
+            written += n;
+
+            // Best-effort flush if a peer KeyUpdate queued a reply KeyUpdate in `tx_cipher`.
+            if self.tx_pos < self.tx_filled
+                && let Poll::Ready(Err(err)) = self.poll_flush_tx(cx)
+            {
+                return Poll::Ready(Err(err));
+            }
+
+            if written > 0 || self.peer_closed {
+                return Poll::Ready(Ok(written));
+            }
+        }
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
@@ -362,9 +485,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
                 }
             }
 
-            let UnbufferedStatus { mut discard, state } = this
-                .conn
-                .process_tls_records(&mut this.rx_cipher[this.rx_pos..]);
+            if let TlsEngine::Direct(direct) = &mut this.engine {
+                let n = match direct.decrypt_into_read_buf(
+                    &mut this.rx_cipher,
+                    &mut this.rx_pos,
+                    buf,
+                    &mut this.tx_cipher,
+                    &mut this.tx_pos,
+                    &mut this.tx_filled,
+                    &mut this.rx_plain,
+                    &mut this.peer_closed,
+                    &mut this.rx_needs_more,
+                ) {
+                    Ok(n) => n,
+                    Err(err) => return Poll::Ready(Err(err)),
+                };
+                if this.tx_pos < this.tx_filled
+                    && let Poll::Ready(Err(err)) = this.poll_flush_tx(cx)
+                {
+                    return Poll::Ready(Err(err));
+                }
+                if n > 0 || buf.filled().len() > initial_filled || this.peer_closed {
+                    return Poll::Ready(Ok(()));
+                }
+                continue;
+            }
+
+            let TlsEngine::Rustls(conn) = &mut this.engine else {
+                unreachable!();
+            };
+            let UnbufferedStatus { mut discard, state } =
+                conn.process_tls_records(&mut this.rx_cipher[this.rx_pos..]);
             let state = match state {
                 Ok(state) => state,
                 Err(err) => {
@@ -522,89 +673,105 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
             Poll::Pending => return Poll::Pending,
         };
 
-        // Drive control states until we reach `WriteTraffic`.
-        let encrypted_plain = loop {
-            // Note: we pass an empty slice so `poll_write` never silently consumes/drops RX bytes
-            // that `poll_read` hasn't drained yet; we only drive TX / control states here.
-            let UnbufferedStatus { discard, state } = this.conn.process_tls_records(&mut []);
-            debug_assert_eq!(discard, 0);
-            let state = match state {
-                Ok(state) => state,
-                Err(err) => return Poll::Ready(Err(tls_err(err))),
-            };
+        let encrypted_plain = if let TlsEngine::Direct(direct) = &mut this.engine {
+            reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
+            match direct.encrypt_app_data(buf, &mut this.tx_cipher, &mut this.tx_filled) {
+                Ok(n) => n,
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        } else {
+            // Drive control states until we reach `WriteTraffic`.
+            loop {
+                let TlsEngine::Rustls(conn) = &mut this.engine else {
+                    unreachable!();
+                };
+                // Note: we pass an empty slice so `poll_write` never silently consumes/drops RX bytes
+                // that `poll_read` hasn't drained yet; we only drive TX / control states here.
+                let UnbufferedStatus { discard, state } = conn.process_tls_records(&mut []);
+                debug_assert_eq!(discard, 0);
+                let state = match state {
+                    Ok(state) => state,
+                    Err(err) => return Poll::Ready(Err(tls_err(err))),
+                };
 
-            match state {
-                ConnectionState::WriteTraffic(mut writer) => {
-                    reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
-                    let avail = this.tx_cipher.len() - this.tx_filled;
-                    let max_plain = max_plaintext_for_cipher_space(avail);
-                    if max_plain == 0 {
-                        // Ensure slab has room for at least one full TLS record when empty.
-                        this.tx_cipher
-                            .resize(this.tx_filled + TLS_RECORD_MAX_WIRE, 0);
-                    }
-                    let avail = this.tx_cipher.len() - this.tx_filled;
-                    let to_encrypt = buf.len().min(max_plaintext_for_cipher_space(avail).max(1));
-                    match writer.encrypt(&buf[..to_encrypt], &mut this.tx_cipher[this.tx_filled..])
-                    {
-                        Ok(written) => {
-                            this.tx_filled += written;
-                            break to_encrypt;
+                match state {
+                    ConnectionState::WriteTraffic(mut writer) => {
+                        reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
+                        let avail = this.tx_cipher.len() - this.tx_filled;
+                        let max_plain = max_plaintext_for_cipher_space(avail);
+                        if max_plain == 0 {
+                            // Ensure slab has room for at least one full TLS record when empty.
+                            this.tx_cipher
+                                .resize(this.tx_filled + TLS_RECORD_MAX_WIRE, 0);
                         }
-                        Err(EncryptError::InsufficientSize(req)) => {
-                            this.tx_cipher.resize(this.tx_filled + req.required_size, 0);
-                            let written = writer
-                                .encrypt(&buf[..to_encrypt], &mut this.tx_cipher[this.tx_filled..])
-                                .map_err(|e| io::Error::other(e.to_string()))?;
-                            this.tx_filled += written;
-                            break to_encrypt;
+                        let avail = this.tx_cipher.len() - this.tx_filled;
+                        let to_encrypt =
+                            buf.len().min(max_plaintext_for_cipher_space(avail).max(1));
+                        match writer
+                            .encrypt(&buf[..to_encrypt], &mut this.tx_cipher[this.tx_filled..])
+                        {
+                            Ok(written) => {
+                                this.tx_filled += written;
+                                break to_encrypt;
+                            }
+                            Err(EncryptError::InsufficientSize(req)) => {
+                                this.tx_cipher.resize(this.tx_filled + req.required_size, 0);
+                                let written = writer
+                                    .encrypt(
+                                        &buf[..to_encrypt],
+                                        &mut this.tx_cipher[this.tx_filled..],
+                                    )
+                                    .map_err(|e| io::Error::other(e.to_string()))?;
+                                this.tx_filled += written;
+                                break to_encrypt;
+                            }
+                            Err(EncryptError::EncryptExhausted) => {
+                                return Poll::Ready(Err(io::Error::other(
+                                    "TLS traffic encrypter exhausted",
+                                )));
+                            }
                         }
-                        Err(EncryptError::EncryptExhausted) => {
-                            return Poll::Ready(Err(io::Error::other(
-                                "TLS traffic encrypter exhausted",
-                            )));
+                    }
+                    ConnectionState::EncodeTlsData(encoder) => {
+                        encode_tls_into(
+                            &mut this.tx_cipher,
+                            &mut this.tx_pos,
+                            &mut this.tx_filled,
+                            encoder,
+                        );
+                    }
+                    ConnectionState::TransmitTlsData(tx) => {
+                        tx.done();
+                        if let Poll::Ready(Err(err)) = this.poll_flush_tx(cx) {
+                            return Poll::Ready(Err(err));
                         }
                     }
-                }
-                ConnectionState::EncodeTlsData(encoder) => {
-                    encode_tls_into(
-                        &mut this.tx_cipher,
-                        &mut this.tx_pos,
-                        &mut this.tx_filled,
-                        encoder,
-                    );
-                }
-                ConnectionState::TransmitTlsData(tx) => {
-                    tx.done();
-                    if let Poll::Ready(Err(err)) = this.poll_flush_tx(cx) {
-                        return Poll::Ready(Err(err));
+                    ConnectionState::ReadTraffic(mut reader) => {
+                        // Drain any already-decrypted plaintext sitting in `received_plaintext` into
+                        // `rx_plain` so `process_tls_records` advances to `WriteTraffic`.
+                        while let Some(res) = reader.next_record() {
+                            let rec = res.map_err(tls_err)?;
+                            this.rx_plain.extend_from_slice(rec.payload);
+                        }
                     }
-                }
-                ConnectionState::ReadTraffic(mut reader) => {
-                    // Drain any already-decrypted plaintext sitting in `received_plaintext` into
-                    // `rx_plain` so `process_tls_records` advances to `WriteTraffic`.
-                    while let Some(res) = reader.next_record() {
-                        let rec = res.map_err(tls_err)?;
-                        this.rx_plain.extend_from_slice(rec.payload);
+                    ConnectionState::PeerClosed => {
+                        // Edge-triggered: client closed its write half, but server may continue
+                        // writing application data on the next `process_tls_records` call.
+                        this.peer_closed = true;
                     }
-                }
-                ConnectionState::PeerClosed => {
-                    // Edge-triggered: client closed its write half, but server may continue
-                    // writing application data on the next `process_tls_records` call.
-                    this.peer_closed = true;
-                }
-                ConnectionState::Closed => {
-                    this.peer_closed = true;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "TLS connection is fully closed",
-                    )));
-                }
-                _ => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "TLS connection not ready for writing",
-                    )));
+                    ConnectionState::Closed => {
+                        this.peer_closed = true;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "TLS connection is fully closed",
+                        )));
+                    }
+                    _ => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "TLS connection not ready for writing",
+                        )));
+                    }
                 }
             }
         };
@@ -646,67 +813,103 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
 
         // Pack multiple `IoSlice`s directly into `tx_cipher` before flushing once.
         let mut total_encrypted = 0usize;
-        for slice in &bufs[first_non_empty..] {
-            if slice.is_empty() {
-                continue;
-            }
-            if this.tx_cipher.len() - this.tx_filled < TLS_RECORD_MAX_WIRE && total_encrypted > 0 {
-                break;
-            }
-            let UnbufferedStatus { discard, state } = this.conn.process_tls_records(&mut []);
-            debug_assert_eq!(discard, 0);
-            match state {
-                Ok(ConnectionState::WriteTraffic(mut writer)) => {
-                    reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
-                    let avail = this.tx_cipher.len() - this.tx_filled;
-                    let max_plain = max_plaintext_for_cipher_space(avail);
-                    if max_plain == 0 {
+        if let TlsEngine::Direct(direct) = &mut this.engine {
+            reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
+            for slice in &bufs[first_non_empty..] {
+                if slice.is_empty() {
+                    continue;
+                }
+                if this.tx_cipher.len() - this.tx_filled < TLS_RECORD_MAX_WIRE
+                    && total_encrypted > 0
+                {
+                    break;
+                }
+                let n = match direct.encrypt_app_data(
+                    slice,
+                    &mut this.tx_cipher,
+                    &mut this.tx_filled,
+                ) {
+                    Ok(n) => n,
+                    Err(err) => {
                         if total_encrypted > 0 {
                             break;
                         }
-                        this.tx_cipher
-                            .resize(this.tx_filled + TLS_RECORD_MAX_WIRE, 0);
+                        return Poll::Ready(Err(err));
                     }
-                    let avail = this.tx_cipher.len() - this.tx_filled;
-                    let to_encrypt = slice
-                        .len()
-                        .min(max_plaintext_for_cipher_space(avail).max(1));
-                    match writer
-                        .encrypt(&slice[..to_encrypt], &mut this.tx_cipher[this.tx_filled..])
-                    {
-                        Ok(written) => {
-                            this.tx_filled += written;
-                            total_encrypted += to_encrypt;
-                        }
-                        Err(EncryptError::InsufficientSize(req)) => {
-                            this.tx_cipher.resize(this.tx_filled + req.required_size, 0);
-                            let written = writer
-                                .encrypt(
-                                    &slice[..to_encrypt],
-                                    &mut this.tx_cipher[this.tx_filled..],
-                                )
-                                .map_err(|e| io::Error::other(e.to_string()))?;
-                            this.tx_filled += written;
-                            total_encrypted += to_encrypt;
-                        }
-                        Err(EncryptError::EncryptExhausted) => {
+                };
+                total_encrypted += n;
+                if n < slice.len() {
+                    break;
+                }
+            }
+        } else {
+            for slice in &bufs[first_non_empty..] {
+                if slice.is_empty() {
+                    continue;
+                }
+                if this.tx_cipher.len() - this.tx_filled < TLS_RECORD_MAX_WIRE
+                    && total_encrypted > 0
+                {
+                    break;
+                }
+                let TlsEngine::Rustls(conn) = &mut this.engine else {
+                    unreachable!();
+                };
+                let UnbufferedStatus { discard, state } = conn.process_tls_records(&mut []);
+                debug_assert_eq!(discard, 0);
+                match state {
+                    Ok(ConnectionState::WriteTraffic(mut writer)) => {
+                        reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
+                        let avail = this.tx_cipher.len() - this.tx_filled;
+                        let max_plain = max_plaintext_for_cipher_space(avail);
+                        if max_plain == 0 {
                             if total_encrypted > 0 {
                                 break;
                             }
-                            return Poll::Ready(Err(io::Error::other(
-                                "TLS traffic encrypter exhausted",
-                            )));
+                            this.tx_cipher
+                                .resize(this.tx_filled + TLS_RECORD_MAX_WIRE, 0);
+                        }
+                        let avail = this.tx_cipher.len() - this.tx_filled;
+                        let to_encrypt = slice
+                            .len()
+                            .min(max_plaintext_for_cipher_space(avail).max(1));
+                        match writer
+                            .encrypt(&slice[..to_encrypt], &mut this.tx_cipher[this.tx_filled..])
+                        {
+                            Ok(written) => {
+                                this.tx_filled += written;
+                                total_encrypted += to_encrypt;
+                            }
+                            Err(EncryptError::InsufficientSize(req)) => {
+                                this.tx_cipher.resize(this.tx_filled + req.required_size, 0);
+                                let written = writer
+                                    .encrypt(
+                                        &slice[..to_encrypt],
+                                        &mut this.tx_cipher[this.tx_filled..],
+                                    )
+                                    .map_err(|e| io::Error::other(e.to_string()))?;
+                                this.tx_filled += written;
+                                total_encrypted += to_encrypt;
+                            }
+                            Err(EncryptError::EncryptExhausted) => {
+                                if total_encrypted > 0 {
+                                    break;
+                                }
+                                return Poll::Ready(Err(io::Error::other(
+                                    "TLS traffic encrypter exhausted",
+                                )));
+                            }
+                        }
+                        if to_encrypt < slice.len() {
+                            break;
                         }
                     }
-                    if to_encrypt < slice.len() {
-                        break;
+                    _ => {
+                        if total_encrypted > 0 {
+                            break;
+                        }
+                        return self.poll_write(cx, slice);
                     }
-                }
-                _ => {
-                    if total_encrypted > 0 {
-                        break;
-                    }
-                    return self.poll_write(cx, slice);
                 }
             }
         }
@@ -739,51 +942,58 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
         }
 
         if !this.close_notify_queued {
-            loop {
-                let UnbufferedStatus { discard, state } = this.conn.process_tls_records(&mut []);
-                debug_assert_eq!(discard, 0);
-                match state {
-                    Ok(ConnectionState::WriteTraffic(mut writer)) => {
-                        reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
-                        if this.tx_cipher.len() < this.tx_filled + 128 {
-                            this.tx_cipher.resize(this.tx_filled + 128, 0);
-                        }
-                        match writer.queue_close_notify(&mut this.tx_cipher[this.tx_filled..]) {
-                            Ok(written) => this.tx_filled += written,
-                            Err(EncryptError::InsufficientSize(req)) => {
-                                this.tx_cipher.resize(this.tx_filled + req.required_size, 0);
-                                if let Ok(written) =
-                                    writer.queue_close_notify(&mut this.tx_cipher[this.tx_filled..])
-                                {
-                                    this.tx_filled += written;
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                        this.close_notify_queued = true;
-                        break;
-                    }
-                    Ok(ConnectionState::EncodeTlsData(encoder)) => {
-                        encode_tls_into(
-                            &mut this.tx_cipher,
-                            &mut this.tx_pos,
-                            &mut this.tx_filled,
-                            encoder,
-                        );
-                    }
-                    Ok(ConnectionState::TransmitTlsData(tx)) => {
-                        tx.done();
-                    }
-                    Ok(ConnectionState::ReadTraffic(mut reader)) => {
-                        while let Some(Ok(rec)) = reader.next_record() {
-                            this.rx_plain.extend_from_slice(rec.payload);
-                        }
-                    }
-                    _ => {
-                        this.close_notify_queued = true;
-                        break;
-                    }
+            match &mut this.engine {
+                TlsEngine::Direct(direct) => {
+                    reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
+                    let _ = direct.encrypt_close_notify(&mut this.tx_cipher, &mut this.tx_filled);
+                    this.close_notify_queued = true;
                 }
+                TlsEngine::Rustls(conn) => loop {
+                    let UnbufferedStatus { discard, state } = conn.process_tls_records(&mut []);
+                    debug_assert_eq!(discard, 0);
+                    match state {
+                        Ok(ConnectionState::WriteTraffic(mut writer)) => {
+                            reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
+                            if this.tx_cipher.len() < this.tx_filled + 128 {
+                                this.tx_cipher.resize(this.tx_filled + 128, 0);
+                            }
+                            match writer.queue_close_notify(&mut this.tx_cipher[this.tx_filled..]) {
+                                Ok(written) => this.tx_filled += written,
+                                Err(EncryptError::InsufficientSize(req)) => {
+                                    this.tx_cipher.resize(this.tx_filled + req.required_size, 0);
+                                    if let Ok(written) = writer
+                                        .queue_close_notify(&mut this.tx_cipher[this.tx_filled..])
+                                    {
+                                        this.tx_filled += written;
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                            this.close_notify_queued = true;
+                            break;
+                        }
+                        Ok(ConnectionState::EncodeTlsData(encoder)) => {
+                            encode_tls_into(
+                                &mut this.tx_cipher,
+                                &mut this.tx_pos,
+                                &mut this.tx_filled,
+                                encoder,
+                            );
+                        }
+                        Ok(ConnectionState::TransmitTlsData(tx)) => {
+                            tx.done();
+                        }
+                        Ok(ConnectionState::ReadTraffic(mut reader)) => {
+                            while let Some(Ok(rec)) = reader.next_record() {
+                                this.rx_plain.extend_from_slice(rec.payload);
+                            }
+                        }
+                        _ => {
+                            this.close_notify_queued = true;
+                            break;
+                        }
+                    }
+                },
             }
         }
 

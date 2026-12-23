@@ -267,17 +267,23 @@ impl TuicBbrController {
         let mut scaled = (bdp as f64 * gain) as u64;
         // Quinn's pacer hardcodes `rate = 1.25 * cwnd / smoothed_rtt`. When PQ handshake delay or
         // Wi-Fi/cellular ACK batching inflates `smoothed_rtt` above `min_rtt`, `1.25 * (gain *
-        // bw * min_rtt) / smoothed_rtt` can fall below `1.25 * bw` and starve upward probing.
-        // Scale upward-probing phases (`gain > 2.0`, Startup & ProbeBw-up) against a bounded
-        // `min(smoothed_rtt, 2.5 * min_rtt)` floor while leaving steady-state ProbeBw cruising
-        // (`gain == 2.0`) anchored to `min_rtt` so multi-flow standing queues drain cleanly.
-        if gain > 2.0
+        // bw * min_rtt) / smoothed_rtt` can fall below link rate and starve both cruising and
+        // upward probing. Floor `cwnd` against a bounded `smoothed_rtt` so Quinn's pacer stays
+        // above `BtlBw` during ProbeBw cruising (`>= 1.25 * bw * min(srtt, 2*eff_rtt)`) and
+        // probes aggressively during Startup / ProbeBw-up (`gain > 2.0`), while leaving Drain
+        // and ProbeRtt anchored to `min_rtt` so standing queues drain cleanly.
+        if gain >= 2.0
             && let Some(srtt) = self.smoothed_rtt
             && srtt > eff_rtt
         {
-            let capped_srtt = srtt.min(eff_rtt.saturating_mul(5) / 2);
+            let (cap_num, cap_den, pacer_mult) = if gain > 2.0 {
+                (5, 2, gain / 1.5)
+            } else {
+                (2, 1, 1.25)
+            };
+            let capped_srtt = srtt.min(eff_rtt.saturating_mul(cap_num) / cap_den);
             let pacer_bdp = bytes_in_duration(bw, capped_srtt);
-            let pacer_needed = (pacer_bdp as f64 * (gain / 1.5)) as u64;
+            let pacer_needed = (pacer_bdp as f64 * pacer_mult) as u64;
             scaled = scaled.max(pacer_needed);
         }
         scaled

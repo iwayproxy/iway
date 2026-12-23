@@ -5,6 +5,8 @@ use rustls::server::UnbufferedServerConnection;
 use rustls::unbuffered::{ConnectionState, EncodeError, UnbufferedStatus};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use super::direct::DirectTlsEngine;
+use super::stream::TlsEngine;
 use super::{
     FastTlsStream, MAX_HANDSHAKE_BUF, acquire_hs_rx, acquire_hs_tx, release_hs_rx, release_hs_tx,
     tls_err,
@@ -169,6 +171,38 @@ impl FastTlsAcceptor {
             }
 
             if handshake_done {
+                // Drain any post-handshake server messages (such as TLS 1.3 NewSessionTicket)
+                // before flushing and handing off to `DirectTlsEngine` so `sendable_tls` is
+                // guaranteed empty for `dangerous_into_kernel_connection()`.
+                if !peer_closed {
+                    loop {
+                        let UnbufferedStatus {
+                            discard: d,
+                            state: post,
+                        } = conn.process_tls_records(&mut []);
+                        debug_assert_eq!(d, 0);
+                        match post.map_err(tls_err)? {
+                            ConnectionState::EncodeTlsData(encoder) => {
+                                encode_handshake_tls_data(&mut bufs.tx, &mut tx_filled, encoder);
+                            }
+                            ConnectionState::TransmitTlsData(tx) => {
+                                tx.done();
+                            }
+                            ConnectionState::ReadTraffic(mut reader) => {
+                                while let Some(res) = reader.next_record() {
+                                    let rec = res.map_err(tls_err)?;
+                                    rx_plain.extend_from_slice(rec.payload);
+                                }
+                            }
+                            ConnectionState::PeerClosed | ConnectionState::Closed => {
+                                peer_closed = true;
+                                break;
+                            }
+                            ConnectionState::WriteTraffic(_) => break,
+                            _ => break,
+                        }
+                    }
+                }
                 if tx_pos < tx_filled {
                     flush_slice(&mut io, &bufs.tx[tx_pos..tx_filled]).await?;
                     tx_pos = 0;
@@ -181,10 +215,19 @@ impl FastTlsAcceptor {
                     bufs.rx.truncate(rem);
                     rx_pos = 0;
                 }
+                let engine = if !peer_closed {
+                    match DirectTlsEngine::try_extract(conn, self.config.enable_secret_extraction)?
+                    {
+                        Ok(direct) => TlsEngine::Direct(Box::new(direct)),
+                        Err(rustls_conn) => TlsEngine::Rustls(Box::new(rustls_conn)),
+                    }
+                } else {
+                    TlsEngine::Rustls(Box::new(conn))
+                };
                 let (rx_cipher, tx_cipher) = bufs.into_parts();
                 return Ok(FastTlsStream {
                     io,
-                    conn,
+                    engine,
                     rx_cipher,
                     rx_pos,
                     tx_cipher,

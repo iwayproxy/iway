@@ -6,7 +6,7 @@ High-performance TUIC v5 (QUIC / UDP / TCP) and Trojan (TLS 1.3 / TCP / UDP) mul
 
 ## Project Overview
 
-iWay is a high-performance network proxy server written in Rust. It supports **TUIC v5** over QUIC (with 0-RTT early data, a custom WAN-resilient BBRv2-style congestion controller with selectable `bbr` / `cubic` / `new_reno`, Internet-safe 1452 B path MTU discovery, batched native UDP datagram bursts, zero-copy UDP fragment reassembly, and opt-in `SO_REUSEPORT` sharding), **Trojan** over TLS 1.3 (with a zero-thrash `FastTlsStream` built on `rustls::server::UnbufferedServerConnection` and pooled slabs, transparent HTTP/HTTPS fallback, zero-copy Linux `splice(2)` plaintext fallback, opt-in Linux kTLS 1.3 offload, and opt-in `SO_REUSEPORT` TCP sharding), Linux `io_uring` + `recvmmsg`/`sendmmsg` acceleration (with automatic cross-platform fallbacks), isolated per-instance runtime services (`AppContext`, `SecurityManager`, `DnsResolver`), atomic two-phase `SIGHUP` hot-reloading, and an optional Cargo-feature-gated (`monitor`) real-time web monitoring dashboard with Prometheus `/metrics`.
+iWay is a high-performance network proxy server written in Rust. It supports **TUIC v5** over QUIC (with 0-RTT early data, a custom WAN-resilient BBRv2-style congestion controller with selectable `bbr` / `cubic` / `new_reno`, Internet-safe 1452 B path MTU discovery, low-delay ACK-frequency batching, zero-`bzero` `FastQuicUdpSocket` send/recv paths, batched native UDP datagram bursts, zero-copy UDP fragment reassembly, and opt-in `SO_REUSEPORT` sharding), **Trojan** over TLS 1.3 (with a zero-copy `FastTlsStream` powered by a direct `aws-lc-rs` scatter/gather TLS 1.3 record engine handed off from `rustls::server::UnbufferedServerConnection` + `KernelConnection`, transparent HTTP/HTTPS fallback, zero-copy Linux `splice(2)` plaintext fallback, opt-in Linux kTLS 1.3 offload, and opt-in `SO_REUSEPORT` TCP sharding), Linux `io_uring` + `recvmmsg`/`sendmmsg` acceleration (with automatic cross-platform fallbacks), isolated per-instance runtime services (`AppContext`, `SecurityManager`, `DnsResolver`), atomic two-phase `SIGHUP` hot-reloading, and an optional Cargo-feature-gated (`monitor`) real-time web monitoring dashboard with Prometheus `/metrics`.
 
 GitHub Actions are used to test across Linux, macOS, and Windows and build release binaries.
 
@@ -20,19 +20,19 @@ Note:
 - **TUIC v5** over QUIC:
   - TCP relay, native UDP datagrams, and QUIC-stream UDP relay with 0-RTT early data (`ServerSessionMemoryCache`) and ALPN `h3` / `h3-29` / `tuic`
   - Configurable congestion control (`[tuic].congestion_control`: `bbr` default | `cubic` | `new_reno`), defaulting to a custom **WAN-resilient BBRv2-style controller** (`TuicBbrController`):
-    - `512 KiB` initial window, `128 KiB` `min_cwnd`, `128 MiB` max cwnd, and `2.0× BDP` steady-state cruising
+    - `512 KiB` initial window, `128 KiB` `min_cwnd`, `128 MiB` max cwnd, and `2.0× BDP` steady-state cruising with pacer-safe `smoothed_rtt` alignment so Wi-Fi/cellular jitter never starves Quinn's pacer
     - Per-ACK-batch `sent`-timestamped delivery-rate estimation with exact pre-ACK in-flight app-limited detection so sparse/medium web-browsing bursts and idle gaps never dilute `BtlBw` or prematurely exit `Startup`
     - Tolerates up to `5%` steady-state (`8%` `Startup`) random WAN/ISP UDP loss without collapsing `cwnd`, floors `inflight_hi` at delivered BDP under heavy congestion, holds `2.50×` `ProbeBw` upward probes for 2 full RTTs with `Startup` re-entry on `>= 25%` bandwidth discovery, and uses a pacer-safe `1.0× BDP` `ProbeRtt` every 20 s
-  - `64 MiB` stream / `128 MiB` connection / `128 MiB` send flow-control windows, `8 MiB` QUIC datagram buffers, `16 MiB` tuned UDP socket buffers (with automatic startup warning if OS buffers fall below `1 MiB`), `send_fairness = true` (prevents bulk streams from starving sibling TCP/UDP streams), `initial_rtt = 100ms`, RFC-safe `initial_mtu = 1200` / `min_mtu = 1200`, Internet-safe PLPMTUD (`upper_bound = 1452`, `600s` RFC 8899 re-probe interval), and RFC-default `ack_frequency_config = None`
-  - Zero-overhead `FastQuicUdpSocket` (`AsyncUdpSocket`) backed by `quinn-udp` (`fast-apple-datapath` `sendmsg_x`/`recvmsg_x` batching on Apple, `UDP_SEGMENT` GSO + `UDP_GRO` + `recvmmsg` on Linux)
+  - `64 MiB` stream / `128 MiB` connection / `128 MiB` send flow-control windows, `8 MiB` QUIC datagram buffers, `16 MiB` tuned UDP socket buffers (with automatic startup warning if OS buffers fall below `1 MiB`), `send_fairness = true` (prevents bulk streams from starving sibling TCP/UDP streams), `initial_rtt = 100ms`, RFC-safe `initial_mtu = 1200` / `min_mtu = 1200`, Internet-safe PLPMTUD (`upper_bound = 1452`, `600s` RFC 8899 re-probe interval), and `AckFrequencyConfig` (`ack_eliciting_threshold = 15`, `max_ack_delay = 2ms`, `reordering_threshold = 4` — cutting bulk ACK packets by 8× while keeping tail latency ≤ 2 ms and immediate loss recovery)
+  - Zero-overhead `FastQuicUdpSocket` (`AsyncUdpSocket`) backed by `quinn-udp` (`fast-apple-datapath` zero-`bzero` `MaybeUninit` `sendmsg_x` / direct `sendto` with shared or omitted `cmsg` on macOS, direct `sendto` + `UDP_SEGMENT` GSO + `UDP_GRO` + `recvmmsg` on Linux, and `readable_armed` single-syscall empty-drain `poll_recv`)
   - Opt-in multi-socket `SO_REUSEPORT` sharding (`[tuic].udp_endpoints`, `1..=64`) for multi-core Linux scaling (`2.5×+` throughput on 4 cores vs 1 endpoint, scaling linearly across independent `EndpointDriver` tasks)
   - Direct IPv4/IPv6 slice address parsing, allocation-free `Packet::parse_bytes`, zero-spawn Native UDP fast path with lock-free IPv4 target caching (`AtomicU64`) and **batched burst draining** (drains up to 64 already-queued QUIC datagrams via `Waker::noop()` + zero-copy `Bytes::slice_ref` into a single `sendmmsg`/`io_uring` submission while preserving a 0-latency single-packet path), and contiguous zero-copy in-order UDP fragment reassembly (`BytesMut` fast path with lazy out-of-order spill and coarse-clock O(1) expiry tracking)
 - **Trojan** over TLS 1.3:
   - TCP and UDP relay (with TX/RX UDP packet counters) and transparent plaintext & failed-auth HTTP/HTTPS fallback (with hot-reloadable `fallback_addr`)
   - O(1) per-instance random-keyed open-addressed authentication table with constant-time 56-byte (`ct_eq_56`) verification and zeroizing drop
-  - Zero-thrash `FastTlsAcceptor` / `FastTlsStream` built directly on `rustls::server::UnbufferedServerConnection` with thread-local pooled slabs (16 KiB handshake slabs, 256 KiB RX slab with 64 KiB compaction threshold eliminating `DeframerVecBuffer`'s 4 KiB read/shrink thrashing, pre-zeroed 320 KiB TX slab, and pooled `rx_plain` recycling)
-  - 512-byte uninitialized stack-buffered request parser (zero heap allocation on the request header), `relay_fast_tls` combining lazy zero-slab idle upload probing (`poll_read_cipher` without allocating an upload slab on download-only connections), immediate `tx_cipher` flush on wakeup, and contiguous pooled 256 KiB `AdaptiveCopyBuf` (`ReadBuf::uninit`, progress-aware half-close draining, single contiguous `write(2)` + symmetric readahead), and dual-stack TCP listener (`IPV6_V6ONLY = false` on `[::]`, `1024` backlog)
-  - Opt-in Linux Kernel TLS 1.3 offload (`[runtime].ktls`, default `false` — recommended only for bare-metal NICs with hardware kTLS offload; userspace `FastTlsStream` is faster than software kTLS on VPS/cloud VMs)
+  - Zero-copy `FastTlsAcceptor` / `FastTlsStream` (`DirectTlsEngine`): drives the TLS 1.3 handshake on `rustls::server::UnbufferedServerConnection`, then hands off via `rustls::kernel::KernelConnection` to direct `aws-lc-rs` `LessSafeKey::{seal_out_of_place_scatter, open_separate_gather}` over thread-local pooled slabs (16 KiB handshake slabs, 256 KiB RX slab with 64 KiB compaction threshold, pre-zeroed 320 KiB TX slab, and pooled `rx_plain` recycling) — eliminating per-record `PrefixedPayload` `malloc`/`bzero`/`free` and double `memmove` while supporting full RFC 8446 `AES-128-GCM` / `AES-256-GCM` / `ChaCha20-Poly1305`, peer & confidentiality-limit `KeyUpdate`, and `close_notify`
+  - 512-byte uninitialized stack-buffered request parser (zero heap allocation on the request header), `relay_fast_tls` combining lazy zero-slab idle upload probing (`poll_read_cipher` without allocating an upload slab on download-only connections), zero-copy `DirectUploadBuf` (pre-initialized pooled upload slab decrypting straight from `rx_cipher` via `open_separate_gather`), immediate `tx_cipher` flush on wakeup, and contiguous pooled 256 KiB `AdaptiveCopyBuf` (`ReadBuf::uninit`, progress-aware half-close draining, single contiguous `write(2)` + symmetric readahead), and dual-stack TCP listener (`IPV6_V6ONLY = false` on `[::]`, `1024` backlog)
+  - Opt-in Linux Kernel TLS 1.3 offload (`[runtime].ktls`, default `false` — recommended only for bare-metal NICs with hardware kTLS offload; userspace `FastTlsStream`'s direct `aws-lc-rs` engine is faster than software kTLS on VPS/cloud VMs)
   - Opt-in multi-acceptor `SO_REUSEPORT` TCP sharding (`[trojan].tcp_listeners`, `1..=64`)
 - **Post-quantum TLS 1.3 only** (`aws-lc-rs`):
   - Prefers hybrid `X25519MLKEM768` and `SECP256R1MLKEM768` key exchange ahead of classical ECDHE (`X25519`, `secp256r1`, `secp384r1`), and prioritizes `TLS13_AES_128_GCM_SHA256` ahead of `AES_256_GCM` and `ChaCha20-Poly1305` for maximum hardware AES-NI/VAES/ARMv8-Crypto throughput
@@ -43,7 +43,7 @@ Note:
   - Zero-copy kernel-to-kernel Linux `splice(2)` forwarding (auto-negotiated up to `1 MiB` pooled pipes with `SPLICE_F_MOVE | SPLICE_F_NONBLOCK` and kTLS control-record probing) for Trojan plaintext fallback and opt-in kTLS
   - Best-effort Linux kernel TCP BBR (`TCP_CONGESTION = "bbr"`), `TCP_QUICKACK`, `TCP_FASTOPEN`, and `TCP_USER_TIMEOUT = 60s` on TCP sockets while preserving kernel TCP buffer auto-tuning
 - **High-throughput, low-allocation data plane**:
-  - `mimalloc` global allocator, tuned Tokio multi-thread runtime (`event_interval = 31`), static `ManagedServer` / `StagedReload` enum dispatch (zero `async-trait` boxing), and fat-LTO release builds
+  - `mimalloc` global allocator, tuned Tokio multi-thread runtime (`event_interval = 31`), static `ManagedServer` / `StagedReload` enum dispatch (zero `async-trait` boxing), compiled-out release `trace!` (`tracing/release_max_level_debug`, with unused `quinn`/`rustls` `log` bridges disabled), and fat-LTO release builds
   - Pooled QUIC→TCP chunk coalescing (merging small ~1.35 KiB QUIC packet fragments into one contiguous `write(2)` syscall while immediately releasing Quinn `Bytes` buffers) with `MaybeUninit<IoSlice>` fallback for large chunks, `64 KiB → 1 MiB` TCP→QUIC slabs avoiding redundant `EAGAIN` `try_read_buf` syscalls on short reads, cold-outlined `BatchedByteCounter` (`256 KiB` flush threshold), inline per-connection counters with allocation-free close recording, and 64-byte cache-line-padded / sharded counters (`CachePadded`, `ShardedCounter`)
   - Zero-syscall OS coarse monotonic clock (`CLOCK_UPTIME_RAW_APPROX` on macOS commpage / `CLOCK_MONOTONIC_COARSE` on Linux vDSO) powering DNS L1 TTL checks, connection lifecycle metrics, process health sampling, and TUIC fragment expiry
   - Per-instance `DnsResolver` with single-TLS L1 cache (`instance_id`-isolated, cached counter shard, non-invalidating misses on new domains), bounded stale-while-revalidate (`60s` fresh + `30s` background refresh), `5s` bounded negative caching, cancellation-safe singleflight deduplication, `FxBuildHasher`, fast IP-literal pre-filter, cold-split permissive ACL, and a 15-entry single-cache-line local IPv4 table
@@ -101,16 +101,17 @@ src/
 │   │   ├── mod.rs               # DnsResolver, instance-isolated single-TLS L1 cache, & free helpers
 │   │   ├── cache.rs             # Bounded DashMap L2 cache, singleflight, & SWR refresh
 │   │   └── parse.rs             # Fast IP-literal pre-filter, case-insensitive FNV hash, & family ordering
-│   ├── fast_tls/                # Zero-thrash UnbufferedServerConnection TLS 1.3 stream
-│   │   ├── mod.rs               # Pooled handshake/bulk slabs & re-exports
-│   │   ├── handshake.rs         # FastTlsAcceptor & TLS 1.3 handshake driver
-│   │   ├── stream.rs            # FastTlsStream AsyncRead/AsyncWrite implementation
-│   │   └── relay.rs             # relay_fast_tls (lazy idle upload probe, immediate TX flush, AdaptiveCopyBuf)
+│   ├── fast_tls/                # Zero-copy direct aws-lc-rs TLS 1.3 stream & relay
+│   │   ├── mod.rs               # Pooled handshake/bulk/upload slabs & re-exports
+│   │   ├── direct.rs            # DirectTlsEngine (scatter/gather AEAD + KernelConnection KeyUpdate)
+│   │   ├── handshake.rs         # FastTlsAcceptor, TLS 1.3 handshake driver, & engine handoff
+│   │   ├── stream.rs            # FastTlsStream AsyncRead/AsyncWrite & zero-copy slice read
+│   │   └── relay.rs             # relay_fast_tls (lazy idle probe, DirectUploadBuf, AdaptiveCopyBuf)
 │   ├── io_uring_engine.rs       # Runtime-probed Linux io_uring UDP engine
 │   ├── ktls.rs                  # Opt-in Linux Kernel TLS 1.3 offload (SOL_TLS TX+RX)
 │   ├── local_ip.rs              # Single-cache-line local IPv4 table & IPv4-mapped helpers
 │   ├── quic_cc.rs               # Custom WAN-resilient BBRv2-style QUIC congestion controller
-│   ├── quic_udp.rs              # FastQuicUdpSocket (AsyncUdpSocket over quinn-udp)
+│   ├── quic_udp.rs              # FastQuicUdpSocket (zero-bzero sendmsg_x/sendto + quinn-udp)
 │   ├── relay/                   # Bidirectional stream relays
 │   │   ├── mod.rs               # Half-close drain helpers & zero-copy TCP relay entry point
 │   │   ├── adaptive.rs          # Pooled AdaptiveCopyBuf & HalfCloseDrainTimer
@@ -200,7 +201,7 @@ benches/
    auth_timeout = 10
    shutdown_grace_period = 5
    # io_uring = true # Auto-enabled on Linux 5.10+ for batched UDP sends (Trojan UDP + TUIC native UDP bursts; falls back automatically)
-   # ktls = false # Opt-in Linux kTLS 1.3 offload (recommended only for NICs with hardware kTLS; userspace FastTlsStream is faster than software kTLS)
+   # ktls = false # Opt-in Linux kTLS 1.3 offload (recommended only for NICs with hardware kTLS; userspace FastTlsStream direct aws-lc-rs engine is faster than software kTLS)
 
    [monitor]
    # Requires the default `monitor` Cargo feature (disabled when built with `--no-default-features`).
@@ -320,9 +321,9 @@ cargo bench --bench hot_paths
 
 - `tokio` — async runtime
 - `quinn` + `quinn-proto` + `quinn-udp` (`fast-apple-datapath`) — QUIC protocol stack, custom WAN-resilient BBRv2 congestion control, and batched UDP I/O
-- `rustls` + `aws-lc-rs` — post-quantum TLS 1.3 (`X25519MLKEM768` / `SECP256R1MLKEM768`), `UnbufferedServerConnection` `FastTlsStream`, and stateless tickets
+- `rustls` + `aws-lc-rs` — post-quantum TLS 1.3 (`X25519MLKEM768` / `SECP256R1MLKEM768`), `UnbufferedServerConnection` + `KernelConnection` direct scatter/gather AEAD `FastTlsStream`, and stateless tickets
 - `mimalloc` — high-performance multi-threaded global allocator
-- `io-uring` + `libc` (Linux-only) — runtime-probed `io_uring`, `recvmmsg`/`sendmmsg`, and `splice(2)` acceleration
+- `io-uring` (Linux) + `libc` (Unix) — runtime-probed `io_uring`, `recvmmsg`/`sendmmsg`, `sendmsg_x`/`sendto`, and `splice(2)` acceleration
 - `axum` (optional, default `monitor` feature) — runtime monitor HTTP/SSE & Prometheus server
 - `criterion` / `tokio-rustls` (dev) — hot-path/throughput benchmarking and E2E TLS test clients
 - TUIC v5 specification — see [TUIC_V5.md](TUIC_V5.md)

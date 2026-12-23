@@ -477,12 +477,21 @@ pub fn build_tuic_transport_config_with_cc(
         }
     };
 
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    // Request peers supporting draft-ietf-quic-ack-frequency to ACK every 16 packets instead
+    // of every 2 (8x fewer ACK packets on bulk flows, and fits inside Quinn's 20-datagram
+    // MAX_TRANSMIT_DATAGRAMS burst so every transmit cycle elicits an ACK without stalling),
+    // while keeping `max_ack_delay` at 2 ms so tail bursts and interactive traffic never wait
+    // 25 ms, and `reordering_threshold = 4` (`packet_threshold - 1`) for immediate loss recovery.
+    ack_freq
+        .ack_eliciting_threshold(VarInt::from_u32(15))
+        .max_ack_delay(Some(Duration::from_millis(2)))
+        .reordering_threshold(VarInt::from_u32(4));
+
     // Keep `initial_mtu` at the RFC 9000 §14.1 safe floor (1200 B UDP payload) so large
     // post-quantum TLS 1.3 handshake flights never black-hole on constrained-MTU paths.
     // Keep `initial_rtt` at 100 ms so >75 ms international WAN links never fire spurious
     // handshake PTOs or overflow first-hop ISP queues with a 25 MB/s initial pacer burst.
-    // Leave `ack_frequency_config` at `None` (RFC default = ACK every 2 packets) so tail
-    // bursts at the end of a stream/request never incur a `max_ack_delay` wait.
     // Keep `send_fairness(true)` (Quinn default) so a sustained bulk download on one stream
     // never starves sibling TCP streams or QUIC-mode UDP replies sharing the TUIC connection.
     tc.max_concurrent_bidi_streams(1024u32.into())
@@ -491,6 +500,7 @@ pub fn build_tuic_transport_config_with_cc(
         .receive_window(VarInt::from_u32(128 * 1024 * 1024))
         .send_window(128 * 1024 * 1024)
         .packet_threshold(5)
+        .ack_frequency_config(Some(ack_freq))
         .datagram_receive_buffer_size(Some(8 * 1024 * 1024))
         .datagram_send_buffer_size(8 * 1024 * 1024)
         .initial_rtt(Duration::from_millis(100))
@@ -731,8 +741,8 @@ mod tests {
             "initial_rtt should be 100ms so WAN handshakes avoid spurious PTOs and initial queue blowouts: {debug_repr}"
         );
         assert!(
-            debug_repr.contains("ack_frequency_config: None"),
-            "ack_frequency_config should stay None so tail bursts never incur max_ack_delay waits: {debug_repr}"
+            debug_repr.contains("ack_frequency_config: Some(AckFrequencyConfig { ack_eliciting_threshold: 15, max_ack_delay: Some(2ms), reordering_threshold: 4 })"),
+            "ack_frequency_config should batch bulk ACKs while keeping max_ack_delay at 2ms: {debug_repr}"
         );
         assert!(
             debug_repr.contains("send_fairness: true"),

@@ -294,10 +294,9 @@ pub fn build_tls_server_config(resolver: Arc<PeerAwareCertResolver>) -> Result<S
     let mut config = build_base_tls_server_config(resolver)?;
     config.ticketer = crypto::aws_lc_rs::Ticketer::new()
         .context("Failed to initialize stateless TLS session ticketer")?;
-    #[cfg(target_os = "linux")]
-    {
-        config.enable_secret_extraction = true;
-    }
+    // Enable secret extraction on all platforms so `FastTlsStream` can hand off completed
+    // TLS 1.3 handshakes to its zero-copy `aws-lc-rs` record engine (and Linux kTLS when enabled).
+    config.enable_secret_extraction = true;
     Ok(config)
 }
 

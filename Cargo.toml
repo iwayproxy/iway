@@ -1,6 +1,6 @@
 [package]
 name = "iway"
-version = "4.4.1"
+version = "4.5.0"
 edition = "2024"
 license = "MIT"
 
@@ -26,7 +26,6 @@ tokio = { version = "1.54.2", features = [
 tokio-util = "0.7.18"
 quinn = { version = "0.11.12", default-features = false, features = [
     "bloom",
-    "log",
     "runtime-tokio",
     "rustls-aws-lc-rs",
 ] }
@@ -37,10 +36,10 @@ quinn-udp = { version = "0.5.16", features = ["fast-apple-datapath"] }
 socket2 = "0.6.7"
 rustls = { version = "0.23.40", default-features = false, features = [
     "aws_lc_rs",
-    "logging",
     "prefer-post-quantum",
     "std",
 ] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 uuid = "1.27.0"
 serde = { version = "1.0.228", features = ["derive"] }
 toml = "1.1.2"
@@ -48,7 +47,7 @@ sha2 = "0.11.3"
 
 arc-swap = "1.5"
 
-tracing = "0.1.45"
+tracing = { version = "0.1.45", features = ["release_max_level_debug"] }
 tracing-subscriber = "0.3.24"
 tracing-appender = "0.2.6"
 
@@ -69,9 +68,11 @@ tokio-stream = { version = "0.1", optional = true, default-features = false, fea
 ] }
 mimalloc = "0.1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"
-libc = "0.2"
 
 [dev-dependencies]
 criterion = { version = "0.8.2", default-features = false, features = [
@@ -81,7 +82,6 @@ criterion = { version = "0.8.2", default-features = false, features = [
 hex = "0.4.3"
 tokio-rustls = { version = "0.26.4", default-features = false, features = [
     "aws_lc_rs",
-    "logging",
 ] }
 
 [[bench]]

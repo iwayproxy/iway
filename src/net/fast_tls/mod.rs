@@ -12,6 +12,7 @@
 //! 3. `poll_read` drains multiple decrypted records directly into the caller's `ReadBuf` without
 //!    bouncing through an extra intermediate buffer when space is available.
 
+mod direct;
 mod handshake;
 mod relay;
 mod stream;
@@ -45,6 +46,7 @@ pub(super) const BULK_PROMOTE_BYTES: usize = 8 * 1024;
 thread_local! {
     static TLS_RX_SLAB_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     static TLS_TX_SLAB_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static TLS_UPLOAD_SLAB_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     static TLS_HS_RX_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     static TLS_HS_TX_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
@@ -109,6 +111,25 @@ pub(super) fn release_tx_slab(buf: Vec<u8>) {
         &TLS_TX_SLAB_POOL,
         buf,
         BULK_TX_CIPHER_CAP,
+        MAX_POOLED_SLAB_CAP,
+        POOL_MAX_SLABS_PER_THREAD,
+    );
+}
+
+/// Acquires a pre-initialized upload plaintext slab (`len >= min_len`) with zero `memset(0)`
+/// on pool hit, allowing `LessSafeKey::open_separate_gather` to decrypt directly from
+/// `rx_cipher` into the contiguous upload slab with zero `memcpy`.
+#[inline]
+pub(super) fn acquire_upload_slab(min_len: usize) -> Vec<u8> {
+    buf_pool::acquire_len(&TLS_UPLOAD_SLAB_POOL, min_len)
+}
+
+#[inline]
+pub(super) fn release_upload_slab(buf: Vec<u8>) {
+    buf_pool::release_len(
+        &TLS_UPLOAD_SLAB_POOL,
+        buf,
+        1,
         MAX_POOLED_SLAB_CAP,
         POOL_MAX_SLABS_PER_THREAD,
     );
@@ -391,5 +412,86 @@ mod tests {
         upstream_task.await.unwrap();
         server_task.await.unwrap();
         assert_eq!(got_down, download);
+    }
+
+    #[tokio::test]
+    async fn direct_tls_engine_handles_all_cipher_suites_and_key_update() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let certs = load_certs(&dir.join("server.crt")).unwrap();
+        let key = load_key(&dir.join("server.key")).unwrap();
+        let resolver = Arc::new(PeerAwareCertResolver::new(
+            build_certified_key(certs, key).unwrap(),
+        ));
+        let server_cfg = Arc::new(build_tls_server_config(resolver).unwrap());
+        let acceptor = FastTlsAcceptor::new(server_cfg);
+
+        for suite in [
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ] {
+            let mut prov = rustls::crypto::aws_lc_rs::default_provider();
+            prov.cipher_suites = vec![suite];
+            let prov = Arc::new(prov);
+            let client_cfg = Arc::new(
+                rustls::ClientConfig::builder_with_provider(Arc::clone(&prov))
+                    .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+                    .unwrap()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(prov)))
+                    .with_no_client_auth(),
+            );
+            let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+            let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+            let (proxy_right, mut upstream) = tokio::io::duplex(256 * 1024);
+            let part1: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 251) as u8).collect();
+            let part2: Vec<u8> = (0..(96 * 1024))
+                .map(|i| ((i * 7 + 3) % 251) as u8)
+                .collect();
+            let reply: Vec<u8> = (0..(128 * 1024))
+                .map(|i| ((i * 11 + 5) % 251) as u8)
+                .collect();
+
+            let mut expected_up = Vec::with_capacity(part1.len() + part2.len());
+            expected_up.extend_from_slice(&part1);
+            expected_up.extend_from_slice(&part2);
+            let send_reply = reply.clone();
+
+            let upstream_task = tokio::spawn(async move {
+                let mut got = Vec::new();
+                upstream.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, expected_up);
+                upstream.write_all(&send_reply).await.unwrap();
+                upstream.shutdown().await.unwrap();
+            });
+
+            let acc = acceptor.clone();
+            let expected_suite = suite.suite();
+            let server_task = tokio::spawn(async move {
+                let tls = acc.accept(server_io).await.unwrap();
+                assert!(tls.uses_direct_engine(), "DirectTlsEngine must be active");
+                assert_eq!(tls.negotiated_cipher(), Some(expected_suite));
+                relay_fast_tls(tls, proxy_right, 256 * 1024).await.unwrap();
+            });
+
+            let mut client = connector
+                .connect(ServerName::try_from("localhost").unwrap(), client_io)
+                .await
+                .unwrap();
+            client.write_all(&part1).await.unwrap();
+            client.flush().await.unwrap();
+            // Trigger a peer-initiated TLS 1.3 KeyUpdate mid-stream!
+            client.get_mut().1.refresh_traffic_keys().unwrap();
+            client.write_all(&part2).await.unwrap();
+            client.shutdown().await.unwrap();
+
+            let mut got_down = Vec::new();
+            client.read_to_end(&mut got_down).await.unwrap();
+
+            upstream_task.await.unwrap();
+            server_task.await.unwrap();
+            assert_eq!(got_down, reply);
+        }
     }
 }

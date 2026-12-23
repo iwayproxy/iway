@@ -1,0 +1,665 @@
+use std::io;
+
+use aws_lc_rs::aead::{
+    self, AES_128_GCM, AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey,
+};
+use rustls::kernel::KernelConnection;
+use rustls::server::{ServerConnectionData, UnbufferedServerConnection};
+use rustls::{CipherSuite, ConnectionTrafficSecrets, NamedGroup};
+use tokio::io::ReadBuf;
+use zeroize::ZeroizeOnDrop;
+
+use super::{
+    TLS_RECORD_MAX_PLAINTEXT, TLS_RECORD_MAX_WIRE, TLS_RECORD_OVERHEAD,
+    max_plaintext_for_cipher_space, tls_err,
+};
+
+const CONTENT_TYPE_CHANGE_CIPHER_SPEC: u8 = 0x14;
+const CONTENT_TYPE_ALERT: u8 = 0x15;
+const CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
+const CONTENT_TYPE_APPLICATION_DATA: u8 = 0x17;
+const TLS_TAG_LEN: usize = 16;
+const TLS_HEADER_LEN: usize = 5;
+/// RFC 8446 §5.2: TLSCiphertext.length MUST NOT exceed 2^14 + 256.
+const TLS13_MAX_CIPHERTEXT_LEN: usize = TLS_RECORD_MAX_PLAINTEXT + 256;
+const HANDSHAKE_KEY_UPDATE: u8 = 24;
+const KEY_UPDATE_NOT_REQUESTED: [u8; 5] = [HANDSHAKE_KEY_UPDATE, 0, 0, 1, 0];
+const ALERT_CLOSE_NOTIFY: [u8; 2] = [1, 0];
+
+#[derive(ZeroizeOnDrop)]
+struct RecordIv([u8; 12]);
+
+struct RecordCipher {
+    key: LessSafeKey,
+    iv: RecordIv,
+    seq: u64,
+}
+
+impl RecordCipher {
+    fn from_rustls(seq: u64, secrets: &ConnectionTrafficSecrets) -> Option<Self> {
+        let (alg, key_bytes, iv_bytes): (&'static aead::Algorithm, &[u8], &[u8]) = match secrets {
+            ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
+                (&AES_128_GCM, key.as_ref(), iv.as_ref())
+            }
+            ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
+                (&AES_256_GCM, key.as_ref(), iv.as_ref())
+            }
+            ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
+                (&CHACHA20_POLY1305, key.as_ref(), iv.as_ref())
+            }
+            _ => return None,
+        };
+        let iv: [u8; 12] = iv_bytes.try_into().ok()?;
+        let unbound = UnboundKey::new(alg, key_bytes).ok()?;
+        Some(Self {
+            key: LessSafeKey::new(unbound),
+            iv: RecordIv(iv),
+            seq,
+        })
+    }
+
+    #[inline(always)]
+    fn next_nonce(&mut self) -> io::Result<Nonce> {
+        let seq = self.seq;
+        if seq == u64::MAX {
+            return Err(io::Error::other("TLS 1.3 record sequence number exhausted"));
+        }
+        self.seq = seq + 1;
+        let mut nonce = self.iv.0;
+        let seq_be = seq.to_be_bytes();
+        for i in 0..8 {
+            nonce[4 + i] ^= seq_be[i];
+        }
+        Ok(Nonce::assume_unique_for_key(nonce))
+    }
+}
+
+/// Zero-copy, zero-allocation TLS 1.3 record engine backed directly by `aws-lc-rs`
+/// `LessSafeKey::{seal_out_of_place_scatter, open_separate_gather}` and `rustls::kernel::KernelConnection`
+/// (for RFC 8446 §4.6.3 `KeyUpdate` secret derivation).
+///
+/// Eliminates `rustls`'s per-record 16 KiB `PrefixedPayload` `malloc`/`bzero`/`free` and double
+/// `memmove` on TX, and decrypts directly into the caller's contiguous output slab on RX.
+pub(super) struct DirectTlsEngine {
+    tx: RecordCipher,
+    rx: RecordCipher,
+    kernel: KernelConnection<ServerConnectionData>,
+    tx_limit: u64,
+    negotiated_kx: Option<NamedGroup>,
+    negotiated_cipher: Option<CipherSuite>,
+    pending_hs: Vec<u8>,
+}
+
+impl DirectTlsEngine {
+    /// Converts a completed `UnbufferedServerConnection` (drained to `WriteTraffic` with no
+    /// pending TX data) into a zero-copy `DirectTlsEngine` when `secret_extraction_enabled` is
+    /// true and the negotiated cipher suite is supported. Returns `Ok(None)` (leaving `conn`
+    /// untouched) when secret extraction is disabled or the suite is unsupported.
+    pub(super) fn try_extract(
+        conn: UnbufferedServerConnection,
+        secret_extraction_enabled: bool,
+    ) -> io::Result<Result<Self, UnbufferedServerConnection>> {
+        if !secret_extraction_enabled {
+            return Ok(Err(conn));
+        }
+        let negotiated_kx = conn.negotiated_key_exchange_group().map(|g| g.name());
+        let Some(suite) = conn.negotiated_cipher_suite() else {
+            return Ok(Err(conn));
+        };
+        let negotiated_cipher = Some(suite.suite());
+        let supported = matches!(
+            suite.suite(),
+            CipherSuite::TLS13_AES_128_GCM_SHA256
+                | CipherSuite::TLS13_AES_256_GCM_SHA384
+                | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        );
+        if !supported {
+            return Ok(Err(conn));
+        }
+        let rustls::SupportedCipherSuite::Tls13(tls13_suite) = suite;
+        let tx_limit = tls13_suite.common.confidentiality_limit;
+        let (secrets, kernel) = conn.dangerous_into_kernel_connection().map_err(tls_err)?;
+        let tx = RecordCipher::from_rustls(secrets.tx.0, &secrets.tx.1)
+            .ok_or_else(|| io::Error::other("Unsupported TLS 1.3 TX cipher suite"))?;
+        let rx = RecordCipher::from_rustls(secrets.rx.0, &secrets.rx.1)
+            .ok_or_else(|| io::Error::other("Unsupported TLS 1.3 RX cipher suite"))?;
+        Ok(Ok(Self {
+            tx,
+            rx,
+            kernel,
+            tx_limit,
+            negotiated_kx,
+            negotiated_cipher,
+            pending_hs: Vec::new(),
+        }))
+    }
+
+    #[inline]
+    pub(super) fn negotiated_kx(&self) -> Option<NamedGroup> {
+        self.negotiated_kx
+    }
+
+    #[inline]
+    pub(super) fn negotiated_cipher(&self) -> Option<CipherSuite> {
+        self.negotiated_cipher
+    }
+
+    /// Encrypts a single TLS 1.3 record (`plain` + 1-byte `inner_type` + 16-byte AEAD tag)
+    /// directly into `tx_cipher[*tx_filled..]` with zero allocations and zero intermediate copies.
+    #[inline]
+    fn seal_record_into(
+        &mut self,
+        inner_type: u8,
+        plain: &[u8],
+        tx_cipher: &mut Vec<u8>,
+        tx_filled: &mut usize,
+    ) -> io::Result<()> {
+        debug_assert!(plain.len() <= TLS_RECORD_MAX_PLAINTEXT);
+        let wire_payload_len = plain.len() + 1 + TLS_TAG_LEN;
+        let total_wire = TLS_HEADER_LEN + wire_payload_len;
+        if tx_cipher.len() < *tx_filled + total_wire {
+            tx_cipher.resize(*tx_filled + total_wire, 0);
+        }
+        let hdr = [
+            CONTENT_TYPE_APPLICATION_DATA,
+            0x03,
+            0x03,
+            (wire_payload_len >> 8) as u8,
+            wire_payload_len as u8,
+        ];
+        let nonce = self.tx.next_nonce()?;
+        let out = &mut tx_cipher[*tx_filled..*tx_filled + total_wire];
+        out[..TLS_HEADER_LEN].copy_from_slice(&hdr);
+        let (out_ct, extra_out_and_tag) = out[TLS_HEADER_LEN..].split_at_mut(plain.len());
+        self.tx
+            .key
+            .seal_out_of_place_scatter(
+                nonce,
+                Aad::from(hdr),
+                plain,
+                out_ct,
+                &[inner_type],
+                extra_out_and_tag,
+            )
+            .map_err(|_| io::Error::other("TLS 1.3 record encryption failed"))?;
+        *tx_filled += total_wire;
+        Ok(())
+    }
+
+    /// Emits a TLS 1.3 `KeyUpdate(update_not_requested)` handshake record and advances TX keys.
+    #[cold]
+    #[inline(never)]
+    fn rotate_tx_keys(&mut self, tx_cipher: &mut Vec<u8>, tx_filled: &mut usize) -> io::Result<()> {
+        self.seal_record_into(
+            CONTENT_TYPE_HANDSHAKE,
+            &KEY_UPDATE_NOT_REQUESTED,
+            tx_cipher,
+            tx_filled,
+        )?;
+        let (seq, secrets) = self.kernel.update_tx_secret().map_err(tls_err)?;
+        self.tx = RecordCipher::from_rustls(seq, &secrets)
+            .ok_or_else(|| io::Error::other("Unsupported TLS 1.3 TX cipher on KeyUpdate"))?;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rotate_rx_keys(&mut self) -> io::Result<()> {
+        let (seq, secrets) = self.kernel.update_rx_secret().map_err(tls_err)?;
+        self.rx = RecordCipher::from_rustls(seq, &secrets)
+            .ok_or_else(|| io::Error::other("Unsupported TLS 1.3 RX cipher on KeyUpdate"))?;
+        Ok(())
+    }
+
+    /// Encrypts as much of `plain` as fits into `tx_cipher[*tx_filled..]` (at least one record
+    /// when `tx_cipher` is empty), returning the number of plaintext bytes consumed.
+    #[inline]
+    pub(super) fn encrypt_app_data(
+        &mut self,
+        plain: &[u8],
+        tx_cipher: &mut Vec<u8>,
+        tx_filled: &mut usize,
+    ) -> io::Result<usize> {
+        if plain.is_empty() {
+            return Ok(0);
+        }
+        let avail = tx_cipher.len() - *tx_filled;
+        let max_plain = max_plaintext_for_cipher_space(avail);
+        if max_plain == 0 {
+            tx_cipher.resize(*tx_filled + TLS_RECORD_MAX_WIRE, 0);
+        }
+        let avail = tx_cipher.len() - *tx_filled;
+        let budget = plain
+            .len()
+            .min(max_plaintext_for_cipher_space(avail).max(1));
+
+        let mut offset = 0usize;
+        while offset < budget {
+            if self.tx.seq >= self.tx_limit {
+                self.rotate_tx_keys(tx_cipher, tx_filled)?;
+            }
+            let chunk_len = (budget - offset).min(TLS_RECORD_MAX_PLAINTEXT);
+            let remaining_space = tx_cipher.len() - *tx_filled;
+            if offset > 0 && remaining_space < chunk_len + TLS_RECORD_OVERHEAD {
+                break;
+            }
+            self.seal_record_into(
+                CONTENT_TYPE_APPLICATION_DATA,
+                &plain[offset..offset + chunk_len],
+                tx_cipher,
+                tx_filled,
+            )?;
+            offset += chunk_len;
+        }
+        Ok(offset)
+    }
+
+    /// Encrypts a TLS 1.3 `close_notify` warning alert directly into `tx_cipher`.
+    pub(super) fn encrypt_close_notify(
+        &mut self,
+        tx_cipher: &mut Vec<u8>,
+        tx_filled: &mut usize,
+    ) -> io::Result<()> {
+        if self.tx.seq >= self.tx_limit {
+            self.rotate_tx_keys(tx_cipher, tx_filled)?;
+        }
+        self.seal_record_into(
+            CONTENT_TYPE_ALERT,
+            &ALERT_CLOSE_NOTIFY,
+            tx_cipher,
+            tx_filled,
+        )
+    }
+
+    /// Strips RFC 8446 §5.4 trailing zero padding and extracts `(inner_content_type, payload_len)`.
+    #[inline(always)]
+    fn strip_inner_plaintext(decrypted: &[u8]) -> io::Result<(u8, usize)> {
+        let mut idx = decrypted.len();
+        while idx > 0 {
+            idx -= 1;
+            let b = decrypted[idx];
+            if b != 0 {
+                return Ok((b, idx));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TLS 1.3 inner plaintext missing content type",
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_control_record(
+        &mut self,
+        inner_type: u8,
+        payload: &[u8],
+        tx_cipher: &mut Vec<u8>,
+        tx_pos: &mut usize,
+        tx_filled: &mut usize,
+        peer_closed: &mut bool,
+    ) -> io::Result<()> {
+        match inner_type {
+            CONTENT_TYPE_ALERT => {
+                if payload.len() != 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Malformed TLS 1.3 alert record",
+                    ));
+                }
+                let (level, desc) = (payload[0], payload[1]);
+                if desc == 0 {
+                    *peer_closed = true;
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("TLS 1.3 peer alert (level={level}, desc={desc})"),
+                    ))
+                }
+            }
+            CONTENT_TYPE_HANDSHAKE => {
+                if self.pending_hs.len() + payload.len() > 4096 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Post-handshake TLS 1.3 control message too large",
+                    ));
+                }
+                let slice: &[u8] = if self.pending_hs.is_empty() {
+                    payload
+                } else {
+                    self.pending_hs.extend_from_slice(payload);
+                    &self.pending_hs
+                };
+                let mut pos = 0usize;
+                let mut rotate_rx = false;
+                let mut reply_key_update = false;
+                while slice.len() - pos >= 4 {
+                    let msg_type = slice[pos];
+                    let msg_len = ((slice[pos + 1] as usize) << 16)
+                        | ((slice[pos + 2] as usize) << 8)
+                        | (slice[pos + 3] as usize);
+                    if slice.len() - pos < 4 + msg_len {
+                        break;
+                    }
+                    let body = &slice[pos + 4..pos + 4 + msg_len];
+                    pos += 4 + msg_len;
+                    if msg_type != HANDSHAKE_KEY_UPDATE || body.len() != 1 || body[0] > 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Unexpected post-handshake TLS 1.3 message type {msg_type}"),
+                        ));
+                    }
+                    rotate_rx = true;
+                    if body[0] == 1 {
+                        reply_key_update = true;
+                    }
+                }
+                if self.pending_hs.is_empty() {
+                    if pos < payload.len() {
+                        self.pending_hs.extend_from_slice(&payload[pos..]);
+                    }
+                } else if pos == self.pending_hs.len() {
+                    self.pending_hs.clear();
+                } else if pos > 0 {
+                    self.pending_hs.drain(..pos);
+                }
+                if rotate_rx {
+                    self.rotate_rx_keys()?;
+                }
+                if reply_key_update {
+                    super::stream::reset_tx_if_empty(tx_pos, tx_filled);
+                    self.rotate_tx_keys(tx_cipher, tx_filled)?;
+                }
+                Ok(())
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unexpected TLS 1.3 inner content type {other}"),
+            )),
+        }
+    }
+
+    /// Validates the 5-byte TLS 1.3 record header at `rx_cipher[*rx_pos..]`, skipping any
+    /// legacy middlebox `ChangeCipherSpec` records. Returns `Ok(Some((hdr, rec_len)))` when a
+    /// complete ciphertext record is ready, or `Ok(None)` when more ciphertext bytes are needed.
+    #[inline(always)]
+    fn next_complete_record(
+        rx_cipher: &[u8],
+        rx_pos: &mut usize,
+        rx_needs_more: &mut bool,
+    ) -> io::Result<Option<([u8; 5], usize)>> {
+        loop {
+            let rem = rx_cipher.len() - *rx_pos;
+            if rem < TLS_HEADER_LEN {
+                if rem > 0 {
+                    *rx_needs_more = true;
+                }
+                return Ok(None);
+            }
+            let h = &rx_cipher[*rx_pos..*rx_pos + TLS_HEADER_LEN];
+            let hdr = [h[0], h[1], h[2], h[3], h[4]];
+            let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            if hdr[0] == CONTENT_TYPE_CHANGE_CIPHER_SPEC && rec_len == 1 {
+                if rem < TLS_HEADER_LEN + 1 {
+                    *rx_needs_more = true;
+                    return Ok(None);
+                }
+                if rx_cipher[*rx_pos + TLS_HEADER_LEN] != 0x01 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Invalid TLS 1.3 ChangeCipherSpec payload",
+                    ));
+                }
+                *rx_pos += TLS_HEADER_LEN + 1;
+                continue;
+            }
+            if hdr[0] != CONTENT_TYPE_APPLICATION_DATA {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Unexpected TLS 1.3 outer content type {}", hdr[0]),
+                ));
+            }
+            if hdr[1] != 0x03 || (hdr[2] != 0x03 && hdr[2] != 0x01) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid TLS 1.3 record version",
+                ));
+            }
+            if rec_len > TLS13_MAX_CIPHERTEXT_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TLS 1.3 record overflow",
+                ));
+            }
+            if rec_len < 1 + TLS_TAG_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TLS 1.3 ciphertext record too short",
+                ));
+            }
+            if rem < TLS_HEADER_LEN + rec_len {
+                *rx_needs_more = true;
+                return Ok(None);
+            }
+            return Ok(Some((hdr, rec_len)));
+        }
+    }
+
+    /// Zero-copy decryption from `rx_cipher` directly into an initialized contiguous output
+    /// slice `dst` (e.g., `relay_fast_tls`'s pre-initialized pooled upload slab) via
+    /// `LessSafeKey::open_separate_gather` — zero `memcpy`, zero heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decrypt_into_slice(
+        &mut self,
+        rx_cipher: &mut Vec<u8>,
+        rx_pos: &mut usize,
+        dst: &mut [u8],
+        tx_cipher: &mut Vec<u8>,
+        tx_pos: &mut usize,
+        tx_filled: &mut usize,
+        rx_plain: &mut Vec<u8>,
+        peer_closed: &mut bool,
+        rx_needs_more: &mut bool,
+    ) -> io::Result<usize> {
+        let mut written = 0usize;
+        while !*peer_closed {
+            let Some((hdr, rec_len)) =
+                Self::next_complete_record(rx_cipher, rx_pos, rx_needs_more)?
+            else {
+                break;
+            };
+            let ct_len = rec_len - TLS_TAG_LEN;
+            let dst_rem = dst.len() - written;
+
+            if dst_rem >= ct_len {
+                let nonce = self.rx.next_nonce()?;
+                let body_start = *rx_pos + TLS_HEADER_LEN;
+                let ct = &rx_cipher[body_start..body_start + ct_len];
+                let tag = &rx_cipher[body_start + ct_len..body_start + rec_len];
+                let out_slot = &mut dst[written..written + ct_len];
+                self.rx
+                    .key
+                    .open_separate_gather(nonce, Aad::from(hdr), ct, tag, out_slot)
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "TLS 1.3 record decryption failed",
+                        )
+                    })?;
+                *rx_pos += TLS_HEADER_LEN + rec_len;
+
+                let (inner_type, plain_len) = Self::strip_inner_plaintext(out_slot)?;
+                if inner_type == CONTENT_TYPE_APPLICATION_DATA {
+                    written += plain_len;
+                } else {
+                    self.handle_control_record(
+                        inner_type,
+                        &out_slot[..plain_len],
+                        tx_cipher,
+                        tx_pos,
+                        tx_filled,
+                        peer_closed,
+                    )?;
+                }
+            } else if written > 0 {
+                // Output slab is nearly full; return the decrypted bytes immediately so downstream
+                // writes start without spilling into `rx_plain`.
+                break;
+            } else {
+                // Caller provided a buffer smaller than one record: decrypt in-place inside
+                // `rx_cipher`, copy the prefix into `dst`, and stash the remainder in `rx_plain`.
+                let nonce = self.rx.next_nonce()?;
+                let body_start = *rx_pos + TLS_HEADER_LEN;
+                let decrypted = self
+                    .rx
+                    .key
+                    .open_in_place(
+                        nonce,
+                        Aad::from(hdr),
+                        &mut rx_cipher[body_start..body_start + rec_len],
+                    )
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "TLS 1.3 record decryption failed",
+                        )
+                    })?;
+                let (inner_type, plain_len) = Self::strip_inner_plaintext(decrypted)?;
+                *rx_pos += TLS_HEADER_LEN + rec_len;
+                if inner_type == CONTENT_TYPE_APPLICATION_DATA {
+                    let payload = &rx_cipher[body_start..body_start + plain_len];
+                    let take = payload.len().min(dst.len());
+                    dst[..take].copy_from_slice(&payload[..take]);
+                    written += take;
+                    if take < payload.len() {
+                        rx_plain.extend_from_slice(&payload[take..]);
+                    }
+                } else {
+                    let mut ctrl = [0u8; 64];
+                    if plain_len <= ctrl.len() {
+                        ctrl[..plain_len]
+                            .copy_from_slice(&rx_cipher[body_start..body_start + plain_len]);
+                        self.handle_control_record(
+                            inner_type,
+                            &ctrl[..plain_len],
+                            tx_cipher,
+                            tx_pos,
+                            tx_filled,
+                            peer_closed,
+                        )?;
+                    } else {
+                        let owned = rx_cipher[body_start..body_start + plain_len].to_vec();
+                        self.handle_control_record(
+                            inner_type,
+                            &owned,
+                            tx_cipher,
+                            tx_pos,
+                            tx_filled,
+                            peer_closed,
+                        )?;
+                    }
+                }
+                break;
+            }
+        }
+
+        if *rx_pos >= rx_cipher.len() {
+            rx_cipher.clear();
+            *rx_pos = 0;
+            *rx_needs_more = false;
+        }
+        Ok(written)
+    }
+
+    /// Decrypts complete records from `rx_cipher` into a generic `tokio::io::ReadBuf`
+    /// (in-place decrypt inside `rx_cipher` with zero allocations).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decrypt_into_read_buf(
+        &mut self,
+        rx_cipher: &mut Vec<u8>,
+        rx_pos: &mut usize,
+        buf: &mut ReadBuf<'_>,
+        tx_cipher: &mut Vec<u8>,
+        tx_pos: &mut usize,
+        tx_filled: &mut usize,
+        rx_plain: &mut Vec<u8>,
+        peer_closed: &mut bool,
+        rx_needs_more: &mut bool,
+    ) -> io::Result<usize> {
+        let mut written = 0usize;
+        while !*peer_closed {
+            let Some((hdr, rec_len)) =
+                Self::next_complete_record(rx_cipher, rx_pos, rx_needs_more)?
+            else {
+                break;
+            };
+            let ct_len = rec_len - TLS_TAG_LEN;
+            if written > 0 && buf.remaining() < ct_len {
+                break;
+            }
+            let nonce = self.rx.next_nonce()?;
+            let body_start = *rx_pos + TLS_HEADER_LEN;
+            let decrypted = self
+                .rx
+                .key
+                .open_in_place(
+                    nonce,
+                    Aad::from(hdr),
+                    &mut rx_cipher[body_start..body_start + rec_len],
+                )
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TLS 1.3 record decryption failed",
+                    )
+                })?;
+            let (inner_type, plain_len) = Self::strip_inner_plaintext(decrypted)?;
+            *rx_pos += TLS_HEADER_LEN + rec_len;
+
+            if inner_type == CONTENT_TYPE_APPLICATION_DATA {
+                let payload = &rx_cipher[body_start..body_start + plain_len];
+                let take = payload.len().min(buf.remaining());
+                if take > 0 {
+                    buf.put_slice(&payload[..take]);
+                    written += take;
+                }
+                if take < payload.len() {
+                    rx_plain.extend_from_slice(&payload[take..]);
+                    break;
+                }
+            } else {
+                let mut ctrl = [0u8; 64];
+                if plain_len <= ctrl.len() {
+                    ctrl[..plain_len]
+                        .copy_from_slice(&rx_cipher[body_start..body_start + plain_len]);
+                    self.handle_control_record(
+                        inner_type,
+                        &ctrl[..plain_len],
+                        tx_cipher,
+                        tx_pos,
+                        tx_filled,
+                        peer_closed,
+                    )?;
+                } else {
+                    let owned = rx_cipher[body_start..body_start + plain_len].to_vec();
+                    self.handle_control_record(
+                        inner_type,
+                        &owned,
+                        tx_cipher,
+                        tx_pos,
+                        tx_filled,
+                        peer_closed,
+                    )?;
+                }
+            }
+        }
+
+        if *rx_pos >= rx_cipher.len() {
+            rx_cipher.clear();
+            *rx_pos = 0;
+            *rx_needs_more = false;
+        }
+        Ok(written)
+    }
+}
