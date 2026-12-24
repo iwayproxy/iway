@@ -274,6 +274,38 @@ password = "{password}"
     }
     assert_eq!(seen_burst.len(), BURST_COUNT);
 
+    // 3c. QUIC-mode UDP relay (`UdpRelayMode::Quic` over unidirectional QUIC streams).
+    let mut quic_udp_buf = BytesMut::new();
+    TuicHeader::new(TuicCommandType::Packet).write_to(&mut quic_udp_buf);
+    quic_udp_buf.put_u16(2); // assoc_id = 2
+    quic_udp_buf.put_u16(1); // pkt_id = 1
+    quic_udp_buf.put_u8(1); // frag_total
+    quic_udp_buf.put_u8(0); // frag_id
+    quic_udp_buf.put_u16(19); // size
+    TuicAddress::Socket(udp_echo_addr).write_to_buf(&mut quic_udp_buf);
+    quic_udp_buf.put_slice(b"hello-tuic-quic-udp");
+    let mut udp_uni_send = conn.open_uni().await.unwrap();
+    udp_uni_send.write_all(&quic_udp_buf).await.unwrap();
+    udp_uni_send.finish().unwrap();
+
+    let mut udp_uni_recv = tokio::time::timeout(Duration::from_secs(5), conn.accept_uni())
+        .await
+        .expect("timed out waiting for TUIC QUIC-mode UDP reply uni-stream")
+        .unwrap();
+    let quic_udp_reply =
+        tokio::time::timeout(Duration::from_secs(5), udp_uni_recv.read_to_end(2048))
+            .await
+            .unwrap()
+            .unwrap();
+    let TuicCommand::Packet(quic_pkt) =
+        TuicCommand::parse_bytes(bytes::Bytes::from(quic_udp_reply)).unwrap()
+    else {
+        panic!("expected TUIC Packet on QUIC-mode UDP uni-stream");
+    };
+    assert_eq!(quic_pkt.assoc_id, 2);
+    assert_eq!(quic_pkt.payload.as_ref(), b"hello-tuic-quic-udp");
+    assert_eq!(quic_pkt.address, TuicAddress::Socket(udp_echo_addr));
+
     // 4. Failed TCP Connect must send QUIC RESET_STREAM promptly (not a clean 0-byte EOF or hang).
     let closed_port = {
         let tmp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -974,5 +1006,138 @@ auth_timeout = 3
     conn.close(0u32.into(), b"done");
     endpoint.wait_idle().await;
     manager.stop().await.unwrap();
+    tcp_echo_task.abort();
+}
+
+#[tokio::test]
+async fn tuic_v5_invalid_auth_banned_ip_rejection_and_graceful_stop_mid_transfer() {
+    let (cert_path, key_path) = repo_cert_paths();
+    let user_uuid = Uuid::parse_str("e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b").unwrap();
+    let password = "tuic-autoban-password";
+
+    let toml_cfg = format!(
+        r#"
+[tuic]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[tuic.users]]
+uuid = "{user_uuid}"
+password = "{password}"
+
+[runtime]
+auth_timeout = 3
+shutdown_grace_period = 1
+
+[security]
+auto_ban_enabled = true
+max_failures = 2
+window_secs = 60
+ban_duration_secs = 60
+block_private_outbound = false
+"#
+    );
+    let config: Config = toml::from_str(&toml_cfg).unwrap();
+    let (_tx, rx) = watch::channel(());
+    let manager = ServerManager::new_with_config(Arc::new(config), Some(rx)).unwrap();
+    manager.init().await.unwrap();
+    manager.start().await.unwrap();
+
+    let tuic_addr = bound_addr_for(&manager, "TUIC v5");
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
+
+    let client_tls = build_pq_tls_client_config(vec![b"h3".to_vec()]);
+    let quic_client =
+        quinn::crypto::rustls::QuicClientConfig::try_from((*client_tls).clone()).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
+
+    // 1. Invalid auth attempts must be rejected, counted, and never auto-ban loopback.
+    for _ in 0..2 {
+        let conn = endpoint
+            .connect(tuic_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let mut wrong_token = [0u8; 32];
+        conn.export_keying_material(&mut wrong_token, user_uuid.as_bytes(), b"wrong-password")
+            .unwrap();
+        let mut auth_buf = BytesMut::with_capacity(50);
+        TuicHeader::new(TuicCommandType::Authenticate).write_to(&mut auth_buf);
+        auth_buf.put_slice(user_uuid.as_bytes());
+        auth_buf.put_slice(&wrong_token);
+        let mut auth_uni = conn.open_uni().await.unwrap();
+        auth_uni.write_all(&auth_buf).await.unwrap();
+        auth_uni.finish().unwrap();
+        // Wait for server to close the rejected connection.
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    }
+
+    let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    assert!(manager.metrics().snapshot().tuic.auth_failures >= 2);
+    assert!(
+        !manager.security().is_ip_banned(loopback),
+        "loopback must remain exempt from automatic banning"
+    );
+
+    // 2. While explicitly banned, new QUIC handshakes from 127.0.0.1 are ignored by TUIC.
+    manager
+        .security()
+        .ban_ip(loopback, 60, "e2e-manual-ban", false);
+    assert!(manager.security().is_ip_banned(loopback));
+    let banned_attempt = tokio::time::timeout(
+        Duration::from_millis(250),
+        endpoint.connect(tuic_addr, "localhost").unwrap(),
+    )
+    .await;
+    assert!(
+        banned_attempt.is_err(),
+        "banned client must not complete QUIC handshake"
+    );
+    assert!(
+        manager.security().banned_rejections() >= 1,
+        "banned QUIC attempt must increment banned_rejections"
+    );
+
+    // 3. Unban, open a live TCP relay, then trigger ServerManager::stop() mid-transfer.
+    assert!(manager.security().unban_ip(loopback));
+    let conn = endpoint
+        .connect(tuic_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let mut token = [0u8; 32];
+    conn.export_keying_material(&mut token, user_uuid.as_bytes(), password.as_bytes())
+        .unwrap();
+    let mut auth_buf = BytesMut::with_capacity(50);
+    TuicHeader::new(TuicCommandType::Authenticate).write_to(&mut auth_buf);
+    auth_buf.put_slice(user_uuid.as_bytes());
+    auth_buf.put_slice(&token);
+    let mut auth_uni = conn.open_uni().await.unwrap();
+    auth_uni.write_all(&auth_buf).await.unwrap();
+    auth_uni.finish().unwrap();
+
+    let (mut bi_send, mut bi_recv) = conn.open_bi().await.unwrap();
+    let mut connect_buf = BytesMut::new();
+    TuicHeader::new(TuicCommandType::Connect).write_to(&mut connect_buf);
+    TuicAddress::Socket(tcp_echo_addr).write_to_buf(&mut connect_buf);
+    connect_buf.put_slice(b"mid-transfer");
+    bi_send.write_all(&connect_buf).await.unwrap();
+
+    let mut echo = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(2), bi_recv.read_exact(&mut echo))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echo, b"mid-transfer");
+
+    // Keep the relay stream open and verify graceful stop completes promptly.
+    tokio::time::timeout(Duration::from_secs(3), manager.stop())
+        .await
+        .expect("ServerManager::stop must complete cleanly even with an active relay")
+        .unwrap();
+
     tcp_echo_task.abort();
 }

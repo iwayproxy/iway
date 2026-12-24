@@ -1,13 +1,24 @@
-pub mod authenticate;
-pub mod common;
 pub mod config;
-pub mod metrics;
-pub mod net;
-pub mod processor;
-pub mod protocol;
-pub mod runtime;
-pub mod security;
 pub mod server;
+
+// Crate-internal modules exported for integration tests, property tests, and Criterion
+// benchmarks; not part of the stable public library API.
+#[doc(hidden)]
+pub mod authenticate;
+#[doc(hidden)]
+pub mod common;
+#[doc(hidden)]
+pub mod metrics;
+#[doc(hidden)]
+pub mod net;
+#[doc(hidden)]
+pub mod processor;
+#[doc(hidden)]
+pub mod protocol;
+#[doc(hidden)]
+pub mod runtime;
+#[doc(hidden)]
+pub mod security;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GIT_COMMIT: &str = env!("IWAY_GIT_COMMIT");

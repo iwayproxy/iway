@@ -17,8 +17,8 @@ use std::task::{Context, Poll};
 /// 2. Uses zero-`bzero` `MaybeUninit` `sendmsg_x` / `sendto` fast paths on macOS (sharing one
 ///    24-byte `cmsg` across all segments in a batch or omitting `cmsg` completely when
 ///    `ecn.is_none() && src_ip.is_none()`) and direct `sendto` for single-segment sends on Linux.
-/// 3. Tracks `readable_armed` so `poll_recv` executes only 1 `recvmsg_x`/`recvmmsg` syscall on
-///    empty drains instead of 2 while preserving the direct fast path before `kevent`/`epoll_wait`.
+/// 3. Tracks `readable_armed` so `poll_recv` clears Tokio's cached readiness bit on the first
+///    `WouldBlock` after wakeup and falls back to direct `recv` + `poll_recv_ready` while unarmed.
 #[derive(Debug)]
 struct FastQuicUdpSocket {
     io: tokio::net::UdpSocket,
@@ -105,6 +105,7 @@ mod fast_send {
     ) -> libc::socklen_t {
         match addr {
             SocketAddr::V4(v4) => {
+                // SAFETY: `libc::sockaddr_in` is a POD C struct.
                 let mut sin: libc::sockaddr_in = unsafe { mem::zeroed() };
                 sin.sin_len = mem::size_of::<libc::sockaddr_in>() as u8;
                 sin.sin_family = libc::AF_INET as libc::sa_family_t;
@@ -112,12 +113,14 @@ mod fast_send {
                 sin.sin_addr = libc::in_addr {
                     s_addr: u32::from_ne_bytes(v4.ip().octets()),
                 };
+                // SAFETY: `sockaddr_storage` is large enough and properly aligned for `sockaddr_in`.
                 unsafe {
                     storage.as_mut_ptr().cast::<libc::sockaddr_in>().write(sin);
                 }
                 mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
             }
             SocketAddr::V6(v6) => {
+                // SAFETY: `libc::sockaddr_in6` is a POD C struct.
                 let mut sin6: libc::sockaddr_in6 = unsafe { mem::zeroed() };
                 sin6.sin6_len = mem::size_of::<libc::sockaddr_in6>() as u8;
                 sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
@@ -127,6 +130,7 @@ mod fast_send {
                     s6_addr: v6.ip().octets(),
                 };
                 sin6.sin6_scope_id = v6.scope_id();
+                // SAFETY: `sockaddr_storage` is large enough and properly aligned for `sockaddr_in6`.
                 unsafe {
                     storage
                         .as_mut_ptr()
@@ -211,22 +215,33 @@ mod fast_send {
                 let val: libc::c_int = ecn as libc::c_int;
                 let data_len = mem::size_of::<libc::c_int>() as libc::c_uint;
                 // SAFETY: `SingleCmsgBuf` is 8-byte aligned and 32 bytes >= `CMSG_SPACE(4)` (16B).
-                unsafe {
+                let cmsg_space = unsafe { libc::CMSG_SPACE(data_len) as libc::socklen_t };
+                if (cmsg_space as usize) > mem::size_of::<SingleCmsgBuf>() {
+                    return inner.send(io_sock.into(), transmit);
+                }
+                let encoded = unsafe {
                     let cmsg_len = libc::CMSG_LEN(data_len) as libc::socklen_t;
-                    let cmsg_space = libc::CMSG_SPACE(data_len) as libc::socklen_t;
                     let mut dummy: libc::msghdr = mem::zeroed();
                     dummy.msg_control = cmsg_buf.0.as_mut_ptr().cast();
                     dummy.msg_controllen = cmsg_space;
                     let hdr = libc::CMSG_FIRSTHDR(&dummy);
-                    (*hdr).cmsg_level = level;
-                    (*hdr).cmsg_type = ty;
-                    (*hdr).cmsg_len = cmsg_len;
-                    ptr::copy_nonoverlapping(
-                        (&val as *const libc::c_int).cast::<u8>(),
-                        libc::CMSG_DATA(hdr),
-                        mem::size_of::<libc::c_int>(),
-                    );
-                    (cmsg_buf.0.as_mut_ptr().cast(), cmsg_space)
+                    if hdr.is_null() {
+                        None
+                    } else {
+                        (*hdr).cmsg_level = level;
+                        (*hdr).cmsg_type = ty;
+                        (*hdr).cmsg_len = cmsg_len;
+                        ptr::copy_nonoverlapping(
+                            (&val as *const libc::c_int).cast::<u8>(),
+                            libc::CMSG_DATA(hdr),
+                            mem::size_of::<libc::c_int>(),
+                        );
+                        Some((cmsg_buf.0.as_mut_ptr().cast(), cmsg_space))
+                    }
+                };
+                match encoded {
+                    Some(pair) => pair,
+                    None => return inner.send(io_sock.into(), transmit),
                 }
             }
         };
@@ -239,6 +254,7 @@ mod fast_send {
 
         let mut cnt = 0usize;
         if contents.is_empty() {
+            // SAFETY: `BATCH_SIZE >= 1`, so slot 0 of `iovs` and `hdrs` is in-bounds and aligned.
             unsafe {
                 iovs_ptr.write(libc::iovec {
                     iov_base: ptr::null_mut(),
@@ -258,6 +274,7 @@ mod fast_send {
             cnt = 1;
         } else {
             for (i, chunk) in contents.chunks(segment_size).enumerate() {
+                // SAFETY: `seg_count <= BATCH_SIZE`, so `i < BATCH_SIZE` is in-bounds for both arrays.
                 unsafe {
                     let iov_slot = iovs_ptr.add(i);
                     iov_slot.write(libc::iovec {
@@ -318,11 +335,10 @@ mod fast_send {
         }
 
         let mut addr_storage = MaybeUninit::<libc::sockaddr_storage>::uninit();
-        // SAFETY: `socket_addr_to_sockaddr` writes the appropriate `sockaddr_in`/`sockaddr_in6`.
-        let addr_len = unsafe {
-            let storage_ref = &mut *addr_storage.as_mut_ptr();
-            crate::net::udp_batch::socket_addr_to_sockaddr(transmit.destination, storage_ref)
-        };
+        let addr_len = crate::net::udp_batch::socket_addr_to_sockaddr_uninit(
+            transmit.destination,
+            &mut addr_storage,
+        );
         let fd = io_sock.as_raw_fd();
         loop {
             // SAFETY: `transmit.contents` and `addr_storage` are valid for the `sendto` syscall.
@@ -483,16 +499,10 @@ fn is_transient_quic_recv_error(err: &io::Error) -> bool {
     }
     #[cfg(unix)]
     {
-        // EMSGSIZE, ENOBUFS, ENOMEM (Linux/BSD/macOS numeric values via ErrorKind or raw codes)
-        #[cfg(target_os = "linux")]
         if matches!(
             err.raw_os_error(),
             Some(libc::EMSGSIZE | libc::ENOBUFS | libc::ENOMEM)
         ) {
-            return true;
-        }
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-        if matches!(err.raw_os_error(), Some(40 | 55 | 12)) {
             return true;
         }
     }

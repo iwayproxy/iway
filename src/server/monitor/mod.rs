@@ -183,11 +183,16 @@ impl MonitorServer {
 
         let app = build_router(state);
         let shutdown = self.shutdown.clone();
+        let max_http_conns = self.max_clients.saturating_mul(4).clamp(32, 256);
+        let bounded_listener = BoundedMonitorListener {
+            inner: listener,
+            slots: Arc::new(Semaphore::new(max_http_conns)),
+        };
 
         self.server_task = Some(tokio::spawn(async move {
             axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
+                bounded_listener,
+                app.into_make_service_with_connect_info::<MonitorPeerAddr>(),
             )
             .with_graceful_shutdown(async move {
                 shutdown.cancelled().await;
@@ -279,6 +284,153 @@ impl MonitorServer {
             "[Monitor] Hot-reloaded auth token, theme ({}), and refresh_interval ({:?})",
             staged.theme, self.refresh_interval
         );
+    }
+}
+
+/// Bounded `TcpListener` wrapper for `axum::serve` that caps concurrent HTTP connections
+/// and enforces an initial HTTP header read deadline to neutralize Slowloris probes.
+const MONITOR_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MonitorPeerAddr(pub(super) SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, BoundedMonitorListener>>
+    for MonitorPeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, BoundedMonitorListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+struct BoundedMonitorListener {
+    inner: TcpListener,
+    slots: Arc<Semaphore>,
+}
+
+struct BoundedMonitorStream {
+    inner: tokio::net::TcpStream,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    header_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    header_tail: [u8; 3],
+    header_tail_len: usize,
+}
+
+impl BoundedMonitorStream {
+    fn new(inner: tokio::net::TcpStream, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self {
+            inner,
+            _permit: permit,
+            header_deadline: Some(Box::pin(tokio::time::sleep(MONITOR_HEADER_READ_TIMEOUT))),
+            header_tail: [0u8; 3],
+            header_tail_len: 0,
+        }
+    }
+
+    fn scan_header_end(&mut self, chunk: &[u8]) {
+        if self.header_deadline.is_none() || chunk.is_empty() {
+            return;
+        }
+        let mut window = [0u8; 4];
+        let mut len = self.header_tail_len;
+        window[..len].copy_from_slice(&self.header_tail[..len]);
+        for &b in chunk {
+            if len < 4 {
+                window[len] = b;
+                len += 1;
+            } else {
+                window.copy_within(1.., 0);
+                window[3] = b;
+            }
+            if len == 4 && window == *b"\r\n\r\n" {
+                self.header_deadline = None;
+                return;
+            }
+        }
+        let keep = len.min(3);
+        self.header_tail[..keep].copy_from_slice(&window[len - keep..len]);
+        self.header_tail_len = keep;
+    }
+}
+
+impl tokio::io::AsyncRead for BoundedMonitorStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        match std::pin::Pin::new(&mut self.inner).poll_read(cx, buf) {
+            std::task::Poll::Ready(Ok(())) => {
+                let newly_read = &buf.filled()[before..];
+                self.scan_header_end(newly_read);
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Pending => {
+                if let Some(deadline) = self.header_deadline.as_mut()
+                    && deadline.as_mut().poll(cx).is_ready()
+                {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "monitor HTTP request header read timed out",
+                    )));
+                }
+                std::task::Poll::Pending
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedMonitorStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl axum::serve::Listener for BoundedMonitorListener {
+    type Io = BoundedMonitorStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let Ok(permit) = Arc::clone(&self.slots).acquire_owned().await else {
+                std::future::pending::<()>().await;
+                unreachable!();
+            };
+            match self.inner.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (BoundedMonitorStream::new(stream, permit), addr);
+                }
+                Err(err) => {
+                    drop(permit);
+                    debug!("[Monitor] Accept error: {err}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
     }
 }
 
@@ -541,14 +693,8 @@ theme = "midnight"
         let metrics = app.metrics();
         metrics.register_server("TUIC v5", "[::]:443", "Running");
         metrics.register_server("Trojan", "[::]:8443", "Stopped");
-        metrics
-            .trojan
-            .udp_packets_tx
-            .fetch_add(7, std::sync::atomic::Ordering::Relaxed);
-        metrics
-            .trojan
-            .udp_packets_rx
-            .fetch_add(11, std::sync::atomic::Ordering::Relaxed);
+        metrics.trojan.udp_packets_tx.add(7);
+        metrics.trojan.udp_packets_rx.add(11);
         metrics
             .tuic
             .max_connections
@@ -585,5 +731,147 @@ theme = "nord"
         assert!(prom.contains("iway_trojan_udp_packets_rx_total 11"));
         assert!(prom.contains("iway_server_up{server=\"TUIC v5\"} 1"));
         assert!(prom.contains("iway_server_up{server=\"Trojan\"} 0"));
+    }
+
+    #[tokio::test]
+    async fn monitor_healthz_degraded_and_invalid_security_ip_returns_400() {
+        let app = Arc::new(AppContext::new());
+        app.metrics()
+            .register_server("TUIC v5", "[::]:443", "Stopped");
+        let mon = TestMonitor::spawn(Arc::clone(&app), None).await;
+        let host = format!("Host: 127.0.0.1:{}\r\n", mon.addr.port());
+
+        let health = mon.get("/healthz", &host).await;
+        assert!(
+            health.starts_with("HTTP/1.1 503"),
+            "expected 503, got {health}"
+        );
+        assert!(health.contains("\"status\":\"degraded\""));
+
+        let bad_ban = mon
+            .post_json("/api/security/ban", &host, r#"{"ip":"not-an-ip"}"#)
+            .await;
+        assert!(
+            bad_ban.starts_with("HTTP/1.1 400"),
+            "expected 400, got {bad_ban}"
+        );
+
+        let bad_unban = mon
+            .post_json("/api/security/unban", &host, r#"{"ip":"999.999.1.1"}"#)
+            .await;
+        assert!(
+            bad_unban.starts_with("HTTP/1.1 400"),
+            "expected 400, got {bad_unban}"
+        );
+
+        mon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn monitor_sse_streams_events_caps_clients_and_revokes_on_reload() {
+        let app = Arc::new(AppContext::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let (tx, _rx) = broadcast::channel::<Arc<str>>(8);
+        let sse_revocation = Arc::new(ArcSwap::from_pointee(shutdown.child_token()));
+        let state = MonitorState {
+            app,
+            tx: tx.clone(),
+            auth_token: Arc::new(ArcSwapOption::new(None)),
+            auth_rate: Arc::new(AuthRateLimiter::new()),
+            sse_slots: Arc::new(Semaphore::new(1)),
+            sse_revocation: Arc::clone(&sse_revocation),
+            default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
+        };
+        let server_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                server_shutdown.cancelled().await;
+            })
+            .await
+            .unwrap();
+        });
+
+        let mut sse1 = TcpStream::connect(addr).await.unwrap();
+        sse1.write_all(
+            format!(
+                "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        // Read initial headers + `event: init` frame.
+        let mut init_buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !String::from_utf8_lossy(&init_buf).contains("event: init") {
+            let n = tokio::time::timeout_at(deadline, sse1.read(&mut chunk))
+                .await
+                .expect("timed out waiting for SSE init event")
+                .unwrap();
+            assert!(n > 0, "SSE stream closed before init event");
+            init_buf.extend_from_slice(&chunk[..n]);
+        }
+        let init_text = String::from_utf8_lossy(&init_buf);
+        assert!(init_text.starts_with("HTTP/1.1 200"));
+        assert!(init_text.contains("text/event-stream"));
+
+        // Second concurrent SSE client must hit the max_clients=1 cap with 503.
+        let mut sse2 = TcpStream::connect(addr).await.unwrap();
+        sse2.write_all(
+            format!(
+                "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp2 = String::new();
+        tokio::time::timeout(Duration::from_secs(2), sse2.read_to_string(&mut resp2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            resp2.starts_with("HTTP/1.1 503"),
+            "expected 503, got {resp2}"
+        );
+
+        // Broadcast a live tick and verify delivery.
+        let _ = tx.send(Arc::from(r#"{"tick":1}"#));
+        let mut tick_buf = Vec::new();
+        let tick_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !String::from_utf8_lossy(&tick_buf).contains("event: tick") {
+            let n = tokio::time::timeout_at(tick_deadline, sse1.read(&mut chunk))
+                .await
+                .expect("timed out waiting for SSE tick event")
+                .unwrap();
+            assert!(n > 0, "SSE stream closed before tick event");
+            tick_buf.extend_from_slice(&chunk[..n]);
+        }
+        assert!(String::from_utf8_lossy(&tick_buf).contains(r#"{"tick":1}"#));
+
+        // Revoking SSE token (as auth_token hot-reload does) must terminate the active stream.
+        let prev = sse_revocation.swap(Arc::new(shutdown.child_token()));
+        prev.cancel();
+        let mut drained = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), sse1.read_to_end(&mut drained))
+            .await
+            .expect("SSE stream must close promptly on revocation")
+            .unwrap();
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

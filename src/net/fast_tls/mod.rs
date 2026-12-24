@@ -120,16 +120,16 @@ pub(super) fn release_tx_slab(buf: Vec<u8>) {
 /// on pool hit, allowing `LessSafeKey::open_separate_gather` to decrypt directly from
 /// `rx_cipher` into the contiguous upload slab with zero `memcpy`.
 #[inline]
-pub(super) fn acquire_upload_slab(min_len: usize) -> Vec<u8> {
+pub(crate) fn acquire_upload_slab(min_len: usize) -> Vec<u8> {
     buf_pool::acquire_len(&TLS_UPLOAD_SLAB_POOL, min_len)
 }
 
 #[inline]
-pub(super) fn release_upload_slab(buf: Vec<u8>) {
+pub(crate) fn release_upload_slab(buf: Vec<u8>) {
     buf_pool::release_len(
         &TLS_UPLOAD_SLAB_POOL,
         buf,
-        1,
+        64 * 1024,
         MAX_POOLED_SLAB_CAP,
         POOL_MAX_SLABS_PER_THREAD,
     );
@@ -493,5 +493,143 @@ mod tests {
             server_task.await.unwrap();
             assert_eq!(got_down, reply);
         }
+    }
+
+    #[test]
+    fn direct_tls_rejects_oversized_inner_plaintext() {
+        let mut exact = vec![0xAB; TLS_RECORD_MAX_PLAINTEXT + 1];
+        exact[TLS_RECORD_MAX_PLAINTEXT] = 0x17;
+        assert_eq!(
+            direct::DirectTlsEngine::strip_inner_plaintext(&exact).unwrap(),
+            (0x17, TLS_RECORD_MAX_PLAINTEXT)
+        );
+
+        let mut oversized = vec![0xAB; TLS_RECORD_MAX_PLAINTEXT + 2];
+        oversized[TLS_RECORD_MAX_PLAINTEXT + 1] = 0x17;
+        let err = direct::DirectTlsEngine::strip_inner_plaintext(&oversized).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn direct_tls_rejects_unflushed_key_update_flood() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct GateWriteIo<S> {
+            inner: S,
+            stall_writes: Arc<AtomicBool>,
+        }
+
+        impl<S: AsyncRead + Unpin> AsyncRead for GateWriteIo<S> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl<S: AsyncWrite + Unpin> AsyncWrite for GateWriteIo<S> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.stall_writes.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.stall_writes.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let certs = load_certs(&dir.join("server.crt")).unwrap();
+        let key = load_key(&dir.join("server.key")).unwrap();
+        let resolver = Arc::new(PeerAwareCertResolver::new(
+            build_certified_key(certs, key).unwrap(),
+        ));
+        let server_cfg = Arc::new(build_tls_server_config(resolver).unwrap());
+        let acceptor = FastTlsAcceptor::new(server_cfg);
+
+        let prov = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&prov))
+                .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(prov)))
+                .with_no_client_auth(),
+        );
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        let (client_io, server_raw) = tokio::io::duplex(64 * 1024);
+        let stall_writes = Arc::new(AtomicBool::new(false));
+        let server_io = GateWriteIo {
+            inner: server_raw,
+            stall_writes: Arc::clone(&stall_writes),
+        };
+
+        let stall_for_server = Arc::clone(&stall_writes);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let mut tls = acceptor.accept(server_io).await.unwrap();
+            assert!(tls.uses_direct_engine());
+            // Simulate a peer that stops reading from TCP so KeyUpdate replies cannot flush.
+            stall_for_server.store(true, Ordering::Release);
+            let _ = ready_tx.send(());
+            let mut buf = [0u8; 64];
+            loop {
+                match tls.read(&mut buf).await {
+                    Ok(0) => return Ok(()),
+                    Ok(_) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        });
+
+        let mut client = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .unwrap();
+        ready_rx.await.unwrap();
+
+        // Trigger > MAX_UNFLUSHED_KEY_UPDATES KeyUpdate(update_requested=1) records.
+        for _ in 0..16 {
+            client.get_mut().1.refresh_traffic_keys().unwrap();
+            if client.write_all(b"x").await.is_err() {
+                break;
+            }
+            if client.flush().await.is_err() {
+                break;
+            }
+        }
+
+        let server_err = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server_task timed out")
+            .unwrap()
+            .unwrap_err();
+        drop(client);
+        assert_eq!(server_err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

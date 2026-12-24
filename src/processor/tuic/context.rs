@@ -39,6 +39,7 @@ pub(crate) struct RuntimeContext {
     notifier: OneShotNotifier,
     udp_sessions: Arc<UdpSessionMap>,
     udp: UdpSessionSettings,
+    global_udp_sessions: Option<Arc<Semaphore>>,
     task_slots: Arc<Semaphore>,
     app: Option<Arc<AppContext>>,
     incoming: Option<Arc<IncomingConnEntry>>,
@@ -62,6 +63,7 @@ impl RuntimeContext {
             // cut per-connection memory ~16x vs DashMap::new()'s 64 SipHash shards.
             udp_sessions: Arc::new(DashMap::with_hasher_and_shard_amount(FxBuildHasher, 4)),
             udp,
+            global_udp_sessions: None,
             task_slots: Arc::new(Semaphore::new(max_tasks_per_connection.max(1))),
             app,
             incoming,
@@ -70,6 +72,11 @@ impl RuntimeContext {
             auth_recorded: AtomicBool::new(false),
             session_gate: Mutex::new(()),
         }
+    }
+
+    pub(crate) fn with_global_udp_sessions(mut self, slots: Arc<Semaphore>) -> Self {
+        self.global_udp_sessions = Some(slots);
+        self
     }
 
     pub(crate) fn socket_timeout(&self) -> Duration {
@@ -238,7 +245,21 @@ impl RuntimeContext {
             anyhow::bail!("TUIC UDP association session limit reached");
         }
 
-        let session = UdpSession::with_metrics(
+        let global_permit = match &self.global_udp_sessions {
+            Some(slots) => match Arc::clone(slots).try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    warn!(
+                        associate_id,
+                        "Global TUIC UDP association session limit reached"
+                    );
+                    anyhow::bail!("Global TUIC UDP association session limit reached");
+                }
+            },
+            None => None,
+        };
+
+        let mut session = UdpSession::with_metrics(
             self.udp.max_reassembly_bytes,
             self.udp.session_timeout,
             self.udp.socket_timeout,
@@ -247,6 +268,9 @@ impl RuntimeContext {
             self.incoming.clone(),
         )
         .with_registry(Arc::downgrade(&self.udp_sessions));
+        if let Some(permit) = global_permit {
+            session = session.with_global_permit(permit);
+        }
         self.udp_sessions.insert(associate_id, session.clone());
         Ok(session)
     }
@@ -273,9 +297,38 @@ impl RuntimeContext {
     pub fn close_all_sessions(&self) {
         let _gate = self.session_gate.lock();
         for entry in self.udp_sessions.iter() {
-            entry.value().close();
+            let session = entry.value();
+            session.close();
+            for handle in session.take_recv_tasks() {
+                handle.abort();
+            }
         }
         self.udp_sessions.clear();
+    }
+
+    /// Closes all UDP sessions and awaits their tracked `run_udp_recv_loop` tasks (with a
+    /// bounded abort fallback) before the connection task releases its permit.
+    pub(crate) async fn close_all_sessions_async(&self) {
+        let handles = {
+            let _gate = self.session_gate.lock();
+            let mut all_handles = Vec::new();
+            for entry in self.udp_sessions.iter() {
+                let session = entry.value();
+                session.close();
+                all_handles.extend(session.take_recv_tasks());
+            }
+            self.udp_sessions.clear();
+            all_handles
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let drain = async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
     }
 }
 
@@ -431,5 +484,21 @@ mod tests {
         assert!(context.get_session(2).is_ok());
         assert_eq!(context.udp_sessions.len(), 1);
         assert!(context.udp_sessions.contains_key(&2));
+    }
+
+    #[test]
+    fn enforces_global_udp_session_limit_and_releases_on_close() {
+        let global = Arc::new(Semaphore::new(2));
+        let ctx_a =
+            context(Duration::from_secs(30), 8).with_global_udp_sessions(Arc::clone(&global));
+        let ctx_b =
+            context(Duration::from_secs(30), 8).with_global_udp_sessions(Arc::clone(&global));
+
+        assert!(ctx_a.get_session(1).is_ok());
+        assert!(ctx_b.get_session(1).is_ok());
+        assert!(ctx_b.get_session(2).is_err());
+
+        ctx_a.close_all_sessions();
+        assert!(ctx_b.get_session(2).is_ok());
     }
 }

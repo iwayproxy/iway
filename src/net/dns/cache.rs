@@ -263,20 +263,28 @@ impl DnsCache {
 
     pub(super) fn insert(&self, key: String, ips: Arc<[IpAddr]>, now: Instant) {
         self.remove_negative(&key);
+        let len_before = self.entries.len();
         evict_if_full(&self.entries, &key, self.max_entries, now, |entry| {
             entry.stale_until
         });
+        let evicted = self.entries.len() < len_before;
         let fresh_until = now + self.ttl;
         let stale_until = fresh_until + self.stale_ttl;
-        self.entries.insert(
-            key,
-            CacheEntry {
-                ips,
-                fresh_until,
-                stale_until,
-                next_refresh_at: fresh_until,
-            },
-        );
+        let replaced = self
+            .entries
+            .insert(
+                key,
+                CacheEntry {
+                    ips,
+                    fresh_until,
+                    stale_until,
+                    next_refresh_at: fresh_until,
+                },
+            )
+            .is_some();
+        if replaced || evicted {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub(super) fn backoff_stale_refresh(&self, key: &str, now: Instant) {

@@ -71,29 +71,59 @@ async fn read_into_uninit<R: AsyncRead + Unpin>(
     .await
 }
 
-#[inline]
-fn initialized_slice(buf: &[std::mem::MaybeUninit<u8>; INITIAL_STACK_BUF], filled: usize) -> &[u8] {
-    // SAFETY: Caller guarantees `buf[..filled]` was initialized by `read_into_uninit`.
-    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), filled) }
+/// Stack-allocated read buffer that tracks the initialized prefix length internally so
+/// `as_slice()` can safely expose `&[u8]` without leaking `unsafe` preconditions to callers.
+struct StackReadBuf {
+    buf: [std::mem::MaybeUninit<u8>; INITIAL_STACK_BUF],
+    filled: usize,
 }
 
-#[inline]
-async fn ensure_stack_bytes<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    buf: &mut [std::mem::MaybeUninit<u8>; INITIAL_STACK_BUF],
-    filled: &mut usize,
-    needed: usize,
-) -> Result<bool> {
-    while *filled < needed {
-        let n = read_into_uninit(reader, &mut buf[*filled..])
-            .await
-            .context("Failed to read Trojan request")?;
-        if n == 0 {
-            return Ok(false);
+impl StackReadBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [std::mem::MaybeUninit::<u8>::uninit(); INITIAL_STACK_BUF],
+            filled: 0,
         }
-        *filled += n;
     }
-    Ok(true)
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.filled
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.filled` is initialized to 0 and only incremented by the exact
+        // initialized byte count returned by `ReadBuf::uninit(&mut self.buf[self.filled..])`,
+        // so `self.filled <= INITIAL_STACK_BUF` and `self.buf[..self.filled]` is initialized.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), self.filled) }
+    }
+
+    #[inline]
+    async fn read_more<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> std::io::Result<usize> {
+        let n = read_into_uninit(reader, &mut self.buf[self.filled..]).await?;
+        self.filled += n;
+        Ok(n)
+    }
+
+    #[inline]
+    async fn ensure<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        needed: usize,
+    ) -> Result<bool> {
+        while self.filled < needed {
+            let n = self
+                .read_more(reader)
+                .await
+                .context("Failed to read Trojan request")?;
+            if n == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[inline]
@@ -103,32 +133,37 @@ fn is_valid_hash_prefix(slice: &[u8], checked_up_to: usize) -> bool {
         && (slice.len() <= PASSWORD_HASH_LENGTH || slice[PASSWORD_HASH_LENGTH] == CRLF[0])
 }
 
+enum FastParseOutcome<F> {
+    Complete(Result<ReadTrojanRequest>),
+    NeedMore(F),
+}
+
 #[inline]
-fn try_parse_complete_request<F>(data: &[u8], verify_hash: F) -> Option<Result<ReadTrojanRequest>>
+fn try_parse_complete_request<F>(data: &[u8], verify_hash: F) -> FastParseOutcome<F>
 where
     F: FnOnce(&[u8]) -> bool,
 {
     // Minimum valid Trojan header: 56 (hash) + 2 (CRLF) + 1 (cmd) + 1 (atyp) + 6 (IPv4+port) + 2 (CRLF) = 68 bytes.
     if data.len() < PASSWORD_HASH_LENGTH + CRLF.len() + 2 {
-        return None;
+        return FastParseOutcome::NeedMore(verify_hash);
     }
     if &data[PASSWORD_HASH_LENGTH..PASSWORD_HASH_LENGTH + CRLF.len()] != CRLF {
-        return Some(Ok(ReadTrojanRequest::Fallback(data.to_vec())));
+        return FastParseOutcome::Complete(Ok(ReadTrojanRequest::Fallback(data.to_vec())));
     }
     let pos = PASSWORD_HASH_LENGTH + CRLF.len();
     let command = match CommandType::from_u8(data[pos]) {
         Ok(c) => c,
         Err(_) if !verify_hash(&data[..PASSWORD_HASH_LENGTH]) => {
-            return Some(Ok(ReadTrojanRequest::Fallback(data.to_vec())));
+            return FastParseOutcome::Complete(Ok(ReadTrojanRequest::Fallback(data.to_vec())));
         }
-        Err(e) => return Some(Err(e)),
+        Err(e) => return FastParseOutcome::Complete(Err(e)),
     };
     let addr_type = match AddressType::from_u8(data[pos + 1]) {
         Ok(a) => a,
         Err(_) if !verify_hash(&data[..PASSWORD_HASH_LENGTH]) => {
-            return Some(Ok(ReadTrojanRequest::Fallback(data.to_vec())));
+            return FastParseOutcome::Complete(Ok(ReadTrojanRequest::Fallback(data.to_vec())));
         }
-        Err(e) => return Some(Err(e)),
+        Err(e) => return FastParseOutcome::Complete(Err(e)),
     };
     let addr_pos = pos + 2;
     let needed_addr_bytes = match addr_type {
@@ -136,14 +171,16 @@ where
         AddressType::IPv6 => 18,
         AddressType::DomainName => {
             if data.len() < addr_pos + 1 {
-                return None;
+                return FastParseOutcome::NeedMore(verify_hash);
             }
             let domain_len = data[addr_pos] as usize;
             if domain_len == 0 {
                 return if !verify_hash(&data[..PASSWORD_HASH_LENGTH]) {
-                    Some(Ok(ReadTrojanRequest::Fallback(data.to_vec())))
+                    FastParseOutcome::Complete(Ok(ReadTrojanRequest::Fallback(data.to_vec())))
                 } else {
-                    Some(Err(anyhow::anyhow!("Domain name must not be empty")))
+                    FastParseOutcome::Complete(Err(anyhow::anyhow!(
+                        "Domain name must not be empty"
+                    )))
                 };
             }
             1 + domain_len + 2
@@ -151,19 +188,19 @@ where
     };
     let crlf_pos = addr_pos + needed_addr_bytes;
     if data.len() < crlf_pos + CRLF.len() {
-        return None;
+        return FastParseOutcome::NeedMore(verify_hash);
     }
     if !verify_hash(&data[..PASSWORD_HASH_LENGTH]) {
-        return Some(Ok(ReadTrojanRequest::Fallback(data.to_vec())));
+        return FastParseOutcome::Complete(Ok(ReadTrojanRequest::Fallback(data.to_vec())));
     }
     let (wire_addr, consumed) = match parse_wire_addr_body(addr_type.wire_kind(), &data[addr_pos..])
     {
         Ok(v) => v,
-        Err(e) => return Some(Err(e)),
+        Err(e) => return FastParseOutcome::Complete(Err(e)),
     };
     let end_pos = addr_pos + consumed;
     if &data[end_pos..end_pos + CRLF.len()] != CRLF {
-        return Some(Err(anyhow::anyhow!(
+        return FastParseOutcome::Complete(Err(anyhow::anyhow!(
             "Invalid trailing CRLF in Trojan request"
         )));
     }
@@ -177,7 +214,7 @@ where
     } else {
         Vec::new()
     };
-    Some(Ok(ReadTrojanRequest::Request {
+    FastParseOutcome::Complete(Ok(ReadTrojanRequest::Request {
         request: TrojanRequest { command, address },
         initial_payload,
     }))
@@ -186,39 +223,36 @@ where
 #[cold]
 async fn read_from_with_verifier_slow<R, F>(
     reader: &mut R,
-    buf: &mut [std::mem::MaybeUninit<u8>; INITIAL_STACK_BUF],
-    mut filled: usize,
+    buf: &mut StackReadBuf,
     verify_hash: F,
 ) -> Result<ReadTrojanRequest>
 where
     R: AsyncRead + Unpin,
     F: FnOnce(&[u8]) -> bool,
 {
-    if filled < PASSWORD_HASH_LENGTH + CRLF.len() {
+    if buf.len() < PASSWORD_HASH_LENGTH + CRLF.len() {
         let mut checked = 0;
         loop {
-            let data = initialized_slice(buf, filled);
+            let data = buf.as_slice();
             if !is_valid_hash_prefix(data, checked) {
                 return Ok(ReadTrojanRequest::Fallback(data.to_vec()));
             }
-            if filled >= PASSWORD_HASH_LENGTH + CRLF.len() {
+            if buf.len() >= PASSWORD_HASH_LENGTH + CRLF.len() {
                 break;
             }
-            checked = filled.min(PASSWORD_HASH_LENGTH);
-            let n = read_into_uninit(reader, &mut buf[filled..])
+            checked = buf.len().min(PASSWORD_HASH_LENGTH);
+            let n = buf
+                .read_more(reader)
                 .await
                 .context("Failed to read Trojan password hash")?;
             if n == 0 {
-                return Ok(ReadTrojanRequest::Fallback(
-                    initialized_slice(buf, filled).to_vec(),
-                ));
+                return Ok(ReadTrojanRequest::Fallback(buf.as_slice().to_vec()));
             }
-            filled += n;
         }
     }
 
     {
-        let data = initialized_slice(buf, filled);
+        let data = buf.as_slice();
         if &data[PASSWORD_HASH_LENGTH..PASSWORD_HASH_LENGTH + CRLF.len()] != CRLF
             || !verify_hash(&data[..PASSWORD_HASH_LENGTH])
         {
@@ -228,56 +262,50 @@ where
 
     let mut pos = PASSWORD_HASH_LENGTH + CRLF.len();
 
-    if filled < pos + 2 && !ensure_stack_bytes(reader, buf, &mut filled, pos + 2).await? {
+    if buf.len() < pos + 2 && !buf.ensure(reader, pos + 2).await? {
         bail!("Unexpected EOF while reading Trojan command and address type");
     }
 
-    let command = CommandType::from_u8(initialized_slice(buf, filled)[pos])?;
-    let addr_type = AddressType::from_u8(initialized_slice(buf, filled)[pos + 1])?;
+    let command = CommandType::from_u8(buf.as_slice()[pos])?;
+    let addr_type = AddressType::from_u8(buf.as_slice()[pos + 1])?;
     pos += 2;
 
     let needed_addr_bytes = match addr_type {
         AddressType::IPv4 => 6,
         AddressType::IPv6 => 18,
         AddressType::DomainName => {
-            if filled < pos + 1 && !ensure_stack_bytes(reader, buf, &mut filled, pos + 1).await? {
+            if buf.len() < pos + 1 && !buf.ensure(reader, pos + 1).await? {
                 bail!("Unexpected EOF while reading Trojan domain length");
             }
-            let domain_len = initialized_slice(buf, filled)[pos] as usize;
+            let domain_len = buf.as_slice()[pos] as usize;
             if domain_len == 0 {
                 bail!("Domain name must not be empty");
             }
             1 + domain_len + 2
         }
     };
-    if filled < pos + needed_addr_bytes
-        && !ensure_stack_bytes(reader, buf, &mut filled, pos + needed_addr_bytes).await?
-    {
+    if buf.len() < pos + needed_addr_bytes && !buf.ensure(reader, pos + needed_addr_bytes).await? {
         bail!("Unexpected EOF while reading Trojan address");
     }
-    let (wire_addr, consumed) = parse_wire_addr_body(
-        addr_type.wire_kind(),
-        &initialized_slice(buf, filled)[pos..],
-    )?;
+    let (wire_addr, consumed) =
+        parse_wire_addr_body(addr_type.wire_kind(), &buf.as_slice()[pos..])?;
     pos += consumed;
     let address = match wire_addr {
         BorrowedWireAddr::Socket(sa) => Address::Socket(sa),
         BorrowedWireAddr::Domain(d, p) => Address::Domain(d.to_string(), p),
     };
 
-    if filled < pos + CRLF.len()
-        && !ensure_stack_bytes(reader, buf, &mut filled, pos + CRLF.len()).await?
-    {
+    if buf.len() < pos + CRLF.len() && !buf.ensure(reader, pos + CRLF.len()).await? {
         bail!("Unexpected EOF while reading trailing CRLF");
     }
-    let data = initialized_slice(buf, filled);
+    let data = buf.as_slice();
     if &data[pos..pos + CRLF.len()] != CRLF {
         bail!("Invalid trailing CRLF in Trojan request");
     }
     pos += CRLF.len();
 
-    let initial_payload = if pos < filled {
-        data[pos..filled].to_vec()
+    let initial_payload = if pos < buf.len() {
+        data[pos..].to_vec()
     } else {
         Vec::new()
     };
@@ -302,9 +330,10 @@ impl TrojanRequest {
         R: AsyncRead + Unpin,
         F: FnOnce(&[u8]) -> bool,
     {
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); INITIAL_STACK_BUF];
+        let mut buf = StackReadBuf::new();
 
-        let filled = read_into_uninit(reader, &mut buf)
+        let filled = buf
+            .read_more(reader)
             .await
             .context("Failed to read initial Trojan bytes")?;
         if filled == 0 {
@@ -313,14 +342,12 @@ impl TrojanRequest {
 
         // Fast path (99.9% of connections): complete Trojan header arrived in the first read.
         // Parses synchronously without constructing or polling any extra async sub-futures.
-        let mut verify_opt = Some(verify_hash);
-        if let Some(res) = try_parse_complete_request(initialized_slice(&buf, filled), |h| {
-            (verify_opt.take().unwrap())(h)
-        }) {
-            return res;
+        match try_parse_complete_request(buf.as_slice(), verify_hash) {
+            FastParseOutcome::Complete(res) => res,
+            FastParseOutcome::NeedMore(verify_hash) => {
+                read_from_with_verifier_slow(reader, &mut buf, verify_hash).await
+            }
         }
-
-        read_from_with_verifier_slow(reader, &mut buf, filled, verify_opt.unwrap()).await
     }
 }
 

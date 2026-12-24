@@ -72,14 +72,9 @@ pub(crate) fn parse_wire_addr_body(
                 return Err(err_wire_addr("Unexpected EOF reading domain address"));
             }
             let raw = &body[1..1 + len];
-            let domain = if raw.is_ascii() {
-                // SAFETY: Pure ASCII bytes are always valid UTF-8.
-                unsafe { std::str::from_utf8_unchecked(raw) }
-            } else {
-                match std::str::from_utf8(raw) {
-                    Ok(s) => s,
-                    Err(_) => return Err(err_wire_addr("Invalid domain name encoding")),
-                }
+            let domain = match std::str::from_utf8(raw) {
+                Ok(s) => s,
+                Err(_) => return Err(err_wire_addr("Invalid domain name encoding")),
             };
             let port = u16::from_be_bytes([body[1 + len], body[2 + len]]);
             Ok((BorrowedWireAddr::Domain(domain, port), total))
@@ -155,6 +150,7 @@ pub(crate) fn write_socket_addr_body<B: BufMut>(addr: SocketAddr, buf: &mut B) {
 
 #[inline]
 pub(crate) fn write_domain_body<B: BufMut>(domain_bytes: &[u8], port: u16, buf: &mut B) {
+    debug_assert!(domain_bytes.len() <= u8::MAX as usize);
     buf.put_u8(domain_bytes.len() as u8);
     buf.put_slice(domain_bytes);
     buf.put_u16(port);

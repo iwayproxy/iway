@@ -79,7 +79,7 @@ impl BatchedByteCounter {
     ) -> Self {
         Self::build(
             PrimaryCounter::Sharded(primary),
-            Some(outgoing.entry()),
+            outgoing.entry_opt(),
             outgoing.parent(),
             CounterDirection::Tx,
         )
@@ -91,7 +91,7 @@ impl BatchedByteCounter {
     ) -> Self {
         Self::build(
             PrimaryCounter::Sharded(primary),
-            Some(outgoing.entry()),
+            outgoing.entry_opt(),
             outgoing.parent(),
             CounterDirection::Rx,
         )
@@ -209,19 +209,19 @@ impl<S> CountingStream<S> {
     /// Creates a `CountingStream` that tracks only per-connection (and optional parent)
     /// byte counters for an upstream socket where reads count as `rx` and writes count as `tx`.
     pub fn for_outgoing(inner: S, outgoing: &OutgoingConnGuard) -> Self {
-        let entry = outgoing.entry();
+        let entry = outgoing.entry_opt();
         let parent = outgoing.parent();
         Self {
             inner,
             read: BatchedByteCounter::build(
                 PrimaryCounter::None,
-                Some(Arc::clone(&entry)),
+                entry.as_ref().map(Arc::clone),
                 parent.as_ref().map(Arc::clone),
                 CounterDirection::Rx,
             ),
             write: BatchedByteCounter::build(
                 PrimaryCounter::None,
-                Some(entry),
+                entry,
                 parent,
                 CounterDirection::Tx,
             ),
@@ -231,13 +231,13 @@ impl<S> CountingStream<S> {
     /// Attaches per-connection (and optional parent) byte counters for an upstream socket
     /// where reads count as `rx` (download) and writes count as `tx` (upload).
     pub fn with_outgoing(mut self, outgoing: &OutgoingConnGuard) -> Self {
-        let entry = outgoing.entry();
+        let entry = outgoing.entry_opt();
         let parent = outgoing.parent();
         self.read.direction = CounterDirection::Rx;
-        self.read.outgoing = Some(Arc::clone(&entry));
+        self.read.outgoing = entry.as_ref().map(Arc::clone);
         self.read.parent = parent.as_ref().map(Arc::clone);
         self.write.direction = CounterDirection::Tx;
-        self.write.outgoing = Some(entry);
+        self.write.outgoing = entry;
         self.write.parent = parent;
         self
     }
@@ -333,5 +333,91 @@ mod tests {
 
         assert_eq!(read_bytes.load(Ordering::Relaxed), 5);
         assert_eq!(write_bytes.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn batched_byte_counter_coalesces_bulk_and_flushes_on_threshold_and_drop() {
+        let total = Arc::new(AtomicU64::new(0));
+        {
+            let mut counter = BatchedByteCounter::with_atomic(Arc::clone(&total));
+            // Chunks >= INTERACTIVE_CHUNK_THRESHOLD (8 KiB) coalesce until 256 KiB.
+            counter.record(16 * 1024);
+            assert_eq!(total.load(Ordering::Relaxed), 0);
+
+            // Crossing COUNTER_FLUSH_THRESHOLD (256 KiB) flushes immediately.
+            counter.record(240 * 1024);
+            assert_eq!(total.load(Ordering::Relaxed), 256 * 1024);
+
+            // `record_bulk` coalesces 2 KiB QUIC bursts while flushing < 1400 B immediately.
+            counter.record_bulk(2048);
+            assert_eq!(total.load(Ordering::Relaxed), 256 * 1024);
+            counter.record_bulk(500);
+            assert_eq!(total.load(Ordering::Relaxed), 256 * 1024 + 2548);
+
+            // Pending remainder is flushed automatically on drop.
+            counter.record(32 * 1024);
+            assert_eq!(total.load(Ordering::Relaxed), 256 * 1024 + 2548);
+        }
+        assert_eq!(total.load(Ordering::Relaxed), 256 * 1024 + 2548 + 32 * 1024);
+    }
+
+    #[tokio::test]
+    async fn counting_stream_vectored_writes_and_outgoing_parent_propagation() {
+        let metrics = Arc::new(crate::metrics::ServerMetrics::new());
+        metrics.set_detailed_tracking(true);
+        let incoming =
+            metrics.track_incoming("Trojan", "198.51.100.10:50000".parse().unwrap(), "Active");
+        let outgoing = metrics.track_outgoing(
+            "Trojan TCP",
+            "198.51.100.10:50000",
+            "example.com:443",
+            "Relaying",
+            Some(incoming.entry()),
+        );
+
+        let (mut peer, local) = tokio::io::duplex(256);
+        let global_rx = Arc::new(ShardedCounter::new());
+        let global_tx = Arc::new(ShardedCounter::new());
+        let mut stream =
+            CountingStream::with_sharded(local, Arc::clone(&global_rx), Arc::clone(&global_tx))
+                .with_outgoing(&outgoing);
+
+        // Vectored write counts as outgoing TX + parent TX + global TX.
+        let slices = [IoSlice::new(b"hello "), IoSlice::new(b"vectored")];
+        let written =
+            std::future::poll_fn(|cx| Pin::new(&mut stream).poll_write_vectored(cx, &slices))
+                .await
+                .unwrap();
+        assert!(written > 0);
+        stream.flush().await.unwrap();
+
+        let mut received = vec![0u8; written];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, &b"hello vectored"[..written]);
+
+        // Read from upstream counts as outgoing RX + parent RX + global RX.
+        peer.write_all(b"reply-bytes").await.unwrap();
+        let mut rbuf = [0u8; 11];
+        stream.read_exact(&mut rbuf).await.unwrap();
+        assert_eq!(&rbuf, b"reply-bytes");
+
+        drop(stream);
+
+        // Also exercise `for_outgoing` without a primary counter.
+        let (mut peer2, local2) = tokio::io::duplex(64);
+        let mut outgoing_only = CountingStream::for_outgoing(local2, &outgoing);
+        outgoing_only.write_all(b"ping").await.unwrap();
+        let mut pbuf = [0u8; 4];
+        peer2.read_exact(&mut pbuf).await.unwrap();
+        assert_eq!(&pbuf, b"ping");
+        drop(outgoing_only);
+
+        assert_eq!(global_tx.load(), written as u64);
+        assert_eq!(global_rx.load(), 11);
+        let snap = metrics.snapshot();
+        assert_eq!(snap.outgoing_connections[0].bytes_tx, written as u64 + 4);
+        assert_eq!(snap.outgoing_connections[0].bytes_rx, 11);
+        assert_eq!(snap.incoming_connections[0].bytes_tx, written as u64 + 4);
+        assert_eq!(snap.incoming_connections[0].bytes_rx, 11);
     }
 }

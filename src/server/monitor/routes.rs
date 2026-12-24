@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -33,6 +33,7 @@ pub(super) fn build_router(state: MonitorState) -> Router {
         .route("/api/security/unban", post(api_security_unban))
         .route("/metrics", get(prometheus_metrics))
         .route("/healthz", get(healthz))
+        .layer(DefaultBodyLimit::max(8 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_and_headers,

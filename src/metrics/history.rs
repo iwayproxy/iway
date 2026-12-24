@@ -211,7 +211,6 @@ impl RollupRing {
 }
 
 pub(super) struct HistoryState {
-    points: VecDeque<HistoryPoint>,
     rollup_1s: RollupRing,
     rollup_10s: RollupRing,
     rollup_1m: RollupRing,
@@ -226,7 +225,6 @@ pub(super) struct HistoryState {
 impl HistoryState {
     pub(super) fn new(now: Instant) -> Self {
         Self {
-            points: VecDeque::with_capacity(HISTORY_CAPACITY),
             rollup_1s: RollupRing::new(1, HISTORY_CAPACITY),
             rollup_10s: RollupRing::new(10, HISTORY_10S_CAPACITY),
             rollup_1m: RollupRing::new(60, HISTORY_1M_CAPACITY),
@@ -240,7 +238,12 @@ impl HistoryState {
     }
 
     pub(super) fn points_vec(&self) -> Vec<HistoryPoint> {
-        self.points.iter().copied().collect()
+        self.rollup_1s
+            .buckets
+            .iter()
+            .copied()
+            .map(RollupBucket::to_point)
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -285,10 +288,6 @@ impl HistoryState {
     }
 
     fn record_point(&mut self, pt: HistoryPoint) {
-        if self.points.len() == HISTORY_CAPACITY {
-            self.points.pop_front();
-        }
-        self.points.push_back(pt);
         self.rollup_1s.push(pt);
         self.rollup_10s.push(pt);
         self.rollup_1m.push(pt);
@@ -296,18 +295,7 @@ impl HistoryState {
     }
 
     fn collect_raw_window(&self, window_secs: u64) -> Vec<HistoryPoint> {
-        if self.rollup_1s.len() >= 2 {
-            return self.rollup_1s.collect_window(window_secs, 1).1;
-        }
-        let Some(latest) = self.points.back() else {
-            return Vec::new();
-        };
-        let cutoff = latest.uptime_secs.saturating_sub(window_secs);
-        self.points
-            .iter()
-            .copied()
-            .filter(|p| p.uptime_secs >= cutoff)
-            .collect()
+        self.rollup_1s.collect_window(window_secs, 1).1
     }
 
     fn select_short_or_10s(&self, window_secs: u64) -> (u64, Vec<HistoryPoint>) {

@@ -17,7 +17,11 @@ mod splice_imp {
     const SOL_TLS: libc::c_int = 282;
     const TLS_GET_RECORD_TYPE: libc::c_int = 1;
     const TLS_RECORD_TYPE_ALERT: u8 = 21;
+    const TLS_RECORD_TYPE_HANDSHAKE: u8 = 22;
     const TLS_RECORD_TYPE_DATA: u8 = 23;
+    const TLS_ALERT_LEVEL_WARNING: u8 = 1;
+    const TLS_ALERT_CLOSE_NOTIFY: u8 = 0;
+    const TLS_ALERT_USER_CANCELED: u8 = 90;
 
     static SPLICE_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -80,15 +84,16 @@ mod splice_imp {
             None => Ok(KtlsReadOutcome::NonKtls(n)),
             Some(TLS_RECORD_TYPE_DATA) => Ok(KtlsReadOutcome::Data(n)),
             Some(TLS_RECORD_TYPE_ALERT) => {
-                // RFC 8446 §6: alert payload is `[level, description]`; `close_notify` has
-                // description `0` (`[1, 0]`). Fatal alerts (`level == 2` or non-`close_notify`)
-                // signal an abrupt peer abort and must tear down immediately instead of waiting
-                // out the 30s half-close drain timer.
+                // RFC 8446 §6: alert payload is `[level, description]`; `close_notify` is warning
+                // `(1, 0)` and `user_canceled` `(1, 90)` is ignored. Fatal alerts (`level == 2`,
+                // including `(2, 0)`) signal an abrupt peer abort and tear down immediately.
                 if n >= 2 {
                     // SAFETY: `recvmsg` initialized the first `n >= 2` bytes of `buf`.
                     let (level, desc) = unsafe { (buf[0].assume_init(), buf[1].assume_init()) };
-                    if desc == 0 {
+                    if level == TLS_ALERT_LEVEL_WARNING && desc == TLS_ALERT_CLOSE_NOTIFY {
                         Ok(KtlsReadOutcome::Eof)
+                    } else if level == TLS_ALERT_LEVEL_WARNING && desc == TLS_ALERT_USER_CANCELED {
+                        Ok(KtlsReadOutcome::Data(0))
                     } else {
                         Err(io::Error::new(
                             io::ErrorKind::ConnectionAborted,
@@ -98,10 +103,14 @@ mod splice_imp {
                 } else {
                     Err(io::Error::new(
                         io::ErrorKind::ConnectionAborted,
-                        "kTLS peer alert (level=0, desc=0)",
+                        format!("truncated kTLS peer alert ({n} bytes)"),
                     ))
                 }
             }
+            Some(TLS_RECORD_TYPE_HANDSHAKE) => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "kTLS post-handshake record (e.g. TLS 1.3 KeyUpdate) requires reconnect on Linux <6.13",
+            )),
             Some(other) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unsupported kTLS control record type {other}"),
@@ -294,6 +303,7 @@ mod splice_imp {
         let mut buffered: usize = 0;
         let mut eof = false;
         let mut read_blocked = false;
+        let mut pipe_read_stalled = false;
         let mut write_blocked = false;
         let mut defer_probe = false;
         let mut coop_steps: u8 = 0;
@@ -313,18 +323,33 @@ mod splice_imp {
             //    available — even while `writer` is temporarily backpressured on WAN ACKs — so
             //    Linux `tcp_rcv_space_adjust` grows upstream `rwnd` to full BDP and kTLS TX
             //    receives multi-page batches that pack into full 16 KiB TLS 1.3 records.
-            if !eof && !defer_probe && !read_blocked {
+            if !eof && !defer_probe && !read_blocked && !pipe_read_stalled {
                 let r_sock = reader.as_ref();
                 while buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= pipe_cap {
                     let max_pull = pipe_cap.saturating_sub(buffered).max(16 * 1024);
-                    match r_sock.try_io(Interest::READABLE, || {
+                    // Only call `r_sock.try_io(Interest::READABLE, ...)` when the pipe is empty
+                    // (`buffered == 0`). When `buffered > 0`, Linux pipe page slots can be full
+                    // from many small TCP packets while `buffered < pipe_cap - 64 KiB`; passing
+                    // that `EAGAIN` through `try_io` would falsely clear `r_sock`'s `EPOLLET`
+                    // READABLE readiness bit and deadlock after the pipe drains.
+                    let splice_res = if buffered == 0 {
+                        r_sock.try_io(Interest::READABLE, || {
+                            splice_nonblocking(
+                                r_sock.as_raw_fd(),
+                                pipe.write_fd(),
+                                max_pull,
+                                libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+                            )
+                        })
+                    } else {
                         splice_nonblocking(
                             r_sock.as_raw_fd(),
                             pipe.write_fd(),
                             max_pull,
                             libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
                         )
-                    }) {
+                    };
+                    match splice_res {
                         Ok(0) => {
                             eof = true;
                             break;
@@ -335,7 +360,11 @@ mod splice_imp {
                             progress.store(true, Ordering::Relaxed);
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            read_blocked = true;
+                            if buffered == 0 {
+                                read_blocked = true;
+                            } else {
+                                pipe_read_stalled = true;
+                            }
                             break;
                         }
                         Err(err) if is_splice_unsupported(&err) => {
@@ -415,6 +444,7 @@ mod splice_imp {
                         }
                         Ok(n) => {
                             buffered -= n;
+                            pipe_read_stalled = false;
                             if buffered == 0 {
                                 pipe.is_empty = true;
                                 defer_probe = false;
@@ -461,7 +491,8 @@ mod splice_imp {
                 return Ok(());
             }
 
-            let room_to_read = buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= pipe_cap;
+            let room_to_read =
+                !pipe_read_stalled && (buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= pipe_cap);
             let can_read_now = !eof && !defer_probe && !read_blocked && room_to_read;
             let can_write_now = buffered > 0 && !write_blocked;
             if can_read_now || can_write_now {
@@ -532,3 +563,63 @@ mod splice_imp {
 pub(super) use splice_imp::relay_one_way;
 #[cfg(target_os = "linux")]
 pub(super) use splice_imp::total_bytes;
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::relay_one_way;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn splice_small_packets_do_not_deadlock_when_pipe_slots_fill() {
+        let ingress_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let egress_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ingress_addr = ingress_listener.local_addr().unwrap();
+        let egress_addr = egress_listener.local_addr().unwrap();
+
+        let (client_res, srv_in_res, srv_out_res, upstream_res) = tokio::join!(
+            TcpStream::connect(ingress_addr),
+            ingress_listener.accept(),
+            TcpStream::connect(egress_addr),
+            egress_listener.accept(),
+        );
+        let mut client = client_res.unwrap();
+        let (mut srv_in, _) = srv_in_res.unwrap();
+        let mut srv_out = srv_out_res.unwrap();
+        let (mut upstream, _) = upstream_res.unwrap();
+        let _ = client.set_nodelay(true);
+
+        // Send >512 small distinct TCP writes so Linux pipe page slots fill while total bytes
+        // stay far below `pipe_cap - 64 KiB`.
+        const CHUNKS: usize = 600;
+        const CHUNK_LEN: usize = 128;
+        let expected_total = CHUNKS * CHUNK_LEN;
+
+        let relay_task = tokio::spawn(async move {
+            let (mut r, _) = srv_in.split();
+            let (_, mut w) = srv_out.split();
+            let progress = AtomicBool::new(false);
+            relay_one_way(&mut r, &mut w, &progress, |_| {}).await
+        });
+
+        let writer_task = tokio::spawn(async move {
+            let chunk = [0xA5u8; CHUNK_LEN];
+            for _ in 0..CHUNKS {
+                client.write_all(&chunk).await.unwrap();
+            }
+            client.shutdown().await.unwrap();
+        });
+
+        let mut received = Vec::with_capacity(expected_total);
+        tokio::time::timeout(Duration::from_secs(5), upstream.read_to_end(&mut received))
+            .await
+            .expect("splice relay deadlocked on small-packet burst")
+            .unwrap();
+        writer_task.await.unwrap();
+        relay_task.await.unwrap().unwrap();
+        assert_eq!(received.len(), expected_total);
+        assert!(received.iter().all(|&b| b == 0xA5));
+    }
+}

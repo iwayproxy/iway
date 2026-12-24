@@ -144,20 +144,6 @@ impl ShardedCounter {
         }
     }
 
-    #[inline(always)]
-    pub fn fetch_add(&self, delta: u64, _order: Ordering) -> u64 {
-        let idx = thread_counter_shard();
-        // SAFETY: `thread_counter_shard()` always returns `< COUNTER_SHARDS`.
-        let shard = unsafe { self.shards.get_unchecked(idx) };
-        if idx < SHARED_OVERFLOW_SHARD {
-            let prev = shard.load(Ordering::Relaxed);
-            shard.store(prev.wrapping_add(delta), Ordering::Relaxed);
-            prev
-        } else {
-            shard.fetch_add(delta, Ordering::Relaxed)
-        }
-    }
-
     #[inline]
     pub fn load(&self) -> u64 {
         let active = NEXT_COUNTER_SHARD
@@ -217,20 +203,17 @@ impl FxHasher {
 impl Hasher for FxHasher {
     #[inline(always)]
     fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            let chunk: [u8; 8] = bytes[..8].try_into().unwrap();
+        while let Some((&chunk, rest)) = bytes.split_first_chunk::<8>() {
             self.mix(u64::from_ne_bytes(chunk));
-            bytes = &bytes[8..];
+            bytes = rest;
         }
-        if bytes.len() >= 4 {
-            let chunk: [u8; 4] = bytes[..4].try_into().unwrap();
+        if let Some((&chunk, rest)) = bytes.split_first_chunk::<4>() {
             self.mix(u32::from_ne_bytes(chunk) as u64);
-            bytes = &bytes[4..];
+            bytes = rest;
         }
-        if bytes.len() >= 2 {
-            let chunk: [u8; 2] = bytes[..2].try_into().unwrap();
+        if let Some((&chunk, rest)) = bytes.split_first_chunk::<2>() {
             self.mix(u16::from_ne_bytes(chunk) as u64);
-            bytes = &bytes[2..];
+            bytes = rest;
         }
         if let Some(&b) = bytes.first() {
             self.mix(b as u64);
@@ -265,7 +248,13 @@ impl Hasher for FxHasher {
 
     #[inline(always)]
     fn finish(&self) -> u64 {
-        self.state
+        // Avalanche finalizer ensures every output bit (including low bucket-index bits)
+        // depends on all 64 state bits and the per-process seed, preventing low-bit
+        // congruence collisions (e.g. across /16 IPv4 subnets).
+        let mut h = self.state;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^ (h >> 33)
     }
 }
 
@@ -506,10 +495,15 @@ where
 }
 
 /// Creates a `tokio::time::Interval` with `MissedTickBehavior::Skip` that fires after `period`
-/// rather than immediately on creation.
+/// rather than immediately on creation. Clamps extreme durations to avoid `Instant` overflow.
 pub fn make_skip_interval(period: Duration) -> tokio::time::Interval {
-    let period = period.max(Duration::from_millis(1));
-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    const MAX_INTERVAL: Duration = Duration::from_secs(365 * 86_400);
+    let period = period.clamp(Duration::from_millis(1), MAX_INTERVAL);
+    let now = tokio::time::Instant::now();
+    let start = now
+        .checked_add(period)
+        .unwrap_or_else(|| now + Duration::from_secs(86_400));
+    let mut ticker = tokio::time::interval_at(start, period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker
 }
@@ -554,14 +548,14 @@ pub async fn run_dynamic_interval<F, Fut>(
 pub(crate) fn coarse_now_ns() -> u64 {
     #[cfg(target_os = "macos")]
     {
-        // `_CLOCK_UPTIME_RAW_APPROX = 5` from macOS `<time.h>`: reads `_COMM_PAGE_APPROX_TIME`
-        // directly in userspace (~2 ns vs ~30-35 ns for `Instant::now()` / `mach_absolute_time`).
-        const CLOCK_UPTIME_RAW_APPROX: i32 = 5;
+        // Reads macOS `_COMM_PAGE_APPROX_TIME` directly in userspace (~2 ns vs ~30-35 ns for
+        // `Instant::now()` / `mach_absolute_time`), using `libc::clockid_t` and
+        // `libc::CLOCK_UPTIME_RAW_APPROX` rather than hardcoded constants.
         unsafe extern "C" {
-            fn clock_gettime_nsec_np(clock_id: i32) -> u64;
+            fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
         }
         // SAFETY: Pure read of the macOS commpage approximate monotonic uptime clock.
-        unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX) }
+        unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW_APPROX) }
     }
     #[cfg(target_os = "linux")]
     {

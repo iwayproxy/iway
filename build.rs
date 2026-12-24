@@ -18,6 +18,9 @@ fn emit_git_rerun_hints() {
     let Some(git_dir) = git_stdout(&["rev-parse", "--git-dir"]).map(PathBuf::from) else {
         return;
     };
+    let common_dir = git_stdout(&["rev-parse", "--git-common-dir"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| git_dir.clone());
 
     let head_path = git_dir.join("HEAD");
     if head_path.exists() {
@@ -25,14 +28,14 @@ fn emit_git_rerun_hints() {
         if let Ok(head_contents) = fs::read_to_string(&head_path)
             && let Some(ref_rel) = head_contents.trim().strip_prefix("ref: ")
         {
-            let ref_path = git_dir.join(ref_rel.trim());
+            let ref_path = common_dir.join(ref_rel.trim());
             if ref_path.exists() {
                 println!("cargo::rerun-if-changed={}", ref_path.display());
             }
         }
     }
 
-    let packed_refs = git_dir.join("packed-refs");
+    let packed_refs = common_dir.join("packed-refs");
     if packed_refs.exists() {
         println!("cargo::rerun-if-changed={}", packed_refs.display());
     }
@@ -43,12 +46,16 @@ fn emit_git_rerun_hints() {
     }
 }
 
-fn resolve_git_commit() -> (String, String) {
-    if let Some(env_commit) = env::var("IWAY_GIT_COMMIT")
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name)
         .ok()
-        .or_else(|| env::var("GITHUB_SHA").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn resolve_git_commit() -> (String, String) {
+    if let Some(env_commit) =
+        non_empty_env("IWAY_GIT_COMMIT").or_else(|| non_empty_env("GITHUB_SHA"))
     {
         let short = env_commit.chars().take(7).collect::<String>();
         return (short, env_commit);

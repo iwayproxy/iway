@@ -126,6 +126,28 @@ impl FragmentedPacket {
     }
 }
 
+/// Bounds upfront slab pre-allocation for `frag_id == 0` so an attacker sending
+/// `frag_total = 128` with tiny first fragments cannot amplify memory ~128x beyond
+/// `max_reassembly_bytes` (common 2–4 fragment packets still pre-allocate with 0 reallocs).
+#[inline]
+fn initial_reassembly_cap(
+    frag_id: u8,
+    frag_total: u8,
+    payload_size: usize,
+    remaining_budget: usize,
+) -> usize {
+    const MAX_PREALLOC_FRAGS: usize = 4;
+    const MAX_INITIAL_REASSEMBLY_CAP: usize = 8 * 1024;
+    if frag_id != 0 {
+        return 0;
+    }
+    let est = payload_size
+        .saturating_mul((frag_total as usize).min(MAX_PREALLOC_FRAGS))
+        .min(MAX_UDP_PACKET_SIZE);
+    est.min(remaining_budget.min(MAX_INITIAL_REASSEMBLY_CAP))
+        .max(payload_size)
+}
+
 impl FragmentStore {
     #[inline]
     #[cfg(test)]
@@ -171,10 +193,9 @@ impl FragmentStore {
 
     #[inline]
     fn remove_packet(&mut self, packet_id: u16) -> Option<FragmentedPacket> {
-        if let Some((active_id, _)) = &self.active
-            && *active_id == packet_id
+        if self.active.as_ref().is_some_and(|(id, _)| *id == packet_id)
+            && let Some((_, removed)) = self.active.take()
         {
-            let (_, removed) = self.active.take().unwrap();
             self.on_removed(&removed);
             return Some(removed);
         }
@@ -289,8 +310,9 @@ impl FragmentStore {
                     return Ok(completed.then_some(packet_id));
                 }
                 Err(reason) => {
-                    let (_, removed) = self.active.take().unwrap();
-                    self.on_removed(&removed);
+                    if let Some((_, removed)) = self.active.take() {
+                        self.on_removed(&removed);
+                    }
                     anyhow::bail!("{reason}");
                 }
             }
@@ -321,8 +343,9 @@ impl FragmentStore {
                     return Ok(completed.then_some(packet_id));
                 }
                 Err(reason) => {
-                    let (_, removed) = self.active.take().unwrap();
-                    self.on_removed(&removed);
+                    if let Some((_, removed)) = self.active.take() {
+                        self.on_removed(&removed);
+                    }
                     anyhow::bail!("{reason}");
                 }
             }
@@ -341,13 +364,12 @@ impl FragmentStore {
             if self.total_fragments >= MAX_TOTAL_FRAGMENTS_PER_SESSION {
                 anyhow::bail!("TUIC reassembly fragment count limit exceeded");
             }
-            let initial_cap = if packet.frag_id == 0 {
-                payload_size
-                    .saturating_mul(packet.frag_total as usize)
-                    .min(MAX_UDP_PACKET_SIZE)
-            } else {
-                0
-            };
+            let initial_cap = initial_reassembly_cap(
+                packet.frag_id,
+                packet.frag_total,
+                payload_size,
+                max_reassembly_bytes.saturating_sub(self.bytes),
+            );
             let in_order_buf = if initial_cap > 0 {
                 self.acquire_slab(initial_cap)
             } else {
@@ -415,13 +437,12 @@ impl FragmentStore {
                     anyhow::bail!("TUIC reassembly fragment count limit exceeded");
                 }
 
-                let initial_cap = if packet.frag_id == 0 {
-                    payload_size
-                        .saturating_mul(packet.frag_total as usize)
-                        .min(MAX_UDP_PACKET_SIZE)
-                } else {
-                    0
-                };
+                let initial_cap = initial_reassembly_cap(
+                    packet.frag_id,
+                    packet.frag_total,
+                    payload_size,
+                    max_reassembly_bytes.saturating_sub(current_bytes),
+                );
                 let mut frag_pkt = FragmentedPacket {
                     fragment_count: packet.frag_total,
                     in_order_next: 0,
@@ -705,5 +726,40 @@ mod tests {
         );
         assert_eq!(store.packet_count(), 1);
         assert_eq!(store.bytes, 1);
+    }
+
+    #[test]
+    fn caps_initial_preallocation_against_amplification() {
+        assert_eq!(initial_reassembly_cap(0, 128, 512, 32 * 1024), 2048);
+        assert_eq!(initial_reassembly_cap(0, 2, 1200, 32 * 1024), 2400);
+        assert_eq!(initial_reassembly_cap(1, 128, 512, 32 * 1024), 0);
+
+        let mut store = FragmentStore::default();
+        let timeout = Duration::from_secs(30);
+        let payload = vec![0x5Au8; 512];
+        for pkt_id in 0..64u16 {
+            assert_eq!(
+                store
+                    .accept(packet(pkt_id, 128, 0, &payload), 64 * 1024, timeout)
+                    .unwrap(),
+                None
+            );
+        }
+        let total_cap: usize = store
+            .active
+            .as_ref()
+            .map(|(_, p)| p.in_order_buf.capacity())
+            .unwrap_or(0)
+            + store
+                .packets
+                .values()
+                .map(|p| p.in_order_buf.capacity())
+                .sum::<usize>();
+        // `self.active` reuses one 64 KiB scratch slab per session; all 63 HashMap entries stay
+        // capped at `initial_reassembly_cap` (2048 B each) instead of ~4 MiB total.
+        assert!(
+            total_cap <= REASSEMBLY_SLAB_CAP + 63 * 2048,
+            "pre-allocated capacity {total_cap} exceeded bounded ceiling"
+        );
     }
 }

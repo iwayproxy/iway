@@ -116,6 +116,17 @@ impl Packet {
         address: &Address,
         max_payload: usize,
     ) -> Result<Vec<Packet>> {
+        if let Address::Domain(domain, _) = address {
+            if domain.is_empty() {
+                anyhow::bail!("TUIC packet domain address must not be empty");
+            }
+            if domain.len() > u8::MAX as usize {
+                anyhow::bail!(
+                    "TUIC packet domain address exceeds 255 bytes ({} bytes)",
+                    domain.len()
+                );
+            }
+        }
         let max_payload = max_payload.max(1);
         if full_payload.is_empty() {
             return Ok(vec![Packet {
@@ -180,6 +191,7 @@ impl Packet {
         // Single-fragment fast path (99% of UDP datagrams): one upfront capacity check,
         // direct header + payload write into `slab` spare capacity, and zero division/chunks loop.
         if full_payload.len() <= max_payload {
+            let start = slab.len();
             let hdr_len = FIXED_HEADER_LEN + addr_len;
             let needed = hdr_len + full_payload.len();
             if slab.capacity() - slab.len() < needed {
@@ -221,10 +233,11 @@ impl Packet {
                 );
                 slab.advance_mut(needed);
             }
-            on_frame(slab.split().freeze());
+            on_frame(slab.split_off(start).freeze());
             return Ok(());
         }
 
+        let start = slab.len();
         let frag_total = compute_frag_total(full_payload.len(), max_payload)?;
         let total_wire = (FIXED_HEADER_LEN + addr_len)
             + (frag_total as usize - 1) * (FIXED_HEADER_LEN + 1)
@@ -280,7 +293,7 @@ impl Packet {
             }
             slab.advance_mut(total_wire);
         }
-        let mut block = slab.split().freeze();
+        let mut block = slab.split_off(start).freeze();
         let last_idx = frag_total as usize - 1;
         for &len in &frame_lens[..last_idx] {
             on_frame(block.split_to(len));
@@ -513,5 +526,48 @@ mod tests {
             reassembled.extend_from_slice(&pkt.payload);
         }
         assert_eq!(reassembled, payload);
+    }
+
+    #[test]
+    fn encode_socket_packets_into_preserves_existing_slab_prefix() {
+        let src: SocketAddr = "198.51.100.12:4433".parse().unwrap();
+        let mut slab = BytesMut::with_capacity(4096);
+        slab.extend_from_slice(b"existing-prefix");
+
+        // Single-fragment path on non-empty slab.
+        let mut single_frames = Vec::new();
+        Packet::encode_socket_packets_into(b"hello", 3, 7, src, Some(1200), &mut slab, |f| {
+            single_frames.push(f)
+        })
+        .unwrap();
+        assert_eq!(slab.as_ref(), b"existing-prefix");
+        assert_eq!(single_frames.len(), 1);
+        let crate::protocol::tuic::command::Command::Packet(pkt) =
+            crate::protocol::tuic::command::Command::parse_bytes(single_frames.pop().unwrap())
+                .unwrap()
+        else {
+            panic!("expected Packet command");
+        };
+        assert_eq!(pkt.payload.as_ref(), b"hello");
+
+        // Multi-fragment path on non-empty slab.
+        let big = vec![0x7Eu8; 2500];
+        let mut multi_frames = Vec::new();
+        Packet::encode_socket_packets_into(&big, 3, 8, src, Some(900), &mut slab, |f| {
+            multi_frames.push(f)
+        })
+        .unwrap();
+        assert_eq!(slab.as_ref(), b"existing-prefix");
+        assert!(multi_frames.len() >= 3);
+        let mut joined = Vec::new();
+        for frame in multi_frames {
+            let crate::protocol::tuic::command::Command::Packet(pkt) =
+                crate::protocol::tuic::command::Command::parse_bytes(frame).unwrap()
+            else {
+                panic!("expected Packet command");
+            };
+            joined.extend_from_slice(&pkt.payload);
+        }
+        assert_eq!(joined, big);
     }
 }

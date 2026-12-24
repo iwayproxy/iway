@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 
 /// Parsed IPv4 or IPv6 CIDR network range for constant-time bitmask matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +188,7 @@ impl OutboundAcl {
         })
     }
 
-    /// Fast check: returns `false` immediately when no rules are configured.
+    /// Fast check: returns `true` immediately when no rules are configured.
     #[inline]
     pub fn is_permissive(&self) -> bool {
         !self.block_private && self.blocked_cidrs.is_empty()
@@ -202,7 +203,7 @@ impl OutboundAcl {
 
     /// Evaluates whether `ip` is allowed, returning `Some((canonical, cached_is_local))` when
     /// permitted or `None` when blocked. Short-circuits cheap bitmask checks before consulting
-    /// the thread-local host interface table and computes `is_local` at most once.
+    /// the global seqlock host interface table and computes `is_local` at most once.
     #[inline]
     fn check_allowed(&self, ip: IpAddr) -> Option<(IpAddr, Option<bool>)> {
         let canonical = ip.to_canonical();
@@ -274,6 +275,7 @@ impl OutboundAcl {
 pub struct OutboundAclSlot {
     acl: ArcSwap<OutboundAcl>,
     active: AtomicBool,
+    install_lock: Mutex<()>,
 }
 
 impl Default for OutboundAclSlot {
@@ -287,10 +289,12 @@ impl OutboundAclSlot {
         Self {
             acl: ArcSwap::from_pointee(OutboundAcl::default()),
             active: AtomicBool::new(false),
+            install_lock: Mutex::new(()),
         }
     }
 
     pub fn install(&self, acl: OutboundAcl) {
+        let _guard = self.install_lock.lock();
         let active = !acl.is_permissive();
         self.acl.store(Arc::new(acl));
         self.active.store(active, Ordering::Release);

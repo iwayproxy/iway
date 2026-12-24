@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use zeroize::Zeroizing;
 
 use super::{
     DEFAULT_CERT_PATH, DEFAULT_KEY_PATH, DEFAULT_SERVER_ADDR, UserConfig, trimmed_nonempty,
@@ -56,13 +57,13 @@ impl TrojanConfig {
             .transpose()
     }
 
-    pub fn parse_passwords(&self) -> Result<Vec<String>> {
+    pub fn parse_passwords(&self) -> Result<Vec<Zeroizing<String>>> {
         let mut passwords = Vec::with_capacity(self.users.len());
         for user in &self.users {
             if user.password().is_empty() {
                 bail!("Trojan user passwords must not be empty");
             }
-            passwords.push(user.password().to_string());
+            passwords.push(Zeroizing::new(user.password().to_string()));
         }
         Ok(passwords)
     }
@@ -80,7 +81,11 @@ impl TrojanConfig {
             self.tcp_listeners,
         )?;
         self.parse_fallback_addr()?;
-        self.parse_passwords()?;
+        for user in &self.users {
+            if user.password().is_empty() {
+                bail!("Trojan user passwords must not be empty");
+            }
+        }
         Ok(())
     }
 

@@ -136,3 +136,44 @@ impl TuicAuthenticationManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_uuid_table_handles_empty_lookup_duplicates_and_hot_reload() {
+        let mgr = TuicAuthenticationManager::new(Vec::<(Uuid, Arc<SecretBytes>)>::new());
+        let missing = Uuid::from_u128(0xdead_beef);
+        assert!(mgr.password(&missing).is_err());
+
+        // Populate 100 distinct users plus a duplicate overwrite of user 0.
+        let mut entries: Vec<(Uuid, Arc<SecretBytes>)> = (0..100u128)
+            .map(|i| {
+                (
+                    Uuid::from_u128(i + 1),
+                    Arc::new(SecretBytes::from_slice(format!("pw-{i}").as_bytes())),
+                )
+            })
+            .collect();
+        entries.push((
+            Uuid::from_u128(1),
+            Arc::new(SecretBytes::from_slice(b"pw-0-updated")),
+        ));
+        mgr.update_users(entries);
+
+        assert_eq!(
+            &**mgr.password(&Uuid::from_u128(1)).unwrap(),
+            b"pw-0-updated"
+        );
+        assert_eq!(&**mgr.password(&Uuid::from_u128(50)).unwrap(), b"pw-49");
+        assert_eq!(&**mgr.password(&Uuid::from_u128(100)).unwrap(), b"pw-99");
+        assert!(mgr.password(&missing).is_err());
+
+        // Hot-reload to a single new user must evict all previous entries.
+        let reloaded = Uuid::from_u128(9999);
+        mgr.update_users([(reloaded, Arc::new(SecretBytes::from_slice(b"reloaded")))]);
+        assert_eq!(&**mgr.password(&reloaded).unwrap(), b"reloaded");
+        assert!(mgr.password(&Uuid::from_u128(1)).is_err());
+    }
+}

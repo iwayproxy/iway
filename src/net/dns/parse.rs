@@ -134,23 +134,20 @@ pub(super) fn hash_host_ci(host: &str) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     let mut bytes = host.as_bytes();
     let mut h = bytes.len() as u64;
-    while bytes.len() >= 8 {
-        let chunk: [u8; 8] = bytes[..8].try_into().unwrap();
+    while let Some((&chunk, rest)) = bytes.split_first_chunk::<8>() {
         let word = u64::from_ne_bytes(chunk) | 0x2020_2020_2020_2020;
         h = (h.rotate_left(5) ^ word).wrapping_mul(K);
-        bytes = &bytes[8..];
+        bytes = rest;
     }
-    if bytes.len() >= 4 {
-        let chunk: [u8; 4] = bytes[..4].try_into().unwrap();
+    if let Some((&chunk, rest)) = bytes.split_first_chunk::<4>() {
         let word = u64::from(u32::from_ne_bytes(chunk) | 0x2020_2020);
         h = (h.rotate_left(5) ^ word).wrapping_mul(K);
-        bytes = &bytes[4..];
+        bytes = rest;
     }
-    if bytes.len() >= 2 {
-        let chunk: [u8; 2] = bytes[..2].try_into().unwrap();
+    if let Some((&chunk, rest)) = bytes.split_first_chunk::<2>() {
         let word = u64::from(u16::from_ne_bytes(chunk) | 0x2020);
         h = (h.rotate_left(5) ^ word).wrapping_mul(K);
-        bytes = &bytes[2..];
+        bytes = rest;
     }
     if let Some(&b) = bytes.first() {
         h = (h.rotate_left(5) ^ u64::from(b | 0x20)).wrapping_mul(K);

@@ -8,7 +8,7 @@ mod stream;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use dashmap::DashMap;
@@ -144,6 +144,7 @@ pub struct StatusPayload {
 
 pub struct ServerMetrics {
     pub(super) instance_id: u64,
+    detailed_tracking: AtomicBool,
     started_at: Instant,
     pub(super) started_coarse_ns: u64,
     started_unix_secs: u64,
@@ -163,6 +164,7 @@ pub struct ServerMetrics {
     recent_closed_count: AtomicUsize,
     clients: DashMap<IpAddr, Arc<ClientProfile>, FxBuildHasher>,
     clients_gen: AtomicU64,
+    pub(super) clients_evicting: AtomicBool,
     recent_client_events: Mutex<VecDeque<ClientEventSnapshot>>,
     recent_events_count: AtomicUsize,
     pub trojan: TrojanMetrics,
@@ -186,6 +188,7 @@ impl ServerMetrics {
             .unwrap_or(1);
         Self {
             instance_id: NEXT_METRICS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            detailed_tracking: AtomicBool::new(true),
             started_at: now,
             started_coarse_ns: coarse_now_ns(),
             started_unix_secs: unix_now_secs(),
@@ -205,6 +208,7 @@ impl ServerMetrics {
             recent_closed_count: AtomicUsize::new(0),
             clients: DashMap::with_hasher(FxBuildHasher),
             clients_gen: AtomicU64::new(1),
+            clients_evicting: AtomicBool::new(false),
             recent_client_events: Mutex::new(VecDeque::with_capacity(
                 RECENT_CLIENT_EVENTS_CAPACITY,
             )),
@@ -213,6 +217,18 @@ impl ServerMetrics {
             tuic: TuicMetrics::default(),
             history: RwLock::new(HistoryState::new(now)),
         }
+    }
+
+    /// Controls whether per-connection and per-client detail tables are populated.
+    /// Disabled automatically when compiled without `monitor` or when `[monitor].enabled = false`
+    /// so headless deployments skip hot-path `DashMap` updates, string formatting, and locks.
+    pub fn set_detailed_tracking(&self, enabled: bool) {
+        self.detailed_tracking.store(enabled, Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub fn detailed_tracking_enabled(&self) -> bool {
+        self.detailed_tracking.load(Ordering::Relaxed)
     }
 
     #[inline(always)]

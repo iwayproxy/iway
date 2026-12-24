@@ -192,9 +192,9 @@ mod imp {
                     }
                 })
             })?;
-            storage.dirty = received.min(UDP_BATCH_SIZE);
+            let received = received.min(count);
+            storage.dirty = received;
 
-            let mut delivered = 0usize;
             for i in 0..received {
                 // SAFETY: `i < received <= count <= UDP_BATCH_SIZE`; kernel has finished writing
                 // `msgs[i]`, `addrs[i]`, and `bufs[i * UDP_SLOT_SIZE .. +len]`.
@@ -212,12 +212,11 @@ mod imp {
                 let Some(src) = src else {
                     continue;
                 };
-                delivered += 1;
                 if !on_packet(src, payload) {
                     break;
                 }
             }
-            Ok(delivered)
+            Ok(received)
         }
     }
 
@@ -314,6 +313,8 @@ mod imp {
                 sin.sin_addr = libc::in_addr {
                     s_addr: u32::from_ne_bytes(v4.ip().octets()),
                 };
+                // SAFETY: `storage` is valid for writes and aligned for `sockaddr_storage`,
+                // which is at least as large and aligned as `sockaddr_in`.
                 unsafe { storage.cast::<libc::sockaddr_in>().write(sin) };
                 size_of::<libc::sockaddr_in>() as libc::socklen_t
             }
@@ -327,6 +328,8 @@ mod imp {
                     s6_addr: v6.ip().octets(),
                 };
                 sin6.sin6_scope_id = v6.scope_id();
+                // SAFETY: `storage` is valid for writes and aligned for `sockaddr_storage`,
+                // which is at least as large and aligned as `sockaddr_in6`.
                 unsafe { storage.cast::<libc::sockaddr_in6>().write(sin6) };
                 size_of::<libc::sockaddr_in6>() as libc::socklen_t
             }
@@ -339,6 +342,16 @@ mod imp {
     ) -> libc::socklen_t {
         // SAFETY: `&mut sockaddr_storage` is valid for writes and properly aligned.
         unsafe { socket_addr_to_sockaddr_ptr(addr, storage as *mut _) }
+    }
+
+    /// Writes `addr` directly into an uninitialized `MaybeUninit<libc::sockaddr_storage>`
+    /// without creating an invalid `&mut libc::sockaddr_storage` reference.
+    pub(crate) fn socket_addr_to_sockaddr_uninit(
+        addr: SocketAddr,
+        storage: &mut std::mem::MaybeUninit<libc::sockaddr_storage>,
+    ) -> libc::socklen_t {
+        // SAFETY: `storage.as_mut_ptr()` is valid for writes and properly aligned.
+        unsafe { socket_addr_to_sockaddr_ptr(addr, storage.as_mut_ptr()) }
     }
 
     pub(crate) fn sockaddr_to_socket_addr(
@@ -537,7 +550,7 @@ mod imp {
 pub use imp::{UdpRecvBatch, try_send_batch};
 
 #[cfg(target_os = "linux")]
-pub(crate) use imp::socket_addr_to_sockaddr;
+pub(crate) use imp::{socket_addr_to_sockaddr, socket_addr_to_sockaddr_uninit};
 
 /// Flow-control action returned by `UdpRecvBatch::drain_batches` callbacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

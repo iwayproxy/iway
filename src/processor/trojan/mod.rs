@@ -37,10 +37,13 @@ impl RuntimeContext {
         }
     }
 
-    pub(crate) fn with_incoming(client_addr: SocketAddr, incoming: Arc<IncomingConnEntry>) -> Self {
+    pub(crate) fn with_incoming(
+        client_addr: SocketAddr,
+        incoming: Option<Arc<IncomingConnEntry>>,
+    ) -> Self {
         Self {
             client_addr,
-            incoming: Some(incoming),
+            incoming,
         }
     }
 }
@@ -375,7 +378,9 @@ impl TrojanConnectionProcessor {
                 "[Trojan] Serving default fallback response to {} (no fallback_addr configured)",
                 context.client_addr
             );
-            return fallback::handle_default_response(stream).await;
+            return run_cancellable(Some(shutdown), fallback::handle_default_response(stream))
+                .await
+                .unwrap_or(Ok(()));
         };
         let client_addr = outgoing_client_addr(context.incoming.as_ref(), context.client_addr);
         let outgoing = self.app.metrics().track_outgoing(
@@ -449,7 +454,20 @@ impl TrojanConnectionProcessor {
 
         let relay_guard = self.app.metrics().trojan.track_tcp_relay();
         if !initial_payload.is_empty() {
-            server_stream.write_all(initial_payload).await?;
+            let Some(write_res) = run_cancellable(
+                Some(shutdown),
+                tokio::time::timeout(
+                    self.connect_timeout,
+                    server_stream.write_all(initial_payload),
+                ),
+            )
+            .await
+            else {
+                return Ok(None);
+            };
+            write_res.map_err(|_| {
+                anyhow::anyhow!("Timed out writing initial Trojan payload to upstream")
+            })??;
             let initial_len = initial_payload.len() as u64;
             self.app.metrics().trojan.bytes_tx.add(initial_len);
             outgoing.add_tx(initial_len);

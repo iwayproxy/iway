@@ -189,98 +189,9 @@ impl DnsResolver {
 
     #[inline(always)]
     fn lookup_cached_domain(&self, host: &str, port: u16) -> Option<SocketAddr> {
-        let hash = hash_host_ci(host);
-        let slot_idx = (hash as usize) & (TLS_DNS_SLOTS - 1);
-        let cur_gen = self.cache.generation.load(Ordering::Acquire);
-        let instance_id = self.instance_id;
-        let now_ns = coarse_now_ns();
-
-        let tls_hit = TLS_DNS_CACHE.with(|cell| {
-            // SAFETY: Leaf thread-local read; no mutable borrow or re-entrancy can occur.
-            let state = unsafe { &*cell.get() };
-            let slot = &state.slots[slot_idx];
-            if slot.instance_id == instance_id
-                && slot.generation == cur_gen
-                && slot.hash == hash
-                && now_ns < slot.fresh_until_ns
-                && slot.key_matches(host)
-            {
-                slot.ips_slice()
-                    .first()
-                    .copied()
-                    .map(|ip| (ip, state.counter_shard))
-            } else {
-                None
-            }
-        });
-        if let Some((ip, shard)) = tls_hit {
-            self.tls_hits.add_at_shard(shard, 1);
-            return Some(SocketAddr::new(ip, port));
-        }
-
-        self.lookup_cached_slow(host, port, hash, cur_gen, now_ns)
-    }
-
-    #[cold]
-    fn lookup_cached_slow(
-        &self,
-        host: &str,
-        port: u16,
-        hash: u64,
-        cur_gen: u64,
-        now_ns: u64,
-    ) -> Option<SocketAddr> {
-        let now = Instant::now();
-        let key = normalize_host_key(host);
-        let (res, populate) = {
-            let entry = self.cache.entries.get(key.as_ref())?;
-            if now < entry.fresh_until {
-                let first = *entry.ips.first()?;
-                self.cache.hits.inc();
-                let rem_ns = entry
-                    .fresh_until
-                    .saturating_duration_since(now)
-                    .as_nanos()
-                    .min(u64::MAX as u128) as u64;
-                (
-                    CacheLookup::Fresh(first),
-                    Some((Arc::clone(&entry.ips), now_ns.saturating_add(rem_ns))),
-                )
-            } else if now < entry.stale_until {
-                let first = *entry.ips.first()?;
-                self.cache.stale_hits.inc();
-                let lookup = if now >= entry.next_refresh_at {
-                    CacheLookup::Stale(first)
-                } else {
-                    CacheLookup::Fresh(first)
-                };
-                (lookup, None)
-            } else {
-                drop(entry);
-                self.cache
-                    .entries
-                    .remove_if(key.as_ref(), |_, e| now >= e.stale_until);
-                return None;
-            }
-        };
-        if let Some((ips, fresh_until_ns)) = populate {
-            tls_dns_insert(
-                self.instance_id,
-                hash,
-                key.as_ref(),
-                &ips,
-                fresh_until_ns,
-                cur_gen,
-            );
-        }
-        match res {
-            CacheLookup::Fresh(ip) => Some(SocketAddr::new(ip, port)),
-            CacheLookup::Stale(ip) => {
-                self.spawn_refresh(host, key.into_owned(), port);
-                Some(SocketAddr::new(ip, port))
-            }
-            CacheLookup::Miss => None,
-        }
+        self.lookup_cached_domain_with(host, port, |ips| {
+            ips.first().copied().map(|ip| SocketAddr::new(ip, port))
+        })
     }
 
     /// Synchronous lookup returning all cached pre-normalized `SocketAddr`s.
@@ -294,6 +205,22 @@ impl DnsResolver {
 
     #[inline(always)]
     fn lookup_cached_all_domain(&self, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+        self.lookup_cached_domain_with(host, port, |ips| {
+            let mut addrs = Vec::with_capacity(ips.len());
+            for &ip in ips {
+                addrs.push(SocketAddr::new(ip, port));
+            }
+            Some(addrs)
+        })
+    }
+
+    #[inline(always)]
+    fn lookup_cached_domain_with<T>(
+        &self,
+        host: &str,
+        port: u16,
+        project: impl Fn(&[IpAddr]) -> Option<T>,
+    ) -> Option<T> {
         let hash = hash_host_ci(host);
         let slot_idx = (hash as usize) & (TLS_DNS_SLOTS - 1);
         let cur_gen = self.cache.generation.load(Ordering::Acquire);
@@ -301,7 +228,8 @@ impl DnsResolver {
         let now_ns = coarse_now_ns();
 
         let tls_hit = TLS_DNS_CACHE.with(|cell| {
-            // SAFETY: Leaf thread-local read; no mutable borrow or re-entrancy can occur.
+            // SAFETY: Leaf thread-local read; `project` only inspects `slot.ips_slice()` and
+            // cannot re-enter `TLS_DNS_CACHE`.
             let state = unsafe { &*cell.get() };
             let slot = &state.slots[slot_idx];
             if slot.instance_id == instance_id
@@ -310,43 +238,35 @@ impl DnsResolver {
                 && now_ns < slot.fresh_until_ns
                 && slot.key_matches(host)
             {
-                let ips = slot.ips_slice();
-                let mut addrs = Vec::with_capacity(ips.len());
-                for &ip in ips {
-                    addrs.push(SocketAddr::new(ip, port));
-                }
-                Some((addrs, state.counter_shard))
+                project(slot.ips_slice()).map(|val| (val, state.counter_shard))
             } else {
                 None
             }
         });
-        if let Some((addrs, shard)) = tls_hit {
+        if let Some((val, shard)) = tls_hit {
             self.tls_hits.add_at_shard(shard, 1);
-            return Some(addrs);
+            return Some(val);
         }
 
-        self.lookup_cached_all_slow(host, port, hash, cur_gen, now_ns)
+        self.lookup_cached_slow_with(host, port, hash, cur_gen, now_ns, project)
     }
 
     #[cold]
-    fn lookup_cached_all_slow(
+    fn lookup_cached_slow_with<T>(
         &self,
         host: &str,
         port: u16,
         hash: u64,
         cur_gen: u64,
         now_ns: u64,
-    ) -> Option<Vec<SocketAddr>> {
+        project: impl Fn(&[IpAddr]) -> Option<T>,
+    ) -> Option<T> {
         let now = Instant::now();
         let key = normalize_host_key(host);
         let (res, populate) = {
             let entry = self.cache.entries.get(key.as_ref())?;
             if now < entry.fresh_until {
-                let addrs: Vec<SocketAddr> = entry
-                    .ips
-                    .iter()
-                    .map(|&ip| SocketAddr::new(ip, port))
-                    .collect();
+                let projected = project(&entry.ips)?;
                 self.cache.hits.inc();
                 let rem_ns = entry
                     .fresh_until
@@ -354,20 +274,16 @@ impl DnsResolver {
                     .as_nanos()
                     .min(u64::MAX as u128) as u64;
                 (
-                    CacheLookup::Fresh(addrs),
+                    CacheLookup::Fresh(projected),
                     Some((Arc::clone(&entry.ips), now_ns.saturating_add(rem_ns))),
                 )
             } else if now < entry.stale_until {
-                let addrs: Vec<SocketAddr> = entry
-                    .ips
-                    .iter()
-                    .map(|&ip| SocketAddr::new(ip, port))
-                    .collect();
+                let projected = project(&entry.ips)?;
                 self.cache.stale_hits.inc();
                 let lookup = if now >= entry.next_refresh_at {
-                    CacheLookup::Stale(addrs)
+                    CacheLookup::Stale(projected)
                 } else {
-                    CacheLookup::Fresh(addrs)
+                    CacheLookup::Fresh(projected)
                 };
                 (lookup, None)
             } else {
@@ -389,10 +305,10 @@ impl DnsResolver {
             );
         }
         match res {
-            CacheLookup::Fresh(addrs) => Some(addrs),
-            CacheLookup::Stale(addrs) => {
+            CacheLookup::Fresh(val) => Some(val),
+            CacheLookup::Stale(val) => {
                 self.spawn_refresh(host, key.into_owned(), port);
-                Some(addrs)
+                Some(val)
             }
             CacheLookup::Miss => None,
         }

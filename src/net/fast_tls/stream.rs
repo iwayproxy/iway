@@ -143,8 +143,8 @@ impl<S> FastTlsStream<S> {
     #[inline]
     pub(super) fn ensure_bulk_tx_slab(&mut self) {
         if !self.bulk_tx_promoted {
-            let mut slab = acquire_tx_slab(BULK_TX_CIPHER_CAP);
             let pending = self.tx_filled - self.tx_pos;
+            let mut slab = acquire_tx_slab(BULK_TX_CIPHER_CAP.max(pending));
             if pending > 0 {
                 slab[..pending].copy_from_slice(&self.tx_cipher[self.tx_pos..self.tx_filled]);
             }
@@ -156,6 +156,10 @@ impl<S> FastTlsStream<S> {
         }
     }
 }
+
+/// Hard ceiling on pending `tx_cipher` bytes (matches `TLS_SLAB_POOL_MAX_CAP`) so backpressured
+/// post-handshake control records (e.g. `KeyUpdate` floods) cannot grow `tx_cipher` unboundedly.
+const MAX_PENDING_TX_CIPHER_BYTES: usize = 1024 * 1024;
 
 #[inline]
 pub(super) fn reset_tx_if_empty(tx_pos: &mut usize, tx_filled: &mut usize) {
@@ -170,22 +174,44 @@ pub(super) fn encode_tls_into(
     tx_pos: &mut usize,
     tx_filled: &mut usize,
     mut encoder: rustls::unbuffered::EncodeTlsData<'_, rustls::server::ServerConnectionData>,
-) {
+) -> io::Result<()> {
     reset_tx_if_empty(tx_pos, tx_filled);
+    if *tx_pos > 0 && tx_cipher.len() - *tx_filled < 4096 {
+        let rem = *tx_filled - *tx_pos;
+        tx_cipher.copy_within(*tx_pos..*tx_filled, 0);
+        *tx_pos = 0;
+        *tx_filled = rem;
+    }
     loop {
         if tx_cipher.len() < *tx_filled + 256 {
-            let next = (*tx_filled + 4096).max(tx_cipher.len() * 2);
+            let required = tx_filled.saturating_add(256);
+            if required > MAX_PENDING_TX_CIPHER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TLS TX control buffer limit exceeded",
+                ));
+            }
+            let next = (*tx_filled + 4096)
+                .max(tx_cipher.len().saturating_mul(2))
+                .min(MAX_PENDING_TX_CIPHER_BYTES);
             tx_cipher.resize(next, 0);
         }
         match encoder.encode(&mut tx_cipher[*tx_filled..]) {
             Ok(written) => {
                 *tx_filled += written;
-                return;
+                return Ok(());
             }
             Err(EncodeError::InsufficientSize(req)) => {
-                tx_cipher.resize(*tx_filled + req.required_size, 0);
+                let required = tx_filled.saturating_add(req.required_size);
+                if required > MAX_PENDING_TX_CIPHER_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TLS TX control buffer limit exceeded",
+                    ));
+                }
+                tx_cipher.resize(required, 0);
             }
-            Err(EncodeError::AlreadyEncoded) => return,
+            Err(EncodeError::AlreadyEncoded) => return Ok(()),
         }
     }
 }
@@ -212,6 +238,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
         }
         self.tx_pos = 0;
         self.tx_filled = 0;
+        if let TlsEngine::Direct(direct) = &mut self.engine {
+            direct.on_tx_flushed();
+        }
         Poll::Ready(Ok(()))
     }
 
@@ -571,16 +600,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
                     }
                 }
                 ConnectionState::EncodeTlsData(encoder) => {
-                    encode_tls_into(
+                    if let Err(err) = encode_tls_into(
                         &mut this.tx_cipher,
                         &mut this.tx_pos,
                         &mut this.tx_filled,
                         encoder,
-                    );
+                    ) {
+                        return Poll::Ready(Err(err));
+                    }
                 }
                 ConnectionState::TransmitTlsData(tx) => {
                     tx.done();
-                    let _ = this.poll_flush_tx(cx);
+                    if let Poll::Ready(Err(err)) = this.poll_flush_tx(cx) {
+                        return Poll::Ready(Err(err));
+                    }
                 }
                 ConnectionState::PeerClosed | ConnectionState::Closed => {
                     this.peer_closed = true;
@@ -733,12 +766,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
                         }
                     }
                     ConnectionState::EncodeTlsData(encoder) => {
-                        encode_tls_into(
+                        if let Err(err) = encode_tls_into(
                             &mut this.tx_cipher,
                             &mut this.tx_pos,
                             &mut this.tx_filled,
                             encoder,
-                        );
+                        ) {
+                            return Poll::Ready(Err(err));
+                        }
                     }
                     ConnectionState::TransmitTlsData(tx) => {
                         tx.done();
@@ -973,12 +1008,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
                             break;
                         }
                         Ok(ConnectionState::EncodeTlsData(encoder)) => {
-                            encode_tls_into(
+                            if let Err(err) = encode_tls_into(
                                 &mut this.tx_cipher,
                                 &mut this.tx_pos,
                                 &mut this.tx_filled,
                                 encoder,
-                            );
+                            ) {
+                                return Poll::Ready(Err(err));
+                            }
                         }
                         Ok(ConnectionState::TransmitTlsData(tx)) => {
                             tx.done();

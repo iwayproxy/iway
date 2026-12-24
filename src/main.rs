@@ -28,8 +28,15 @@ fn parse_log_filter(raw: Option<&str>, default_level: LevelFilter) -> Targets {
     let Some(spec) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Targets::new().with_default(default_level);
     };
-    spec.parse::<Targets>()
-        .unwrap_or_else(|_| Targets::new().with_default(default_level))
+    match spec.parse::<Targets>() {
+        Ok(targets) => targets,
+        Err(err) => {
+            eprintln!(
+                "Warning: invalid RUST_LOG directive '{spec}' ({err}); falling back to {default_level}"
+            );
+            Targets::new().with_default(default_level)
+        }
+    }
 }
 
 fn init_logger() -> Option<WorkerGuard> {
@@ -71,6 +78,7 @@ fn init_logger() -> Option<WorkerGuard> {
         rolling::Builder::new()
             .rotation(Rotation::DAILY)
             .filename_prefix("iway.log")
+            .max_log_files(14)
             .build(&log_dir)
             .map_err(std::io::Error::other)
     }) {
@@ -124,25 +132,47 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut check_only = false;
+    let mut show_version = false;
+    let mut show_help = false;
+    let mut after_double_dash = false;
     let mut config_path: Option<PathBuf> = None;
 
     for arg in args {
-        match arg.as_str() {
-            "-V" | "--version" => return Ok(CliAction::Version),
-            "-h" | "--help" => return Ok(CliAction::Help),
-            "-t" | "--check" | "--test-config" => check_only = true,
-            flag if flag.starts_with('-') => {
-                bail!("Unknown option '{flag}'. Run 'iway --help' for usage.");
-            }
-            path => {
-                if config_path.is_some() {
-                    bail!(
-                        "Unexpected extra positional argument '{path}'. Run 'iway --help' for usage."
-                    );
+        if !after_double_dash {
+            match arg.as_str() {
+                "--" => {
+                    after_double_dash = true;
+                    continue;
                 }
-                config_path = Some(PathBuf::from(path));
+                "-V" | "--version" => {
+                    show_version = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    show_help = true;
+                    continue;
+                }
+                "-t" | "--check" | "--test-config" => {
+                    check_only = true;
+                    continue;
+                }
+                flag if flag.starts_with('-') => {
+                    bail!("Unknown option '{flag}'. Run 'iway --help' for usage.");
+                }
+                _ => {}
             }
         }
+        if config_path.is_some() {
+            bail!("Unexpected extra positional argument '{arg}'. Run 'iway --help' for usage.");
+        }
+        config_path = Some(PathBuf::from(arg));
+    }
+
+    if show_help {
+        return Ok(CliAction::Help);
+    }
+    if show_version {
+        return Ok(CliAction::Version);
     }
 
     let path = config_path.unwrap_or_else(|| PathBuf::from("config.toml"));
@@ -172,8 +202,7 @@ fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
     ServerManager::validate_config_and_certs(path)
 }
 
-fn run_server(config_path: PathBuf) -> Result<()> {
-    let config = Arc::new(load_config(&config_path)?);
+fn run_server(config: Arc<config::Config>, config_path: PathBuf) -> Result<()> {
     let num_threads = config.runtime().worker_threads().unwrap_or_else(|| {
         std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
@@ -224,6 +253,14 @@ fn main() -> std::process::ExitCode {
         CliAction::Run(path) => path,
     };
 
+    let config = match load_config(&config_path) {
+        Ok(cfg) => Arc::new(cfg),
+        Err(e) => {
+            eprintln!("Application error: {e:#}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+
     let _log_guard = init_logger();
     info!(
         "Starting iWay v{} (commit {})",
@@ -231,7 +268,7 @@ fn main() -> std::process::ExitCode {
         iway::GIT_COMMIT
     );
 
-    if let Err(e) = run_server(config_path) {
+    if let Err(e) = run_server(config, config_path) {
         error!("Application error: {e:#}");
         return std::process::ExitCode::FAILURE;
     }
@@ -332,7 +369,7 @@ fn load_config(path: &Path) -> Result<config::Config> {
             }) =>
         {
             config::Config::default()
-                .save_to_file(path)
+                .save_new_to_file(path)
                 .with_context(|| {
                     format!(
                         "Failed to create default configuration at {}",
@@ -366,6 +403,7 @@ async fn run_signal_loop(
         let mut sighup =
             signal(SignalKind::hangup()).context("Failed to install SIGHUP handler")?;
 
+        let mut sighup_active = true;
         loop {
             tokio::select! {
                 _ = sigterm.recv() => {
@@ -376,28 +414,49 @@ async fn run_signal_loop(
                     info!("Received SIGINT signal, shutting down");
                     break;
                 }
-                _ = sighup.recv() => {
+                sig = sighup.recv(), if sighup_active => {
+                    if sig.is_none() {
+                        sighup_active = false;
+                        continue;
+                    }
                     info!("Received SIGHUP signal, reloading configuration from {}", config_path.display());
                     let path = config_path.to_path_buf();
-                    let load_res = tokio::task::spawn_blocking(move || config::Config::from_file(&path))
-                        .await
-                        .context("SIGHUP config reload task panicked")?;
-                    match load_res {
-                        Ok(new_config) => {
-                            if let Err(err) = server_manager.reload_config(&new_config).await {
-                                warn!("Hot-reload failed (keeping previous configuration): {}", err);
-                            } else {
-                                let _ = cert_interval_tx
-                                    .send(new_config.security().cert_check_interval());
-                                info!("Configuration hot-reloaded successfully");
+                    let reload_fut = async {
+                        let load_res = tokio::task::spawn_blocking(move || config::Config::from_file(&path))
+                            .await
+                            .context("SIGHUP config reload task panicked")?;
+                        match load_res {
+                            Ok(new_config) => {
+                                if let Err(err) = server_manager.reload_config(&new_config).await {
+                                    warn!("Hot-reload failed (keeping previous configuration): {}", err);
+                                } else {
+                                    let _ = cert_interval_tx
+                                        .send(new_config.security().cert_check_interval());
+                                    info!("Configuration hot-reloaded successfully");
+                                }
+                            }
+                            Err(err) => {
+                                warn!(
+                                    "Failed to parse {} during SIGHUP reload (keeping previous configuration): {}",
+                                    config_path.display(),
+                                    err
+                                );
                             }
                         }
-                        Err(err) => {
-                            warn!(
-                                "Failed to parse {} during SIGHUP reload (keeping previous configuration): {}",
-                                config_path.display(),
-                                err
-                            );
+                        Ok::<(), anyhow::Error>(())
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = sigterm.recv() => {
+                            info!("Received SIGTERM signal during reload, shutting down");
+                            break;
+                        }
+                        _ = sigint.recv() => {
+                            info!("Received SIGINT signal during reload, shutting down");
+                            break;
+                        }
+                        res = reload_fut => {
+                            res?;
                         }
                     }
                 }
@@ -487,7 +546,12 @@ mod tests {
             CliAction::Version
         );
         assert_eq!(parse_cli_args(vec!["-h".into()]).unwrap(), CliAction::Help);
+        assert_eq!(
+            parse_cli_args(vec!["--".into(), "-weird.toml".into()]).unwrap(),
+            CliAction::Run(PathBuf::from("-weird.toml"))
+        );
         assert!(parse_cli_args(vec!["--unknown".into()]).is_err());
+        assert!(parse_cli_args(vec!["--version".into(), "--unknown".into()]).is_err());
     }
 
     #[test]

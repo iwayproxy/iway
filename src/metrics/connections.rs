@@ -142,8 +142,9 @@ fn format_socket_addr_fast(addr: SocketAddr) -> String {
             buf[pos] = b':';
             pos += 1;
             format_u16_into(&mut buf, &mut pos, v4.port());
-            // SAFETY: `buf[..pos]` contains strictly ASCII digits, '.', and ':'.
-            unsafe { std::str::from_utf8_unchecked(&buf[..pos]) }.to_owned()
+            std::str::from_utf8(&buf[..pos])
+                .unwrap_or_default()
+                .to_owned()
         }
         SocketAddr::V6(_) => addr.to_string(),
     }
@@ -288,33 +289,48 @@ impl IncomingConnEntry {
 
 pub struct IncomingConnGuard {
     pub(super) metrics: Arc<ServerMetrics>,
-    pub(super) entry: Arc<IncomingConnEntry>,
+    pub(super) entry: Option<Arc<IncomingConnEntry>>,
 }
 
 impl IncomingConnGuard {
     pub fn id(&self) -> u64 {
-        self.entry.id
+        self.entry.as_ref().map_or(0, |e| e.id)
     }
 
     pub fn entry(&self) -> Arc<IncomingConnEntry> {
-        Arc::clone(&self.entry)
+        Arc::clone(
+            self.entry.as_ref().expect(
+                "IncomingConnGuard entry is only present when detailed tracking is enabled",
+            ),
+        )
     }
 
+    #[inline]
+    pub fn entry_opt(&self) -> Option<Arc<IncomingConnEntry>> {
+        self.entry.as_ref().map(Arc::clone)
+    }
+
+    #[inline]
     pub fn set_state(&self, state: impl Into<Cow<'static, str>>) {
-        self.entry.set_state(state);
+        if let Some(entry) = &self.entry {
+            entry.set_state(state);
+        }
     }
 }
 
 impl Drop for IncomingConnGuard {
     fn drop(&mut self) {
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
         // Remove from `incoming_connections` BEFORE transferring totals into `closed_bytes_*`
         // so concurrent `snapshot_clients()` never double-counts the connection's bytes.
-        self.metrics.incoming_connections.remove(&self.entry.id);
-        let tx = self.entry.bytes_tx.load(Ordering::Relaxed);
-        let rx = self.entry.bytes_rx.load(Ordering::Relaxed);
+        self.metrics.incoming_connections.remove(&entry.id);
+        let tx = entry.bytes_tx.load(Ordering::Relaxed);
+        let rx = entry.bytes_rx.load(Ordering::Relaxed);
         if tx > 0 || rx > 0 {
             self.metrics
-                .add_client_closed_bytes(self.entry.peer_ip, self.entry.protocol, tx, rx);
+                .add_client_closed_bytes(entry.peer_ip, entry.protocol, tx, rx);
         }
     }
 }
@@ -418,28 +434,33 @@ pub struct OutgoingConnGuard {
 
 impl OutgoingConnGuard {
     #[inline(always)]
-    fn entry_ref(&self) -> &Arc<OutgoingConnEntry> {
-        self.entry
-            .as_ref()
-            .expect("OutgoingConnGuard entry must be present until Drop")
-    }
-
-    #[inline(always)]
     pub fn id(&self) -> u64 {
-        self.entry_ref().id
+        self.entry.as_ref().map_or(0, |e| e.id)
     }
 
     pub fn entry(&self) -> Arc<OutgoingConnEntry> {
-        Arc::clone(self.entry_ref())
+        Arc::clone(
+            self.entry.as_ref().expect(
+                "OutgoingConnGuard entry is only present when detailed tracking is enabled",
+            ),
+        )
     }
 
+    #[inline(always)]
+    pub fn entry_opt(&self) -> Option<Arc<OutgoingConnEntry>> {
+        self.entry.as_ref().map(Arc::clone)
+    }
+
+    #[inline(always)]
     pub fn parent(&self) -> Option<Arc<IncomingConnEntry>> {
         self.parent.as_ref().map(Arc::clone)
     }
 
     #[inline(always)]
     pub fn set_state(&self, state: impl Into<Cow<'static, str>>) {
-        let entry = self.entry_ref();
+        let Some(entry) = self.entry.as_ref() else {
+            return;
+        };
         let state = state.into();
         let code = encode_conn_state(state.as_ref());
         if code != STATE_CUSTOM {
@@ -451,7 +472,9 @@ impl OutgoingConnGuard {
     }
 
     pub fn set_target(&self, target: impl Into<Cow<'static, str>>) {
-        let entry = self.entry_ref();
+        let Some(entry) = self.entry.as_ref() else {
+            return;
+        };
         let target = target.into();
         if !entry.has_detail.load(Ordering::Acquire)
             && entry.initial_target.as_ref() == target.as_ref()
@@ -473,7 +496,9 @@ impl OutgoingConnGuard {
 
     #[inline(always)]
     pub fn resolved_addr_matches(&self, addr: SocketAddr) -> bool {
-        let entry = self.entry_ref();
+        let Some(entry) = self.entry.as_ref() else {
+            return true;
+        };
         let packed = pack_resolved_v4(addr);
         if packed != 0 {
             return entry.resolved_v4.load(Ordering::Acquire) == packed;
@@ -489,7 +514,9 @@ impl OutgoingConnGuard {
 
     #[inline(always)]
     pub fn set_resolved_addr(&self, addr: SocketAddr) {
-        let entry = self.entry_ref();
+        let Some(entry) = self.entry.as_ref() else {
+            return;
+        };
         let packed = pack_resolved_v4(addr);
         if packed != 0 {
             entry.resolved_v4.store(packed, Ordering::Release);
@@ -505,7 +532,9 @@ impl OutgoingConnGuard {
         addr: SocketAddr,
         state: impl Into<Cow<'static, str>>,
     ) {
-        let entry = self.entry_ref();
+        let Some(entry) = self.entry.as_ref() else {
+            return;
+        };
         let state = state.into();
         let code = encode_conn_state(state.as_ref());
         let packed = pack_resolved_v4(addr);
@@ -531,15 +560,19 @@ impl OutgoingConnGuard {
     }
 
     pub fn mark_failed(&self, reason: impl Into<String>) {
-        let entry = self.entry_ref();
+        let Some(entry) = self.entry.as_ref() else {
+            return;
+        };
         let msg = truncate_detail(reason.into(), 96);
         entry.with_detail_mut(|d| d.failure_reason = Some(msg));
         entry.state_code.store(STATE_FAILED, Ordering::Release);
     }
 
     pub fn add_tx(&self, bytes: u64) {
-        if bytes > 0 {
-            self.entry_ref().add_tx(bytes);
+        if bytes > 0
+            && let Some(entry) = self.entry.as_ref()
+        {
+            entry.add_tx(bytes);
             if let Some(parent) = &self.parent {
                 parent.add_tx(bytes);
             }
@@ -547,8 +580,10 @@ impl OutgoingConnGuard {
     }
 
     pub fn add_rx(&self, bytes: u64) {
-        if bytes > 0 {
-            self.entry_ref().add_rx(bytes);
+        if bytes > 0
+            && let Some(entry) = self.entry.as_ref()
+        {
+            entry.add_rx(bytes);
             if let Some(parent) = &self.parent {
                 parent.add_rx(bytes);
             }
@@ -638,18 +673,62 @@ impl Drop for OutgoingConnGuard {
     }
 }
 
+/// Min-heap element ordered by smallest `id` at the top so a bounded `BinaryHeap` of size
+/// `MAX_SNAPSHOT_CONNECTIONS` keeps only the newest connections without cloning all active `Arc`s.
+struct MinIdEntry<E> {
+    id: u64,
+    entry: Arc<E>,
+}
+
+impl<E> PartialEq for MinIdEntry<E> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl<E> Eq for MinIdEntry<E> {}
+
+impl<E> PartialOrd for MinIdEntry<E> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<E> Ord for MinIdEntry<E> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.id.cmp(&self.id)
+    }
+}
+
 #[inline]
-fn top_entries_by_id<E, S>(
-    mut entries: Vec<(u64, Arc<E>)>,
+fn push_top_id<E>(heap: &mut std::collections::BinaryHeap<MinIdEntry<E>>, id: u64, entry: &Arc<E>) {
+    if heap.len() < MAX_SNAPSHOT_CONNECTIONS {
+        heap.push(MinIdEntry {
+            id,
+            entry: Arc::clone(entry),
+        });
+    } else if let Some(min) = heap.peek()
+        && id > min.id
+    {
+        heap.pop();
+        heap.push(MinIdEntry {
+            id,
+            entry: Arc::clone(entry),
+        });
+    }
+}
+
+#[inline]
+fn finish_top_heap<E, S>(
+    heap: std::collections::BinaryHeap<MinIdEntry<E>>,
     to_snapshot: impl Fn(&E) -> S,
 ) -> Vec<S> {
-    if entries.len() > MAX_SNAPSHOT_CONNECTIONS {
-        entries
-            .select_nth_unstable_by_key(MAX_SNAPSHOT_CONNECTIONS, |&(id, _)| std::cmp::Reverse(id));
-        entries.truncate(MAX_SNAPSHOT_CONNECTIONS);
-    }
-    entries.sort_unstable_by_key(|&(id, _)| std::cmp::Reverse(id));
-    entries.into_iter().map(|(_, e)| to_snapshot(&e)).collect()
+    let mut entries = heap.into_vec();
+    entries.sort_unstable_by_key(|item| std::cmp::Reverse(item.id));
+    entries
+        .into_iter()
+        .map(|item| to_snapshot(&item.entry))
+        .collect()
 }
 
 #[inline]
@@ -657,11 +736,11 @@ fn snapshot_top_by_id<E, S>(
     map: &DashMap<u64, Arc<E>, FxBuildHasher>,
     to_snapshot: impl Fn(&E) -> S,
 ) -> Vec<S> {
-    let mut entries: Vec<(u64, Arc<E>)> = Vec::with_capacity(MAX_SNAPSHOT_CONNECTIONS + 64);
+    let mut heap = std::collections::BinaryHeap::with_capacity(MAX_SNAPSHOT_CONNECTIONS + 1);
     for entry in map.iter() {
-        entries.push((*entry.key(), Arc::clone(entry.value())));
+        push_top_id(&mut heap, *entry.key(), entry.value());
     }
-    top_entries_by_id(entries, to_snapshot)
+    finish_top_heap(heap, to_snapshot)
 }
 
 pub(super) type ActiveBytesByIp = HashMap<IpAddr, (u64, u64), FxBuildHasher>;
@@ -680,6 +759,12 @@ impl ServerMetrics {
         peer_addr: SocketAddr,
         initial_state: impl Into<Cow<'static, str>>,
     ) -> IncomingConnGuard {
+        if !self.detailed_tracking_enabled() {
+            return IncomingConnGuard {
+                metrics: Arc::clone(self),
+                entry: None,
+            };
+        }
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let canonical_ip = peer_addr.ip().to_canonical();
         let canonical_addr = SocketAddr::new(canonical_ip, peer_addr.port());
@@ -705,7 +790,7 @@ impl ServerMetrics {
         self.incoming_connections.insert(id, Arc::clone(&entry));
         IncomingConnGuard {
             metrics: Arc::clone(self),
-            entry,
+            entry: Some(entry),
         }
     }
 
@@ -718,6 +803,13 @@ impl ServerMetrics {
         initial_state: impl Into<Cow<'static, str>>,
         parent: Option<Arc<IncomingConnEntry>>,
     ) -> OutgoingConnGuard {
+        if !self.detailed_tracking_enabled() {
+            return OutgoingConnGuard {
+                metrics: Arc::clone(self),
+                entry: None,
+                parent: None,
+            };
+        }
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let incoming_id = parent.as_ref().map(|p| {
             p.active_streams.fetch_add(1, Ordering::Relaxed);
@@ -779,8 +871,8 @@ impl ServerMetrics {
             incoming_len.min(MAX_TRACKED_CLIENTS),
             FxBuildHasher,
         );
-        let mut incoming_entries: Vec<(u64, Arc<IncomingConnEntry>)> =
-            Vec::with_capacity(incoming_len.max(MAX_SNAPSHOT_CONNECTIONS));
+        let mut incoming_heap =
+            std::collections::BinaryHeap::with_capacity(MAX_SNAPSHOT_CONNECTIONS + 1);
         for entry in self.incoming_connections.iter() {
             let e = entry.value();
             let tx = e.bytes_tx.load(Ordering::Relaxed);
@@ -790,9 +882,9 @@ impl ServerMetrics {
                 totals.0 = totals.0.saturating_add(tx);
                 totals.1 = totals.1.saturating_add(rx);
             }
-            incoming_entries.push((*entry.key(), Arc::clone(e)));
+            push_top_id(&mut incoming_heap, *entry.key(), e);
         }
-        let incoming = top_entries_by_id(incoming_entries, |e| e.snapshot(now_ns));
+        let incoming = finish_top_heap(incoming_heap, |e| e.snapshot(now_ns));
         let outgoing = snapshot_top_by_id(&self.outgoing_connections, |e| e.snapshot(now_ns));
 
         let recent_closed = if self.recent_closed_count.load(Ordering::Acquire) == 0 {
@@ -896,5 +988,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn disabled_detailed_tracking_skips_connection_tables_and_bounded_top_k_keeps_newest() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let peer: SocketAddr = "198.51.100.5:40000".parse().unwrap();
+
+        metrics.set_detailed_tracking(false);
+        metrics.record_client_connection(peer.ip(), "Trojan");
+        let inc = metrics.track_incoming("Trojan", peer, "Active");
+        assert!(inc.entry_opt().is_none());
+        let out = metrics.track_outgoing(
+            "Trojan TCP",
+            Arc::from("p"),
+            "example.com:443",
+            "Relaying",
+            None,
+        );
+        assert!(out.entry_opt().is_none());
+        out.set_state("Closed");
+        drop(out);
+        drop(inc);
+        let snap = metrics.snapshot();
+        assert!(snap.incoming_connections.is_empty());
+        assert!(snap.outgoing_connections.is_empty());
+        assert!(snap.recent_closed.is_empty());
+        assert!(snap.clients.is_empty());
+
+        metrics.set_detailed_tracking(true);
+        let mut guards = Vec::with_capacity(MAX_SNAPSHOT_CONNECTIONS + 50);
+        for i in 0..(MAX_SNAPSHOT_CONNECTIONS + 50) {
+            let p = SocketAddr::new(peer.ip(), 10_000 + i as u16);
+            guards.push(metrics.track_incoming("TUIC v5", p, "Active"));
+        }
+        let max_id = guards.last().unwrap().id();
+        let snap = metrics.snapshot();
+        assert_eq!(snap.incoming_connections.len(), MAX_SNAPSHOT_CONNECTIONS);
+        assert_eq!(snap.incoming_connections[0].id, max_id);
+        assert_eq!(
+            snap.incoming_connections.last().unwrap().id,
+            max_id - (MAX_SNAPSHOT_CONNECTIONS as u64 - 1)
+        );
     }
 }

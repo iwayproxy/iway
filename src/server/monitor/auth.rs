@@ -205,8 +205,14 @@ fn check_auth_and_origin(state: &MonitorState, request: &Request) -> Result<(), 
 
     let client_ip = request
         .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().to_canonical());
+        .get::<ConnectInfo<super::MonitorPeerAddr>>()
+        .map(|ci| ci.0.0.ip().to_canonical())
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0.ip().to_canonical())
+        });
     let now = Instant::now();
 
     if let Some(ip) = client_ip
@@ -270,24 +276,40 @@ fn passes_same_origin_check(headers: &axum::http::HeaderMap) -> bool {
         }
     }
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let origin_host = origin
-            .strip_prefix("http://")
-            .or_else(|| origin.strip_prefix("https://"))
-            .unwrap_or(origin)
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let forwarded_match = headers
-            .get("x-forwarded-host")
+        let (origin_scheme, rest) = if let Some(r) = origin.strip_prefix("https://") {
+            ("https", r)
+        } else if let Some(r) = origin.strip_prefix("http://") {
+            ("http", r)
+        } else {
+            return false;
+        };
+        let origin_host = rest.split('/').next().unwrap_or("").trim();
+        if origin_host.is_empty() {
+            return false;
+        }
+        let forwarded_proto = headers
+            .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(',').next())
-            .is_some_and(|fh| origin_host.eq_ignore_ascii_case(fh.trim()));
+            .map(str::trim);
+        if let Some(proto) = forwarded_proto
+            && !origin_scheme.eq_ignore_ascii_case(proto)
+        {
+            return false;
+        }
         let host_match = headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|h| origin_host.eq_ignore_ascii_case(h.trim()));
-        if !forwarded_match && !host_match {
+        // Only trust `X-Forwarded-Host` when paired with `X-Forwarded-Proto` (standard reverse
+        // proxy header pair) so standalone HTTP deployments do not accept spoofed forwarded hosts.
+        let forwarded_match = forwarded_proto.is_some()
+            && headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .is_some_and(|fh| origin_host.eq_ignore_ascii_case(fh.trim()));
+        if !host_match && !forwarded_match {
             return false;
         }
     }

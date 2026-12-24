@@ -376,7 +376,16 @@ pub(crate) async fn dial_outbound_tcp(
 
     let connect_result = match first_result {
         Ok(stream) => Ok(stream),
-        Err(first_err) if from_dns_cache => {
+        // Do not evict the shared DNS cache on `ConnectionRefused`: the resolved IP is reachable
+        // and only the target port is closed, so invalidating would allow clients to churn shared DNS.
+        Err(first_err)
+            if from_dns_cache
+                && !first_err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+                }) =>
+        {
             match retry_with_fresh_dns(target, &target_addrs, dial_deadline, ctx).await {
                 Some(res) => res,
                 None if ctx.shutdown.is_some_and(CancellationToken::is_cancelled) => {
@@ -405,4 +414,98 @@ pub(crate) async fn dial_outbound_tcp(
         ctx.outgoing.set_state("Relaying");
     }
     Ok(Some(server_stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn parse_wire_body_decodes_ipv4_ipv6_and_domain_targets() {
+        let v4 = [198, 51, 100, 7, 0x01, 0xBB];
+        let (target, consumed) = OutboundTarget::parse_wire_body(WireAddrKind::IpV4, &v4).unwrap();
+        assert_eq!(consumed, 6);
+        assert!(matches!(
+            target,
+            OutboundTarget::Socket(addr) if addr == "198.51.100.7:443".parse::<SocketAddr>().unwrap()
+        ));
+
+        let domain = b"\x0bexample.com\x00\x50";
+        let (target, consumed) =
+            OutboundTarget::parse_wire_body(WireAddrKind::Domain, domain).unwrap();
+        assert_eq!(consumed, domain.len());
+        assert!(matches!(target, OutboundTarget::Domain("example.com", 80)));
+    }
+
+    #[tokio::test]
+    async fn dial_outbound_tcp_enforces_acl_and_connects_when_allowed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let app = Arc::new(AppContext::new());
+        app.install_outbound_acl(crate::net::acl::OutboundAcl::from_raw(true, &[]).unwrap());
+        let client_addr: SocketAddr = "198.51.100.1:50000".parse().unwrap();
+        let dial_failures = AtomicU64::new(0);
+        let outgoing = app.metrics().track_outgoing(
+            "Test TCP",
+            Arc::from(client_addr.to_string()),
+            addr.to_string(),
+            "Connecting",
+            None,
+        );
+        let ctx = TcpDialContext {
+            protocol_label: "Test",
+            client_addr,
+            timeout: Duration::from_secs(2),
+            app: &app,
+            dial_failures: &dial_failures,
+            outgoing: &outgoing,
+            shutdown: None,
+        };
+
+        // Private loopback target must be blocked when block_private_outbound = true.
+        assert!(
+            dial_outbound_tcp(OutboundTarget::Socket(addr), &ctx)
+                .await
+                .is_err()
+        );
+        assert_eq!(app.security().acl_blocks(), 1);
+        assert!(
+            resolve_udp_target(
+                OutboundTarget::Socket(addr),
+                Duration::from_secs(2),
+                "Test",
+                client_addr,
+                Some(app.as_ref()),
+            )
+            .await
+            .is_err()
+        );
+
+        // Permitting private targets allows the TCP dial and UDP resolution to succeed.
+        app.install_outbound_acl(crate::net::acl::OutboundAcl::from_raw(false, &[]).unwrap());
+        let stream = dial_outbound_tcp(OutboundTarget::Socket(addr), &ctx)
+            .await
+            .unwrap()
+            .expect("allowed TCP target should connect");
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+        let udp_resolved = resolve_udp_target(
+            OutboundTarget::Socket(addr),
+            Duration::from_secs(2),
+            "Test",
+            client_addr,
+            Some(app.as_ref()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(udp_resolved, addr);
+        drop(stream);
+        accept_task.await.unwrap();
+    }
 }

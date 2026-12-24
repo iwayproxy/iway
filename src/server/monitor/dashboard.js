@@ -217,8 +217,8 @@ const tr = ev.target.closest('tr[data-row-key]'); if (!tr) return; const key = t
 $('conn-tbody').querySelectorAll('tr.selected').forEach((el) => el.classList.remove('selected')); if (selectedRowKey) tr.classList.add('selected'); });
 document.querySelectorAll('.tab-btn').forEach((btn) => { btn.addEventListener('click', () => switchTab(btn.dataset.tab)); });
 $('conn-filter').addEventListener('input', () => renderConnections(true)); $('ban-ip-btn').addEventListener('click', () => { const rawIp = window.prompt('Enter IPv4 or IPv6 address to ban:');
-if (!rawIp || !rawIp.trim()) return; const rawMins = window.prompt('Ban duration in minutes (default 15, max 43200):', '15'); if (rawMins === null) return;
-const mins = Math.max(1, Math.min(43200, Math.round(Number(rawMins) || 15)));
+if (!rawIp || !rawIp.trim()) return; const rawMins = window.prompt('Ban duration in minutes (default 15, max 10080 / 7d):', '15'); if (rawMins === null) return;
+const mins = Math.max(1, Math.min(10080, Math.round(Number(rawMins) || 15)));
 postSecurityAction('/api/security/ban', { ip: rawIp.trim(), duration_secs: mins * 60, reason: 'Manual ban from dashboard' }, $('ban-ip-btn')); }); $('failures-only-btn').addEventListener('click', () => { failuresOnly = !failuresOnly;
 $('failures-only-btn').classList.toggle('active', failuresOnly); renderConnections(true); }); $('pause-btn').addEventListener('click', () => { paused = !paused;
 $('pause-btn').textContent = paused ? 'Resume' : 'Pause'; $('pause-btn').classList.toggle('paused', paused); updateHoldIndicator(); if (!paused) renderConnections(true); });

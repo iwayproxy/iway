@@ -74,10 +74,16 @@ impl TuicServer {
             Arc::clone(&app),
         ));
 
+        let udp_settings = UdpSessionSettings::from_config(config.udp_session());
+        let global_max_udp_sessions = udp_settings
+            .max_sessions
+            .saturating_mul(4)
+            .clamp(1024, 16_384);
         let accept_ctx = Arc::new(TuicAcceptContext {
             processor,
-            udp: UdpSessionSettings::from_config(config.udp_session()),
+            udp: udp_settings,
             connection_slots: Arc::new(tokio::sync::Semaphore::new(max_connections)),
+            global_udp_sessions: Arc::new(tokio::sync::Semaphore::new(global_max_udp_sessions)),
             max_tasks_per_connection: config.runtime().max_tasks_per_connection(),
             connection_handshake_timeout: config.runtime().tls_handshake_timeout(),
             auth_timeout: config.runtime().auth_timeout(),
@@ -128,10 +134,17 @@ fn record_handshake_failure(
     debug!("TUIC connection {detail}");
 }
 
+/// Maximum UDP payload bytes an unauthenticated TUIC connection may push into Quinn's
+/// receive buffers before `Authenticate` succeeds. Prevents unauthenticated peers from
+/// filling the 128 MiB BDP receive window + 8 MiB datagram buffer during `auth_timeout`.
+const PRE_AUTH_MAX_RX_BYTES: u64 = 2 * 1024 * 1024;
+const PRE_AUTH_RX_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 struct TuicAcceptContext {
     processor: Arc<TuicConnectionProcessor>,
     udp: UdpSessionSettings,
     connection_slots: Arc<tokio::sync::Semaphore>,
+    global_udp_sessions: Arc<tokio::sync::Semaphore>,
     max_tasks_per_connection: usize,
     connection_handshake_timeout: Duration,
     auth_timeout: Duration,
@@ -370,8 +383,9 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
             ctx.udp,
             ctx.max_tasks_per_connection,
             Some(Arc::clone(&ctx.app)),
-            Some(incoming_guard.entry()),
+            incoming_guard.entry_opt(),
         )
+        .with_global_udp_sessions(Arc::clone(&ctx.global_udp_sessions))
         .with_handshake_done(hs_rx)
         .with_handshake_meta(hs_meta.clone()),
     );
@@ -384,6 +398,36 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
             _ = connection.closed() => {}
             _ = ctx.shutdown.cancelled() => {
                 connection.close(0u32.into(), b"Server shutdown");
+            }
+        }
+    };
+
+    let pre_auth_rx_guard = async {
+        let mut interval = tokio::time::interval(PRE_AUTH_RX_POLL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = connection.closed() => break,
+                _ = context.wait_for_auth() => break,
+                _ = interval.tick() => {
+                    let rx_bytes = connection.stats().udp_rx.bytes;
+                    if rx_bytes > PRE_AUTH_MAX_RX_BYTES {
+                        context
+                            .fail_auth_once(
+                                &connection,
+                                &ctx.app,
+                                ClientEventKind::AuthFailed,
+                                true,
+                                format!(
+                                    "Pre-authentication RX byte limit exceeded ({rx_bytes} > {PRE_AUTH_MAX_RX_BYTES} bytes)"
+                                ),
+                                b"pre-auth byte limit exceeded",
+                            )
+                            .await;
+                        break;
+                    }
+                }
             }
         }
     };
@@ -403,8 +447,9 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
         }
     };
 
-    let ((), (), uni_result, bidi_result, datagram_result) = tokio::join!(
+    let ((), (), (), uni_result, bidi_result, datagram_result) = tokio::join!(
         shutdown_watcher,
+        pre_auth_rx_guard,
         handshake_monitor,
         ctx.processor
             .process_uni(Arc::clone(&context), Arc::clone(&connection)),
@@ -413,7 +458,7 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
         ctx.processor
             .process_datagram(Arc::clone(&context), Arc::clone(&connection)),
     );
-    context.close_all_sessions();
+    context.close_all_sessions_async().await;
     for result in [uni_result, bidi_result, datagram_result] {
         if let Err(error) = result {
             debug!(

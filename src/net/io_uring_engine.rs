@@ -55,10 +55,13 @@ mod imp {
     use tracing::info;
 
     const RING_ENTRIES: u32 = 1024;
+    /// Hard upper bound on queued batches awaiting SQ submission; callers cleanly fall back to
+    /// `udp_batch::send_batch` (`sendmmsg` + async writability backpressure) when saturated.
+    const MAX_QUEUED_BATCHES: usize = 512;
     const WAKE_TOKEN: u64 = 0;
 
     static IO_URING_OPS: AtomicU64 = AtomicU64::new(0);
-    static ENGINE: OnceLock<IoUringHandle> = OnceLock::new();
+    static ENGINE: OnceLock<Option<IoUringHandle>> = OnceLock::new();
     static INIT_LOCK: Mutex<()> = Mutex::new(());
 
     /// Contiguous control block for one `IORING_OP_SENDMSG` entry inside a batch.
@@ -73,12 +76,22 @@ mod imp {
 
     struct BatchOutcome {
         bytes_sent: usize,
-        failed_indices: Vec<usize>,
+        transient_failed_indices: Vec<usize>,
+        first_permanent_errno: Option<i32>,
     }
 
     struct BatchState {
-        failed_indices: Vec<usize>,
+        transient_failed_indices: Vec<usize>,
+        first_permanent_errno: Option<i32>,
         tx: Option<oneshot::Sender<BatchOutcome>>,
+    }
+
+    #[inline]
+    fn is_transient_sendmsg_errno(errno: i32) -> bool {
+        matches!(
+            errno,
+            libc::EAGAIN | libc::EWOULDBLOCK | libc::EINTR | libc::ENOBUFS
+        )
     }
 
     /// Owns the shared `UdpSocket`, payload buffers, and single contiguous `SendMsgBlock`
@@ -162,7 +175,8 @@ mod imp {
                     remaining: AtomicUsize::new(len),
                     bytes_sent: AtomicUsize::new(0),
                     state: Mutex::new(BatchState {
-                        failed_indices: Vec::new(),
+                        transient_failed_indices: Vec::new(),
+                        first_permanent_errno: None,
                         tx: Some(tx),
                     }),
                 }),
@@ -181,14 +195,23 @@ mod imp {
             if res >= 0 {
                 self.bytes_sent.fetch_add(res as usize, Ordering::Relaxed);
             } else {
-                self.state.lock().failed_indices.push(idx);
+                let errno = res.saturating_neg();
+                let mut state = self.state.lock();
+                if is_transient_sendmsg_errno(errno) {
+                    state.transient_failed_indices.push(idx);
+                } else if state.first_permanent_errno.is_none() {
+                    state.first_permanent_errno = Some(errno);
+                }
             }
             if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                 let mut state = self.state.lock();
                 if let Some(tx) = state.tx.take() {
                     let outcome = BatchOutcome {
                         bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
-                        failed_indices: std::mem::take(&mut state.failed_indices),
+                        transient_failed_indices: std::mem::take(
+                            &mut state.transient_failed_indices,
+                        ),
+                        first_permanent_errno: state.first_permanent_errno,
                     };
                     drop(state);
                     let _ = tx.send(outcome);
@@ -233,13 +256,21 @@ mod imp {
             if packets.is_empty() {
                 return Ok(BatchOutcome {
                     bytes_sent: 0,
-                    failed_indices: Vec::new(),
+                    transient_failed_indices: Vec::new(),
+                    first_permanent_errno: None,
                 });
             }
             let (batch, rx) = BatchCompletion::new(Arc::clone(socket), packets);
-            self.queue
-                .lock()
-                .push_back(PendingBatch { batch, next_idx: 0 });
+            {
+                let mut q = self.queue.lock();
+                if q.len() >= MAX_QUEUED_BATCHES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "io_uring submission queue full",
+                    ));
+                }
+                q.push_back(PendingBatch { batch, next_idx: 0 });
+            }
             self.notify();
             rx.await
                 .map_err(|_| io::Error::other("io_uring driver stopped"))
@@ -384,38 +415,49 @@ mod imp {
         reaped
     }
 
+    /// Enforces safe drop order on unwind: `ring` is declared first so the kernel `io_uring`
+    /// instance is closed BEFORE `in_flight` releases the pinned `SendMsgBlock`s and `Bytes`
+    /// referenced by any still-pending SQEs.
+    struct DriverState {
+        ring: IoUring,
+        in_flight: HashMap<u64, InFlightSend, FxBuildHasher>,
+    }
+
     fn driver_loop(
-        mut ring: IoUring,
+        ring: IoUring,
         event_fd: Arc<OwnedFd>,
         queue: Arc<Mutex<VecDeque<PendingBatch>>>,
     ) {
         let efd = event_fd.as_raw_fd();
         let mut next_token: u64 = 1;
         let mut local_queue: VecDeque<PendingBatch> = VecDeque::with_capacity(64);
-        let mut in_flight: HashMap<u64, InFlightSend, FxBuildHasher> =
-            HashMap::with_capacity_and_hasher(256, FxBuildHasher);
+        let mut state = DriverState {
+            ring,
+            in_flight: HashMap::with_capacity_and_hasher(256, FxBuildHasher),
+        };
         let mut poll_armed = false;
 
         loop {
-            arm_wakeup_poll(&mut ring, efd, &mut poll_armed);
+            arm_wakeup_poll(&mut state.ring, efd, &mut poll_armed);
             let has_more_queued = drain_queue_to_sq(
-                &mut ring,
+                &mut state.ring,
                 &queue,
                 &mut local_queue,
-                &mut in_flight,
+                &mut state.in_flight,
                 &mut next_token,
             );
             // Wait for at least 1 CQE when nothing else can be submitted right now (queue empty or
             // `in_flight` at ring capacity) so saturation never busy-spins at 100% CPU.
-            let submit_res = if has_more_queued && in_flight.len() < RING_ENTRIES as usize {
-                ring.submit()
+            let submit_res = if has_more_queued && state.in_flight.len() < RING_ENTRIES as usize {
+                state.ring.submit()
             } else {
-                ring.submit_and_wait(1)
+                state.ring.submit_and_wait(1)
             };
 
             // Always reap CQEs even if `submit`/`submit_and_wait` returned EBUSY or EINTR so
             // a full CQ can drain immediately rather than deadlocking the driver thread.
-            let reaped = reap_completions(&mut ring, efd, &mut in_flight, &mut poll_armed);
+            let reaped =
+                reap_completions(&mut state.ring, efd, &mut state.in_flight, &mut poll_armed);
             if let Err(err) = submit_res
                 && err.kind() != io::ErrorKind::Interrupted
                 && reaped == 0
@@ -448,16 +490,16 @@ mod imp {
         if !enabled {
             return false;
         }
-        if ENGINE.get().is_some() {
-            return true;
+        if let Some(slot) = ENGINE.get() {
+            return slot.is_some();
         }
         let _init_guard = INIT_LOCK.lock();
-        if ENGINE.get().is_some() {
-            return true;
+        if let Some(slot) = ENGINE.get() {
+            return slot.is_some();
         }
         match start_driver() {
             Ok(handle) => {
-                let _ = ENGINE.set(handle);
+                let _ = ENGINE.set(Some(handle));
                 info!(
                     "[io_uring] Linux io_uring data-plane engine initialized (ring_entries={})",
                     RING_ENTRIES
@@ -465,6 +507,7 @@ mod imp {
                 true
             }
             Err(err) => {
+                let _ = ENGINE.set(None);
                 info!(
                     "[io_uring] Unavailable ({}); using epoll + recvmmsg/sendmmsg fallback",
                     err
@@ -492,18 +535,28 @@ mod imp {
     ) -> io::Result<usize> {
         if use_io_uring
             && packets.len() >= 2
-            && let Some(engine) = ENGINE.get()
+            && let Some(Some(engine)) = ENGINE.get()
             && let Ok(outcome) = engine.send_batch(socket, packets).await
         {
-            if outcome.failed_indices.is_empty() {
+            if outcome.transient_failed_indices.is_empty() {
+                if outcome.bytes_sent == 0
+                    && let Some(errno) = outcome.first_permanent_errno
+                {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
                 return Ok(outcome.bytes_sent);
             }
             let retry_slices: Vec<(SocketAddr, &[u8])> = outcome
-                .failed_indices
+                .transient_failed_indices
                 .into_iter()
                 .filter_map(|i| packets.get(i).map(|(a, b)| (*a, b.as_ref())))
                 .collect();
             if retry_slices.is_empty() {
+                if outcome.bytes_sent == 0
+                    && let Some(errno) = outcome.first_permanent_errno
+                {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
                 return Ok(outcome.bytes_sent);
             }
             return match crate::net::udp_batch::send_batch(socket, &retry_slices).await {
@@ -567,4 +620,41 @@ pub async fn send_udp_batch_owned_with(
     use_io_uring: bool,
 ) -> io::Result<usize> {
     imp::send_udp_batch_owned_with(socket, packets, use_io_uring).await
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn send_udp_batch_owned_with_delivers_all_datagrams_with_or_without_io_uring() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let recv_addr = receiver.local_addr().unwrap();
+        let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+
+        let enabled = ensure_engine(true);
+        let packets: Vec<(SocketAddr, Bytes)> = (0..8u8)
+            .map(|i| (recv_addr, Bytes::from(vec![0x40 + i; 32])))
+            .collect();
+
+        let sent = send_udp_batch_owned_with(&sender, &packets, enabled)
+            .await
+            .unwrap();
+        assert_eq!(sent, 8 * 32);
+
+        let mut buf = [0u8; 64];
+        let mut received = 0usize;
+        for _ in 0..8 {
+            let (n, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                receiver.recv_from(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(n, 32);
+            received += 1;
+        }
+        assert_eq!(received, 8);
+    }
 }

@@ -53,6 +53,40 @@ impl Address {
         }
     }
 
+    /// Encodes the address strictly, rejecting empty or `> 255`-byte domains instead of
+    /// silently truncating destination hostnames.
+    pub fn try_write_to_buf<B: BufMut>(&self, buf: &mut B) -> Result<()> {
+        match self {
+            Address::Socket(sa) => {
+                let tag = if sa.is_ipv4() {
+                    AddressType::IpV4
+                } else {
+                    AddressType::IpV6
+                };
+                buf.put_u8(tag as u8);
+                write_socket_addr_body(*sa, buf);
+            }
+            Address::Domain(domain, port) => {
+                let bytes = domain.as_bytes();
+                if bytes.is_empty() {
+                    anyhow::bail!("TUIC domain address must not be empty");
+                }
+                if bytes.len() > u8::MAX as usize {
+                    anyhow::bail!(
+                        "TUIC domain address exceeds 255 bytes ({} bytes)",
+                        bytes.len()
+                    );
+                }
+                buf.put_u8(AddressType::Domain as u8);
+                write_domain_body(bytes, *port, buf);
+            }
+            Address::None => buf.put_u8(AddressType::None as u8),
+        }
+        Ok(())
+    }
+
+    /// Infallible wire encoder that truncates `> 255`-byte domains at a valid UTF-8 boundary
+    /// and maps empty domains to `AddressType::None` so it never emits an unparseable frame.
     pub fn write_to_buf<B: BufMut>(&self, buf: &mut B) {
         match self {
             Address::Socket(sa) => {
@@ -66,8 +100,12 @@ impl Address {
             }
             Address::Domain(domain, port) => {
                 let len = truncated_domain_len(domain);
-                buf.put_u8(AddressType::Domain as u8);
-                write_domain_body(&domain.as_bytes()[..len], *port, buf);
+                if len == 0 {
+                    buf.put_u8(AddressType::None as u8);
+                } else {
+                    buf.put_u8(AddressType::Domain as u8);
+                    write_domain_body(&domain.as_bytes()[..len], *port, buf);
+                }
             }
             Address::None => buf.put_u8(AddressType::None as u8),
         }
@@ -250,5 +288,40 @@ mod tests {
     async fn rejects_empty_tuic_domain() {
         let mut cursor = Cursor::new(vec![0x00, 0x00, 0x00, 0x50]);
         assert!(Address::read_from(&mut cursor).await.is_err());
+    }
+
+    #[test]
+    fn try_write_to_buf_rejects_empty_and_oversized_domains() {
+        let mut buf = BytesMut::new();
+        assert!(
+            Address::Domain(String::new(), 443)
+                .try_write_to_buf(&mut buf)
+                .is_err()
+        );
+        assert!(
+            Address::Domain("a".repeat(256), 443)
+                .try_write_to_buf(&mut buf)
+                .is_err()
+        );
+        assert!(buf.is_empty());
+
+        Address::Domain("a".repeat(255), 443)
+            .try_write_to_buf(&mut buf)
+            .unwrap();
+        let (decoded, consumed) = Address::parse_slice(&buf).unwrap();
+        assert_eq!(consumed, buf.len());
+        assert_eq!(decoded, Address::Domain("a".repeat(255), 443));
+    }
+
+    #[test]
+    fn parse_slice_rejects_truncated_and_unknown_variants() {
+        assert!(Address::parse_slice(&[]).is_err());
+        assert!(Address::parse_slice(&[0x7F]).is_err());
+        // Truncated IPv4 (needs 7 bytes)
+        assert!(Address::parse_slice(&[0x01, 127, 0, 0, 1, 0]).is_err());
+        // Truncated IPv6 (needs 19 bytes)
+        assert!(Address::parse_slice(&[0x02; 18]).is_err());
+        // Truncated Domain (missing port bytes)
+        assert!(Address::parse_slice(&[0x00, 0x03, b'a', b'b', b'c', 0x00]).is_err());
     }
 }

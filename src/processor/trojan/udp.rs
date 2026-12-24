@@ -99,13 +99,15 @@ where
     let _cancel_on_drop = cancel.clone().drop_guard();
 
     let sockets = bind_proxy_udp_sockets(UDP_PROXY_SOCKET_BUF_BYTES)?;
-    let mut recv_handles = Vec::with_capacity(2);
+    // Track all child UDP recv/send tasks in a `JoinSet` so external cancellation or drop
+    // aborts every task automatically rather than leaving detached workers behind.
+    let mut assoc_tasks = tokio::task::JoinSet::new();
     sockets.for_each_socket(|sock| {
-        recv_handles.push(tokio::spawn(receive_udp_packets(
+        assoc_tasks.spawn(receive_udp_packets(
             Arc::clone(sock),
             udp_resp_tx.clone(),
             cancel.clone(),
-        )));
+        ));
     });
 
     let state = Arc::new(UdpAssocState {
@@ -122,20 +124,14 @@ where
         client_addr: cfg.client_addr,
         state: Arc::clone(&state),
     };
-    let send_task = tokio::spawn(run_udp_send_loop(stream_reader, send_ctx));
+    assoc_tasks.spawn(run_udp_send_loop(stream_reader, send_ctx));
 
     run_udp_write_loop(&mut stream_writer, udp_resp_rx, &state).await;
 
     cancel.cancel();
     drop(udp_resp_tx);
-    for handle in &recv_handles {
-        handle.abort();
-    }
-    send_task.abort();
-    for handle in recv_handles {
-        let _ = handle.await;
-    }
-    let _ = send_task.await;
+    assoc_tasks.abort_all();
+    while assoc_tasks.join_next().await.is_some() {}
     // Only send a graceful TLS close_notify when the client stream is still healthy; when the
     // client already aborted/disconnected or server shutdown fired, drop immediately instead of
     // blocking up to 1s trying to flush into a dead socket.
@@ -197,15 +193,18 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
             break;
         };
 
-        let target = match resolve_udp_target(
-            OutboundTarget::from_trojan(&dst),
-            ctx.dns_timeout,
-            "Trojan",
-            ctx.client_addr,
-            Some(&ctx.state.app),
-        )
-        .await
-        {
+        let resolved = tokio::select! {
+            biased;
+            _ = ctx.state.cancel.cancelled() => break,
+            res = resolve_udp_target(
+                OutboundTarget::from_trojan(&dst),
+                ctx.dns_timeout,
+                "Trojan",
+                ctx.client_addr,
+                Some(&ctx.state.app),
+            ) => res,
+        };
+        let target = match resolved {
             Ok(target) => target,
             Err(error) => {
                 tracing::debug!("Skipping Trojan UDP target {}: {error:#}", dst);

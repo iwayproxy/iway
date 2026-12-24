@@ -12,7 +12,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use quinn::Connection;
 use tokio::net::UdpSocket;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -62,6 +62,8 @@ struct UdpSessionInner {
     metrics: Option<Arc<ServerMetrics>>,
     outgoing: Option<OutgoingConnGuard>,
     _session_guard: Option<ActiveGuard>,
+    global_permit: Mutex<Option<OwnedSemaphorePermit>>,
+    recv_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Default for UdpSession {
@@ -134,6 +136,8 @@ impl UdpSession {
                 metrics,
                 outgoing,
                 _session_guard: session_guard,
+                global_permit: Mutex::new(None),
+                recv_tasks: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -142,6 +146,11 @@ impl UdpSession {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.registry = Some(registry);
         }
+        self
+    }
+
+    pub(crate) fn with_global_permit(self, permit: OwnedSemaphorePermit) -> Self {
+        *self.inner.global_permit.lock() = Some(permit);
         self
     }
 
@@ -161,7 +170,14 @@ impl UdpSession {
     pub fn close(&self) {
         if !self.inner.closed.swap(true, Ordering::AcqRel) {
             self.inner.cancel.cancel();
+            self.inner.global_permit.lock().take();
         }
+    }
+
+    /// Cancels this session and drains its tracked `run_udp_recv_loop` task handles so
+    /// connection shutdown never leaves detached tasks holding UDP sockets or guards.
+    pub(crate) fn take_recv_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        std::mem::take(&mut *self.inner.recv_tasks.lock())
     }
 
     pub fn set_last_target_resolved(&self, address: &Address, resolved: SocketAddr) {
@@ -389,15 +405,23 @@ async fn init_persistent_sockets(
     connection: Arc<Connection>,
 ) -> anyhow::Result<ProxyUdpSockets> {
     let sockets = bind_proxy_udp_sockets(UDP_PROXY_SOCKET_BUF_BYTES)?;
+    let mut handles = Vec::new();
     sockets.for_each_socket(|socket| {
-        tokio::spawn(run_udp_recv_loop(
+        handles.push(tokio::spawn(run_udp_recv_loop(
             Arc::clone(socket),
             session.clone(),
             assoc_id,
             relay_mode,
             Arc::clone(&connection),
-        ));
+        )));
     });
+    if session.is_closed() {
+        for handle in handles {
+            handle.abort();
+        }
+    } else {
+        session.inner.recv_tasks.lock().extend(handles);
+    }
     Ok(sockets)
 }
 

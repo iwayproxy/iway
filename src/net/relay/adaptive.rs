@@ -8,6 +8,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use super::DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT;
 
 const RELAY_BUF_POOL_MAX_PER_THREAD: usize = 8;
+/// Minimum capacity required to enter `RELAY_BUF_POOL` so small spillover buffers (e.g.
+/// `FastTlsStream::rx_plain`) cannot pollute the 512 KiB bulk relay slab pool.
+const RELAY_BUF_POOL_MIN_CAP: usize = 64 * 1024;
 pub(crate) const RELAY_BUF_POOL_MAX_CAP: usize = 512 * 1024;
 const READAHEAD_MIN_FREE_BYTES: usize = 64 * 1024;
 const TLS_RECORD_MAX_PLAINTEXT: usize = 16 * 1024;
@@ -26,7 +29,7 @@ pub(crate) fn release_relay_buf(buf: Vec<u8>) {
     crate::common::buf_pool::release_cap(
         &RELAY_BUF_POOL,
         buf,
-        1,
+        RELAY_BUF_POOL_MIN_CAP,
         RELAY_BUF_POOL_MAX_CAP,
         RELAY_BUF_POOL_MAX_PER_THREAD,
     );
@@ -47,8 +50,15 @@ impl Drop for PooledRelayBuf {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyBufPool {
+    RelayUninit,
+    TlsUploadPreInit,
+}
+
 pub(crate) struct AdaptiveCopyBuf {
     buf: Vec<u8>,
+    pool: CopyBufPool,
     max_cap: usize,
     pos: usize,
     cap: usize,
@@ -62,17 +72,29 @@ pub(crate) struct AdaptiveCopyBuf {
 
 impl Drop for AdaptiveCopyBuf {
     fn drop(&mut self) {
-        release_relay_buf(std::mem::take(&mut self.buf));
+        self.release_buf();
     }
 }
 
 impl AdaptiveCopyBuf {
     pub(crate) fn new(max_cap: usize) -> Self {
+        Self::with_pool(max_cap, CopyBufPool::RelayUninit)
+    }
+
+    /// Variant backed by pre-initialized pooled upload slabs (`TLS_UPLOAD_SLAB_POOL`) so
+    /// out-of-place AEAD decryption writes directly into `&mut buf[cap..max_cap]` with zero
+    /// `memcpy` and zero `memset` on pool hit.
+    pub(crate) fn new_pre_init_upload(max_cap: usize) -> Self {
+        Self::with_pool(max_cap, CopyBufPool::TlsUploadPreInit)
+    }
+
+    fn with_pool(max_cap: usize, pool: CopyBufPool) -> Self {
         Self {
             // Acquire lazily on first read so unidirectional/idle directions hold 0 bytes,
-            // then borrow a full `max_cap` uninitialized buffer directly from the thread-local
-            // pool so bulk flows never pay mid-stream reallocations.
+            // then borrow a full `max_cap` buffer directly from the thread-local pool so
+            // bulk flows never pay mid-stream reallocations.
             buf: Vec::new(),
+            pool,
             max_cap,
             pos: 0,
             cap: 0,
@@ -85,54 +107,22 @@ impl AdaptiveCopyBuf {
         }
     }
 
-    fn poll_read_once<R: AsyncRead + Unpin>(
-        &mut self,
-        cx: &mut Context<'_>,
-        reader: &mut R,
-    ) -> Poll<io::Result<usize>> {
-        let remaining = self.max_cap - self.cap;
-        let spare = &mut self.buf.spare_capacity_mut()[..remaining];
-        let mut read_buf = ReadBuf::uninit(spare);
-        match Pin::new(reader).poll_read(cx, &mut read_buf) {
-            Poll::Ready(Ok(())) => {
-                let n = read_buf.filled().len();
-                if n == 0 {
-                    self.read_done = true;
-                } else {
-                    // SAFETY: `poll_read` initialized the first `n` bytes of `spare`,
-                    // immediately following `self.buf[..self.cap]`.
-                    unsafe {
-                        self.buf.set_len(self.cap + n);
-                    }
-                    self.cap += n;
-                    self.bytes_copied = self.bytes_copied.wrapping_add(n as u64);
-                }
-                Poll::Ready(Ok(n))
-            }
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending => Poll::Pending,
+    #[inline]
+    fn release_buf(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        match self.pool {
+            CopyBufPool::RelayUninit => release_relay_buf(buf),
+            CopyBufPool::TlsUploadPreInit => crate::net::fast_tls::release_upload_slab(buf),
         }
     }
 
-    pub(crate) fn poll_copy<R, W>(
-        &mut self,
-        cx: &mut Context<'_>,
-        reader: &mut R,
-        writer: &mut W,
-    ) -> Poll<io::Result<()>>
-    where
-        R: AsyncRead + Unpin,
-        W: AsyncWrite + Unpin,
-    {
-        self.flushing = false;
-        loop {
-            if self.pos == self.cap && !self.read_done {
-                if let Some(err) = self.pending_read_err.take() {
-                    return Poll::Ready(Err(err));
-                }
+    #[inline]
+    fn prepare_empty_buf(&mut self) {
+        self.pos = 0;
+        self.cap = 0;
+        match self.pool {
+            CopyBufPool::RelayUninit => {
                 self.buf.clear();
-                self.pos = 0;
-                self.cap = 0;
                 if self.buf.capacity() < self.max_cap {
                     if self.buf.capacity() == 0 {
                         self.buf = acquire_relay_buf(self.max_cap);
@@ -140,13 +130,49 @@ impl AdaptiveCopyBuf {
                         self.buf.reserve(self.max_cap - self.buf.len());
                     }
                 }
+            }
+            CopyBufPool::TlsUploadPreInit => {
+                if self.buf.len() < self.max_cap {
+                    if self.buf.is_empty() {
+                        self.buf = crate::net::fast_tls::acquire_upload_slab(self.max_cap);
+                    } else {
+                        self.buf.resize(self.max_cap, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn poll_copy_with<W, F>(
+        &mut self,
+        cx: &mut Context<'_>,
+        writer: &mut W,
+        mut read_once: F,
+    ) -> Poll<io::Result<()>>
+    where
+        W: AsyncWrite + Unpin,
+        F: FnMut(&mut Context<'_>, &mut Vec<u8>, usize, usize) -> Poll<io::Result<usize>>,
+    {
+        self.flushing = false;
+        loop {
+            if self.pos == self.cap && !self.read_done {
+                if let Some(err) = self.pending_read_err.take() {
+                    return Poll::Ready(Err(err));
+                }
+                self.prepare_empty_buf();
                 // Coalesce immediately-ready small/TLS-record reads (<= 16 KiB) into a single larger
                 // write, while skipping speculative extra reads once a > 16 KiB chunk arrived
                 // (avoids guaranteed `EAGAIN` syscalls and clearing Tokio's READABLE bit on TCP).
                 while self.cap < self.max_cap {
-                    match self.poll_read_once(cx, reader) {
-                        Poll::Ready(Ok(0)) => break,
+                    match read_once(cx, &mut self.buf, self.cap, self.max_cap) {
+                        Poll::Ready(Ok(0)) => {
+                            self.read_done = true;
+                            break;
+                        }
                         Poll::Ready(Ok(n)) => {
+                            self.cap += n;
+                            self.bytes_copied = self.bytes_copied.wrapping_add(n as u64);
                             if n > TLS_RECORD_MAX_PLAINTEXT {
                                 break;
                             }
@@ -203,16 +229,26 @@ impl AdaptiveCopyBuf {
                             {
                                 let rem = self.cap - self.pos;
                                 self.buf.copy_within(self.pos..self.cap, 0);
-                                self.buf.truncate(rem);
+                                if self.pool == CopyBufPool::RelayUninit {
+                                    self.buf.truncate(rem);
+                                }
                                 self.pos = 0;
                                 self.cap = rem;
                             }
                             while !self.read_done
                                 && self.max_cap - self.cap >= READAHEAD_MIN_FREE_BYTES
                             {
-                                match self.poll_read_once(cx, reader) {
-                                    Poll::Ready(Ok(0)) => break,
-                                    Poll::Ready(Ok(_)) => continue,
+                                match read_once(cx, &mut self.buf, self.cap, self.max_cap) {
+                                    Poll::Ready(Ok(0)) => {
+                                        self.read_done = true;
+                                        break;
+                                    }
+                                    Poll::Ready(Ok(n)) => {
+                                        self.cap += n;
+                                        self.bytes_copied =
+                                            self.bytes_copied.wrapping_add(n as u64);
+                                        continue;
+                                    }
                                     Poll::Ready(Err(err)) => {
                                         self.pending_read_err = Some(err);
                                         break;
@@ -240,7 +276,7 @@ impl AdaptiveCopyBuf {
                 match Pin::new(&mut *writer).poll_shutdown(cx) {
                     Poll::Ready(Ok(())) => {
                         self.shutdown_done = true;
-                        release_relay_buf(std::mem::take(&mut self.buf));
+                        self.release_buf();
                         return Poll::Ready(Ok(()));
                     }
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -248,6 +284,55 @@ impl AdaptiveCopyBuf {
                 }
             }
         }
+    }
+
+    pub(crate) fn poll_copy<R, W>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Poll<io::Result<()>>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        self.poll_copy_with(cx, writer, |cx, buf, cap, max_cap| {
+            let remaining = max_cap - cap;
+            let spare = &mut buf.spare_capacity_mut()[..remaining];
+            let mut read_buf = ReadBuf::uninit(spare);
+            match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    let n = read_buf.filled().len();
+                    if n > 0 {
+                        // SAFETY: `poll_read` initialized the first `n` bytes of `spare`,
+                        // immediately following `buf[..cap]`.
+                        unsafe {
+                            buf.set_len(cap + n);
+                        }
+                    }
+                    Poll::Ready(Ok(n))
+                }
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+    }
+
+    /// Drives the shared copy state machine using a slice-based zero-copy decryptor callback
+    /// writing directly into the pre-initialized pooled upload slab `&mut buf[cap..max_cap]`.
+    pub(crate) fn poll_copy_into_slice<W, F>(
+        &mut self,
+        cx: &mut Context<'_>,
+        writer: &mut W,
+        mut read_into_slice: F,
+    ) -> Poll<io::Result<()>>
+    where
+        W: AsyncWrite + Unpin,
+        F: FnMut(&mut Context<'_>, &mut [u8]) -> Poll<io::Result<usize>>,
+    {
+        self.poll_copy_with(cx, writer, |cx, buf, cap, max_cap| {
+            read_into_slice(cx, &mut buf[cap..max_cap])
+        })
     }
 }
 

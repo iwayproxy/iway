@@ -13,11 +13,11 @@
 //! `TuicBbrController` fixes all of the above:
 //! - Measures delivery rate over full RTT/millisecond windows (immune to GSO burst timestamp
 //!   artifacts) into a 10-round sliding max filter (`BtlBw`).
-//! - Tracks `min_rtt` cleanly without a startup `ProbeRtt` stall and uses BBRv2's `0.5 * BDP`
-//!   floor during brief periodic `ProbeRtt` windows.
-//! - Ignores isolated/random WAN packet drops (< 2% loss per round) so throughput stays flat
+//! - Tracks `min_rtt` cleanly without a startup `ProbeRtt` stall and uses a `1.0 * BDP`
+//!   floor during brief periodic `ProbeRtt` windows so Quinn's pacer does not starve.
+//! - Ignores isolated/random WAN packet drops (< 5% loss per round) so throughput stays flat
 //!   and stable instead of collapsing, while applying gentle BBRv2 `inflight_hi` backoff
-//!   (`0.85x`) only under sustained congestion (> 2% loss per round) and probing back up once
+//!   (`0.85x`) only under sustained congestion (> 5% loss per round) and probing back up once
 //!   congestion clears.
 
 use std::any::Any;
@@ -694,6 +694,8 @@ impl Controller for TuicBbrController {
             self.bw_window_start = now;
             self.bw_window_acked = 0;
             self.bw_window_max_in_flight = 0;
+            self.round_acked = 0;
+            self.round_lost = 0;
             self.round_saturated = false;
         }
     }

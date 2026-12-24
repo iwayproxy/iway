@@ -54,6 +54,11 @@ impl SecurityConfig {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        const MAX_SECURITY_FAILURES: u64 = 10_000;
+        const MAX_WINDOW_SECS: u64 = 30 * 86_400;
+        const MAX_BAN_DURATION_SECS: u64 = 365 * 86_400;
+        const MAX_CERT_CHECK_INTERVAL_SECS: u64 = 30 * 86_400;
+
         ensure_all_nonzero(&[
             ("[security].max_failures", self.max_failures),
             ("[security].window_secs", self.window_secs),
@@ -63,6 +68,20 @@ impl SecurityConfig {
                 self.cert_check_interval_secs,
             ),
         ])?;
+        if self.max_failures > MAX_SECURITY_FAILURES {
+            anyhow::bail!("[security].max_failures must be <= {MAX_SECURITY_FAILURES}");
+        }
+        if self.window_secs > MAX_WINDOW_SECS {
+            anyhow::bail!("[security].window_secs must be <= {MAX_WINDOW_SECS}");
+        }
+        if self.ban_duration_secs > MAX_BAN_DURATION_SECS {
+            anyhow::bail!("[security].ban_duration_secs must be <= {MAX_BAN_DURATION_SECS}");
+        }
+        if self.cert_check_interval_secs > MAX_CERT_CHECK_INTERVAL_SECS {
+            anyhow::bail!(
+                "[security].cert_check_interval_secs must be <= {MAX_CERT_CHECK_INTERVAL_SECS}"
+            );
+        }
         for ip in &self.whitelist {
             ip.parse::<IpAddr>()
                 .with_context(|| format!("Invalid IP in [security].whitelist: {ip}"))?;

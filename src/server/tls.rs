@@ -140,16 +140,26 @@ impl TlsCertManager {
         Ok(Some(self.commit_reload(staged)))
     }
 
-    /// Async helper that checks file identities and, if changed, offloads PEM parsing and
-    /// key verification to a blocking worker thread before atomically committing the update.
+    /// Async helper that offloads both filesystem `stat()` identity checks and PEM parsing /
+    /// key verification to a blocking worker thread so slow/networked filesystems never stall
+    /// Tokio async workers.
     pub async fn reload_if_changed_async(&mut self) -> Result<Option<CertSnapshot>> {
-        let Some((cert_path, key_path)) = self.changed_paths() else {
+        if self.resolver.is_none() {
             return Ok(None);
-        };
-        let staged = tokio::task::spawn_blocking(move || Self::stage_reload(cert_path, key_path))
-            .await
-            .context("Certificate reload task panicked")??;
-        Ok(Some(self.commit_reload(staged)))
+        }
+        let cert_path = self.cert_path.clone();
+        let key_path = self.key_path.clone();
+        let prev_identities = self.identities;
+        let staged = tokio::task::spawn_blocking(move || {
+            let current = (file_identity(&cert_path), file_identity(&key_path));
+            if current == prev_identities || current.0.is_none() || current.1.is_none() {
+                return Ok(None);
+            }
+            Self::stage_reload(cert_path, key_path).map(Some)
+        })
+        .await
+        .context("Certificate reload task panicked")??;
+        Ok(staged.map(|s| self.commit_reload(s)))
     }
 
     #[cfg(test)]

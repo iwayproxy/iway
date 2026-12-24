@@ -81,12 +81,12 @@ jobs:
           EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
         shell: pwsh
         run: |
-          mkdir release
-          Copy-Item "target/release/$env:EXE_NAME.exe" release/
-          Copy-Item "config.toml" -Destination "release/" -ErrorAction SilentlyContinue
-          Copy-Item "README.md" -Destination "release/" -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path staging, release | Out-Null
+          Copy-Item "target/release/$env:EXE_NAME.exe" -Destination "staging/" -ErrorAction Stop
+          Copy-Item "config.toml" -Destination "staging/" -ErrorAction Stop
+          Copy-Item "README.md" -Destination "staging/" -ErrorAction Stop
           $zipName = "$env:EXE_NAME-x86_64-pc-windows-msvc-$env:TAG.zip"
-          Compress-Archive -Path "release/*" -DestinationPath "release/$zipName"
+          Compress-Archive -Path "staging/*" -DestinationPath "release/$zipName" -Force
           Get-FileHash "release/$zipName" -Algorithm SHA256 | ForEach-Object {
             "$($_.Hash)  $zipName" | Out-File -Encoding ascii "release/$zipName.sha256sum"
           }

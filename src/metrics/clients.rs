@@ -270,6 +270,26 @@ impl ServerMetrics {
         if self.clients.len() < MAX_TRACKED_CLIENTS || self.clients.contains_key(&ip) {
             return;
         }
+        // Single-flight eviction guard prevents concurrent worker threads from performing
+        // redundant full-table scans and repeated TLS cache invalidations under IP floods.
+        if self
+            .clients_evicting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        struct EvictReset<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for EvictReset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = EvictReset(&self.clients_evicting);
+
+        if self.clients.len() < MAX_TRACKED_CLIENTS {
+            return;
+        }
         // Amortized O(1) batch eviction: remove the oldest ~5% (at least 1) so sustained
         // unique-IP churn does not scan all 1,024 entries on every single insert.
         let evicted = evict_batch_by_key(&self.clients, MAX_TRACKED_CLIENTS, |profile| {
@@ -308,7 +328,7 @@ impl ServerMetrics {
     }
 
     /// Lock-free thread-local fast path for repeat clients, falling back to `DashMap` only on
-    /// TLS cache miss or after eviction bumps `clients_gen`.
+    /// TLS cache miss, thread teardown (`try_with`), or after eviction bumps `clients_gen`.
     #[inline(always)]
     fn with_client_fast(
         &self,
@@ -320,37 +340,33 @@ impl ServerMetrics {
     ) {
         let instance_id = self.instance_id;
         let cur_gen = self.clients_gen.load(Ordering::Acquire);
-        let mut update = Some(update);
-        let hit = TLS_CLIENT_CACHE.with(|cell| {
-            // SAFETY: `update` only mutates atomic/RwLock fields of `ClientProfile` and never
-            // re-enters `TLS_CLIENT_CACHE`, so the mutable reference stays valid and unaliased.
-            let slots = unsafe { &mut (&mut *cell.get()).slots };
-            for i in 0..TLS_CLIENT_CACHE_SLOTS {
-                if let Some(slot) = &slots[i]
-                    && slot.instance_id == instance_id
-                    && slot.ip == ip
-                    && slot.generation == cur_gen
-                {
-                    (update.take().unwrap())(&slot.profile);
-                    if i > 0 {
-                        slots.swap(0, i);
+        let cached = TLS_CLIENT_CACHE
+            .try_with(|cell| {
+                // SAFETY: Leaf thread-local lookup/swap; no external callback or re-entrancy
+                // executes while `slots` is mutably borrowed.
+                let slots = unsafe { &mut (&mut *cell.get()).slots };
+                for i in 0..TLS_CLIENT_CACHE_SLOTS {
+                    if let Some(slot) = &slots[i]
+                        && slot.instance_id == instance_id
+                        && slot.ip == ip
+                        && slot.generation == cur_gen
+                    {
+                        let profile = Arc::clone(&slot.profile);
+                        if i > 0 {
+                            slots.swap(0, i);
+                        }
+                        return Some(profile);
                     }
-                    return true;
                 }
-            }
-            false
-        });
-        if hit {
+                None
+            })
+            .ok()
+            .flatten();
+        if let Some(profile) = cached {
+            update(&profile);
             return;
         }
-        self.with_client_slow(
-            ip,
-            now_secs,
-            protocol,
-            initial_event,
-            cur_gen,
-            update.unwrap(),
-        );
+        self.with_client_slow(ip, now_secs, protocol, initial_event, cur_gen, update);
     }
 
     #[cold]
@@ -411,6 +427,9 @@ impl ServerMetrics {
 
     #[inline(always)]
     pub fn record_client_connection(&self, ip: IpAddr, protocol: &'static str) {
+        if !self.detailed_tracking_enabled() {
+            return;
+        }
         let ip = ip.to_canonical();
         let now_secs = self.fast_unix_secs();
         self.with_client_fast(
@@ -425,6 +444,9 @@ impl ServerMetrics {
     }
 
     pub fn record_client_auth_success(&self, ip: IpAddr, protocol: &'static str) {
+        if !self.detailed_tracking_enabled() {
+            return;
+        }
         let ip = ip.to_canonical();
         let now_secs = self.fast_unix_secs();
         self.with_client_fast(
@@ -448,6 +470,9 @@ impl ServerMetrics {
     }
 
     pub fn record_ban_event(&self, record: &BanRecord) {
+        if !self.detailed_tracking_enabled() {
+            return;
+        }
         let ban_event: Cow<'static, str> = Cow::Owned(format!("IP Banned: {}", record.reason));
         if !record.auto {
             // Ensure manually banned IPs (even if unseen) appear in the dashboard Clients tab.
@@ -483,6 +508,9 @@ impl ServerMetrics {
     }
 
     pub fn record_unban_event(&self, ip: IpAddr) {
+        if !self.detailed_tracking_enabled() {
+            return;
+        }
         let ip = ip.to_canonical();
         if let Some(entry) = self.clients.get(&ip) {
             entry
@@ -499,6 +527,9 @@ impl ServerMetrics {
         peer_addr: SocketAddr,
         detail: impl Into<String>,
     ) {
+        if !self.detailed_tracking_enabled() {
+            return;
+        }
         let now = Instant::now();
         let now_secs = unix_now_secs();
         let uptime_secs = now.saturating_duration_since(self.started_at).as_secs();

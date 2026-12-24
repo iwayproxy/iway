@@ -1,7 +1,10 @@
 use std::{
     net::SocketAddr,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -303,6 +306,7 @@ pub struct ServerManager {
     app: Arc<AppContext>,
     active_config: parking_lot::RwLock<Arc<crate::config::Config>>,
     control_lock: Mutex<()>,
+    stopped: AtomicBool,
     shutdown: CancellationToken,
     shutdown_rx: Mutex<Option<Receiver<()>>>,
     shutdown_bridge: Mutex<Option<JoinHandle<()>>>,
@@ -404,6 +408,8 @@ impl ServerManager {
 
         let shutdown = CancellationToken::new();
         let app = Arc::new(AppContext::from_runtime_config(config.runtime()));
+        app.metrics()
+            .set_detailed_tracking(cfg!(feature = "monitor") && config.monitor().enabled());
         let mut servers: Vec<Arc<Mutex<ManagedServer>>> = Vec::new();
 
         if config.tuic().enabled() {
@@ -458,6 +464,7 @@ impl ServerManager {
             app,
             active_config: parking_lot::RwLock::new(config),
             control_lock: Mutex::new(()),
+            stopped: AtomicBool::new(false),
             shutdown,
             shutdown_rx: Mutex::new(shutdown_rx),
             shutdown_bridge: Mutex::new(None),
@@ -486,6 +493,9 @@ impl ServerManager {
 
     pub async fn reload_config(&self, config: &crate::config::Config) -> Result<(), Error> {
         let _control_guard = self.control_lock.lock().await;
+        if self.stopped.load(Ordering::Acquire) {
+            bail!("Cannot reload configuration after server shutdown");
+        }
         config.validate().context("Invalid reload configuration")?;
 
         // Phase 1: Validate every candidate subsystem (ACL + all running servers) and stage
@@ -529,6 +539,9 @@ impl ServerManager {
 
     pub async fn reload_certificates_if_changed(&self) {
         let _control_guard = self.control_lock.lock().await;
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
         for server in &self.servers {
             let mut server = server.lock().await;
             let name = server.name();
@@ -586,12 +599,23 @@ impl ServerManager {
             })
             .collect();
 
-        join_all_first_error(handles, "Server start task panicked").await?;
+        if let Err(err) = join_all_first_error(handles, "Server start task panicked").await {
+            // Stop any sibling servers that already started so a partial startup failure
+            // does not leave bound sockets or accept loops running.
+            if let Err(stop_err) = self.stop().await {
+                warn!("Cleanup after partial server start failure returned an error: {stop_err}");
+            }
+            return Err(err);
+        }
         Ok(Instant::now())
     }
 
     pub async fn stop(&self) -> Result<Instant, Error> {
+        // Mark stopped and cancel shutdown before acquiring `control_lock` so background
+        // watchers exit promptly and no concurrent `reload_config` can commit after stop.
+        self.stopped.store(true, Ordering::Release);
         self.shutdown.cancel();
+        let _control_guard = self.control_lock.lock().await;
         if let Some(bridge) = self.shutdown_bridge.lock().await.take() {
             bridge.abort();
             let _ = bridge.await;
@@ -655,6 +679,7 @@ mod tests {
             app: Arc::new(AppContext::new()),
             active_config: parking_lot::RwLock::new(Arc::new(crate::config::Config::default())),
             control_lock: Mutex::new(()),
+            stopped: AtomicBool::new(false),
             shutdown: CancellationToken::new(),
             shutdown_rx: Mutex::new(None),
             shutdown_bridge: Mutex::new(None),
@@ -829,5 +854,55 @@ key_path = "server.key"
         // Stopping before init/start (e.g. cleanup after partial failure) must succeed cleanly.
         manager.stop().await.unwrap();
         manager.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_start_failure_stops_already_started_siblings() {
+        let ok_server = Arc::new(Mutex::new(ManagedServer::Mock(MockServer {
+            name: "ok-sibling",
+            fail_init: false,
+            fail_start: false,
+            fail_stop: false,
+            stop_delay: None,
+            status: ServerStatus::Initialized(Instant::now()),
+        })));
+        let failing_server = Arc::new(Mutex::new(ManagedServer::Mock(MockServer {
+            name: "failing-sibling",
+            fail_init: false,
+            fail_start: true,
+            fail_stop: false,
+            stop_delay: None,
+            status: ServerStatus::Initialized(Instant::now()),
+        })));
+        let manager = manager_with_servers(vec![Arc::clone(&ok_server), failing_server]);
+
+        let err = manager.start().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to start server failing-sibling")
+        );
+        assert!(
+            matches!(ok_server.lock().await.status(), ServerStatus::Stopped(_)),
+            "already-started sibling must be stopped on partial start failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_config_is_rejected_after_stop() {
+        let cfg: crate::config::Config = toml::from_str(
+            r#"
+[tuic]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "server.crt"
+key_path = "server.key"
+"#,
+        )
+        .unwrap();
+        let manager = ServerManager::new_with_config(Arc::new(cfg.clone()), None).unwrap();
+        manager.stop().await.unwrap();
+
+        let err = manager.reload_config(&cfg).await.unwrap_err();
+        assert!(err.to_string().contains("after server shutdown"));
     }
 }

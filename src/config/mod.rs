@@ -28,10 +28,11 @@ mod tuic;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
-use zeroize::ZeroizeOnDrop;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 pub use monitor::MonitorConfig;
 pub use runtime::{RuntimeConfig, UdpSessionConfig};
@@ -159,15 +160,54 @@ impl Config {
     }
 
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let content = fs::read_to_string(path).context("Failed to read config file")?;
+        let content =
+            Zeroizing::new(fs::read_to_string(path).context("Failed to read config file")?);
         let config: Self = toml::from_str(&content).context("Failed to parse config file")?;
         config.validate()?;
         Ok(config)
     }
 
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        let content = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        fs::write(path, content).context("Failed to write config file")?;
+        let content =
+            Zeroizing::new(toml::to_string_pretty(self).context("Failed to serialize config")?);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(path.as_ref())
+            .context("Failed to write config file")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(content.as_bytes())
+            .context("Failed to write config file")?;
+        Ok(())
+    }
+
+    /// Creates a brand-new configuration file exclusively (`create_new(true)`, mode `0600` on
+    /// Unix) so template generation cannot follow dangling symlinks or clobber a concurrently
+    /// created config file.
+    pub fn save_new_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        let content =
+            Zeroizing::new(toml::to_string_pretty(self).context("Failed to serialize config")?);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(path.as_ref())
+            .context("Failed to create config file")?;
+        file.write_all(content.as_bytes())
+            .context("Failed to write config file")?;
         Ok(())
     }
 
@@ -461,5 +501,37 @@ mod tests {
         );
 
         assert!(toml::from_str::<Config>("[tuic]\ncongestion_control = \"invalid\"\n").is_err());
+    }
+
+    #[test]
+    fn save_new_to_file_is_exclusive_and_restricts_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "iway-cfg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        Config::default().save_new_to_file(&path).unwrap();
+        assert!(Config::default().save_new_to_file(&path).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let dangling_target = dir.join("dangling_target.toml");
+            let dangling_link = dir.join("dangling_link.toml");
+            symlink(&dangling_target, &dangling_link).unwrap();
+            assert!(Config::default().save_new_to_file(&dangling_link).is_err());
+            assert!(!dangling_target.exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

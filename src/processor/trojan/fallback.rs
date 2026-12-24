@@ -1,11 +1,66 @@
 use anyhow::Result;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
 use crate::metrics::{CountingStream, OutgoingConnGuard};
+use crate::net::relay::drain_with_idle_timeout;
+
+/// Hard timeout on writing and shutting down built-in 404/502 fallback responses so stalled
+/// unauthenticated peers cannot hold connection slots indefinitely.
+const FALLBACK_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum idle duration (no bytes transferred in either direction) for an active fallback
+/// relay so keep-alive probes from unauthenticated peers cannot hold slots indefinitely.
+const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct ProgressTrackedStream<'a, S> {
+    inner: S,
+    progress: &'a AtomicBool,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ProgressTrackedStream<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.progress.store(true, Ordering::Relaxed);
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ProgressTrackedStream<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0
+        {
+            self.progress.store(true, Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 /// Zero-copy (`splice(2)` on Linux, `copy_bidirectional` fallback on non-Linux) TCP
 /// fallback handler for plaintext probes when both client and upstream are raw `TcpStream`s.
@@ -17,21 +72,31 @@ pub(crate) async fn handle_plaintext_fallback_tracked(
 ) -> Result<()> {
     let mut fallback_stream =
         connect_fallback(&mut client_stream, fallback_addr, connect_timeout, outgoing).await?;
-    crate::net::relay::relay_tcp_zero_copy(
-        &mut client_stream,
-        &mut fallback_stream,
-        |n| {
-            if let Some(guard) = outgoing {
-                guard.add_tx(n);
-            }
-        },
-        |n| {
-            if let Some(guard) = outgoing {
-                guard.add_rx(n);
-            }
-        },
+    let progress = AtomicBool::new(false);
+    let relay_res = drain_with_idle_timeout(
+        crate::net::relay::relay_tcp_zero_copy(
+            &mut client_stream,
+            &mut fallback_stream,
+            |n| {
+                progress.store(true, Ordering::Relaxed);
+                if let Some(guard) = outgoing {
+                    guard.add_tx(n);
+                }
+            },
+            |n| {
+                progress.store(true, Ordering::Relaxed);
+                if let Some(guard) = outgoing {
+                    guard.add_rx(n);
+                }
+            },
+        ),
+        &progress,
+        FALLBACK_IDLE_TIMEOUT,
     )
-    .await?;
+    .await;
+    if let Some(res) = relay_res {
+        res?;
+    }
     debug!("[Trojan] Plaintext fallback connection closed");
     Ok(())
 }
@@ -49,16 +114,37 @@ where
     let mut fallback_stream =
         connect_fallback(&mut client_stream, fallback_addr, connect_timeout, outgoing).await?;
     if !prefix.is_empty() {
-        fallback_stream.write_all(prefix).await?;
+        tokio::time::timeout(connect_timeout, fallback_stream.write_all(prefix)).await??;
         if let Some(guard) = outgoing {
             guard.add_tx(prefix.len() as u64);
         }
     }
-    if let Some(guard) = outgoing {
-        let mut counted = CountingStream::for_outgoing(fallback_stream, guard);
-        crate::net::relay::relay_tcp(&mut client_stream, &mut counted, 512 * 1024).await?;
+    let progress = AtomicBool::new(false);
+    let relay_res = if let Some(guard) = outgoing {
+        let mut tracked = ProgressTrackedStream {
+            inner: CountingStream::for_outgoing(fallback_stream, guard),
+            progress: &progress,
+        };
+        drain_with_idle_timeout(
+            crate::net::relay::relay_tcp(&mut client_stream, &mut tracked, 512 * 1024),
+            &progress,
+            FALLBACK_IDLE_TIMEOUT,
+        )
+        .await
     } else {
-        crate::net::relay::relay_tcp(&mut client_stream, &mut fallback_stream, 512 * 1024).await?;
+        let mut tracked = ProgressTrackedStream {
+            inner: fallback_stream,
+            progress: &progress,
+        };
+        drain_with_idle_timeout(
+            crate::net::relay::relay_tcp(&mut client_stream, &mut tracked, 512 * 1024),
+            &progress,
+            FALLBACK_IDLE_TIMEOUT,
+        )
+        .await
+    };
+    if let Some(res) = relay_res {
+        res?;
     }
     debug!("[Trojan] Fallback connection closed");
     Ok(())
@@ -121,9 +207,12 @@ async fn write_http_and_close<S: AsyncRead + AsyncWrite + Unpin>(
     client_stream: &mut S,
     response: &[u8],
 ) {
-    drain_buffered_input(client_stream).await;
-    let _ = client_stream.write_all(response).await;
-    let _ = client_stream.shutdown().await;
+    let _ = tokio::time::timeout(FALLBACK_RESPONSE_TIMEOUT, async {
+        drain_buffered_input(client_stream).await;
+        let _ = client_stream.write_all(response).await;
+        let _ = client_stream.shutdown().await;
+    })
+    .await;
 }
 
 /// Non-blocking drain of already-buffered client request bytes (up to 8 KiB) before closing

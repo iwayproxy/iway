@@ -152,15 +152,7 @@ fn collect_process_health() -> ProcessHealthSnapshot {
             policy: i32,
             suspend_count: i32,
         }
-        #[repr(C)]
-        struct Rlimit {
-            rlim_cur: u64,
-            rlim_max: u64,
-        }
-
         const MACH_TASK_BASIC_INFO: i32 = 20;
-        const RLIMIT_NOFILE: i32 = 8;
-        const RLIM_INFINITY: u64 = 0x7fff_ffff_ffff_ffff;
 
         unsafe extern "C" {
             static mach_task_self_: u32;
@@ -170,7 +162,6 @@ fn collect_process_health() -> ProcessHealthSnapshot {
                 task_info_out: *mut i32,
                 task_info_out_cnt: *mut u32,
             ) -> i32;
-            fn getrlimit(resource: i32, rlp: *mut Rlimit) -> i32;
         }
 
         let rss_bytes = {
@@ -197,13 +188,13 @@ fn collect_process_health() -> ProcessHealthSnapshot {
 
         let open_fds = count_open_fds("/dev/fd");
         let fd_limit = {
-            let mut rl = Rlimit {
+            let mut rl = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
-            // SAFETY: Valid pointer to `Rlimit` matching Darwin `struct rlimit`.
-            let ret = unsafe { getrlimit(RLIMIT_NOFILE, &mut rl) };
-            if ret == 0 && rl.rlim_cur < RLIM_INFINITY {
+            // SAFETY: Valid pointer to `libc::rlimit`.
+            let ret = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) };
+            if ret == 0 && rl.rlim_cur < libc::RLIM_INFINITY {
                 Some(rl.rlim_cur)
             } else {
                 None

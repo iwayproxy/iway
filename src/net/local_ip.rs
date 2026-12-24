@@ -1,9 +1,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const INLINE_V4_CAP: usize = 15;
@@ -32,39 +33,115 @@ impl LocalIpSet {
 /// Loopback (`127.0.0.0/8`) is already short-circuited by `canonical.is_loopback()`, so
 /// typical hosts only hold 1–2 entries in this single Shared L1d cache line—avoiding
 /// `thread_local!` (`__tlv_get_addr`) calls and hot-path writes completely.
+///
+/// Uses a seqlock packed into `meta` (`(seq << 8) | state`, odd `seq` = write in progress)
+/// so concurrent readers never observe torn snapshots during periodic 60s refreshes.
 #[repr(align(64))]
 struct LocalV4FastTable {
-    /// `0` = uninitialized, `1..=16` = initialized with `len - 1` non-loopback IPv4 entries,
-    /// `u8::MAX` = spill to `LOCAL_IPS`. Fits with `addrs` in one exact 64-byte cache line.
-    state: AtomicU8,
+    /// Low byte: `0` = uninitialized, `1..=16` = initialized with `len - 1` non-loopback IPv4
+    /// entries, `u8::MAX` = spill to `LOCAL_IPS`.
+    /// Upper 24 bits: seqlock counter (even = stable, odd = update in progress).
+    /// Fits with `addrs` in one exact 64-byte cache line (`4 + 15 * 4 = 64` bytes).
+    meta: AtomicU32,
     addrs: [AtomicU32; INLINE_V4_CAP],
 }
 
-static LOCAL_V4_FAST: LocalV4FastTable = LocalV4FastTable {
-    state: AtomicU8::new(0),
-    addrs: [const { AtomicU32::new(LOCALHOST_V4_U32) }; INLINE_V4_CAP],
-};
+static LOCAL_V4_FAST: LocalV4FastTable = LocalV4FastTable::new();
+
+static LOCAL_V4_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+
+impl LocalV4FastTable {
+    const fn new() -> Self {
+        Self {
+            meta: AtomicU32::new(0),
+            addrs: [const { AtomicU32::new(LOCALHOST_V4_U32) }; INLINE_V4_CAP],
+        }
+    }
+
+    fn publish(&self, v4: &[u32]) {
+        let mut non_loopback = [LOCALHOST_V4_U32; INLINE_V4_CAP];
+        let mut count = 0usize;
+        let mut overflow = false;
+        for &raw in v4 {
+            if Ipv4Addr::from(raw).is_loopback() {
+                continue;
+            }
+            if count >= INLINE_V4_CAP {
+                overflow = true;
+                break;
+            }
+            non_loopback[count] = raw;
+            count += 1;
+        }
+
+        let _guard = LOCAL_V4_PUBLISH_LOCK.lock();
+        // Advance upper 24-bit sequence counter to odd (write in progress). `AcqRel` prevents
+        // subsequent `addrs` stores from reordering before the odd sequence publication.
+        let prev = self.meta.fetch_add(1 << 8, Ordering::AcqRel);
+        let odd_seq = (prev >> 8).wrapping_add(1);
+        if !overflow {
+            for (idx, slot) in self.addrs.iter().enumerate() {
+                slot.store(non_loopback[idx], Ordering::Relaxed);
+            }
+        }
+        let next_state = if overflow {
+            u8::MAX as u32
+        } else {
+            (count as u32) + 1
+        };
+        let even_seq = odd_seq.wrapping_add(1) & 0x00FF_FFFF;
+        self.meta
+            .store((even_seq << 8) | next_state, Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn contains_fast(&self, ip: Ipv4Addr) -> Option<bool> {
+        let meta1 = self.meta.load(Ordering::Acquire);
+        let state = (meta1 & 0xFF) as u8;
+        if state == 0 || state == u8::MAX || ((meta1 >> 8) & 1) != 0 {
+            return None;
+        }
+        let count = (state - 1) as usize;
+        let needle = u32::from(ip);
+        let a = &self.addrs;
+        let found = match count {
+            0 => false,
+            1 => a[0].load(Ordering::Relaxed) == needle,
+            2 => {
+                (a[0].load(Ordering::Relaxed) == needle) | (a[1].load(Ordering::Relaxed) == needle)
+            }
+            3 => {
+                (a[0].load(Ordering::Relaxed) == needle)
+                    | (a[1].load(Ordering::Relaxed) == needle)
+                    | (a[2].load(Ordering::Relaxed) == needle)
+            }
+            4 => {
+                (a[0].load(Ordering::Relaxed) == needle)
+                    | (a[1].load(Ordering::Relaxed) == needle)
+                    | (a[2].load(Ordering::Relaxed) == needle)
+                    | (a[3].load(Ordering::Relaxed) == needle)
+            }
+            _ => {
+                let mut hit = false;
+                for slot in &a[..count.min(INLINE_V4_CAP)] {
+                    if slot.load(Ordering::Relaxed) == needle {
+                        hit = true;
+                        break;
+                    }
+                }
+                hit
+            }
+        };
+        fence(Ordering::Acquire);
+        if self.meta.load(Ordering::Relaxed) != meta1 {
+            return None;
+        }
+        Some(found)
+    }
+}
 
 fn publish_v4_fast(v4: &[u32]) {
-    let mut non_loopback = [LOCALHOST_V4_U32; INLINE_V4_CAP];
-    let mut count = 0usize;
-    for &raw in v4 {
-        if Ipv4Addr::from(raw).is_loopback() {
-            continue;
-        }
-        if count >= INLINE_V4_CAP {
-            LOCAL_V4_FAST.state.store(u8::MAX, Ordering::Release);
-            return;
-        }
-        non_loopback[count] = raw;
-        count += 1;
-    }
-    for (idx, slot) in LOCAL_V4_FAST.addrs.iter().enumerate() {
-        slot.store(non_loopback[idx], Ordering::Relaxed);
-    }
-    LOCAL_V4_FAST
-        .state
-        .store((count as u8) + 1, Ordering::Release);
+    LOCAL_V4_FAST.publish(v4);
 }
 
 struct LocalIpCache {
@@ -110,7 +187,7 @@ static LOCAL_IPS: LazyLock<LocalIpCache> = LazyLock::new(LocalIpCache::new);
 /// inserts) so hot-path lookups perform zero memory writes or timer checks.
 #[inline]
 pub(crate) fn refresh_if_due() {
-    if LOCAL_V4_FAST.state.load(Ordering::Relaxed) != 0 {
+    if (LOCAL_V4_FAST.meta.load(Ordering::Relaxed) & 0xFF) != 0 {
         LOCAL_IPS.maybe_refresh();
     }
 }
@@ -124,39 +201,9 @@ fn is_local_v4_slow(ip: Ipv4Addr) -> bool {
 
 #[inline(always)]
 fn is_local_v4_fast(ip: Ipv4Addr) -> bool {
-    let state = LOCAL_V4_FAST.state.load(Ordering::Acquire);
-    if state == 0 || state == u8::MAX {
-        return is_local_v4_slow(ip);
-    }
-    let count = (state - 1) as usize;
-    let needle = u32::from(ip);
-    let a = &LOCAL_V4_FAST.addrs;
-    match count {
-        0 => false,
-        1 => a[0].load(Ordering::Relaxed) == needle,
-        2 => (a[0].load(Ordering::Relaxed) == needle) | (a[1].load(Ordering::Relaxed) == needle),
-        3 => {
-            (a[0].load(Ordering::Relaxed) == needle)
-                | (a[1].load(Ordering::Relaxed) == needle)
-                | (a[2].load(Ordering::Relaxed) == needle)
-        }
-        4 => {
-            (a[0].load(Ordering::Relaxed) == needle)
-                | (a[1].load(Ordering::Relaxed) == needle)
-                | (a[2].load(Ordering::Relaxed) == needle)
-                | (a[3].load(Ordering::Relaxed) == needle)
-        }
-        _ => {
-            let mut i = 0;
-            while i < count {
-                // SAFETY: `state <= INLINE_V4_CAP + 1`, so `count <= INLINE_V4_CAP`.
-                if unsafe { a.get_unchecked(i) }.load(Ordering::Relaxed) == needle {
-                    return true;
-                }
-                i += 1;
-            }
-            false
-        }
+    match LOCAL_V4_FAST.contains_fast(ip) {
+        Some(found) => found,
+        None => is_local_v4_slow(ip),
     }
 }
 
@@ -219,7 +266,7 @@ pub fn is_local_addr(addr: &SocketAddr) -> bool {
 }
 
 /// Normalizes a socket address to loopback when `is_local` is true, reusing an already-computed
-/// canonical IP and local-host check to avoid redundant TLS table lookups.
+/// canonical IP and local-host check to avoid redundant host-interface table lookups.
 #[inline(always)]
 pub(crate) fn normalize_local_addr_with(
     addr: SocketAddr,
@@ -294,5 +341,42 @@ mod tests {
             unmap_ipv4_mapped(mapped),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 53)
         );
+    }
+
+    #[test]
+    fn seqlock_refresh_never_returns_false_negative_for_persistent_ip() {
+        let table = Arc::new(LocalV4FastTable::new());
+        let ip_a = Ipv4Addr::new(10, 0, 0, 1);
+        let ip_b = Ipv4Addr::new(10, 0, 0, 2);
+        let ip_c = Ipv4Addr::new(10, 0, 0, 3);
+        let set_1 = [u32::from(ip_a), u32::from(ip_b)];
+        let set_2 = [u32::from(ip_b), u32::from(ip_c)];
+        table.publish(&set_1);
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let tbl = Arc::clone(&table);
+            let done_flag = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                while !done_flag.load(Ordering::Relaxed) {
+                    if let Some(hit) = tbl.contains_fast(ip_b) {
+                        assert!(hit, "seqlock observed torn read missing persistent ip_b");
+                    }
+                }
+            }));
+        }
+
+        for i in 0..5_000 {
+            if i % 2 == 0 {
+                table.publish(&set_2);
+            } else {
+                table.publish(&set_1);
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        for handle in readers {
+            handle.join().unwrap();
+        }
     }
 }

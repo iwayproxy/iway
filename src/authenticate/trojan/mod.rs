@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use sha2::{Digest, Sha224};
 use subtle::{Choice, ConstantTimeEq};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const HEX_HASH_LEN: usize = 56;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -88,7 +88,7 @@ struct ZeroizingHashTable {
 }
 
 impl ZeroizingHashTable {
-    fn from_passwords(passwords: Vec<String>) -> Self {
+    fn from_password_slice<S: AsRef<str>>(passwords: &[S]) -> Self {
         let count = passwords.len();
         if count == 0 {
             return Self {
@@ -104,10 +104,9 @@ impl ZeroizingHashTable {
         let mut slots = vec![DigestSlot::EMPTY; cap].into_boxed_slice();
         let mut inserted = 0usize;
 
-        for mut pwd in passwords {
+        for pwd in passwords {
             let mut hasher = Sha224::new();
-            hasher.update(pwd.as_bytes());
-            pwd.zeroize();
+            hasher.update(pwd.as_ref().as_bytes());
             let mut raw: [u8; 28] = hasher.finalize().into();
             let words = encode_sha224_lower_hex_words(&raw);
             raw.zeroize();
@@ -192,15 +191,34 @@ impl fmt::Debug for TrojanAuthenticationManager {
 }
 
 impl TrojanAuthenticationManager {
-    pub fn new(passwords: Vec<String>) -> Self {
+    pub fn new(mut passwords: Vec<String>) -> Self {
+        let table = ZeroizingHashTable::from_password_slice(&passwords);
+        for pwd in &mut passwords {
+            pwd.zeroize();
+        }
         Self {
-            valid_hashes: ArcSwap::from(Arc::new(ZeroizingHashTable::from_passwords(passwords))),
+            valid_hashes: ArcSwap::from(Arc::new(table)),
         }
     }
 
-    pub fn update_passwords(&self, passwords: Vec<String>) {
-        self.valid_hashes
-            .store(Arc::new(ZeroizingHashTable::from_passwords(passwords)));
+    pub fn from_secrets(passwords: Vec<Zeroizing<String>>) -> Self {
+        let table = ZeroizingHashTable::from_password_slice(&passwords);
+        Self {
+            valid_hashes: ArcSwap::from(Arc::new(table)),
+        }
+    }
+
+    pub fn update_passwords(&self, mut passwords: Vec<String>) {
+        let table = ZeroizingHashTable::from_password_slice(&passwords);
+        for pwd in &mut passwords {
+            pwd.zeroize();
+        }
+        self.valid_hashes.store(Arc::new(table));
+    }
+
+    pub fn update_secrets(&self, passwords: Vec<Zeroizing<String>>) {
+        let table = ZeroizingHashTable::from_password_slice(&passwords);
+        self.valid_hashes.store(Arc::new(table));
     }
 
     pub fn verify_password_hash(&self, received_hash: &str) -> bool {
@@ -229,13 +247,13 @@ impl TrojanAuthenticationManager {
 #[cold]
 #[inline(never)]
 fn log_invalid_hash_len() {
-    tracing::warn!("[Trojan Auth] Received password hash with invalid length");
+    tracing::debug!("[Trojan Auth] Received password hash with invalid length");
 }
 
 #[cold]
 #[inline(never)]
 fn log_no_matching_hash() {
-    tracing::warn!("[Trojan Auth] No matching password hash found");
+    tracing::debug!("[Trojan Auth] No matching password hash found");
 }
 
 #[cfg(test)]

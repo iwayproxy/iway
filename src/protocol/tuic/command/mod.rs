@@ -61,8 +61,8 @@ impl Command {
                 Packet::parse_bytes(Header::new(CommandType::Packet), bytes, 2).map(Command::Packet)
             }
             0x03 => {
-                if bytes.len() < 4 {
-                    return Err(err_parse_bytes("Truncated TUIC Dissociate command"));
+                if bytes.len() != 4 {
+                    return Err(err_parse_bytes("Invalid TUIC Dissociate command length"));
                 }
                 let assoc_id = u16::from_be_bytes([bytes[2], bytes[3]]);
                 Ok(Command::Dissociate(Dissociate::new(
@@ -70,9 +70,14 @@ impl Command {
                     assoc_id,
                 )))
             }
-            0x04 => Ok(Command::Heartbeat(Heartbeat::new(Header::new(
-                CommandType::Heartbeat,
-            )))),
+            0x04 => {
+                if bytes.len() != 2 {
+                    return Err(err_parse_bytes("Invalid TUIC Heartbeat command length"));
+                }
+                Ok(Command::Heartbeat(Heartbeat::new(Header::new(
+                    CommandType::Heartbeat,
+                ))))
+            }
             0x00 | 0x01 => Err(err_parse_bytes("Command is not valid in datagram mode")),
             other => Err(err_invalid_cmd(other)),
         }
@@ -181,4 +186,38 @@ impl fmt::Display for CommandType {
 pub enum CommandTypeError {
     #[error("Unknown command type: 0x{0:02x}")]
     UnknownCommandType(u8),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    #[test]
+    fn parse_bytes_accepts_exact_heartbeat_and_dissociate_and_rejects_trailing_bytes() {
+        let hb = Command::parse_bytes(Bytes::from_static(&[0x05, 0x04])).unwrap();
+        assert!(matches!(hb, Command::Heartbeat(_)));
+        assert!(Command::parse_bytes(Bytes::from_static(&[0x05, 0x04, 0x00])).is_err());
+
+        let dissoc = Command::parse_bytes(Bytes::from_static(&[0x05, 0x03, 0x00, 0x2A])).unwrap();
+        match dissoc {
+            Command::Dissociate(d) => assert_eq!(d.assoc_id(), 42),
+            other => panic!("expected Dissociate, got {other}"),
+        }
+        assert!(Command::parse_bytes(Bytes::from_static(&[0x05, 0x03, 0x00, 0x2A, 0xFF])).is_err());
+        // Truncated Dissociate
+        assert!(Command::parse_bytes(Bytes::from_static(&[0x05, 0x03, 0x00])).is_err());
+    }
+
+    #[test]
+    fn parse_bytes_rejects_truncated_and_invalid_headers() {
+        assert!(Command::parse_bytes(Bytes::new()).is_err());
+        assert!(Command::parse_bytes(Bytes::from_static(&[0x05])).is_err());
+        // Wrong TUIC version
+        assert!(Command::parse_bytes(Bytes::from_static(&[0x04, 0x04])).is_err());
+        // Unknown command type
+        assert!(Command::parse_bytes(Bytes::from_static(&[0x05, 0x7F])).is_err());
+        // Truncated Authenticate (needs 50 bytes)
+        assert!(Command::parse_bytes(Bytes::from(vec![0x05, 0x00, 1, 2, 3])).is_err());
+    }
 }

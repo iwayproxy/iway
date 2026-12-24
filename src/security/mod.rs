@@ -14,7 +14,7 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::Serialize;
 
-use crate::common::{FxBuildHasher, evict_batch_by_key, truncate_detail, unix_now_secs};
+use crate::common::{evict_batch_by_key, truncate_detail, unix_now_secs};
 use crate::net::acl::{OutboundAcl, OutboundAclSlot};
 
 /// Upper bound on concurrently tracked IP bans and failure windows to bound memory under DDoS.
@@ -110,9 +110,9 @@ impl Default for SecurityPolicy {
 /// outbound ACL, auto-ban policy, auth failure windows, and active IP bans.
 pub struct SecurityManager {
     policy: RwLock<SecurityPolicy>,
-    failure_windows: DashMap<IpAddr, VecDeque<Instant>, FxBuildHasher>,
+    failure_windows: DashMap<IpAddr, VecDeque<Instant>>,
     failure_window_count: AtomicUsize,
-    banned_ips: DashMap<IpAddr, BanEntry, FxBuildHasher>,
+    banned_ips: DashMap<IpAddr, BanEntry>,
     active_bans: AtomicUsize,
     banned_rejections: AtomicU64,
     acl_blocks: AtomicU64,
@@ -129,9 +129,9 @@ impl SecurityManager {
     pub fn new() -> Self {
         Self {
             policy: RwLock::new(SecurityPolicy::default()),
-            failure_windows: DashMap::with_hasher(FxBuildHasher),
+            failure_windows: DashMap::new(),
             failure_window_count: AtomicUsize::new(0),
-            banned_ips: DashMap::with_hasher(FxBuildHasher),
+            banned_ips: DashMap::new(),
             active_bans: AtomicUsize::new(0),
             banned_rejections: AtomicU64::new(0),
             acl_blocks: AtomicU64::new(0),
@@ -155,11 +155,15 @@ impl SecurityManager {
     /// Updates security policy and immediately lifts any active bans or failure history
     /// for newly whitelisted IPs. Returns the list of IPs that were actively unbanned.
     pub fn configure(&self, cfg: &crate::config::SecurityConfig) -> Vec<IpAddr> {
-        let whitelist_ips: Vec<IpAddr> = cfg
-            .whitelist()
-            .iter()
-            .filter_map(|raw| raw.parse::<IpAddr>().ok().map(|ip| ip.to_canonical()))
-            .collect();
+        let mut whitelist_ips = Vec::with_capacity(cfg.whitelist().len());
+        for raw in cfg.whitelist() {
+            match raw.parse::<IpAddr>() {
+                Ok(ip) => whitelist_ips.push(ip.to_canonical()),
+                Err(err) => {
+                    tracing::warn!("Ignoring invalid IP in [security].whitelist '{raw}': {err}");
+                }
+            }
+        }
         let whitelist: HashSet<IpAddr> = whitelist_ips.iter().copied().collect();
         {
             let mut policy = self.policy.write();
@@ -215,6 +219,7 @@ impl SecurityManager {
 
     #[inline]
     pub fn ban_expires_unix(&self, ip: IpAddr, now: Instant, now_secs: u64) -> Option<u64> {
+        let ip = ip.to_canonical();
         self.banned_ips
             .get(&ip)
             .and_then(|b| b.expires_at_unix(now, now_secs))
@@ -687,5 +692,17 @@ whitelist = ["203.0.113.88"]
         }
         assert!(!sec.is_ip_banned(ip));
         assert_eq!(sec.active_bans.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn ban_expires_unix_matches_ipv4_mapped_ipv6() {
+        let sec = SecurityManager::new();
+        let v4: IpAddr = "198.51.100.7".parse().unwrap();
+        let mapped: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+        assert!(sec.ban_ip(v4, 120, "test", false).is_some());
+        assert!(
+            sec.ban_expires_unix(mapped, Instant::now(), unix_now_secs())
+                .is_some()
+        );
     }
 }

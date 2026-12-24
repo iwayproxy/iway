@@ -7,6 +7,10 @@
 //!   `TCP_ULP = "tls"` + `SOL_TLS` (`TLS_TX` and `TLS_RX`) on the underlying `TcpStream`.
 //! - Once offloaded, Trojan TCP forwarding runs through kernel-to-kernel `splice(2)` pipes
 //!   with zero userspace copies and zero userspace AES-GCM/ChaCha20 encryption.
+//!   Note: Linux kernels prior to 6.13 reject in-place `setsockopt(SOL_TLS)` rekeying (`-EBUSY`),
+//!   so post-handshake TLS 1.3 `KeyUpdate` records received on kTLS sockets are cleanly aborted
+//!   by `splice.rs` so the client reconnects; users needing in-place `KeyUpdate` rotation should
+//!   keep `[runtime].ktls = false` (using userspace `DirectTlsEngine`).
 //! - On **non-Linux** platforms or kernels without the `tls` ULP module, probes cleanly to
 //!   `enabled = false` at startup and falls back transparently to userspace `tokio-rustls`.
 
@@ -325,7 +329,7 @@ where
             if draining_partial_record {
                 match partial_record_remaining(&bufs.rx) {
                     Some(rem) => max_chunk = (MAX_HANDSHAKE_BUF - bufs.rx.len()).min(rem),
-                    None => continue,
+                    None => bail!("TLS 1.3 handshake stalled with unconsumed trailing bytes"),
                 }
             }
             if bufs.rx.capacity() - bufs.rx.len() < max_chunk {

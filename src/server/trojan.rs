@@ -24,6 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
+use zeroize::Zeroizing;
 
 #[derive(Clone)]
 struct TrojanTlsConfig {
@@ -63,6 +64,31 @@ pub struct TrojanServer {
     accept_tasks: Vec<JoinHandle<Result<(), Error>>>,
 }
 
+/// Rejects `fallback_addr` pointing back to Trojan's own listener (including wildcard binds
+/// `0.0.0.0:P`/`[::]:P` paired with loopback/local interface addresses on the same port `P`)
+/// so a single probe cannot trigger an infinite self-dial loop exhausting connection slots.
+fn validate_fallback_not_self(listen: SocketAddr, fallback: Option<SocketAddr>) -> Result<()> {
+    let Some(fb) = fallback else {
+        return Ok(());
+    };
+    if listen.port() == 0 || listen.port() != fb.port() {
+        return Ok(());
+    }
+    let listen_ip = listen.ip().to_canonical();
+    let fb_ip = fb.ip().to_canonical();
+    let points_to_self = listen_ip == fb_ip
+        || (listen_ip.is_unspecified()
+            && (fb_ip.is_unspecified()
+                || fb_ip.is_loopback()
+                || crate::net::local_ip::is_local_canonical_ip(fb_ip)));
+    if points_to_self {
+        bail!(
+            "Invalid [trojan].fallback_addr ({fb}): must not point to Trojan's own listener ({listen})"
+        );
+    }
+    Ok(())
+}
+
 impl TrojanServer {
     pub fn new_with_config(
         config: Arc<crate::config::Config>,
@@ -76,10 +102,10 @@ impl TrojanServer {
             .with_context(|| "Failed to parse server address")?;
 
         let passwords = config.trojan().parse_passwords()?;
-        let auth = Arc::new(TrojanAuthenticationManager::new(passwords));
-        let fallback_addr = Arc::new(ArcSwap::from_pointee(
-            config.trojan().parse_fallback_addr()?,
-        ));
+        let auth = Arc::new(TrojanAuthenticationManager::from_secrets(passwords));
+        let parsed_fallback = config.trojan().parse_fallback_addr()?;
+        validate_fallback_not_self(socket, parsed_fallback)?;
+        let fallback_addr = Arc::new(ArcSwap::from_pointee(parsed_fallback));
 
         let max_connection_tasks = config.runtime().max_connection_tasks();
         app.metrics()
@@ -273,6 +299,7 @@ impl TrojanServer {
         }
         let passwords = config.trojan().parse_passwords()?;
         let next_fallback = config.trojan().parse_fallback_addr()?;
+        validate_fallback_not_self(self.socket_addr, next_fallback)?;
         let cert_path = PathBuf::from(config.trojan().cert_path());
         let key_path = PathBuf::from(config.trojan().key_path());
         let staged_tls =
@@ -293,7 +320,7 @@ impl TrojanServer {
         self.app
             .metrics()
             .register_certificate(self.name, cert_snap.path, cert_snap.expires_at);
-        self.auth.update_passwords(staged.passwords);
+        self.auth.update_secrets(staged.passwords);
         self.fallback_addr.store(Arc::new(next_fallback));
         info!(
             "[Trojan] Hot-reloaded TLS certificate, {} user(s), fallback={}",
@@ -316,7 +343,7 @@ impl TrojanServer {
 }
 
 pub(super) struct StagedTrojanReload {
-    passwords: Vec<String>,
+    passwords: Vec<Zeroizing<String>>,
     next_fallback: Option<SocketAddr>,
     staged_tls: StagedTlsReload,
 }
@@ -418,6 +445,7 @@ async fn accept_loop(listener: TcpListener, ctx: Arc<TrojanAcceptContext>) -> Re
     }
 
     ctx.shutdown.cancel();
+    drop(listener);
     drain_connections(&mut connections, ctx.shutdown_grace_period, "Trojan").await;
 
     Ok(())
@@ -477,16 +505,29 @@ async fn handle_plaintext_fallback(
     );
     incoming_guard.set_state("Fallback (Plaintext)");
     let Some(fallback_addr) = **ctx.fallback_addr.load() else {
-        let _ = crate::processor::trojan::fallback::handle_default_response(tcp_stream).await;
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {}
+            _ = crate::processor::trojan::fallback::handle_default_response(tcp_stream) => {}
+        }
         return;
     };
-    let outgoing = ctx.app.metrics().track_outgoing(
-        "Trojan Fallback",
-        Arc::clone(&incoming_guard.entry().peer_addr),
-        fallback_addr.to_string(),
-        "Connecting",
-        Some(incoming_guard.entry()),
-    );
+    let outgoing = if ctx.app.metrics().detailed_tracking_enabled() {
+        let incoming_entry = incoming_guard.entry_opt();
+        let client_addr: Arc<str> = incoming_entry
+            .as_ref()
+            .map(|e| Arc::clone(&e.peer_addr))
+            .unwrap_or_else(|| Arc::from(peer_addr.to_string()));
+        Some(ctx.app.metrics().track_outgoing(
+            "Trojan Fallback",
+            client_addr,
+            fallback_addr.to_string(),
+            "Connecting",
+            incoming_entry,
+        ))
+    } else {
+        None
+    };
     let fallback_res = tokio::select! {
         biased;
         _ = shutdown.cancelled() => Ok(()),
@@ -494,7 +535,7 @@ async fn handle_plaintext_fallback(
             tcp_stream,
             fallback_addr,
             ctx.tcp_connect_timeout,
-            Some(&outgoing),
+            outgoing.as_ref(),
         ) => res,
     };
     if let Err(error) = fallback_res {
@@ -601,7 +642,7 @@ async fn handle_connection(
         incoming_guard.set_state("Authenticating");
         let context = Arc::new(RuntimeContext::with_incoming(
             peer_addr,
-            incoming_guard.entry(),
+            incoming_guard.entry_opt(),
         ));
         if let Err(e) = ctx
             .processor
@@ -650,7 +691,7 @@ async fn handle_connection(
     incoming_guard.set_state("Authenticating");
     let context = Arc::new(RuntimeContext::with_incoming(
         peer_addr,
-        incoming_guard.entry(),
+        incoming_guard.entry_opt(),
     ));
 
     if let Err(e) = ctx
@@ -956,5 +997,21 @@ password = "updated-password"
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn validate_fallback_not_self_rejects_self_loop_addresses() {
+        let exact: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let wildcard_v4: SocketAddr = "0.0.0.0:8443".parse().unwrap();
+        let wildcard_v6: SocketAddr = "[::]:8443".parse().unwrap();
+        let other_port: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+
+        assert!(validate_fallback_not_self(exact, Some(exact)).is_err());
+        assert!(validate_fallback_not_self(wildcard_v4, Some(exact)).is_err());
+        assert!(
+            validate_fallback_not_self(wildcard_v6, Some("[::1]:8443".parse().unwrap())).is_err()
+        );
+        assert!(validate_fallback_not_self(wildcard_v4, Some(other_port)).is_ok());
+        assert!(validate_fallback_not_self(exact, None).is_ok());
     }
 }

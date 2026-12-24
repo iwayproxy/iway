@@ -1,5 +1,5 @@
 use std::fmt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use anyhow::Context;
 use anyhow::Result;
@@ -39,14 +39,13 @@ impl Authenticate {
     where
         R: AsyncRead + Unpin,
     {
-        let mut raw = [0u8; UUID_LEN + TOKEN_LEN];
-        read.read_exact(&mut raw)
+        let mut raw = Zeroizing::new([0u8; UUID_LEN + TOKEN_LEN]);
+        read.read_exact(raw.as_mut())
             .await
             .context("Failed to read Authenticate UUID and token from stream")?;
 
         let uuid_buf: [u8; UUID_LEN] = raw[..UUID_LEN].try_into().expect("16 bytes");
         let token: [u8; TOKEN_LEN] = raw[UUID_LEN..].try_into().expect("32 bytes");
-        raw.zeroize();
 
         Ok(Self {
             header,

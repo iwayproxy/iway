@@ -59,13 +59,16 @@ impl MonitorConfig {
 
     /// Validates hot-reloadable monitor settings (`auth_token`, `refresh_interval_ms`, `theme`).
     pub(crate) fn validate_runtime_fields(&self) -> Result<()> {
+        const MAX_REFRESH_INTERVAL_MS: u64 = 3_600_000;
         if let Some(token) = self.raw_auth_token()
             && token.trim().is_empty()
         {
             bail!("[monitor].auth_token must not be empty when set");
         }
-        if self.refresh_interval_ms < 100 {
-            bail!("[monitor].refresh_interval_ms must be at least 100");
+        if self.refresh_interval_ms < 100 || self.refresh_interval_ms > MAX_REFRESH_INTERVAL_MS {
+            bail!(
+                "[monitor].refresh_interval_ms must be between 100 and {MAX_REFRESH_INTERVAL_MS}"
+            );
         }
         if !VALID_MONITOR_THEMES.contains(&self.theme.as_str()) {
             bail!(
@@ -78,6 +81,7 @@ impl MonitorConfig {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        const MAX_MONITOR_CLIENTS: usize = 4096;
         if !self.enabled {
             return Ok(());
         }
@@ -85,6 +89,9 @@ impl MonitorConfig {
             .parse::<SocketAddr>()
             .context("Invalid [monitor].listen_addr")?;
         ensure_nonzero("[monitor].max_clients", self.max_clients as u64)?;
+        if self.max_clients > MAX_MONITOR_CLIENTS {
+            bail!("[monitor].max_clients must be <= {MAX_MONITOR_CLIENTS}");
+        }
         self.validate_runtime_fields()
     }
 

@@ -41,11 +41,25 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy
+      - name: Run Clippy (all features)
         run: cargo clippy --all-targets --all-features -- -D warnings
 
-      - name: Run tests
+      - name: Run Clippy (headless / no-default-features)
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+
+      - name: Run tests (default features)
         run: cargo test --all-targets
+
+      - name: Run tests (headless / no-default-features)
+        run: cargo test --no-default-features
+
+      - name: Run doc-tests and verify rustdoc
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo test --doc
+          cargo doc --no-deps
 
       - name: Pre-flight CLI config check
         run: cargo run -- --check config.toml
@@ -69,5 +83,5 @@ jobs:
       - name: Audit dependencies
         run: cargo audit
 
-      - name: Check licenses and sources
-        run: cargo deny check licenses sources
+      - name: Check licenses, sources, and bans
+        run: cargo deny check licenses sources bans
