@@ -33,6 +33,7 @@ pub struct TuicServer {
     name: &'static str,
     socket: SocketAddr,
     udp_endpoints: usize,
+    allow_reuse_port: bool,
     congestion_control: TuicCongestionControl,
     eps: Vec<Endpoint>,
     certs: TlsCertManager,
@@ -47,6 +48,7 @@ impl TuicServer {
         config: Arc<crate::config::Config>,
         shutdown: CancellationToken,
         app: Arc<AppContext>,
+        allow_reuse_port: bool,
     ) -> Result<Self, Error> {
         let socket: SocketAddr = config
             .tuic()
@@ -96,6 +98,7 @@ impl TuicServer {
             name: "TUIC v5",
             socket,
             udp_endpoints: config.tuic().udp_endpoints().max(1),
+            allow_reuse_port,
             congestion_control: config.tuic().congestion_control(),
             eps: Vec::new(),
             certs: TlsCertManager::new(
@@ -593,6 +596,7 @@ impl TuicServer {
         let eps = bind_reuse_port_shards(
             self.udp_endpoints,
             self.socket,
+            self.allow_reuse_port,
             "TUIC v5",
             "endpoint",
             |idx, bind_addr, reuse_port, endpoint_count| {
@@ -679,6 +683,17 @@ impl TuicServer {
     }
 
     pub(super) async fn stop(&mut self) -> Result<Instant, Error> {
+        self.stop_with_reason(b"Server shutdown").await
+    }
+
+    /// Gracefully closes active QUIC connections with an explicit `"Server upgrading"` reason
+    /// and releases UDP sockets immediately so clients reconnect to the replacement worker
+    /// without waiting for idle timeouts.
+    pub(super) async fn stop_for_upgrade(&mut self) -> Result<Instant, Error> {
+        self.stop_with_reason(b"Server upgrading").await
+    }
+
+    async fn stop_with_reason(&mut self, close_reason: &[u8]) -> Result<Instant, Error> {
         let instant = Instant::now();
         if matches!(self.status, ServerStatus::Stopped(_)) {
             return Ok(instant);
@@ -693,7 +708,7 @@ impl TuicServer {
         self.accept_ctx.shutdown.cancel();
 
         for ep in &self.eps {
-            ep.close(0u32.into(), b"Server shutdown");
+            ep.close(0u32.into(), close_reason);
         }
         if !self.eps.is_empty() {
             info!("TUIC endpoint(s) closed");

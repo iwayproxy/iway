@@ -31,6 +31,9 @@ pub(super) fn build_router(state: MonitorState) -> Router {
         .route("/api/events", get(api_events))
         .route("/api/security/ban", post(api_security_ban))
         .route("/api/security/unban", post(api_security_unban))
+        .route("/api/update/status", get(api_update_status))
+        .route("/api/update/check", post(api_update_check))
+        .route("/api/update/apply", post(api_update_apply))
         .route("/metrics", get(prometheus_metrics))
         .route("/healthz", get(healthz))
         .layer(DefaultBodyLimit::max(8 * 1024))
@@ -169,6 +172,79 @@ async fn api_security_unban(
         format!("{ip} was not banned")
     };
     SecurityActionResponse::ok(msg)
+}
+
+#[derive(Serialize)]
+struct UpdateActionResponse {
+    ok: bool,
+    message: String,
+    status: crate::updater::UpdateStatusSnapshot,
+}
+
+async fn api_update_status(State(state): State<MonitorState>) -> impl IntoResponse {
+    Json(state.updater.status_snapshot())
+}
+
+async fn api_update_check(State(state): State<MonitorState>) -> impl IntoResponse {
+    match state.updater.check_latest().await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(UpdateActionResponse {
+                ok: true,
+                message: status.message.clone(),
+                status,
+            }),
+        ),
+        Err(err) => {
+            let status = state.updater.status_snapshot();
+            let code = if err.to_string().contains("already in progress") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (
+                code,
+                Json(UpdateActionResponse {
+                    ok: false,
+                    message: format!("{err:#}"),
+                    status,
+                }),
+            )
+        }
+    }
+}
+
+async fn api_update_apply(State(state): State<MonitorState>) -> impl IntoResponse {
+    match state.updater.start_apply() {
+        Ok(status) => {
+            info!("[Monitor] Self-update triggered from dashboard");
+            (
+                StatusCode::ACCEPTED,
+                Json(UpdateActionResponse {
+                    ok: true,
+                    message: status.message.clone(),
+                    status,
+                }),
+            )
+        }
+        Err(err) => {
+            let status = state.updater.status_snapshot();
+            let msg = format!("{err:#}");
+            let code = if msg.contains("already in progress") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                code,
+                Json(UpdateActionResponse {
+                    ok: false,
+                    message: msg,
+                    status,
+                }),
+            )
+        }
+    }
 }
 
 struct CancelOnToken<S> {

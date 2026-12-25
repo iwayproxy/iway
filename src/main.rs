@@ -6,8 +6,13 @@ use anyhow::{Context, Result, bail};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
-use iway::{common::run_dynamic_interval, config, server::ServerManager};
+use iway::{
+    common::run_dynamic_interval,
+    config,
+    server::{ServerManager, ServerOptions},
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -261,6 +266,11 @@ fn main() -> std::process::ExitCode {
         }
     };
 
+    #[cfg(all(unix, feature = "monitor"))]
+    if config.monitor().enabled() && !iway::updater::supervisor::is_supervised_worker() {
+        return iway::updater::supervisor::run_supervisor(&config_path);
+    }
+
     let _log_guard = init_logger();
     info!(
         "Starting iWay v{} (commit {})",
@@ -280,10 +290,10 @@ fn main() -> std::process::ExitCode {
 fn spawn_cert_watcher(
     server_manager: Arc<ServerManager>,
     cert_interval_rx: watch::Receiver<Duration>,
+    stop: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    let shutdown = server_manager.shutdown_token();
     tokio::spawn(async move {
-        run_dynamic_interval(cert_interval_rx, shutdown, || {
+        run_dynamic_interval(cert_interval_rx, stop, || {
             let mgr = Arc::clone(&server_manager);
             async move {
                 mgr.reload_certificates_if_changed().await;
@@ -293,6 +303,13 @@ fn spawn_cert_watcher(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    Shutdown,
+    #[cfg(all(unix, feature = "monitor"))]
+    UpgradeDrain,
+}
+
 async fn async_main(
     config: Arc<config::Config>,
     config_path: PathBuf,
@@ -300,10 +317,57 @@ async fn async_main(
 ) -> Result<()> {
     let start_time = Instant::now();
 
+    #[cfg(all(unix, feature = "monitor"))]
+    let supervisor_bridge = iway::updater::supervisor::WorkerSupervisorBridge::from_env()?;
+
+    #[cfg(all(windows, feature = "monitor"))]
+    let (windows_relaunch, windows_upgrade_stop) = {
+        iway::updater::cleanup_stale_update_files();
+        (
+            Arc::new(parking_lot::Mutex::new(None::<PathBuf>)),
+            CancellationToken::new(),
+        )
+    };
+
+    let options = {
+        #[cfg(all(unix, feature = "monitor"))]
+        {
+            let handoff = supervisor_bridge.as_ref().map(|b| b.handoff_callback());
+            let updater = Arc::new(iway::updater::UpdateManager::new(
+                Some(config_path.clone()),
+                handoff,
+            ));
+            ServerOptions {
+                allow_reuse_port: supervisor_bridge.is_some(),
+                updater: Some(updater),
+            }
+        }
+        #[cfg(all(windows, feature = "monitor"))]
+        {
+            let handoff = iway::updater::supervisor::windows_handoff_callback(
+                Arc::clone(&windows_relaunch),
+                windows_upgrade_stop.clone(),
+            );
+            let updater = Arc::new(iway::updater::UpdateManager::new(
+                Some(config_path.clone()),
+                Some(handoff),
+            ));
+            ServerOptions {
+                allow_reuse_port: false,
+                updater: Some(updater),
+            }
+        }
+        #[cfg(not(feature = "monitor"))]
+        {
+            ServerOptions::default()
+        }
+    };
+
     let (shutdown_tx, shutdown_rx) = watch::channel(());
-    let server_manager = Arc::new(ServerManager::new_with_config(
+    let server_manager = Arc::new(ServerManager::new_with_options(
         Arc::clone(&config),
         Some(shutdown_rx),
+        options,
     )?);
     server_manager.metrics().set_worker_threads(worker_threads);
 
@@ -313,6 +377,7 @@ async fn async_main(
         start_time.elapsed()
     );
 
+    let cert_watcher_stop = CancellationToken::new();
     let mut cert_watcher = None;
     let run_result = match server_manager.start().await {
         Ok(_) => {
@@ -320,28 +385,87 @@ async fn async_main(
                 "ServerManager: Servers started in {:?}",
                 start_time.elapsed()
             );
+            #[cfg(all(unix, feature = "monitor"))]
+            let drain_rx = if let Some(bridge) = supervisor_bridge {
+                bridge.notify_ready().await?;
+                Some(bridge.take_drain_receiver())
+            } else {
+                None
+            };
             let (cert_interval_tx, cert_interval_rx) =
                 watch::channel(config.security().cert_check_interval());
             cert_watcher = Some(spawn_cert_watcher(
                 Arc::clone(&server_manager),
                 cert_interval_rx,
+                cert_watcher_stop.clone(),
             ));
-            run_signal_loop(&server_manager, &config_path, &cert_interval_tx).await
+            run_signal_loop(
+                &server_manager,
+                &config_path,
+                &cert_interval_tx,
+                #[cfg(all(unix, feature = "monitor"))]
+                drain_rx,
+                #[cfg(all(windows, feature = "monitor"))]
+                windows_upgrade_stop,
+            )
+            .await
         }
         Err(err) => Err(err),
     };
 
     let stop_time = Instant::now();
-    let _ = shutdown_tx.send(());
-    server_manager.shutdown_token().cancel();
+    cert_watcher_stop.cancel();
     if let Some(watcher) = cert_watcher {
         let _ = watcher.await;
     }
 
-    if run_result.is_ok() {
-        info!("Received shutdown signal, stopping servers...");
-    }
-    let stop_result = server_manager.stop().await;
+    let stop_result = match &run_result {
+        #[cfg(all(unix, feature = "monitor"))]
+        Ok(StopReason::UpgradeDrain) => {
+            let drain_timeout = config.runtime().upgrade_drain_timeout();
+            info!(
+                "Replacement worker is ready; draining active connections (max {:?})",
+                drain_timeout
+            );
+            let hard_shutdown = server_manager.shutdown_token();
+            let sig_guard = tokio::spawn(async move {
+                use tokio::signal::unix::{SignalKind, signal};
+                if let (Ok(mut term), Ok(mut int)) = (
+                    signal(SignalKind::terminate()),
+                    signal(SignalKind::interrupt()),
+                ) {
+                    tokio::select! {
+                        _ = term.recv() => {
+                            info!("Received SIGTERM during upgrade drain; accelerating shutdown");
+                            hard_shutdown.cancel();
+                        }
+                        _ = int.recv() => {
+                            info!("Received SIGINT during upgrade drain; accelerating shutdown");
+                            hard_shutdown.cancel();
+                        }
+                        _ = hard_shutdown.cancelled() => {}
+                    }
+                }
+            });
+            let res = server_manager.drain_for_upgrade(drain_timeout).await;
+            let _ = shutdown_tx.send(());
+            server_manager.shutdown_token().cancel();
+            sig_guard.abort();
+            let _ = sig_guard.await;
+            res
+        }
+        Ok(StopReason::Shutdown) => {
+            let _ = shutdown_tx.send(());
+            server_manager.shutdown_token().cancel();
+            info!("Received shutdown signal, stopping servers...");
+            server_manager.stop().await
+        }
+        Err(_) => {
+            let _ = shutdown_tx.send(());
+            server_manager.shutdown_token().cancel();
+            server_manager.stop().await
+        }
+    };
 
     if let Err(run_err) = run_result {
         if let Err(stop_err) = stop_result {
@@ -350,6 +474,15 @@ async fn async_main(
         return Err(run_err);
     }
     stop_result?;
+
+    #[cfg(all(windows, feature = "monitor"))]
+    if let Some(exe_path) = windows_relaunch.lock().take() {
+        info!("Launching updated binary {}", exe_path.display());
+        std::process::Command::new(&exe_path)
+            .arg(&config_path)
+            .spawn()
+            .with_context(|| format!("Failed to launch updated binary {}", exe_path.display()))?;
+    }
 
     info!(
         "ServerManager: Servers stopped in {:?}",
@@ -390,7 +523,9 @@ async fn run_signal_loop(
     server_manager: &ServerManager,
     config_path: &Path,
     cert_interval_tx: &watch::Sender<std::time::Duration>,
-) -> Result<()> {
+    #[cfg(all(unix, feature = "monitor"))] mut drain_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(all(windows, feature = "monitor"))] upgrade_stop: CancellationToken,
+) -> Result<StopReason> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -405,14 +540,37 @@ async fn run_signal_loop(
 
         let mut sighup_active = true;
         loop {
+            #[cfg(feature = "monitor")]
+            let drain_fut = async {
+                match &mut drain_rx {
+                    Some(rx) => rx.await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            };
+            #[cfg(not(feature = "monitor"))]
+            let drain_fut = std::future::pending::<bool>();
+
             tokio::select! {
                 _ = sigterm.recv() => {
                     info!("Received SIGTERM signal, shutting down");
-                    break;
+                    return Ok(StopReason::Shutdown);
                 }
                 _ = sigint.recv() => {
                     info!("Received SIGINT signal, shutting down");
-                    break;
+                    return Ok(StopReason::Shutdown);
+                }
+                should_drain = drain_fut => {
+                    #[cfg(feature = "monitor")]
+                    {
+                        drain_rx = None;
+                        if should_drain {
+                            return Ok(StopReason::UpgradeDrain);
+                        }
+                    }
+                    #[cfg(not(feature = "monitor"))]
+                    {
+                        let _ = should_drain;
+                    }
                 }
                 sig = sighup.recv(), if sighup_active => {
                     if sig.is_none() {
@@ -449,11 +607,11 @@ async fn run_signal_loop(
                         biased;
                         _ = sigterm.recv() => {
                             info!("Received SIGTERM signal during reload, shutting down");
-                            break;
+                            return Ok(StopReason::Shutdown);
                         }
                         _ = sigint.recv() => {
                             info!("Received SIGINT signal during reload, shutting down");
-                            break;
+                            return Ok(StopReason::Shutdown);
                         }
                         res = reload_fut => {
                             res?;
@@ -473,13 +631,18 @@ async fn run_signal_loop(
         let mut ctrl_break =
             windows::ctrl_break().context("Failed to install Ctrl+Break handler")?;
 
+        #[cfg(feature = "monitor")]
+        let upgrade_fut = upgrade_stop.cancelled();
+        #[cfg(not(feature = "monitor"))]
+        let upgrade_fut = std::future::pending::<()>();
+
         tokio::select! {
             _ = ctrl_c.recv() => info!("Received Ctrl+C signal, shutting down"),
             _ = ctrl_break.recv() => info!("Received Ctrl+Break signal, shutting down"),
+            _ = upgrade_fut => info!("Upgrade requested; shutting down before relaunching updated binary"),
         }
+        Ok(StopReason::Shutdown)
     }
-
-    Ok(())
 }
 
 #[cfg(test)]

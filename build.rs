@@ -6,12 +6,16 @@ use std::process::Command;
 fn main() {
     println!("cargo::rerun-if-env-changed=IWAY_GIT_COMMIT");
     println!("cargo::rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo::rerun-if-env-changed=TARGET");
 
     emit_git_rerun_hints();
 
     let (short_commit, full_commit) = resolve_git_commit();
     println!("cargo::rustc-env=IWAY_GIT_COMMIT={short_commit}");
     println!("cargo::rustc-env=IWAY_GIT_COMMIT_FULL={full_commit}");
+
+    let build_target = env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
+    println!("cargo::rustc-env=IWAY_BUILD_TARGET={build_target}");
 }
 
 fn emit_git_rerun_hints() {

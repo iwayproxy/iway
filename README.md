@@ -126,13 +126,14 @@ src/
 │   ├── trojan/                  # Trojan TCP/UDP relay & plaintext/TLS fallback handler
 │   └── tuic/                    # TUIC v5 sessions, batched native UDP, coalesced TCP, & UDP reassembly
 ├── protocol/                    # Decoupled wire framing & shared address codecs (Trojan & TUIC v5)
-└── server/                      # Protocol servers, TLS, and optional runtime monitor
-    ├── mod.rs                   # ServerManager lifecycle, typed ManagedServer/StagedReload, & 2-phase hot-reload
-    ├── monitor/                 # Optional (`monitor` feature) HTTP/SSE monitor, auth, 6-theme dashboard (incl. `mono`), & /metrics
-    ├── resolver.rs              # Peer-aware dynamic TLS certificate resolver
-    ├── tls.rs                   # Post-quantum TLS 1.3 provider, Ticketer, & TlsCertManager
-    ├── trojan.rs                # Trojan TLS server (FastTlsAcceptor, opt-in SO_REUSEPORT & kTLS)
-    └── tuic.rs                  # TUIC v5 QUIC server (FastQuicUdpSocket, configurable CC, & SO_REUSEPORT)
+├── server/                      # Protocol servers, TLS, and optional runtime monitor
+│   ├── mod.rs                   # ServerManager lifecycle, typed ManagedServer/StagedReload, & 2-phase hot-reload
+│   ├── monitor/                 # Optional (`monitor` feature) HTTP/SSE monitor, auth, 6-theme dashboard (incl. `mono`), /metrics, & update UI
+│   ├── resolver.rs              # Peer-aware dynamic TLS certificate resolver
+│   ├── tls.rs                   # Post-quantum TLS 1.3 provider, Ticketer, & TlsCertManager
+│   ├── trojan.rs                # Trojan TLS server (FastTlsAcceptor, opt-in SO_REUSEPORT & kTLS)
+│   └── tuic.rs                  # TUIC v5 QUIC server (FastQuicUdpSocket, configurable CC, & SO_REUSEPORT)
+└── updater/                     # Optional (`monitor` feature) GitHub Releases self-updater & lightweight Unix supervisor
 tests/
 ├── end_to_end.rs                # Loopback E2E tests (TUIC v5, 0-RTT, Trojan, ACL, Monitor)
 └── properties.rs                # Property & invariant regression test suite
@@ -201,6 +202,7 @@ benches/
    tls_handshake_timeout = 10
    auth_timeout = 10
    shutdown_grace_period = 5
+   # upgrade_drain_timeout = 300 # Max seconds (1..=86400) an old supervised worker drains active TCP connections during a Monitor self-update
    # io_uring = true # Auto-enabled on Linux 5.10+ for batched UDP sends (Trojan UDP + TUIC native UDP bursts; bounded queue with automatic fallback)
    # ktls = false # Opt-in Linux kTLS 1.3 offload (bare-metal hardware kTLS NICs only; userspace FastTlsStream direct aws-lc-rs engine is faster than software kTLS and supports in-place KeyUpdate)
 
@@ -279,6 +281,9 @@ When `[monitor].enabled = true`, the HTTP server exposes:
 | `/api/events` | `GET` | Live Server-Sent Events (SSE) metrics stream |
 | `/api/security/ban` | `POST` | Manually ban an IP address |
 | `/api/security/unban` | `POST` | Manually unban an IP address |
+| `/api/update/status` | `GET` | Current self-update check/download/restart status |
+| `/api/update/check` | `POST` | Query GitHub Releases for a newer matching release binary |
+| `/api/update/apply` | `POST` | Download, SHA-256 verify, pre-flight check, and perform rolling upgrade |
 
 When `auth_token` is configured, authenticate with either `Authorization: Bearer <token>` or HTTP Basic auth (any username, password = `<token>`).
 
@@ -299,7 +304,7 @@ Dashboard highlights:
 
 - **Tactile micro-visualizations**: 2×22 live TX/RX activity dot strip on the Throughput card, 2×16 rounded-square dot-matrix gauges for TUIC & Trojan connection slots in `mono` mode, an 8-column vertical fill block meter for Active Relays & UDP, and horizontal segmented split bars for Active Connections and Total Transferred.
 - **Interactive multi-range history (`5m`, `15m`, `1h`, `6h`, `24h`, `7d`)**: hover crosshairs, peak/live readouts, and automatic zero-allocation history sampling when no browser is connected.
-- **Live inspection & operations**: `Comfortable` / `Compact` density toggle, tabbed `Outgoing`, `Incoming`, `Recent Closed`, `Clients`, and `Security Events` views, instant search & `Failures Only` filtering, automatic pause while text is selected, one-click `CSV` / `JSON` export, and manual `+ Ban IP` / unban actions.
+- **Live inspection & operations**: `Comfortable` / `Compact` density toggle, tabbed `Outgoing`, `Incoming`, `Recent Closed`, `Clients`, and `Security Events` views, instant search & `Failures Only` filtering, automatic pause while text is selected, one-click `CSV` / `JSON` export, manual `+ Ban IP` / unban actions, and one-click **Check Update / Update** (HTTPS + `.sha256sum` verification, `--version`/`--check` pre-flight validation, automatic `.bak` rollback on failure, and transparent Unix supervisor rolling handoff that drains active Trojan TCP connections without dropping while TUIC QUIC clients reconnect cleanly).
 
 ## Testing & Benchmarks
 

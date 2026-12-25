@@ -468,7 +468,103 @@ last.tx_bps = Math.round(txSum / n); last.rx_bps = Math.round(rxSum / n); last.s
 history.push(pt); } const cutoff = pt.uptime_secs - activeWindowSecs; while (history.length > 1 && history[0].uptime_secs < cutoff) { history.shift(); }
 if (history.length > 1000 && activeWindowSecs > 900) { loadHistory(activeRange); }
 if (history.length > 1200) { history.splice(0, history.length - 1200); } };
-const themeSelect = $('theme-select'); const densityBtn = $('density-btn'); const syncThemeControls = () => {
+const themeSelect = $('theme-select'); const densityBtn = $('density-btn'); const updateBtn = $('update-btn');
+let updateInfo = null; let updatePollTimer = null; let loadedVersion = ($('version')?.textContent || '').replace(/^v/, '');
+const syncUpdateBtn = (st) => {
+  if (!updateBtn || !st) return;
+  updateInfo = st;
+  const phase = st.phase || 'idle';
+  updateBtn.classList.remove('update-ready', 'paused');
+  if (phase === 'checking') { updateBtn.disabled = true; updateBtn.textContent = 'Checking…'; }
+  else if (phase === 'downloading') { updateBtn.disabled = true; updateBtn.textContent = 'Downloading…'; updateBtn.classList.add('paused'); }
+  else if (phase === 'verifying') { updateBtn.disabled = true; updateBtn.textContent = 'Verifying…'; updateBtn.classList.add('paused'); }
+  else if (phase === 'applying') { updateBtn.disabled = true; updateBtn.textContent = 'Installing…'; updateBtn.classList.add('paused'); }
+  else if (phase === 'restarting') { updateBtn.disabled = true; updateBtn.textContent = 'Restarting…'; updateBtn.classList.add('paused'); }
+  else if (st.update_available && st.latest_version) {
+    updateBtn.disabled = false;
+    updateBtn.textContent = `Update to v${st.latest_version}`;
+    updateBtn.classList.add('update-ready');
+    updateBtn.title = st.can_self_update
+      ? `Install v${st.latest_version} (${st.asset_name || st.build_target})`
+      : `${st.message || 'Self-update unavailable in this mode'}`;
+  } else {
+    updateBtn.disabled = false;
+    updateBtn.textContent = 'Check Update';
+    updateBtn.title = st.message || 'Check GitHub Releases for updates';
+  }
+};
+const stopUpdatePoll = () => { if (updatePollTimer) { clearInterval(updatePollTimer); updatePollTimer = null; } };
+const startUpdatePoll = () => {
+  stopUpdatePoll();
+  updatePollTimer = setInterval(async () => {
+    try {
+      const res = await fetch('/api/update/status', { cache: 'no-store', credentials: 'same-origin' });
+      if (!res.ok) return;
+      const st = await res.json();
+      syncUpdateBtn(st);
+      if (st.phase === 'failed') {
+        stopUpdatePoll();
+        showToast(st.message || 'Update failed', 'err');
+      } else if (st.phase === 'idle') {
+        stopUpdatePoll();
+      }
+    } catch (_) {}
+  }, 1000);
+};
+fetch('/api/update/status', { cache: 'no-store', credentials: 'same-origin' })
+  .then((r) => (r.ok ? r.json() : null))
+  .then((st) => { if (st) { syncUpdateBtn(st); if (['downloading','verifying','applying','restarting'].includes(st.phase)) startUpdatePoll(); } })
+  .catch(() => {});
+if (updateBtn) {
+  updateBtn.addEventListener('click', async () => {
+    if (updateInfo && updateInfo.update_available && updateInfo.latest_version) {
+      if (!updateInfo.can_self_update) {
+        showToast('Self-update unavailable (check executable permissions or supervisor mode)', 'err');
+        return;
+      }
+      const ok = window.confirm(
+        `Update iWay from v${updateInfo.current_version} to v${updateInfo.latest_version}?\n\n` +
+        `Active Trojan TCP connections will drain cleanly without dropping; TUIC QUIC clients will reconnect automatically.`
+      );
+      if (!ok) return;
+      updateBtn.disabled = true;
+      updateBtn.textContent = 'Starting…';
+      try {
+        const res = await fetch('/api/update/apply', { method: 'POST', credentials: 'same-origin' });
+        const data = await res.json().catch(() => null);
+        if (data && data.status) syncUpdateBtn(data.status);
+        if (!res.ok) {
+          showToast((data && data.message) || `Update failed (HTTP ${res.status})`, 'err');
+          return;
+        }
+        showToast((data && data.message) || 'Update started…', 'ok');
+        startUpdatePoll();
+      } catch (err) {
+        updateBtn.disabled = false;
+        showToast(`Update request failed: ${err && err.message ? err.message : 'network error'}`, 'err');
+      }
+      return;
+    }
+    updateBtn.disabled = true;
+    updateBtn.textContent = 'Checking…';
+    try {
+      const res = await fetch('/api/update/check', { method: 'POST', credentials: 'same-origin' });
+      const data = await res.json().catch(() => null);
+      if (data && data.status) syncUpdateBtn(data.status);
+      if (!res.ok) {
+        showToast((data && data.message) || `Check failed (HTTP ${res.status})`, 'err');
+        if (!data || !data.status) { updateBtn.disabled = false; updateBtn.textContent = 'Check Update'; }
+        return;
+      }
+      showToast((data && data.message) || 'Check complete', 'ok');
+    } catch (err) {
+      updateBtn.disabled = false;
+      updateBtn.textContent = 'Check Update';
+      showToast(`Check failed: ${err && err.message ? err.message : 'network error'}`, 'err');
+    }
+  });
+}
+const syncThemeControls = () => {
 const currentTheme = document.documentElement.getAttribute('data-theme') || 'midnight'; themeSelect.value = currentTheme;
 const isCompact = document.documentElement.getAttribute('data-density') === 'compact'; densityBtn.textContent = isCompact ? 'Comfortable' : 'Compact'; }; syncThemeControls();
 themeSelect.addEventListener('change', () => { const next = themeSelect.value; document.documentElement.setAttribute('data-theme', next);
@@ -476,7 +572,19 @@ try { localStorage.setItem('iway-monitor-theme', next); } catch (_) {} redrawCha
 const isCompact = document.documentElement.getAttribute('data-density') === 'compact'; const next = isCompact ? 'comfortable' : 'compact';
 document.documentElement.setAttribute('data-density', next); try { localStorage.setItem('iway-monitor-density', next); } catch (_) {} syncThemeControls(); });
 const es = new EventSource('/api/events'); es.addEventListener('init', (ev) => { const payload = JSON.parse(ev.data); if (!history.length && Array.isArray(payload.history)) {
-history = payload.history; } applySnapshot(payload.snapshot); redrawCharts(); loadHistory(activeRange); }); es.addEventListener('tick', (ev) => {
+history = payload.history; } applySnapshot(payload.snapshot); redrawCharts(); loadHistory(activeRange);
+if (payload.snapshot && payload.snapshot.version && loadedVersion && payload.snapshot.version !== loadedVersion) {
+  loadedVersion = payload.snapshot.version;
+  stopUpdatePoll();
+  if ($('version')) $('version').textContent = `v${payload.snapshot.version}`;
+  if ($('commit') && payload.snapshot.git_commit) {
+    $('commit').textContent = payload.snapshot.git_commit;
+    if (payload.snapshot.git_commit_full) $('commit').title = payload.snapshot.git_commit_full;
+  }
+  showToast(`Updated to v${payload.snapshot.version}`, 'ok');
+  fetch('/api/update/status', { cache: 'no-store', credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : null)).then((st) => { if (st) syncUpdateBtn(st); }).catch(() => {});
+}
+}); es.addEventListener('tick', (ev) => {
 const snap = JSON.parse(ev.data); pushLiveHistoryPoint(snap); applySnapshot(snap); redrawCharts(); }); es.onopen = () => { $('sse-state').classList.remove('reconnecting');
 $('sse-dot').className = 'dot dot-ok'; $('sse-text').textContent = 'Live'; }; es.onerror = () => { $('sse-state').classList.add('reconnecting');
 $('sse-dot').className = 'dot dot-warn'; $('sse-text').textContent = 'Reconnecting…'; }; })();

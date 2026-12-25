@@ -129,7 +129,10 @@ impl DirectTlsEngine {
         if !supported {
             return Ok(Err(conn));
         }
-        let rustls::SupportedCipherSuite::Tls13(tls13_suite) = suite;
+        #[allow(irrefutable_let_patterns)]
+        let rustls::SupportedCipherSuite::Tls13(tls13_suite) = suite else {
+            return Ok(Err(conn));
+        };
         let tx_limit = tls13_suite.common.confidentiality_limit;
         let (secrets, kernel) = conn.dangerous_into_kernel_connection().map_err(tls_err)?;
         let tx = RecordCipher::from_rustls(secrets.tx.0, &secrets.tx.1)
