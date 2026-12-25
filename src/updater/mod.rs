@@ -1,0 +1,1138 @@
+//! Self-update manager for checking, verifying, and staging GitHub Releases, paired with
+//! zero-downtime rolling handover via the optional lightweight Unix supervisor.
+
+pub mod supervisor;
+
+use std::cmp::Ordering;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, bail};
+use parking_lot::Mutex;
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tracing::{info, warn};
+
+const GITHUB_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/iwayproxy/iway/releases/latest";
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+const MAX_API_JSON_BYTES: usize = 256 * 1024;
+const MAX_CHECKSUM_BYTES: usize = 4 * 1024;
+const MAX_ARCHIVE_BYTES: usize = 100 * 1024 * 1024;
+const MAX_EXTRACTED_BINARY_BYTES: u64 = 150 * 1024 * 1024;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Option<String>,
+}
+
+impl SemVer {
+    /// Parses a semantic version such as `v4.5.4`, `4.5.4`, or `4.5.4-rc.1`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        let without_v = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        let without_build = without_v
+            .split_once('+')
+            .map_or(without_v, |(before, _)| before);
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
+            Some(_) => bail!("Invalid empty pre-release in version '{raw}'"),
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts
+            .next()
+            .ok_or_else(|| anyhow!("Missing major version in '{raw}'"))?
+            .parse::<u64>()
+            .with_context(|| format!("Invalid major version in '{raw}'"))?;
+        let minor = parts
+            .next()
+            .ok_or_else(|| anyhow!("Missing minor version in '{raw}'"))?
+            .parse::<u64>()
+            .with_context(|| format!("Invalid minor version in '{raw}'"))?;
+        let patch = parts
+            .next()
+            .ok_or_else(|| anyhow!("Missing patch version in '{raw}'"))?
+            .parse::<u64>()
+            .with_context(|| format!("Invalid patch version in '{raw}'"))?;
+        if parts.next().is_some() {
+            bail!("Unexpected extra version components in '{raw}'");
+        }
+        Ok(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    Downloading,
+    Verifying,
+    Applying,
+    Restarting,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateStatusSnapshot {
+    pub phase: UpdatePhase,
+    pub current_version: String,
+    pub build_target: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub can_self_update: bool,
+    pub message: String,
+    pub checked_at_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct CheckedRelease {
+    tag_name: String,
+    version: String,
+    html_url: String,
+    archive_name: String,
+    archive_url: String,
+    checksum_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// Callback invoked once the new executable has been downloaded, verified, pre-flight checked,
+/// and atomically placed at `exe_path` (with the old executable saved at `backup_path`).
+/// Returns `Ok(())` once the new worker is confirmed ready and handoff has begun.
+pub type UpgradeHandoffFn = Arc<
+    dyn Fn(
+            PathBuf,
+            PathBuf,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
+
+struct UpdateInner {
+    phase: UpdatePhase,
+    latest: Option<CheckedRelease>,
+    update_available: bool,
+    message: String,
+    checked_at_secs: Option<u64>,
+}
+
+pub struct UpdateManager {
+    current_version: String,
+    build_target: String,
+    config_path: Option<PathBuf>,
+    handoff: Option<UpgradeHandoffFn>,
+    in_progress: AtomicBool,
+    inner: Mutex<UpdateInner>,
+}
+
+struct InProgressGuard<'a>(&'a AtomicBool);
+
+impl Drop for InProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::Release);
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Validates that `raw_url` uses HTTPS on an allowlisted GitHub host with no embedded userinfo.
+pub fn validate_download_url(raw_url: &str) -> Result<Url> {
+    let url = Url::parse(raw_url).with_context(|| format!("Invalid URL '{raw_url}'"))?;
+    if url.scheme() != "https" {
+        bail!("Refusing non-HTTPS update URL: {raw_url}");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("Refusing update URL with embedded credentials");
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("Update URL is missing a host"))?;
+    let host_lower = host.to_ascii_lowercase();
+    if !ALLOWED_DOWNLOAD_HOSTS.contains(&host_lower.as_str()) {
+        bail!("Refusing update URL on untrusted host '{host}'");
+    }
+    Ok(url)
+}
+
+fn build_http_client() -> Result<reqwest::Client> {
+    // Ensure rustls has aws-lc-rs installed as its default crypto provider so `reqwest`
+    // (`rustls-tls-webpki-roots-no-provider`) never panics or pulls in `ring`.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while downloading update");
+        }
+        match validate_download_url(attempt.url().as_str()) {
+            Ok(_) => attempt.follow(),
+            Err(err) => attempt.error(err.to_string()),
+        }
+    });
+
+    reqwest::Client::builder()
+        .user_agent(format!("iway/{}", crate::VERSION))
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_REQUEST_TIMEOUT)
+        .redirect(redirect_policy)
+        .https_only(true)
+        .build()
+        .context("Failed to construct HTTPS update client")
+}
+
+/// Expected archive filename for a given Rust target triple and git tag.
+pub fn expected_archive_name(target: &str, tag: &str) -> String {
+    if target.contains("windows") {
+        format!("iway-{target}-{tag}.zip")
+    } else {
+        format!("iway-{target}-{tag}.tar.gz")
+    }
+}
+
+/// Parses a `.sha256sum` file (GNU `sha256sum`, macOS `shasum -a 256`, or PowerShell
+/// `Get-FileHash`) and returns the 32-byte digest after validating the expected filename.
+pub fn parse_sha256sum(content: &str, expected_filename: &str) -> Result<[u8; 32]> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hex_str) = parts.next() else {
+            continue;
+        };
+        if let Some(file_part) = parts.next() {
+            let cleaned = file_part.trim_start_matches('*');
+            let base = Path::new(cleaned)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(cleaned);
+            if base != expected_filename {
+                continue;
+            }
+        }
+        return decode_sha256_hex(hex_str);
+    }
+    bail!("No matching SHA-256 entry for '{expected_filename}'")
+}
+
+fn decode_sha256_hex(hex_str: &str) -> Result<[u8; 32]> {
+    if hex_str.len() != 64 {
+        bail!(
+            "Invalid SHA-256 digest length: expected 64 hex chars, got {}",
+            hex_str.len()
+        );
+    }
+    let bytes = hex_str.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => bail!("Invalid hex character in SHA-256 checksum"),
+    }
+}
+
+fn is_safe_archive_binary_path(path: &Path, expected_name: &str) -> bool {
+    let mut normal_components = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => normal_components.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    normal_components.len() == 1 && normal_components[0] == expected_name
+}
+
+/// Extracts only the `iway` (Unix) or `iway.exe` (Windows) regular binary file from a verified
+/// release archive into `dest_path`, enforcing strict path-traversal and size caps.
+pub fn extract_binary_from_archive(archive_path: &Path, dest_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use flate2::read::GzDecoder;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let file = File::open(archive_path)
+            .with_context(|| format!("Failed to open archive {}", archive_path.display()))?;
+        let decoder = GzDecoder::new(file);
+        let mut archive = tar::Archive::new(decoder);
+
+        for entry_res in archive.entries().context("Failed to read tar entries")? {
+            let entry = entry_res.context("Failed to read tar entry")?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let entry_path = entry.path().context("Invalid tar entry path")?;
+            if !is_safe_archive_binary_path(&entry_path, "iway") {
+                continue;
+            }
+            if entry.size() > MAX_EXTRACTED_BINARY_BYTES {
+                bail!("Extracted binary exceeds size cap ({MAX_EXTRACTED_BINARY_BYTES} bytes)");
+            }
+
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o755)
+                .open(dest_path)
+                .with_context(|| {
+                    format!("Failed to create staged binary at {}", dest_path.display())
+                })?;
+
+            let mut limited = entry.take(MAX_EXTRACTED_BINARY_BYTES + 1);
+            let copied = std::io::copy(&mut limited, &mut out)
+                .context("Failed to extract binary from tar.gz archive")?;
+            if copied == 0 || copied > MAX_EXTRACTED_BINARY_BYTES {
+                let _ = fs::remove_file(dest_path);
+                bail!("Invalid extracted binary size ({copied} bytes)");
+            }
+            out.sync_all()
+                .context("Failed to flush staged binary to disk")?;
+            return Ok(());
+        }
+        bail!("Release archive did not contain an 'iway' executable entry")
+    }
+
+    #[cfg(windows)]
+    {
+        let file = File::open(archive_path)
+            .with_context(|| format!("Failed to open zip archive {}", archive_path.display()))?;
+        let mut archive =
+            zip::ZipArchive::new(file).context("Failed to parse zip release archive")?;
+
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i).context("Failed to read zip entry")?;
+            if !entry.is_file() {
+                continue;
+            }
+            let Some(enclosed) = entry.enclosed_name() else {
+                continue;
+            };
+            if !is_safe_archive_binary_path(&enclosed, "iway.exe") {
+                continue;
+            }
+            if entry.size() > MAX_EXTRACTED_BINARY_BYTES {
+                bail!("Extracted binary exceeds size cap ({MAX_EXTRACTED_BINARY_BYTES} bytes)");
+            }
+
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest_path)
+                .with_context(|| {
+                    format!("Failed to create staged binary at {}", dest_path.display())
+                })?;
+
+            let mut limited = entry.take(MAX_EXTRACTED_BINARY_BYTES + 1);
+            let copied = std::io::copy(&mut limited, &mut out)
+                .context("Failed to extract binary from zip archive")?;
+            if copied == 0 || copied > MAX_EXTRACTED_BINARY_BYTES {
+                let _ = fs::remove_file(dest_path);
+                bail!("Invalid extracted binary size ({copied} bytes)");
+            }
+            out.sync_all()
+                .context("Failed to flush staged binary to disk")?;
+            return Ok(());
+        }
+        bail!("Release zip archive did not contain an 'iway.exe' executable entry")
+    }
+}
+
+/// Validates a staged binary before installation by running `--version` and (when available)
+/// `--check <config_path>` with a bounded timeout.
+async fn preflight_validate_binary(staged_bin: &Path, config_path: Option<&Path>) -> Result<()> {
+    let bin = staged_bin.to_path_buf();
+    let cfg = config_path.map(Path::to_path_buf);
+
+    let fut = tokio::task::spawn_blocking(move || -> Result<()> {
+        let ver_out = Command::new(&bin)
+            .arg("--version")
+            .output()
+            .with_context(|| format!("Failed to execute {} --version", bin.display()))?;
+        if !ver_out.status.success() {
+            bail!(
+                "Staged binary --version failed with status {}",
+                ver_out.status
+            );
+        }
+        let stdout = String::from_utf8_lossy(&ver_out.stdout);
+        if !stdout.trim().starts_with("iway ") {
+            bail!(
+                "Unexpected --version output from staged binary: {}",
+                stdout.trim()
+            );
+        }
+
+        if let Some(cfg_path) = cfg {
+            let chk_out = Command::new(&bin)
+                .arg("--check")
+                .arg(&cfg_path)
+                .output()
+                .with_context(|| {
+                    format!(
+                        "Failed to execute {} --check {}",
+                        bin.display(),
+                        cfg_path.display()
+                    )
+                })?;
+            if !chk_out.status.success() {
+                let stderr = String::from_utf8_lossy(&chk_out.stderr);
+                bail!(
+                    "Staged binary failed --check {}: {}",
+                    cfg_path.display(),
+                    stderr.trim()
+                );
+            }
+        }
+        Ok(())
+    });
+
+    tokio::time::timeout(PREFLIGHT_TIMEOUT, fut)
+        .await
+        .context("Staged binary pre-flight validation timed out")?
+        .context("Staged binary pre-flight validation task panicked")?
+}
+
+/// Atomically replaces `exe_path` with `staged_path`, saving the previous executable to
+/// `backup_path` in the same directory for instant rollback.
+pub fn replace_executable_atomically(
+    exe_path: &Path,
+    staged_path: &Path,
+    backup_path: &Path,
+) -> Result<()> {
+    let _ = fs::remove_file(backup_path);
+
+    #[cfg(unix)]
+    {
+        fs::copy(exe_path, backup_path).with_context(|| {
+            format!(
+                "Failed to back up current binary {} to {}",
+                exe_path.display(),
+                backup_path.display()
+            )
+        })?;
+        if let Ok(meta) = fs::metadata(exe_path) {
+            let _ = fs::set_permissions(backup_path, meta.permissions());
+        }
+        if let Err(err) = fs::rename(staged_path, exe_path) {
+            let _ = fs::remove_file(backup_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to atomically replace {} with {}",
+                    exe_path.display(),
+                    staged_path.display()
+                )
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        fs::rename(exe_path, backup_path).with_context(|| {
+            format!(
+                "Failed to move running binary {} to {}",
+                exe_path.display(),
+                backup_path.display()
+            )
+        })?;
+        if let Err(err) = fs::rename(staged_path, exe_path) {
+            let _ = fs::rename(backup_path, exe_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to move staged binary {} into {}",
+                    staged_path.display(),
+                    exe_path.display()
+                )
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Restores `backup_path` back onto `exe_path` after a failed upgrade attempt.
+pub fn rollback_executable(exe_path: &Path, backup_path: &Path) -> Result<()> {
+    if !backup_path.exists() {
+        bail!("Backup executable {} does not exist", backup_path.display());
+    }
+    #[cfg(unix)]
+    {
+        fs::rename(backup_path, exe_path).with_context(|| {
+            format!(
+                "Failed to restore backup {} to {}",
+                backup_path.display(),
+                exe_path.display()
+            )
+        })
+    }
+    #[cfg(windows)]
+    {
+        let failed = exe_path.with_extension("failed");
+        let _ = fs::remove_file(&failed);
+        if exe_path.exists() {
+            let _ = fs::rename(exe_path, &failed);
+        }
+        let res = fs::rename(backup_path, exe_path).with_context(|| {
+            format!(
+                "Failed to restore backup {} to {}",
+                backup_path.display(),
+                exe_path.display()
+            )
+        });
+        let _ = fs::remove_file(&failed);
+        res
+    }
+}
+
+/// Removes stale staging or backup artifacts left behind in the executable's directory.
+pub fn cleanup_stale_update_files() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with(".iway-update-")
+            || name == ".iway.bak"
+            || name == "iway.exe.bak"
+            || name == "iway.exe.failed"
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn can_write_executable_dir() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let probe = dir.join(format!(".iway-update-probe-{}", std::process::id()));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+async fn download_bounded_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let validated = validate_download_url(url)?;
+    let resp = client
+        .get(validated)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .with_context(|| format!("HTTPS request failed for {url}"))?
+        .error_for_status()
+        .with_context(|| format!("HTTP error response from {url}"))?;
+
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        bail!("Response from {url} exceeds size limit ({len} > {max_bytes} bytes)");
+    }
+
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    use tokio_stream::StreamExt as _;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("Error reading HTTPS response body")?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("Response from {url} exceeded size limit ({max_bytes} bytes)");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn download_archive_and_hash(
+    client: &reqwest::Client,
+    url: &str,
+    dest_path: &Path,
+) -> Result<[u8; 32]> {
+    let validated = validate_download_url(url)?;
+    let resp = client
+        .get(validated)
+        .send()
+        .await
+        .with_context(|| format!("Failed to download release archive from {url}"))?
+        .error_for_status()
+        .with_context(|| format!("HTTP error downloading release archive from {url}"))?;
+
+    if let Some(len) = resp.content_length()
+        && len > MAX_ARCHIVE_BYTES as u64
+    {
+        bail!("Release archive exceeds size limit ({len} > {MAX_ARCHIVE_BYTES} bytes)");
+    }
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)
+        .with_context(|| format!("Failed to create temporary archive {}", dest_path.display()))?;
+
+    let mut hasher = Sha256::new();
+    let mut total: usize = 0;
+    let mut stream = resp.bytes_stream();
+    use tokio_stream::StreamExt as _;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("Error while streaming release archive")?;
+        total = total.saturating_add(chunk.len());
+        if total > MAX_ARCHIVE_BYTES {
+            drop(file);
+            let _ = fs::remove_file(dest_path);
+            bail!("Release archive exceeded size limit ({MAX_ARCHIVE_BYTES} bytes)");
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .context("Failed to write release archive chunk to disk")?;
+    }
+    file.sync_all()
+        .context("Failed to flush downloaded release archive")?;
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(digest)
+}
+
+impl UpdateManager {
+    pub fn new(config_path: Option<PathBuf>, handoff: Option<UpgradeHandoffFn>) -> Self {
+        Self {
+            current_version: crate::VERSION.to_string(),
+            build_target: crate::BUILD_TARGET.to_string(),
+            config_path,
+            handoff,
+            in_progress: AtomicBool::new(false),
+            inner: Mutex::new(UpdateInner {
+                phase: UpdatePhase::Idle,
+                latest: None,
+                update_available: false,
+                message: "Idle".to_string(),
+                checked_at_secs: None,
+            }),
+        }
+    }
+
+    pub fn can_self_update(&self) -> bool {
+        self.handoff.is_some() && can_write_executable_dir()
+    }
+
+    pub fn status_snapshot(&self) -> UpdateStatusSnapshot {
+        let guard = self.inner.lock();
+        UpdateStatusSnapshot {
+            phase: guard.phase,
+            current_version: self.current_version.clone(),
+            build_target: self.build_target.clone(),
+            latest_version: guard.latest.as_ref().map(|r| r.version.clone()),
+            update_available: guard.update_available,
+            release_url: guard.latest.as_ref().map(|r| r.html_url.clone()),
+            asset_name: guard.latest.as_ref().map(|r| r.archive_name.clone()),
+            can_self_update: self.can_self_update(),
+            message: guard.message.clone(),
+            checked_at_secs: guard.checked_at_secs,
+        }
+    }
+
+    fn set_phase(&self, phase: UpdatePhase, message: impl Into<String>) {
+        let mut guard = self.inner.lock();
+        guard.phase = phase;
+        guard.message = message.into();
+    }
+
+    /// Queries GitHub Releases for the latest stable release matching `BUILD_TARGET`.
+    pub async fn check_latest(&self) -> Result<UpdateStatusSnapshot> {
+        if self
+            .in_progress
+            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_err()
+        {
+            bail!("Another update operation is already in progress");
+        }
+        let _guard = InProgressGuard(&self.in_progress);
+        self.set_phase(UpdatePhase::Checking, "Checking GitHub Releases…");
+
+        let res = self.check_latest_inner().await;
+        match res {
+            Ok(()) => Ok(self.status_snapshot()),
+            Err(err) => {
+                self.set_phase(UpdatePhase::Failed, format!("{err:#}"));
+                Err(err)
+            }
+        }
+    }
+
+    async fn check_latest_inner(&self) -> Result<()> {
+        let client = build_http_client()?;
+        let body = download_bounded_bytes(&client, GITHUB_LATEST_RELEASE_URL, MAX_API_JSON_BYTES)
+            .await
+            .context("Failed to query GitHub latest release")?;
+        let release: GitHubRelease =
+            serde_json::from_slice(&body).context("Failed to parse GitHub release JSON")?;
+        if release.draft || release.prerelease {
+            bail!(
+                "Latest GitHub release {} is draft/prerelease",
+                release.tag_name
+            );
+        }
+
+        let current = SemVer::parse(&self.current_version)?;
+        let latest_ver = SemVer::parse(&release.tag_name)?;
+        let latest_clean = release
+            .tag_name
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_string();
+        let update_available = latest_ver > current;
+
+        let archive_name = expected_archive_name(&self.build_target, &release.tag_name);
+        let checksum_name = format!("{archive_name}.sha256sum");
+
+        let archive_asset = release.assets.iter().find(|a| a.name == archive_name);
+        let checksum_asset = release.assets.iter().find(|a| a.name == checksum_name);
+
+        let now = unix_now_secs();
+        let mut guard = self.inner.lock();
+        guard.checked_at_secs = Some(now);
+        guard.phase = UpdatePhase::Idle;
+
+        if !update_available {
+            guard.update_available = false;
+            guard.latest = Some(CheckedRelease {
+                tag_name: release.tag_name,
+                version: latest_clean.clone(),
+                html_url: release.html_url,
+                archive_name,
+                archive_url: String::new(),
+                checksum_url: String::new(),
+            });
+            guard.message = format!("Already on latest version (v{})", self.current_version);
+            return Ok(());
+        }
+
+        let (Some(archive), Some(checksum)) = (archive_asset, checksum_asset) else {
+            guard.update_available = false;
+            guard.latest = Some(CheckedRelease {
+                tag_name: release.tag_name.clone(),
+                version: latest_clean,
+                html_url: release.html_url,
+                archive_name: archive_name.clone(),
+                archive_url: String::new(),
+                checksum_url: String::new(),
+            });
+            guard.message = format!(
+                "Release {} found, but no prebuilt asset '{}' + checksum for this platform",
+                release.tag_name, archive_name
+            );
+            return Ok(());
+        };
+
+        validate_download_url(&archive.browser_download_url)?;
+        validate_download_url(&checksum.browser_download_url)?;
+
+        guard.update_available = true;
+        guard.latest = Some(CheckedRelease {
+            tag_name: release.tag_name,
+            version: latest_clean.clone(),
+            html_url: release.html_url,
+            archive_name,
+            archive_url: archive.browser_download_url.clone(),
+            checksum_url: checksum.browser_download_url.clone(),
+        });
+        guard.message = format!("Update available: v{latest_clean}");
+        Ok(())
+    }
+
+    /// Starts applying the previously checked update in a background task.
+    /// Returns immediately once accepted; progress is observable via `status_snapshot()`.
+    pub fn start_apply(self: &Arc<Self>) -> Result<UpdateStatusSnapshot> {
+        let Some(handoff) = self.handoff.clone() else {
+            bail!(
+                "Self-update is unavailable in standalone mode (requires supervised monitor startup)"
+            );
+        };
+        if !can_write_executable_dir() {
+            bail!("Executable directory is not writable by the current user");
+        }
+
+        let target_release = {
+            let guard = self.inner.lock();
+            if !guard.update_available {
+                bail!("No newer release available; run Check Update first");
+            }
+            let Some(rel) = guard.latest.clone() else {
+                bail!("No release metadata cached; run Check Update first");
+            };
+            if rel.archive_url.is_empty() || rel.checksum_url.is_empty() {
+                bail!("Cached release has no downloadable asset for this platform");
+            }
+            rel
+        };
+
+        if self
+            .in_progress
+            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_err()
+        {
+            bail!("An update operation is already in progress");
+        }
+
+        self.set_phase(
+            UpdatePhase::Downloading,
+            format!("Downloading {}…", target_release.archive_name),
+        );
+        let snap = self.status_snapshot();
+
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let _guard = InProgressGuard(&mgr.in_progress);
+            if let Err(err) = mgr.apply_inner(target_release, handoff).await {
+                warn!("[Updater] Update failed: {err:#}");
+                mgr.set_phase(UpdatePhase::Failed, format!("{err:#}"));
+            }
+        });
+
+        Ok(snap)
+    }
+
+    async fn apply_inner(&self, release: CheckedRelease, handoff: UpgradeHandoffFn) -> Result<()> {
+        let exe_path = std::env::current_exe()
+            .context("Failed to locate current executable path")?
+            .canonicalize()
+            .context("Failed to canonicalize current executable path")?;
+        let exe_dir = exe_path
+            .parent()
+            .ok_or_else(|| anyhow!("Executable path has no parent directory"))?;
+
+        let nonce = format!("{}-{}", std::process::id(), unix_now_secs());
+        let tmp_archive = exe_dir.join(format!(".iway-update-{nonce}.archive"));
+        let tmp_binary = exe_dir.join(format!(".iway-update-{nonce}.bin"));
+        let backup_path = if cfg!(windows) {
+            exe_dir.join("iway.exe.bak")
+        } else {
+            exe_dir.join(".iway.bak")
+        };
+
+        struct CleanupFiles(Vec<PathBuf>);
+        impl Drop for CleanupFiles {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let _cleanup = CleanupFiles(vec![tmp_archive.clone(), tmp_binary.clone()]);
+
+        let client = build_http_client()?;
+
+        info!(
+            "[Updater] Downloading {} ({})",
+            release.archive_name, release.tag_name
+        );
+        let checksum_bytes =
+            download_bounded_bytes(&client, &release.checksum_url, MAX_CHECKSUM_BYTES)
+                .await
+                .context("Failed to download .sha256sum")?;
+        let checksum_text =
+            String::from_utf8(checksum_bytes).context(".sha256sum file is not valid UTF-8")?;
+        let expected_sha256 = parse_sha256sum(&checksum_text, &release.archive_name)?;
+
+        let actual_sha256 =
+            download_archive_and_hash(&client, &release.archive_url, &tmp_archive).await?;
+
+        self.set_phase(UpdatePhase::Verifying, "Verifying SHA-256 checksum…");
+        if !bool::from(actual_sha256.ct_eq(&expected_sha256)) {
+            bail!(
+                "SHA-256 checksum mismatch for {} (archive rejected)",
+                release.archive_name
+            );
+        }
+
+        self.set_phase(
+            UpdatePhase::Verifying,
+            "Extracting and running pre-flight checks…",
+        );
+        let arch_path = tmp_archive.clone();
+        let bin_path = tmp_binary.clone();
+        tokio::task::spawn_blocking(move || extract_binary_from_archive(&arch_path, &bin_path))
+            .await
+            .context("Archive extraction task panicked")??;
+
+        preflight_validate_binary(&tmp_binary, self.config_path.as_deref()).await?;
+
+        self.set_phase(
+            UpdatePhase::Applying,
+            format!("Installing v{} atomically…", release.version),
+        );
+        replace_executable_atomically(&exe_path, &tmp_binary, &backup_path)?;
+
+        self.set_phase(
+            UpdatePhase::Restarting,
+            format!(
+                "Starting v{} and draining active connections…",
+                release.version
+            ),
+        );
+        info!(
+            "[Updater] Installed v{}; requesting zero-downtime worker handoff",
+            release.version
+        );
+
+        if let Err(err) = handoff(exe_path.clone(), backup_path.clone()).await {
+            if backup_path.exists() {
+                let _ = rollback_executable(&exe_path, &backup_path);
+            }
+            return Err(err)
+                .context("New version failed to start (rolled back to previous binary)");
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_parsing_and_ordering_work() {
+        let v1 = SemVer::parse("v4.5.4").unwrap();
+        let v2 = SemVer::parse("4.5.5").unwrap();
+        let v3 = SemVer::parse("v4.6.0-rc.1").unwrap();
+        let v4 = SemVer::parse("v4.6.0").unwrap();
+        let v5 = SemVer::parse("5.0.0+meta").unwrap();
+
+        assert!(v1 < v2);
+        assert!(v2 < v3);
+        assert!(v3 < v4);
+        assert!(v4 < v5);
+        assert_eq!(SemVer::parse("4.5.4").unwrap(), v1);
+
+        assert!(SemVer::parse("not-a-version").is_err());
+        assert!(SemVer::parse("4.5").is_err());
+        assert!(SemVer::parse("4.5.4.1").is_err());
+        assert!(SemVer::parse("4.5.4-").is_err());
+    }
+
+    #[test]
+    fn url_validation_allows_github_https_and_rejects_untrusted() {
+        assert!(validate_download_url(GITHUB_LATEST_RELEASE_URL).is_ok());
+        assert!(
+            validate_download_url(
+                "https://github.com/iwayproxy/iway/releases/download/v4.5.4/iway.tar.gz"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_download_url("https://objects.githubusercontent.com/github-production/foo")
+                .is_ok()
+        );
+
+        assert!(validate_download_url("http://github.com/iwayproxy/iway").is_err());
+        assert!(validate_download_url("https://evil.example.com/iway.tar.gz").is_err());
+        assert!(validate_download_url("https://user:pass@github.com/iway.tar.gz").is_err());
+        assert!(validate_download_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn parse_sha256sum_handles_gnu_macos_and_powershell_formats() {
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let expected = decode_sha256_hex(hex).unwrap();
+
+        let gnu = format!("{hex}  iway-x86_64-unknown-linux-gnu-v4.5.4.tar.gz\n");
+        assert_eq!(
+            parse_sha256sum(&gnu, "iway-x86_64-unknown-linux-gnu-v4.5.4.tar.gz").unwrap(),
+            expected
+        );
+
+        let ps = format!(
+            "\u{feff}{}  iway-x86_64-pc-windows-msvc-v4.5.4.zip\r\n",
+            hex.to_uppercase()
+        );
+        assert_eq!(
+            parse_sha256sum(&ps, "iway-x86_64-pc-windows-msvc-v4.5.4.zip").unwrap(),
+            expected
+        );
+
+        // Wrong filename or bad hex must fail.
+        assert!(parse_sha256sum(&gnu, "other-file.tar.gz").is_err());
+        assert!(parse_sha256sum("deadbeef  iway.tar.gz\n", "iway.tar.gz").is_err());
+    }
+
+    #[test]
+    fn safe_archive_path_rejects_traversal_and_nested_paths() {
+        assert!(is_safe_archive_binary_path(Path::new("iway"), "iway"));
+        assert!(is_safe_archive_binary_path(Path::new("./iway"), "iway"));
+        assert!(!is_safe_archive_binary_path(Path::new("../iway"), "iway"));
+        assert!(!is_safe_archive_binary_path(
+            Path::new("/usr/bin/iway"),
+            "iway"
+        ));
+        assert!(!is_safe_archive_binary_path(Path::new("dir/iway"), "iway"));
+        assert!(!is_safe_archive_binary_path(Path::new("README.md"), "iway"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_binary_and_atomic_replace_with_rollback_work() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iway-updater-test-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let archive_path = dir.join("release.tar.gz");
+        {
+            let tar_gz = File::create(&archive_path).unwrap();
+            let enc = GzEncoder::new(tar_gz, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+
+            let mut hdr = tar::Header::new_gnu();
+            let payload = b"#!/bin/sh\necho new-binary\n";
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, "iway", &payload[..]).unwrap();
+
+            let mut readme_hdr = tar::Header::new_gnu();
+            let readme = b"readme";
+            readme_hdr.set_size(readme.len() as u64);
+            readme_hdr.set_mode(0o644);
+            readme_hdr.set_cksum();
+            builder
+                .append_data(&mut readme_hdr, "README.md", &readme[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        let staged = dir.join("iway.staged");
+        extract_binary_from_archive(&archive_path, &staged).unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), b"#!/bin/sh\necho new-binary\n");
+
+        let live = dir.join("iway");
+        let backup = dir.join(".iway.bak");
+        fs::write(&live, b"old-binary").unwrap();
+
+        replace_executable_atomically(&live, &staged, &backup).unwrap();
+        assert_eq!(fs::read(&live).unwrap(), b"#!/bin/sh\necho new-binary\n");
+        assert_eq!(fs::read(&backup).unwrap(), b"old-binary");
+
+        rollback_executable(&live, &backup).unwrap();
+        assert_eq!(fs::read(&live).unwrap(), b"old-binary");
+        assert!(!backup.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expected_archive_name_matches_release_workflow_conventions() {
+        assert_eq!(
+            expected_archive_name("aarch64-apple-darwin", "v4.5.4"),
+            "iway-aarch64-apple-darwin-v4.5.4.tar.gz"
+        );
+        assert_eq!(
+            expected_archive_name("x86_64-unknown-linux-gnu", "v4.5.4"),
+            "iway-x86_64-unknown-linux-gnu-v4.5.4.tar.gz"
+        );
+        assert_eq!(
+            expected_archive_name("x86_64-pc-windows-msvc", "v4.5.4"),
+            "iway-x86_64-pc-windows-msvc-v4.5.4.zip"
+        );
+    }
+}

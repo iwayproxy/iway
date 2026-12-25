@@ -1,0 +1,632 @@
+//! Transparent lightweight process supervisor for zero-downtime rolling upgrades.
+//!
+//! - On **Unix** (Linux/macOS): when `[monitor].enabled = true`, the initial `iway` process runs
+//!   a tiny single-threaded supervisor (no Tokio runtime) that keeps `systemd`'s `MainPID` stable,
+//!   forwards `SIGTERM`/`SIGINT`/`SIGHUP` to the active worker, and orchestrates rolling
+//!   `READY` / `DRAIN` / rollback handoffs over an anonymous inherited `socketpair(AF_UNIX)`.
+//! - On **Windows**: self-update replaces the binary via `.bak` rename and triggers a clean
+//!   restart by spawning the updated binary and signalling the current process to shut down.
+
+pub const SUPERVISOR_FD_ENV: &str = "IWAY_SUPERVISOR_FD";
+pub const SUPERVISED_MODE_ENV: &str = "IWAY_SUPERVISED";
+
+/// Returns `true` when this process is running as a worker spawned by the iWay supervisor.
+pub fn is_supervised_worker() -> bool {
+    std::env::var_os(SUPERVISED_MODE_ENV).is_some()
+}
+
+#[cfg(unix)]
+mod unix_imp {
+    use super::{SUPERVISED_MODE_ENV, SUPERVISOR_FD_ENV};
+    use crate::updater::{UpgradeHandoffFn, cleanup_stale_update_files, rollback_executable};
+    use anyhow::{Context, Result, anyhow, bail};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, ExitCode};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream as TokioUnixStream;
+    use tokio::sync::{Mutex, oneshot};
+
+    const NEW_WORKER_READY_TIMEOUT: Duration = Duration::from_secs(30);
+    const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+    static SIGNAL_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn handle_unix_signal(sig: libc::c_int) {
+        let fd = SIGNAL_PIPE_WRITE_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let byte = (sig & 0xFF) as u8;
+            // SAFETY: `write(2)` is async-signal-safe per POSIX.1-2008; best-effort non-blocking
+            // 1-byte wake into the supervisor's self-pipe.
+            let _ = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+        }
+    }
+
+    fn set_cloexec(fd: RawFd, enable: bool) -> Result<()> {
+        // SAFETY: `fd` is an open file descriptor owned by this process.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error()).context("fcntl(F_GETFD) failed");
+        }
+        let next = if enable {
+            flags | libc::FD_CLOEXEC
+        } else {
+            flags & !libc::FD_CLOEXEC
+        };
+        // SAFETY: setting FD_CLOEXEC on a valid file descriptor.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, next) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("fcntl(F_SETFD) failed");
+        }
+        Ok(())
+    }
+
+    fn set_nonblocking(fd: RawFd) -> Result<()> {
+        // SAFETY: `fd` is an open file descriptor owned by this process.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error()).context("fcntl(F_GETFL) failed");
+        }
+        // SAFETY: setting O_NONBLOCK on a valid file descriptor.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("fcntl(F_SETFL) failed");
+        }
+        Ok(())
+    }
+
+    fn create_signal_pipe() -> Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0 as RawFd; 2];
+        // SAFETY: `pipe` initializes both elements of `fds` on success.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("pipe() failed");
+        }
+        // SAFETY: `fds[0]` and `fds[1]` are freshly created open descriptors.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        set_cloexec(read_fd.as_raw_fd(), true)?;
+        set_cloexec(write_fd.as_raw_fd(), true)?;
+        set_nonblocking(read_fd.as_raw_fd())?;
+        set_nonblocking(write_fd.as_raw_fd())?;
+        Ok((read_fd, write_fd))
+    }
+
+    fn install_signal_handlers(write_fd: RawFd) -> Result<()> {
+        SIGNAL_PIPE_WRITE_FD.store(write_fd, Ordering::Release);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGCHLD] {
+            // SAFETY: `sigaction` is a POD C struct; zeroing initializes `sa_mask` cleanly.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = handle_unix_signal as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            // SAFETY: installing async-signal-safe `handle_unix_signal` for standard POSIX signals.
+            if unsafe { libc::sigaction(sig, &action, std::ptr::null_mut()) } < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("sigaction({sig}) failed"));
+            }
+        }
+        Ok(())
+    }
+
+    fn create_ipc_socketpair() -> Result<(StdUnixStream, OwnedFd)> {
+        let mut fds = [0 as RawFd; 2];
+        // SAFETY: `socketpair` initializes both elements of `fds` on success.
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("socketpair() failed");
+        }
+        // SAFETY: `fds[0]` and `fds[1]` are freshly created open sockets.
+        let parent_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let child_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        // Parent end must NOT leak into child; child end MUST survive `exec`.
+        set_cloexec(parent_fd.as_raw_fd(), true)?;
+        set_cloexec(child_fd.as_raw_fd(), false)?;
+        let parent_stream = StdUnixStream::from(parent_fd);
+        Ok((parent_stream, child_fd))
+    }
+
+    struct ManagedWorker {
+        child: Child,
+        ipc_reader: BufReader<StdUnixStream>,
+        ipc_writer: StdUnixStream,
+    }
+
+    impl ManagedWorker {
+        fn pid(&self) -> i32 {
+            self.child.id() as i32
+        }
+
+        fn send_signal(&self, sig: libc::c_int) {
+            let pid = self.pid();
+            if pid > 0 {
+                // SAFETY: sending a signal to our direct child process.
+                unsafe {
+                    libc::kill(pid, sig);
+                }
+            }
+        }
+
+        fn send_line(&mut self, line: &str) -> Result<()> {
+            self.ipc_writer.write_all(line.as_bytes())?;
+            self.ipc_writer.write_all(b"\n")?;
+            self.ipc_writer.flush()?;
+            Ok(())
+        }
+    }
+
+    fn spawn_worker(exe_path: &Path, config_path: &Path) -> Result<ManagedWorker> {
+        let (parent_stream, child_fd) = create_ipc_socketpair()?;
+        let child_raw_fd = child_fd.as_raw_fd();
+
+        let child = Command::new(exe_path)
+            .arg(config_path)
+            .env(SUPERVISED_MODE_ENV, "1")
+            .env(SUPERVISOR_FD_ENV, child_raw_fd.to_string())
+            .spawn()
+            .with_context(|| format!("Failed to spawn iWay worker {}", exe_path.display()))?;
+
+        // Close our copy of the child's end immediately after spawn.
+        drop(child_fd);
+
+        let writer = parent_stream
+            .try_clone()
+            .context("Failed to clone supervisor IPC socket")?;
+        Ok(ManagedWorker {
+            child,
+            ipc_reader: BufReader::new(parent_stream),
+            ipc_writer: writer,
+        })
+    }
+
+    /// Waits for a freshly spawned worker to report `READY\n`, aborting early if it exits,
+    /// times out, or the supervisor receives `SIGTERM`/`SIGINT`.
+    fn wait_for_worker_ready(
+        worker: &mut ManagedWorker,
+        sig_read_fd: RawFd,
+        timeout: Duration,
+    ) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let ipc_fd = worker.ipc_reader.get_ref().as_raw_fd();
+
+        loop {
+            if let Some(status) = worker
+                .child
+                .try_wait()
+                .context("Failed to poll child worker status")?
+            {
+                bail!("New worker exited prematurely with status {status}");
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("Timed out waiting for new worker READY signal ({timeout:?})");
+            }
+            let wait_ms = remaining.as_millis().min(250) as libc::c_int;
+            let mut pfds = [
+                libc::pollfd {
+                    fd: sig_read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: ipc_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `pfds` is a valid 2-element stack array.
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, wait_ms) };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).context("poll() failed while awaiting worker READY");
+            }
+            if pfds[0].revents & libc::POLLIN != 0 {
+                let sigs = drain_signal_pipe(sig_read_fd);
+                if sigs
+                    .iter()
+                    .any(|&s| s == libc::SIGTERM || s == libc::SIGINT)
+                {
+                    bail!("Supervisor received shutdown signal during upgrade");
+                }
+            }
+            if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                let mut line = String::new();
+                let n = worker
+                    .ipc_reader
+                    .read_line(&mut line)
+                    .context("Failed to read READY line from new worker")?;
+                if n == 0 {
+                    let status = worker.child.wait().ok();
+                    bail!("New worker closed IPC channel before READY (status={status:?})");
+                }
+                let trimmed = line.trim();
+                if trimmed == "READY" {
+                    return Ok(());
+                }
+                bail!("Unexpected startup message from new worker: '{trimmed}'");
+            }
+        }
+    }
+
+    fn drain_signal_pipe(fd: RawFd) -> Vec<libc::c_int> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: non-blocking read into a stack buffer.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            for &b in &buf[..n as usize] {
+                out.push(b as libc::c_int);
+            }
+        }
+        out
+    }
+
+    fn reap_draining_children(draining: &mut Vec<Child>) {
+        draining.retain_mut(|child| match child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(_) => false,
+        });
+    }
+
+    fn shutdown_all_children(active: &mut ManagedWorker, draining: &mut Vec<Child>) {
+        active.send_signal(libc::SIGTERM);
+        for child in draining.iter() {
+            let pid = child.id() as i32;
+            if pid > 0 {
+                // SAFETY: forwarding SIGTERM to our direct draining child.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+        let deadline = Instant::now() + SHUTDOWN_WAIT_TIMEOUT;
+        let mut active_done = false;
+        while Instant::now() < deadline {
+            if !active_done && matches!(active.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                active_done = true;
+            }
+            reap_draining_children(draining);
+            if active_done && draining.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !active_done {
+            let _ = active.child.kill();
+            let _ = active.child.wait();
+        }
+        for child in draining.iter_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        draining.clear();
+    }
+
+    /// Runs the lightweight single-threaded Unix supervisor loop.
+    pub fn run_supervisor(config_path: &Path) -> ExitCode {
+        cleanup_stale_update_files();
+
+        let exe_path = match std::env::current_exe().and_then(|p| p.canonicalize()) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("[Supervisor] Failed to locate current executable: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let (sig_read_fd, sig_write_fd) = match create_signal_pipe() {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("[Supervisor] Failed to create signal pipe: {err:#}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) = install_signal_handlers(sig_write_fd.as_raw_fd()) {
+            eprintln!("[Supervisor] Failed to install signal handlers: {err:#}");
+            return ExitCode::FAILURE;
+        }
+
+        let mut active = match spawn_worker(&exe_path, config_path) {
+            Ok(w) => w,
+            Err(err) => {
+                eprintln!("[Supervisor] Failed to start initial worker: {err:#}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        if let Err(err) = wait_for_worker_ready(
+            &mut active,
+            sig_read_fd.as_raw_fd(),
+            NEW_WORKER_READY_TIMEOUT,
+        ) {
+            eprintln!("[Supervisor] Initial worker failed to become ready: {err:#}");
+            let code = active
+                .child
+                .try_wait()
+                .ok()
+                .flatten()
+                .and_then(|s| s.code())
+                .unwrap_or(1);
+            let _ = active.child.kill();
+            let _ = active.child.wait();
+            SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
+            return ExitCode::from(code.clamp(1, 255) as u8);
+        }
+
+        let mut draining: Vec<Child> = Vec::new();
+        let exit_code = loop {
+            reap_draining_children(&mut draining);
+            if let Ok(Some(status)) = active.child.try_wait() {
+                let code = status.code().unwrap_or(1);
+                for child in draining.iter_mut() {
+                    let _ = child.wait();
+                }
+                break if status.success() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(code.clamp(1, 255) as u8)
+                };
+            }
+
+            let ipc_fd = active.ipc_reader.get_ref().as_raw_fd();
+            let mut pfds = [
+                libc::pollfd {
+                    fd: sig_read_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: ipc_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `pfds` is a valid 2-element stack array.
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 500) };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                eprintln!("[Supervisor] poll() failed: {err}");
+                shutdown_all_children(&mut active, &mut draining);
+                break ExitCode::FAILURE;
+            }
+
+            if pfds[0].revents & libc::POLLIN != 0 {
+                let sigs = drain_signal_pipe(sig_read_fd.as_raw_fd());
+                let mut should_stop = false;
+                for sig in sigs {
+                    match sig {
+                        libc::SIGTERM | libc::SIGINT => should_stop = true,
+                        libc::SIGHUP => active.send_signal(libc::SIGHUP),
+                        libc::SIGCHLD => reap_draining_children(&mut draining),
+                        _ => {}
+                    }
+                }
+                if should_stop {
+                    shutdown_all_children(&mut active, &mut draining);
+                    break ExitCode::SUCCESS;
+                }
+            }
+
+            if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                let mut line = String::new();
+                match active.ipc_reader.read_line(&mut line) {
+                    Ok(0) => {
+                        // Active worker closed IPC; wait for exit on next loop iteration.
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if let Some(backup_str) = trimmed.strip_prefix("UPGRADE ") {
+                            let backup_path = PathBuf::from(backup_str.trim());
+                            match spawn_worker(&exe_path, config_path) {
+                                Ok(mut next_worker) => {
+                                    match wait_for_worker_ready(
+                                        &mut next_worker,
+                                        sig_read_fd.as_raw_fd(),
+                                        NEW_WORKER_READY_TIMEOUT,
+                                    ) {
+                                        Ok(()) => {
+                                            let _ = std::fs::remove_file(&backup_path);
+                                            let _ = active.send_line("DRAIN");
+                                            let old = std::mem::replace(&mut active, next_worker);
+                                            draining.push(old.child);
+                                        }
+                                        Err(err) => {
+                                            let _ = next_worker.child.kill();
+                                            let _ = next_worker.child.wait();
+                                            let _ = rollback_executable(&exe_path, &backup_path);
+                                            let msg = err.to_string().replace('\n', " ");
+                                            let _ = active.send_line(&format!("UPGRADE_ERR {msg}"));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = rollback_executable(&exe_path, &backup_path);
+                                    let msg = err.to_string().replace('\n', " ");
+                                    let _ = active.send_line(&format!("UPGRADE_ERR {msg}"));
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        };
+
+        SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
+        drop(sig_write_fd);
+        drop(sig_read_fd);
+        exit_code
+    }
+
+    /// Worker-side handle to the supervisor IPC socket.
+    pub struct WorkerSupervisorBridge {
+        writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+        pending_reply: Arc<Mutex<Option<oneshot::Sender<Result<()>>>>>,
+        drain_rx: oneshot::Receiver<()>,
+    }
+
+    impl WorkerSupervisorBridge {
+        /// Adopts the inherited `IWAY_SUPERVISOR_FD` socketpair end if present.
+        pub fn from_env() -> Result<Option<Self>> {
+            let Some(raw) = std::env::var(SUPERVISOR_FD_ENV).ok() else {
+                return Ok(None);
+            };
+            let fd: RawFd = raw
+                .trim()
+                .parse()
+                .with_context(|| format!("Invalid {SUPERVISOR_FD_ENV}='{raw}'"))?;
+            if fd < 0 {
+                bail!("Negative {SUPERVISOR_FD_ENV}");
+            }
+            // Prevent pre-flight child processes (`--version` / `--check`) from inheriting the IPC fd.
+            set_cloexec(fd, true)?;
+            set_nonblocking(fd)?;
+            // SAFETY: `fd` was created by our parent supervisor exclusively for this worker.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            let std_stream = StdUnixStream::from(owned);
+            let tokio_stream = TokioUnixStream::from_std(std_stream)
+                .context("Failed to register supervisor IPC socket with Tokio")?;
+            let (read_half, write_half) = tokio_stream.into_split();
+
+            let pending_reply: Arc<Mutex<Option<oneshot::Sender<Result<()>>>>> =
+                Arc::new(Mutex::new(None));
+            let (drain_tx, drain_rx) = oneshot::channel();
+
+            let reader_pending = Arc::clone(&pending_reply);
+            tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(read_half);
+                let mut line = String::new();
+                let mut drain_tx = Some(drain_tx);
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed == "DRAIN" {
+                                if let Some(tx) = reader_pending.lock().await.take() {
+                                    let _ = tx.send(Ok(()));
+                                }
+                                if let Some(tx) = drain_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                break;
+                            } else if let Some(err_msg) = trimmed.strip_prefix("UPGRADE_ERR ")
+                                && let Some(tx) = reader_pending.lock().await.take()
+                            {
+                                let _ = tx.send(Err(anyhow!("{err_msg}")));
+                            }
+                        }
+                    }
+                }
+            });
+
+            Ok(Some(Self {
+                writer: Arc::new(Mutex::new(write_half)),
+                pending_reply,
+                drain_rx,
+            }))
+        }
+
+        /// Signals to the supervisor that this worker has bound all listeners and started serving.
+        pub async fn notify_ready(&self) -> Result<()> {
+            let mut w = self.writer.lock().await;
+            w.write_all(b"READY\n").await?;
+            w.flush().await?;
+            Ok(())
+        }
+
+        /// Builds the `UpgradeHandoffFn` callback used by `UpdateManager` to ask the supervisor
+        /// to launch the newly installed binary and roll back on failure.
+        pub fn handoff_callback(&self) -> UpgradeHandoffFn {
+            let writer = Arc::clone(&self.writer);
+            let pending = Arc::clone(&self.pending_reply);
+            Arc::new(move |_exe_path, backup_path| {
+                let writer = Arc::clone(&writer);
+                let pending = Arc::clone(&pending);
+                Box::pin(async move {
+                    let (tx, rx) = oneshot::channel();
+                    {
+                        let mut slot = pending.lock().await;
+                        if slot.is_some() {
+                            bail!("An upgrade handoff is already awaiting supervisor confirmation");
+                        }
+                        *slot = Some(tx);
+                    }
+                    let cmd = format!("UPGRADE {}\n", backup_path.display());
+                    {
+                        let mut w = writer.lock().await;
+                        if let Err(err) = w.write_all(cmd.as_bytes()).await {
+                            let _ = pending.lock().await.take();
+                            return Err(err)
+                                .context("Failed to send UPGRADE command to supervisor");
+                        }
+                        if let Err(err) = w.flush().await {
+                            let _ = pending.lock().await.take();
+                            return Err(err).context("Failed to flush UPGRADE command");
+                        }
+                    }
+                    match tokio::time::timeout(Duration::from_secs(45), rx).await {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(_)) => bail!("Supervisor closed IPC channel during upgrade handoff"),
+                        Err(_) => {
+                            let _ = pending.lock().await.take();
+                            bail!("Timed out waiting for supervisor upgrade confirmation")
+                        }
+                    }
+                })
+            })
+        }
+
+        /// Takes the one-shot receiver that resolves when the supervisor instructs this worker
+        /// to enter graceful connection-draining mode (`DRAIN`).
+        pub fn take_drain_receiver(self) -> oneshot::Receiver<()> {
+            self.drain_rx
+        }
+    }
+}
+
+#[cfg(unix)]
+pub use unix_imp::{WorkerSupervisorBridge, run_supervisor};
+
+#[cfg(windows)]
+mod windows_imp {
+    use crate::updater::UpgradeHandoffFn;
+    use parking_lot::Mutex;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    /// On Windows, records the newly installed executable path for relaunch right after
+    /// `ServerManager::stop()` releases listening sockets, then triggers graceful shutdown.
+    pub fn windows_handoff_callback(
+        pending_relaunch: Arc<Mutex<Option<PathBuf>>>,
+        shutdown: CancellationToken,
+    ) -> UpgradeHandoffFn {
+        Arc::new(move |exe_path, _backup_path| {
+            let pending_relaunch = Arc::clone(&pending_relaunch);
+            let shutdown = shutdown.clone();
+            Box::pin(async move {
+                *pending_relaunch.lock() = Some(exe_path);
+                shutdown.cancel();
+                Ok(())
+            })
+        })
+    }
+}
+
+#[cfg(windows)]
+pub use windows_imp::windows_handoff_callback;

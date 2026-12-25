@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::common::run_dynamic_interval;
 use crate::runtime::AppContext;
+use crate::updater::UpdateManager;
 
 use super::ServerStatus;
 use auth::{AuthRateLimiter, MonitorAuthToken};
@@ -25,6 +26,7 @@ use routes::build_router;
 #[derive(Clone)]
 struct MonitorState {
     app: Arc<AppContext>,
+    updater: Arc<UpdateManager>,
     tx: broadcast::Sender<Arc<str>>,
     auth_token: Arc<ArcSwapOption<MonitorAuthToken>>,
     auth_rate: Arc<AuthRateLimiter>,
@@ -36,6 +38,8 @@ struct MonitorState {
 pub struct MonitorServer {
     name: &'static str,
     listen_addr: SocketAddr,
+    allow_reuse_port: bool,
+    updater: Arc<UpdateManager>,
     auth_token: Arc<ArcSwapOption<MonitorAuthToken>>,
     default_theme: Arc<ArcSwap<String>>,
     refresh_interval: Duration,
@@ -56,6 +60,8 @@ impl MonitorServer {
         config: Arc<crate::config::Config>,
         shutdown: CancellationToken,
         app: Arc<AppContext>,
+        allow_reuse_port: bool,
+        updater: Option<Arc<UpdateManager>>,
     ) -> Result<Self, Error> {
         let monitor = config.monitor();
         let listen_addr: SocketAddr = monitor
@@ -74,10 +80,13 @@ impl MonitorServer {
         let sse_revocation = Arc::new(ArcSwap::from_pointee(shutdown.child_token()));
         let refresh_interval = monitor.refresh_interval();
         let (refresh_interval_tx, _) = watch::channel(refresh_interval);
+        let updater = updater.unwrap_or_else(|| Arc::new(UpdateManager::new(None, None)));
 
         Ok(Self {
             name: "Monitor",
             listen_addr,
+            allow_reuse_port,
+            updater,
             auth_token,
             default_theme: Arc::new(ArcSwap::from_pointee(monitor.theme().to_string())),
             refresh_interval,
@@ -136,9 +145,12 @@ impl MonitorServer {
             );
         }
 
-        let listener = TcpListener::bind(self.listen_addr)
-            .await
-            .with_context(|| format!("Failed to bind monitor server to {}", self.listen_addr))?;
+        let listener = crate::net::tcp::bind_tcp_listener_with_reuse_port(
+            self.listen_addr,
+            crate::net::tcp::DEFAULT_TCP_LISTEN_BACKLOG,
+            self.allow_reuse_port,
+        )
+        .with_context(|| format!("Failed to bind monitor server to {}", self.listen_addr))?;
 
         let local_addr = listener.local_addr().unwrap_or(self.listen_addr);
         self.app
@@ -163,6 +175,7 @@ impl MonitorServer {
         let (tx, _rx) = broadcast::channel::<Arc<str>>(32);
         let state = MonitorState {
             app: Arc::clone(&self.app),
+            updater: Arc::clone(&self.updater),
             tx: tx.clone(),
             auth_token: Arc::clone(&self.auth_token),
             auth_rate: Arc::new(AuthRateLimiter::new()),
@@ -463,6 +476,7 @@ mod tests {
             let (tx, _rx) = broadcast::channel(8);
             let state = MonitorState {
                 app,
+                updater: Arc::new(UpdateManager::new(None, None)),
                 tx,
                 auth_token: Arc::new(ArcSwapOption::new(
                     auth_token.map(|t| Arc::new(MonitorAuthToken::from_bytes(t))),
@@ -610,6 +624,19 @@ mod tests {
         let html_resp = mon.get("/", auth).await;
         assert!(html_resp.starts_with("HTTP/1.1 200"));
         assert!(html_resp.contains("iWay Runtime Monitor"));
+        assert!(html_resp.contains("id=\"update-btn\""));
+
+        let unauth_update = mon.get("/api/update/status", "Host: localhost\r\n").await;
+        assert!(unauth_update.starts_with("HTTP/1.1 401"));
+
+        let update_status = mon.get("/api/update/status", auth).await;
+        assert!(update_status.starts_with("HTTP/1.1 200"));
+        assert!(update_status.contains(crate::VERSION));
+        assert!(update_status.contains(crate::BUILD_TARGET));
+        assert!(update_status.contains("\"phase\":\"idle\""));
+
+        let apply_without_handoff = mon.post_json("/api/update/apply", auth, "{}").await;
+        assert!(apply_without_handoff.starts_with("HTTP/1.1 400"));
 
         mon.stop().await;
     }
@@ -704,6 +731,8 @@ theme = "midnight"
             Arc::new(initial_cfg),
             CancellationToken::new(),
             Arc::clone(&app),
+            false,
+            None,
         )
         .unwrap();
         let rx = server.refresh_interval_tx.subscribe();
@@ -777,6 +806,7 @@ theme = "nord"
         let sse_revocation = Arc::new(ArcSwap::from_pointee(shutdown.child_token()));
         let state = MonitorState {
             app,
+            updater: Arc::new(UpdateManager::new(None, None)),
             tx: tx.clone(),
             auth_token: Arc::new(ArcSwapOption::new(None)),
             auth_rate: Arc::new(AuthRateLimiter::new()),

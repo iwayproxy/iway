@@ -19,10 +19,14 @@ pub mod protocol;
 pub mod runtime;
 #[doc(hidden)]
 pub mod security;
+#[cfg(feature = "monitor")]
+#[doc(hidden)]
+pub mod updater;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GIT_COMMIT: &str = env!("IWAY_GIT_COMMIT");
 pub const GIT_COMMIT_FULL: &str = env!("IWAY_GIT_COMMIT_FULL");
+pub const BUILD_TARGET: &str = env!("IWAY_BUILD_TARGET");
 pub const VERSION_WITH_COMMIT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " (",

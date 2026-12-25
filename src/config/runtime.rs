@@ -79,6 +79,9 @@ pub struct RuntimeConfig {
     tls_handshake_timeout: u64,
     auth_timeout: u64,
     shutdown_grace_period: u64,
+    /// Maximum seconds an old supervised worker drains active TCP connections during a
+    /// zero-downtime upgrade before forcing shutdown.
+    upgrade_drain_timeout: u64,
     /// Enable Linux `io_uring` data-plane acceleration when supported by the kernel
     /// (automatically falls back to `epoll`/`recvmmsg` if unavailable or blocked by seccomp).
     io_uring: bool,
@@ -102,6 +105,7 @@ impl Default for RuntimeConfig {
             tls_handshake_timeout: 10,
             auth_timeout: 10,
             shutdown_grace_period: 5,
+            upgrade_drain_timeout: 300,
             io_uring: true,
             ktls: false,
         }
@@ -119,6 +123,7 @@ impl RuntimeConfig {
         secs tls_handshake_timeout -> Duration;
         secs auth_timeout -> Duration;
         secs shutdown_grace_period -> Duration;
+        secs upgrade_drain_timeout -> Duration;
         copy io_uring -> bool;
         copy ktls -> bool;
     }
@@ -151,7 +156,17 @@ impl RuntimeConfig {
                 "[runtime].shutdown_grace_period",
                 self.shutdown_grace_period,
             ),
+            (
+                "[runtime].upgrade_drain_timeout",
+                self.upgrade_drain_timeout,
+            ),
         ])?;
+        const MAX_UPGRADE_DRAIN_TIMEOUT_SECS: u64 = 86_400;
+        if self.upgrade_drain_timeout > MAX_UPGRADE_DRAIN_TIMEOUT_SECS {
+            anyhow::bail!(
+                "[runtime].upgrade_drain_timeout must be <= {MAX_UPGRADE_DRAIN_TIMEOUT_SECS}"
+            );
+        }
         if let Some(worker_threads) = self.worker_threads {
             ensure_nonzero("[runtime].worker_threads", worker_threads as u64)?;
         }
@@ -185,6 +200,9 @@ impl RuntimeConfig {
         }
         if self.shutdown_grace_period != next.shutdown_grace_period {
             out.push("runtime.shutdown_grace_period");
+        }
+        if self.upgrade_drain_timeout != next.upgrade_drain_timeout {
+            out.push("runtime.upgrade_drain_timeout");
         }
         if self.io_uring != next.io_uring {
             out.push("runtime.io_uring");

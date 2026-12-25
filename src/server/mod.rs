@@ -53,11 +53,23 @@ fn resolve_reuse_port_shards(requested: usize, server_label: &str, shard_kind: &
     }
 }
 
+/// Optional runtime wiring for `ServerManager` (rolling-upgrade `SO_REUSEPORT` binding and
+/// Monitor self-update integration).
+#[derive(Default)]
+pub struct ServerOptions {
+    /// Enables `SO_REUSEPORT` even on single-shard listeners/endpoints so a newly spawned
+    /// supervised worker can bind the same addresses before the previous worker drains.
+    pub allow_reuse_port: bool,
+    #[cfg(feature = "monitor")]
+    pub updater: Option<Arc<crate::updater::UpdateManager>>,
+}
+
 /// Binds `SO_REUSEPORT` shards for a server, resolving ephemeral `:0` ports on shard 0 so
 /// subsequent shards share the exact same OS-assigned port.
 pub(super) fn bind_reuse_port_shards<T, F>(
     requested: usize,
     addr: SocketAddr,
+    force_reuse_port: bool,
     server_label: &str,
     shard_kind: &str,
     mut bind_one: F,
@@ -66,7 +78,7 @@ where
     F: FnMut(usize, SocketAddr, bool, usize) -> Result<(T, Option<SocketAddr>)>,
 {
     let count = resolve_reuse_port_shards(requested, server_label, shard_kind);
-    let reuse_port = count > 1;
+    let reuse_port = count > 1 || force_reuse_port;
     let mut bind_addr = addr;
     let mut shards = Vec::with_capacity(count);
     for idx in 0..count {
@@ -124,6 +136,50 @@ pub(super) async fn drain_connections(
         connections.abort_all();
         while connections.join_next().await.is_some() {}
         info!("[{server_label}] Aborted connections after shutdown grace period");
+    }
+}
+
+/// Drains active connections up to `drain_timeout`, or cuts over immediately to `hard_grace`
+/// if `hard_shutdown` is cancelled (e.g. `SIGTERM` received while draining an upgrade).
+pub(super) async fn drain_connections_for_upgrade(
+    connections: &mut JoinSet<()>,
+    drain_timeout: Duration,
+    hard_shutdown: &CancellationToken,
+    hard_grace: Duration,
+    server_label: &str,
+) {
+    let deadline = tokio::time::sleep(drain_timeout);
+    tokio::pin!(deadline);
+    loop {
+        if connections.is_empty() {
+            info!("[{server_label}] All active connections drained cleanly");
+            return;
+        }
+        tokio::select! {
+            biased;
+            res = connections.join_next() => match res {
+                Some(Ok(())) => {}
+                Some(Err(error)) => {
+                    debug!("[{server_label}] Connection task failed during upgrade drain: {error}");
+                }
+                None => {
+                    info!("[{server_label}] All active connections drained cleanly");
+                    return;
+                }
+            },
+            _ = hard_shutdown.cancelled() => {
+                drain_connections(connections, hard_grace, server_label).await;
+                return;
+            }
+            _ = &mut deadline => {
+                connections.abort_all();
+                while connections.join_next().await.is_some() {}
+                info!(
+                    "[{server_label}] Aborted remaining connections after upgrade drain timeout ({drain_timeout:?})"
+                );
+                return;
+            }
+        }
     }
 }
 
@@ -249,6 +305,17 @@ impl ManagedServer {
                 s.status = ServerStatus::Stopped(now);
                 Ok(now)
             }
+        }
+    }
+
+    async fn drain_for_upgrade(&mut self, drain_timeout: Duration) -> Result<Instant, Error> {
+        match self {
+            Self::Tuic(s) => s.stop_for_upgrade().await,
+            Self::Trojan(s) => s.drain_for_upgrade(drain_timeout).await,
+            #[cfg(feature = "monitor")]
+            Self::Monitor(s) => s.stop().await,
+            #[cfg(test)]
+            Self::Mock(_) => self.stop().await,
         }
     }
 
@@ -395,6 +462,14 @@ impl ServerManager {
         config: Arc<crate::config::Config>,
         shutdown_rx: Option<Receiver<()>>,
     ) -> Result<Self, Error> {
+        Self::new_with_options(config, shutdown_rx, ServerOptions::default())
+    }
+
+    pub fn new_with_options(
+        config: Arc<crate::config::Config>,
+        shutdown_rx: Option<Receiver<()>>,
+        options: ServerOptions,
+    ) -> Result<Self, Error> {
         config.validate().context("Invalid configuration")?;
         if !config.any_server_enabled() {
             bail!("No servers are enabled");
@@ -417,6 +492,7 @@ impl ServerManager {
                 Arc::clone(&config),
                 shutdown.child_token(),
                 Arc::clone(&app),
+                options.allow_reuse_port,
             )
             .context("Failed to create TUIC server")?;
             servers.push(Arc::new(Mutex::new(ManagedServer::Tuic(Box::new(server)))));
@@ -427,6 +503,7 @@ impl ServerManager {
                 Arc::clone(&config),
                 shutdown.child_token(),
                 Arc::clone(&app),
+                options.allow_reuse_port,
             )
             .context("Failed to create Trojan server")?;
             servers.push(Arc::new(Mutex::new(ManagedServer::Trojan(Box::new(
@@ -441,6 +518,8 @@ impl ServerManager {
                     Arc::clone(&config),
                     shutdown.child_token(),
                     Arc::clone(&app),
+                    options.allow_reuse_port,
+                    options.updater,
                 )
                 .context("Failed to create Monitor server")?;
                 servers.push(Arc::new(Mutex::new(ManagedServer::Monitor(Box::new(
@@ -644,6 +723,46 @@ impl ServerManager {
             .collect();
 
         join_all_first_error(handles, "Server stop task panicked").await?;
+        Ok(Instant::now())
+    }
+
+    /// Enters graceful upgrade-draining mode once a replacement worker is already serving:
+    /// - Trojan stops accepting new TCP connections immediately while keeping all active TCP
+    ///   streams alive until they close naturally (bounded by `drain_timeout` or `SIGTERM`).
+    /// - TUIC v5 sends a graceful `CONNECTION_CLOSE` and drops UDP sockets immediately so QUIC
+    ///   clients reconnect to the new worker without waiting for idle timeouts.
+    /// - Monitor stops accepting and disconnects SSE so browser clients reconnect to the new
+    ///   worker automatically.
+    pub async fn drain_for_upgrade(&self, drain_timeout: Duration) -> Result<Instant, Error> {
+        self.stopped.store(true, Ordering::Release);
+        let _control_guard = self.control_lock.lock().await;
+        if let Some(bridge) = self.shutdown_bridge.lock().await.take() {
+            bridge.abort();
+            let _ = bridge.await;
+        }
+
+        let handles: Vec<_> = self
+            .servers
+            .iter()
+            .map(|server| {
+                let server = Arc::clone(server);
+                tokio::spawn(async move {
+                    let mut server = server.lock().await;
+                    let name = server.name();
+                    let res = server
+                        .drain_for_upgrade(drain_timeout)
+                        .await
+                        .with_context(|| format!("Failed to drain server {name} for upgrade"));
+                    if res.is_ok() {
+                        info!("Server {name} drained for upgrade successfully");
+                    }
+                    res
+                })
+            })
+            .collect();
+
+        join_all_first_error(handles, "Server upgrade drain task panicked").await?;
+        self.shutdown.cancel();
         Ok(Instant::now())
     }
 }

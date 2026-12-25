@@ -19,8 +19,8 @@ use iway::protocol::trojan::command::CommandType as TrojanCommandType;
 use iway::protocol::tuic::address::Address as TuicAddress;
 use iway::protocol::tuic::command::{Command as TuicCommand, CommandType as TuicCommandType};
 use iway::protocol::tuic::header::Header as TuicHeader;
-use iway::server::ServerManager;
 use iway::server::tls::{TLS_PROTOCOL_VERSIONS, build_tls_provider};
+use iway::server::{ServerManager, ServerOptions};
 
 #[derive(Debug)]
 struct TestAcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
@@ -1139,5 +1139,144 @@ block_private_outbound = false
         .expect("ServerManager::stop must complete cleanly even with an active relay")
         .unwrap();
 
+    tcp_echo_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trojan_upgrade_drain_preserves_active_connection_while_new_listener_accepts() {
+    let (cert_path, key_path) = repo_cert_paths();
+    let password = "trojan-drain-password";
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
+
+    let build_cfg = |addr: String| -> Config {
+        let toml_cfg = format!(
+            r#"
+[trojan]
+enabled = true
+server_addr = "{addr}"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[trojan.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "{password}"
+"#
+        );
+        toml::from_str(&toml_cfg).unwrap()
+    };
+
+    let reuse_opts = || ServerOptions {
+        allow_reuse_port: true,
+        #[cfg(feature = "monitor")]
+        updater: None,
+    };
+
+    let old_mgr = Arc::new(
+        ServerManager::new_with_options(
+            Arc::new(build_cfg("127.0.0.1:0".to_string())),
+            None,
+            reuse_opts(),
+        )
+        .unwrap(),
+    );
+    old_mgr.init().await.unwrap();
+    old_mgr.start().await.unwrap();
+    let trojan_addr = bound_addr_for(&old_mgr, "Trojan");
+
+    let client_tls = build_pq_tls_client_config(vec![b"http/1.1".to_vec()]);
+    let connector = tokio_rustls::TlsConnector::from(client_tls);
+
+    // 1. Open an active Trojan TCP relay on the OLD worker and confirm round-trip data.
+    let tcp1 = TcpStream::connect(trojan_addr).await.unwrap();
+    let mut tls1 = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp1)
+        .await
+        .unwrap();
+    let mut req1 = BytesMut::new();
+    req1.put_slice(sha224_hex(password).as_bytes());
+    req1.put_slice(b"\r\n");
+    req1.put_u8(TrojanCommandType::Connect as u8);
+    let SocketAddr::V4(v4) = tcp_echo_addr else {
+        panic!("expected IPv4 echo address");
+    };
+    req1.put_u8(TrojanAddressType::IPv4 as u8);
+    req1.put_slice(&v4.ip().octets());
+    req1.put_u16(v4.port());
+    req1.put_slice(b"\r\n");
+    req1.put_slice(b"before-upgrade");
+    tls1.write_all(&req1).await.unwrap();
+
+    let mut buf1 = [0u8; 14];
+    tokio::time::timeout(Duration::from_secs(3), tls1.read_exact(&mut buf1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf1, b"before-upgrade");
+
+    // 2. Start the NEW worker bound to the exact same SocketAddr via SO_REUSEPORT.
+    let new_mgr = ServerManager::new_with_options(
+        Arc::new(build_cfg(trojan_addr.to_string())),
+        None,
+        reuse_opts(),
+    )
+    .unwrap();
+    new_mgr.init().await.unwrap();
+    new_mgr.start().await.unwrap();
+
+    // 3. Put the OLD worker into upgrade-draining mode (closes listeners, preserves active TCP).
+    let drain_mgr = Arc::clone(&old_mgr);
+    let drain_task =
+        tokio::spawn(async move { drain_mgr.drain_for_upgrade(Duration::from_secs(5)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !drain_task.is_finished(),
+        "old worker must stay alive while existing Trojan TCP connection is open"
+    );
+
+    // 4. Existing connection on OLD worker MUST keep transferring without dropping!
+    tls1.write_all(b"during-upgrade-drain").await.unwrap();
+    let mut buf2 = [0u8; 20];
+    tokio::time::timeout(Duration::from_secs(3), tls1.read_exact(&mut buf2))
+        .await
+        .expect("existing Trojan TCP connection must survive upgrade drain without dropping")
+        .unwrap();
+    assert_eq!(&buf2, b"during-upgrade-drain");
+
+    // 5. New connection to the same SocketAddr MUST be accepted cleanly by the NEW worker!
+    let tcp2 = TcpStream::connect(trojan_addr).await.unwrap();
+    let mut tls2 = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp2)
+        .await
+        .unwrap();
+    let mut req2 = BytesMut::new();
+    req2.put_slice(sha224_hex(password).as_bytes());
+    req2.put_slice(b"\r\n");
+    req2.put_u8(TrojanCommandType::Connect as u8);
+    req2.put_u8(TrojanAddressType::IPv4 as u8);
+    req2.put_slice(&v4.ip().octets());
+    req2.put_u16(v4.port());
+    req2.put_slice(b"\r\n");
+    req2.put_slice(b"on-new-worker");
+    tls2.write_all(&req2).await.unwrap();
+    let mut buf3 = [0u8; 13];
+    tokio::time::timeout(Duration::from_secs(3), tls2.read_exact(&mut buf3))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf3, b"on-new-worker");
+    assert_eq!(new_mgr.metrics().snapshot().trojan.auth_successes, 1);
+
+    // 6. Closing the old client connection lets the old worker finish draining immediately.
+    tls1.shutdown().await.unwrap();
+    drop(tls1);
+    tokio::time::timeout(Duration::from_secs(3), drain_task)
+        .await
+        .expect("old worker must finish draining promptly once active connections close")
+        .unwrap()
+        .unwrap();
+
+    tls2.shutdown().await.unwrap();
+    new_mgr.stop().await.unwrap();
     tcp_echo_task.abort();
 }

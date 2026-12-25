@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::authenticate::trojan::TrojanAuthenticationManager;
@@ -14,8 +14,8 @@ use crate::server::tls::{
 };
 
 use super::{
-    ServerStatus, bind_reuse_port_shards, drain_connections, join_all_first_error,
-    wait_for_connection_slot,
+    ServerStatus, bind_reuse_port_shards, drain_connections, drain_connections_for_upgrade,
+    join_all_first_error, wait_for_connection_slot,
 };
 
 use anyhow::{Context, Error, Result, bail};
@@ -48,6 +48,7 @@ pub struct TrojanServer {
     name: &'static str,
     socket_addr: SocketAddr,
     tcp_listeners: usize,
+    allow_reuse_port: bool,
     listeners: Vec<TcpListener>,
     tls_config: Option<TrojanTlsConfig>,
     certs: TlsCertManager,
@@ -59,6 +60,8 @@ pub struct TrojanServer {
     tcp_connect_timeout: Duration,
     tls_handshake_timeout: Duration,
     shutdown_grace_period: Duration,
+    accept_stop: CancellationToken,
+    upgrade_drain_timeout_ms: Arc<AtomicU64>,
     shutdown: CancellationToken,
     app: Arc<AppContext>,
     accept_tasks: Vec<JoinHandle<Result<(), Error>>>,
@@ -94,6 +97,7 @@ impl TrojanServer {
         config: Arc<crate::config::Config>,
         shutdown: CancellationToken,
         app: Arc<AppContext>,
+        allow_reuse_port: bool,
     ) -> Result<Self, Error> {
         let socket: SocketAddr = config
             .trojan()
@@ -128,10 +132,12 @@ impl TrojanServer {
                 ),
         );
 
+        let accept_stop = shutdown.child_token();
         Ok(Self {
             name: "Trojan",
             socket_addr: socket,
             tcp_listeners: config.trojan().tcp_listeners().max(1),
+            allow_reuse_port,
             listeners: Vec::new(),
             tls_config: None,
             certs: TlsCertManager::new(
@@ -147,6 +153,8 @@ impl TrojanServer {
             tcp_connect_timeout: config.runtime().tcp_connect_timeout(),
             tls_handshake_timeout: config.runtime().tls_handshake_timeout(),
             shutdown_grace_period: config.runtime().shutdown_grace_period(),
+            accept_stop,
+            upgrade_drain_timeout_ms: Arc::new(AtomicU64::new(0)),
             shutdown,
             app,
             accept_tasks: Vec::new(),
@@ -177,6 +185,7 @@ impl TrojanServer {
         let listeners = bind_reuse_port_shards(
             self.tcp_listeners,
             self.socket_addr,
+            self.allow_reuse_port,
             "Trojan",
             "listener",
             |idx, bind_addr, reuse_port, _| {
@@ -245,6 +254,8 @@ impl TrojanServer {
             tcp_connect_timeout: self.tcp_connect_timeout,
             tls_handshake_timeout: self.tls_handshake_timeout,
             shutdown_grace_period: self.shutdown_grace_period,
+            accept_stop: self.accept_stop.clone(),
+            upgrade_drain_timeout_ms: Arc::clone(&self.upgrade_drain_timeout_ms),
             shutdown: self.shutdown.clone(),
             app: Arc::clone(&self.app),
         });
@@ -284,6 +295,40 @@ impl TrojanServer {
         info!("[Trojan] Server stopped");
 
         Ok(instant)
+    }
+
+    /// Stops accepting new TCP connections immediately (dropping listening sockets so the
+    /// replacement worker owns 100% of new SYNs) while allowing all active Trojan connections
+    /// to finish cleanly up to `drain_timeout` (or until `SIGTERM` cancels `self.shutdown`).
+    pub(super) async fn drain_for_upgrade(
+        &mut self,
+        drain_timeout: Duration,
+    ) -> Result<Instant, Error> {
+        let instant = Instant::now();
+
+        info!(
+            "[Trojan] Entering upgrade drain mode (max drain {:?}); active TCP connections preserved",
+            drain_timeout
+        );
+        let timeout_ms = drain_timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.upgrade_drain_timeout_ms
+            .store(timeout_ms, Ordering::Release);
+        self.accept_stop.cancel();
+        self.listeners.clear();
+        self.tls_config = None;
+
+        self.status = ServerStatus::Stopped(instant);
+        self.app.metrics().set_server_status(self.name, "Draining");
+
+        join_all_first_error(
+            self.accept_tasks.drain(..),
+            "Trojan accept loop task failed during upgrade drain",
+        )
+        .await?;
+
+        self.app.metrics().set_server_status(self.name, "Stopped");
+        info!("[Trojan] Upgrade drain completed");
+        Ok(Instant::now())
     }
 
     pub(super) fn status(&self) -> &ServerStatus {
@@ -356,6 +401,8 @@ struct TrojanAcceptContext {
     tcp_connect_timeout: Duration,
     tls_handshake_timeout: Duration,
     shutdown_grace_period: Duration,
+    accept_stop: CancellationToken,
+    upgrade_drain_timeout_ms: Arc<AtomicU64>,
     shutdown: CancellationToken,
     app: Arc<AppContext>,
 }
@@ -385,7 +432,7 @@ async fn accept_loop(listener: TcpListener, ctx: Arc<TrojanAcceptContext>) -> Re
         if !wait_for_connection_slot(
             &ctx.connection_slots,
             &mut connections,
-            &ctx.shutdown,
+            &ctx.accept_stop,
             "Trojan",
         )
         .await
@@ -395,7 +442,7 @@ async fn accept_loop(listener: TcpListener, ctx: Arc<TrojanAcceptContext>) -> Re
 
         let accepted = tokio::select! {
             biased;
-            _ = ctx.shutdown.cancelled() => None,
+            _ = ctx.accept_stop.cancelled() => None,
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result {
                     error!("[Trojan] Connection task failed: {}", error);
@@ -414,7 +461,7 @@ async fn accept_loop(listener: TcpListener, ctx: Arc<TrojanAcceptContext>) -> Re
                 error!("[Trojan] Failed to accept connection: {}", e);
                 tokio::select! {
                     biased;
-                    _ = ctx.shutdown.cancelled() => break,
+                    _ = ctx.accept_stop.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                 }
                 continue;
@@ -444,9 +491,21 @@ async fn accept_loop(listener: TcpListener, ctx: Arc<TrojanAcceptContext>) -> Re
         });
     }
 
-    ctx.shutdown.cancel();
     drop(listener);
-    drain_connections(&mut connections, ctx.shutdown_grace_period, "Trojan").await;
+    let upgrade_drain_ms = ctx.upgrade_drain_timeout_ms.load(Ordering::Acquire);
+    if upgrade_drain_ms > 0 && !ctx.shutdown.is_cancelled() {
+        drain_connections_for_upgrade(
+            &mut connections,
+            Duration::from_millis(upgrade_drain_ms),
+            &ctx.shutdown,
+            ctx.shutdown_grace_period,
+            "Trojan",
+        )
+        .await;
+    } else {
+        ctx.shutdown.cancel();
+        drain_connections(&mut connections, ctx.shutdown_grace_period, "Trojan").await;
+    }
 
     Ok(())
 }
@@ -764,6 +823,8 @@ mod tests {
                 tcp_connect_timeout: Duration::from_secs(1),
                 tls_handshake_timeout: Duration::from_secs(1),
                 shutdown_grace_period: Duration::from_secs(1),
+                accept_stop: shutdown.child_token(),
+                upgrade_drain_timeout_ms: Arc::new(AtomicU64::new(0)),
                 shutdown: shutdown.clone(),
                 app,
             }),
@@ -813,6 +874,7 @@ password = "original-password"
             Arc::new(initial_cfg),
             CancellationToken::new(),
             Arc::new(AppContext::new()),
+            false,
         )
         .unwrap();
 
@@ -867,6 +929,7 @@ password = "initial-password"
             Arc::new(initial_cfg),
             CancellationToken::new(),
             Arc::new(AppContext::new()),
+            false,
         )
         .unwrap();
         server.init().await.unwrap();
@@ -948,6 +1011,8 @@ password = "updated-password"
                 tcp_connect_timeout: Duration::from_secs(1),
                 tls_handshake_timeout: Duration::from_secs(1),
                 shutdown_grace_period: Duration::from_secs(1),
+                accept_stop: shutdown.child_token(),
+                upgrade_drain_timeout_ms: Arc::new(AtomicU64::new(0)),
                 shutdown: shutdown.clone(),
                 app: Arc::clone(&app),
             }),
