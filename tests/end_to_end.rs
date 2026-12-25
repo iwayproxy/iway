@@ -19,8 +19,8 @@ use iway::protocol::trojan::command::CommandType as TrojanCommandType;
 use iway::protocol::tuic::address::Address as TuicAddress;
 use iway::protocol::tuic::command::{Command as TuicCommand, CommandType as TuicCommandType};
 use iway::protocol::tuic::header::Header as TuicHeader;
+use iway::server::ServerManager;
 use iway::server::tls::{TLS_PROTOCOL_VERSIONS, build_tls_provider};
-use iway::server::{ServerManager, ServerOptions};
 
 #[derive(Debug)]
 struct TestAcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
@@ -1145,6 +1145,8 @@ block_private_outbound = false
 #[cfg(unix)]
 #[tokio::test]
 async fn trojan_upgrade_drain_preserves_active_connection_while_new_listener_accepts() {
+    use iway::server::ServerOptions;
+
     let (cert_path, key_path) = repo_cert_paths();
     let password = "trojan-drain-password";
     let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
