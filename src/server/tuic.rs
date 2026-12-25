@@ -526,11 +526,11 @@ pub fn build_tuic_transport_config_with_cc(
     // Request peers supporting draft-ietf-quic-ack-frequency to ACK every 16 packets instead
     // of every 2 (8x fewer ACK packets on bulk flows, and fits inside Quinn's 20-datagram
     // MAX_TRANSMIT_DATAGRAMS burst so every transmit cycle elicits an ACK without stalling),
-    // while keeping `max_ack_delay` at 2 ms so tail bursts and interactive traffic never wait
-    // 25 ms, and `reordering_threshold = 4` (`packet_threshold - 1`) for immediate loss recovery.
+    // while keeping `max_ack_delay` at 500 us so tail bursts and interactive streams never stall
+    // waiting on a delayed final ACK, and `reordering_threshold = 4` (`packet_threshold - 1`).
     ack_freq
         .ack_eliciting_threshold(VarInt::from_u32(15))
-        .max_ack_delay(Some(Duration::from_millis(2)))
+        .max_ack_delay(Some(Duration::from_micros(500)))
         .reordering_threshold(VarInt::from_u32(4));
 
     // Keep `initial_mtu` at the RFC 9000 §14.1 safe floor (1200 B UDP payload) so large
@@ -786,8 +786,8 @@ mod tests {
             "initial_rtt should be 100ms so WAN handshakes avoid spurious PTOs and initial queue blowouts: {debug_repr}"
         );
         assert!(
-            debug_repr.contains("ack_frequency_config: Some(AckFrequencyConfig { ack_eliciting_threshold: 15, max_ack_delay: Some(2ms), reordering_threshold: 4 })"),
-            "ack_frequency_config should batch bulk ACKs while keeping max_ack_delay at 2ms: {debug_repr}"
+            debug_repr.contains("ack_frequency_config: Some(AckFrequencyConfig { ack_eliciting_threshold: 15, max_ack_delay: Some(500µs), reordering_threshold: 4 })"),
+            "ack_frequency_config should batch bulk ACKs while keeping max_ack_delay at 500µs: {debug_repr}"
         );
         assert!(
             debug_repr.contains("send_fairness: true"),

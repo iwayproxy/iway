@@ -7,22 +7,114 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
+
+/// Cached socket-level `IP_TOS` / `IPV6_TCLASS` state for `FastQuicUdpSocket`.
+///
+/// Passing per-packet `IP_TOS` / `IPV6_TCLASS` control messages (`cmsg`) on every `sendmsg_x`
+/// (macOS XNU) or `sendmsg` (Linux) forces the kernel to allocate/copyin/parse ancillary data
+/// for every packet even though QUIC sends 99.99% of packets with the same ECN codepoint.
+/// Setting `setsockopt(IP_TOS / IPV6_TCLASS)` only when the codepoint actually transitions lets
+/// `sendmsg_x` / `sendto` / Linux GSO `sendmsg` omit ECN `cmsg` completely on the hot path.
+///
+/// Values: `-1` = uninitialized, `-2` = `setsockopt` unsupported (fall back to inline `cmsg`),
+/// `0..=255` = active TOS/TCLASS byte configured on the socket.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug)]
+struct EcnSockCache {
+    v4_tos: AtomicI32,
+    v6_tclass: AtomicI32,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl EcnSockCache {
+    const UNINIT: i32 = -1;
+    const UNSUPPORTED: i32 = -2;
+
+    const fn new() -> Self {
+        Self {
+            v4_tos: AtomicI32::new(Self::UNINIT),
+            v6_tclass: AtomicI32::new(Self::UNINIT),
+        }
+    }
+
+    /// Ensures the socket's default `IP_TOS` (for IPv4 / IPv4-mapped IPv6) or `IPV6_TCLASS`
+    /// (for native IPv6) matches `ecn`. Returns `true` if the socket option matches so the
+    /// caller can omit the per-packet ECN `cmsg`, or `false` if inline `cmsg` is required.
+    #[inline]
+    fn ensure_synced(
+        &self,
+        fd: std::os::fd::RawFd,
+        dest: SocketAddr,
+        ecn: Option<quinn_udp::EcnCodepoint>,
+    ) -> bool {
+        let is_v4 = dest.is_ipv4()
+            || matches!(dest.ip(), std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
+        let desired = ecn.map_or(0, |e| e as i32);
+        let slot = if is_v4 { &self.v4_tos } else { &self.v6_tclass };
+        let cur = slot.load(Ordering::Relaxed);
+        if cur == desired {
+            return true;
+        }
+        if cur == Self::UNSUPPORTED {
+            return false;
+        }
+        self.update_slow(fd, is_v4, desired, slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn update_slow(
+        &self,
+        fd: std::os::fd::RawFd,
+        is_v4: bool,
+        desired: i32,
+        slot: &AtomicI32,
+    ) -> bool {
+        let (level, opt) = if is_v4 {
+            (libc::IPPROTO_IP, libc::IP_TOS)
+        } else {
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+        };
+        let val: libc::c_int = desired;
+        // SAFETY: `fd` is an open UDP socket owned by `FastQuicUdpSocket` and `val` is a valid `c_int`.
+        let ret = unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                opt,
+                (&val as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if ret == 0 {
+            slot.store(desired, Ordering::Relaxed);
+            true
+        } else {
+            slot.store(Self::UNSUPPORTED, Ordering::Relaxed);
+            false
+        }
+    }
+}
 
 /// High-throughput `quinn::AsyncUdpSocket` wrapper around `quinn_udp::UdpSocketState` that:
 /// 1. Skips per-transmit `Arc` clones, `writable()` future allocations, and Tokio reactor readiness
 ///    checks on the 99.99% non-blocking UDP send fast path, falling back to Tokio's multi-waiter
 ///    `writable()` notification only when the OS actually returns `WouldBlock`.
-/// 2. Uses zero-`bzero` `MaybeUninit` `sendmsg_x` / `sendto` fast paths on macOS (sharing one
-///    24-byte `cmsg` across all segments in a batch or omitting `cmsg` completely when
-///    `ecn.is_none() && src_ip.is_none()`) and direct `sendto` for single-segment sends on Linux.
+/// 2. Caches socket-level `IP_TOS` / `IPV6_TCLASS` (`EcnSockCache`) and uses zero-`bzero`
+///    `MaybeUninit` `sendmsg_x` / `sendto` on macOS and direct `sendto` / `UDP_SEGMENT` GSO
+///    `sendmsg` on Linux, eliminating per-packet ECN `cmsg` setup/copyin on both platforms.
 /// 3. Tracks `readable_armed` so `poll_recv` clears Tokio's cached readiness bit on the first
 ///    `WouldBlock` after wakeup and falls back to direct `recv` + `poll_recv_ready` while unarmed.
 #[derive(Debug)]
 struct FastQuicUdpSocket {
     io: tokio::net::UdpSocket,
     inner: quinn_udp::UdpSocketState,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ecn_cache: EcnSockCache,
     send_blocked: AtomicBool,
     readable_armed: AtomicBool,
 }
@@ -143,14 +235,16 @@ mod fast_send {
     }
 
     /// Zero-`bzero` `sendto` / `sendmsg_x` fast path for macOS when `src_ip.is_none()`:
-    /// - Single packet with `ecn.is_none()`: direct `libc::sendto` (0 `cmsg`, 0 `msghdr_x` array).
+    /// - Syncs socket-level `IP_TOS` / `IPV6_TCLASS` via `ecn_cache` so 99.99% of transmits omit
+    ///   per-packet `cmsg` completely (avoiding XNU per-packet `m_get`/`copyin`/`m_freem`).
+    /// - Single packet with synced ECN: direct `libc::sendto` (0 `cmsg`, 0 `msghdr_x` array).
     /// - Multi-segment batch (`<= 32`): initializes only `0..cnt` `MaybeUninit<MsghdrX>` slots
-    ///   and either omits `msg_control` completely (`ecn.is_none()`) or shares ONE single 32-byte
-    ///   `cmsg` buffer across all `cnt` headers (`ecn.is_some()`), eliminating 5.4 KiB of stack
-    ///   zeroing and per-packet `cmsg` encoding on every `try_send`.
+    ///   with `msg_control = NULL` when ECN is synced (falling back to one shared 32-byte `cmsg`
+    ///   only if `setsockopt` is unsupported).
     pub(super) fn try_send_fast(
         io_sock: &tokio::net::UdpSocket,
         inner: &quinn_udp::UdpSocketState,
+        ecn_cache: &super::EcnSockCache,
         transmit: &quinn_udp::Transmit,
     ) -> io::Result<()> {
         if transmit.src_ip.is_some() {
@@ -169,12 +263,13 @@ mod fast_send {
         }
 
         let fd = io_sock.as_raw_fd();
+        let ecn_synced = ecn_cache.ensure_synced(fd, transmit.destination, transmit.ecn);
         let mut addr_storage = MaybeUninit::<libc::sockaddr_storage>::uninit();
         let addr_len = write_sockaddr(transmit.destination, &mut addr_storage);
         let addr_ptr = addr_storage.as_ptr().cast::<libc::sockaddr>();
 
-        // Fastest path: single datagram with default TOS (ecn == None) -> direct `sendto(2)`.
-        if seg_count == 1 && transmit.ecn.is_none() {
+        // Fastest path: single datagram with ECN already configured on the socket -> `sendto(2)`.
+        if seg_count == 1 && (ecn_synced || transmit.ecn.is_none()) {
             loop {
                 // SAFETY: `contents` and `addr_storage` are initialized and valid for `sendto`.
                 let n = unsafe {
@@ -200,48 +295,53 @@ mod fast_send {
             }
         }
 
-        // Encode at most ONE shared ECN control message (or none at all when `ecn.is_none()`).
+        // Omit `msg_control` completely whenever socket-level TOS/TCLASS matches `transmit.ecn`;
+        // only fall back to a shared inline ECN `cmsg` if `setsockopt` is unsupported.
         let mut cmsg_buf = SingleCmsgBuf([0u8; 32]);
-        let (ctrl_ptr, ctrl_len): (*mut libc::c_void, libc::socklen_t) = match transmit.ecn {
-            None => (ptr::null_mut(), 0),
-            Some(ecn) => {
-                let is_ipv4 = transmit.destination.is_ipv4()
-                    || matches!(transmit.destination.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
-                let (level, ty) = if is_ipv4 {
-                    (libc::IPPROTO_IP, libc::IP_TOS)
-                } else {
-                    (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
-                };
-                let val: libc::c_int = ecn as libc::c_int;
-                let data_len = mem::size_of::<libc::c_int>() as libc::c_uint;
-                // SAFETY: `SingleCmsgBuf` is 8-byte aligned and 32 bytes >= `CMSG_SPACE(4)` (16B).
-                let cmsg_space = unsafe { libc::CMSG_SPACE(data_len) as libc::socklen_t };
-                if (cmsg_space as usize) > mem::size_of::<SingleCmsgBuf>() {
-                    return inner.send(io_sock.into(), transmit);
-                }
-                let encoded = unsafe {
-                    let cmsg_len = libc::CMSG_LEN(data_len) as libc::socklen_t;
-                    let mut dummy: libc::msghdr = mem::zeroed();
-                    dummy.msg_control = cmsg_buf.0.as_mut_ptr().cast();
-                    dummy.msg_controllen = cmsg_space;
-                    let hdr = libc::CMSG_FIRSTHDR(&dummy);
-                    if hdr.is_null() {
-                        None
+        let (ctrl_ptr, ctrl_len): (*mut libc::c_void, libc::socklen_t) = if ecn_synced {
+            (ptr::null_mut(), 0)
+        } else {
+            match transmit.ecn {
+                None => (ptr::null_mut(), 0),
+                Some(ecn) => {
+                    let is_ipv4 = transmit.destination.is_ipv4()
+                        || matches!(transmit.destination.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
+                    let (level, ty) = if is_ipv4 {
+                        (libc::IPPROTO_IP, libc::IP_TOS)
                     } else {
-                        (*hdr).cmsg_level = level;
-                        (*hdr).cmsg_type = ty;
-                        (*hdr).cmsg_len = cmsg_len;
-                        ptr::copy_nonoverlapping(
-                            (&val as *const libc::c_int).cast::<u8>(),
-                            libc::CMSG_DATA(hdr),
-                            mem::size_of::<libc::c_int>(),
-                        );
-                        Some((cmsg_buf.0.as_mut_ptr().cast(), cmsg_space))
+                        (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+                    };
+                    let val: libc::c_int = ecn as libc::c_int;
+                    let data_len = mem::size_of::<libc::c_int>() as libc::c_uint;
+                    // SAFETY: `SingleCmsgBuf` is 8-byte aligned and 32 bytes >= `CMSG_SPACE(4)` (16B).
+                    let cmsg_space = unsafe { libc::CMSG_SPACE(data_len) as libc::socklen_t };
+                    if (cmsg_space as usize) > mem::size_of::<SingleCmsgBuf>() {
+                        return inner.send(io_sock.into(), transmit);
                     }
-                };
-                match encoded {
-                    Some(pair) => pair,
-                    None => return inner.send(io_sock.into(), transmit),
+                    let encoded = unsafe {
+                        let cmsg_len = libc::CMSG_LEN(data_len) as libc::socklen_t;
+                        let mut dummy: libc::msghdr = mem::zeroed();
+                        dummy.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+                        dummy.msg_controllen = cmsg_space;
+                        let hdr = libc::CMSG_FIRSTHDR(&dummy);
+                        if hdr.is_null() {
+                            None
+                        } else {
+                            (*hdr).cmsg_level = level;
+                            (*hdr).cmsg_type = ty;
+                            (*hdr).cmsg_len = cmsg_len;
+                            ptr::copy_nonoverlapping(
+                                (&val as *const libc::c_int).cast::<u8>(),
+                                libc::CMSG_DATA(hdr),
+                                mem::size_of::<libc::c_int>(),
+                            );
+                            Some((cmsg_buf.0.as_mut_ptr().cast(), cmsg_space))
+                        }
+                    };
+                    match encoded {
+                        Some(pair) => pair,
+                        None => return inner.send(io_sock.into(), transmit),
+                    }
                 }
             }
         };
@@ -316,21 +416,33 @@ mod fast_send {
 #[cfg(target_os = "linux")]
 mod fast_send {
     use std::io;
-    use std::mem::MaybeUninit;
+    use std::mem::{self, MaybeUninit};
     use std::os::fd::AsRawFd;
+    use std::ptr;
 
-    /// Direct `sendto(2)` fast path for single-segment Linux QUIC transmits with no ECN or
-    /// pinned `src_ip` (skips `msghdr`, `iovec`, and `IP_TOS=0` `cmsg` setup/copyin).
-    /// Multi-segment GSO transmits and ECN/src_ip packets delegate to `quinn-udp`.
+    #[repr(C, align(8))]
+    struct GsoCmsgBuf([u8; 32]);
+
+    /// Direct Linux QUIC transmit fast path when `src_ip.is_none()` and socket-level `IP_TOS` /
+    /// `IPV6_TCLASS` matches `transmit.ecn`:
+    /// - Single-segment packets: direct `libc::sendto(2)` (0 `msghdr`, 0 `cmsg`).
+    /// - Multi-segment GSO batches: direct `libc::sendmsg(2)` with a minimal 24-byte stack
+    ///   `UDP_SEGMENT` `cmsg` (no `IP_TOS` cmsg, no full `quinn-udp` setup). Any unexpected error
+    ///   (e.g. `EIO`/`EINVAL` on NICs rejecting GSO) delegates to `inner.send` so `quinn-udp`'s
+    ///   GSO auto-disable fallback remains intact.
     pub(super) fn try_send_fast(
         io_sock: &tokio::net::UdpSocket,
         inner: &quinn_udp::UdpSocketState,
+        ecn_cache: &super::EcnSockCache,
         transmit: &quinn_udp::Transmit,
     ) -> io::Result<()> {
-        let is_gso = transmit
-            .segment_size
-            .is_some_and(|seg| seg < transmit.contents.len());
-        if is_gso || transmit.ecn.is_some() || transmit.src_ip.is_some() {
+        if transmit.src_ip.is_some() {
+            return inner.send(io_sock.into(), transmit);
+        }
+
+        let fd = io_sock.as_raw_fd();
+        let ecn_synced = ecn_cache.ensure_synced(fd, transmit.destination, transmit.ecn);
+        if !ecn_synced && transmit.ecn.is_some() {
             return inner.send(io_sock.into(), transmit);
         }
 
@@ -339,7 +451,65 @@ mod fast_send {
             transmit.destination,
             &mut addr_storage,
         );
-        let fd = io_sock.as_raw_fd();
+
+        let gso_seg = transmit
+            .segment_size
+            .filter(|&seg| seg < transmit.contents.len());
+
+        if let Some(seg_size) = gso_seg {
+            let Ok(seg_u16) = u16::try_from(seg_size) else {
+                return inner.send(io_sock.into(), transmit);
+            };
+            let data_len = mem::size_of::<u16>() as libc::c_uint;
+            // SAFETY: `CMSG_SPACE` is a pure size calculation.
+            let cmsg_space = unsafe { libc::CMSG_SPACE(data_len) as usize };
+            if cmsg_space > mem::size_of::<GsoCmsgBuf>() {
+                return inner.send(io_sock.into(), transmit);
+            }
+            let mut cmsg_buf = GsoCmsgBuf([0u8; 32]);
+            let mut iov = libc::iovec {
+                iov_base: transmit.contents.as_ptr() as *mut libc::c_void,
+                iov_len: transmit.contents.len(),
+            };
+            // SAFETY: `msghdr`, `iov`, `addr_storage`, and `cmsg_buf` are valid and properly
+            // aligned for the duration of the non-blocking `sendmsg(2)` call.
+            let mut hdr: libc::msghdr = unsafe { mem::zeroed() };
+            hdr.msg_name = addr_storage.as_mut_ptr().cast();
+            hdr.msg_namelen = addr_len;
+            hdr.msg_iov = &mut iov;
+            hdr.msg_iovlen = 1 as _;
+            hdr.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+            hdr.msg_controllen = cmsg_space as _;
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&hdr);
+                if cmsg.is_null() {
+                    return inner.send(io_sock.into(), transmit);
+                }
+                (*cmsg).cmsg_level = libc::SOL_UDP;
+                (*cmsg).cmsg_type = libc::UDP_SEGMENT;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(data_len) as _;
+                ptr::copy_nonoverlapping(
+                    (&seg_u16 as *const u16).cast::<u8>(),
+                    libc::CMSG_DATA(cmsg),
+                    mem::size_of::<u16>(),
+                );
+            }
+            loop {
+                // SAFETY: `hdr` references initialized stack buffers valid during `sendmsg`.
+                let n = unsafe { libc::sendmsg(fd, &hdr, libc::MSG_DONTWAIT) };
+                if n >= 0 {
+                    return Ok(());
+                }
+                let e = io::Error::last_os_error();
+                match e.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => return Err(e),
+                    _ if e.raw_os_error() == Some(libc::EMSGSIZE) => return Ok(()),
+                    _ => return inner.send(io_sock.into(), transmit),
+                }
+            }
+        }
+
         loop {
             // SAFETY: `transmit.contents` and `addr_storage` are valid for the `sendto` syscall.
             let n = unsafe {
@@ -389,16 +559,19 @@ impl AsyncUdpSocket for FastQuicUdpSocket {
     }
 
     fn try_send(&self, transmit: &quinn_udp::Transmit) -> io::Result<()> {
-        match fast_send::try_send_fast(&self.io, &self.inner, transmit) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let attempt = || fast_send::try_send_fast(&self.io, &self.inner, &self.ecn_cache, transmit);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let attempt = || fast_send::try_send_fast(&self.io, &self.inner, transmit);
+
+        match attempt() {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 // Retry inside Tokio's `try_io` so the reactor captures the readiness epoch
                 // BEFORE the syscall and only clears cached `WRITABLE` readiness if the socket
                 // is still blocked—preventing edge-triggered lost-wakeup stalls if EPOLLOUT /
                 // EVFILT_WRITE arrived right after the fast-path attempt.
-                match self.io.try_io(tokio::io::Interest::WRITABLE, || {
-                    fast_send::try_send_fast(&self.io, &self.inner, transmit)
-                }) {
+                match self.io.try_io(tokio::io::Interest::WRITABLE, attempt) {
                     Ok(()) => Ok(()),
                     Err(retry_err) if retry_err.kind() == io::ErrorKind::WouldBlock => {
                         self.send_blocked.store(true, Ordering::Release);
@@ -518,6 +691,8 @@ pub fn wrap_fast_quic_udp_socket(sock: std::net::UdpSocket) -> io::Result<Arc<dy
     Ok(Arc::new(FastQuicUdpSocket {
         io,
         inner,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        ecn_cache: EcnSockCache::new(),
         send_blocked: AtomicBool::new(false),
         readable_armed: AtomicBool::new(false),
     }))
@@ -553,5 +728,24 @@ mod tests {
         assert!(!is_transient_quic_recv_error(&io::Error::from(
             io::ErrorKind::BrokenPipe
         )));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn ecn_sock_cache_syncs_valid_socket_and_handles_invalid_fd_gracefully() {
+        use std::os::fd::AsRawFd;
+
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dest = sock.local_addr().unwrap();
+        let cache = EcnSockCache::new();
+
+        assert!(cache.ensure_synced(sock.as_raw_fd(), dest, Some(quinn_udp::EcnCodepoint::Ect0)));
+        assert!(cache.ensure_synced(sock.as_raw_fd(), dest, Some(quinn_udp::EcnCodepoint::Ect0)));
+        assert!(cache.ensure_synced(sock.as_raw_fd(), dest, None));
+
+        // Invalid fd must fail closed to UNSUPPORTED without panicking so caller falls back to cmsg.
+        let bad_cache = EcnSockCache::new();
+        assert!(!bad_cache.ensure_synced(-1, dest, Some(quinn_udp::EcnCodepoint::Ect0)));
+        assert!(!bad_cache.ensure_synced(-1, dest, None));
     }
 }

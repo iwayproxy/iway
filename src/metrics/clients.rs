@@ -254,6 +254,32 @@ thread_local! {
         const { UnsafeCell::new(TlsClientCache::EMPTY) };
 }
 
+enum ClientOp {
+    Connection {
+        now_secs: u64,
+        protocol: &'static str,
+    },
+    AuthSuccess {
+        now_secs: u64,
+        protocol: &'static str,
+    },
+    ClosedBytes {
+        protocol: &'static str,
+        tx: u64,
+        rx: u64,
+    },
+    ManualBan {
+        now_secs: u64,
+        event: Cow<'static, str>,
+    },
+    Event {
+        now_secs: u64,
+        protocol: &'static str,
+        kind: ClientEventKind,
+        event_msg: Cow<'static, str>,
+    },
+}
+
 impl ServerMetrics {
     pub(super) fn push_client_event(&self, event: ClientEventSnapshot) {
         let evicted = {
@@ -327,6 +353,61 @@ impl ServerMetrics {
         });
     }
 
+    /// Closed set of leaf updates executed directly against a `ClientProfile` inside the
+    /// thread-local cache without cloning `Arc<ClientProfile>` (saving 2 atomic RMWs per warm
+    /// accept). Every variant only touches atomic/`RwLock` fields of `ClientProfile` and
+    /// cannot re-enter `TLS_CLIENT_CACHE`.
+    fn apply_client_op(entry: &ClientProfile, op: ClientOp) {
+        match op {
+            ClientOp::Connection { now_secs, protocol } => {
+                entry.touch_connection(now_secs, protocol);
+            }
+            ClientOp::AuthSuccess { now_secs, protocol } => {
+                entry.mark_protocol(protocol);
+                if entry.last_seen_secs.load(Ordering::Relaxed) < now_secs {
+                    entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
+                }
+                entry.auth_successes.fetch_add(1, Ordering::Relaxed);
+                if entry.last_event_code.load(Ordering::Relaxed) != CLIENT_EVENT_AUTHENTICATED {
+                    entry
+                        .last_event_code
+                        .store(CLIENT_EVENT_AUTHENTICATED, Ordering::Release);
+                }
+            }
+            ClientOp::ClosedBytes { protocol, tx, rx } => {
+                entry.mark_protocol(protocol);
+                entry.closed_bytes_tx.fetch_add(tx, Ordering::Relaxed);
+                entry.closed_bytes_rx.fetch_add(rx, Ordering::Relaxed);
+            }
+            ClientOp::ManualBan { now_secs, event } => {
+                entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
+                entry.set_last_event(event);
+            }
+            ClientOp::Event {
+                now_secs,
+                protocol,
+                kind,
+                event_msg,
+            } => {
+                entry.mark_protocol(protocol);
+                entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
+                match kind {
+                    ClientEventKind::HandshakeFailed => {
+                        entry.handshake_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ClientEventKind::AuthFailed | ClientEventKind::RequestTimeout => {
+                        entry.auth_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ClientEventKind::PlaintextProbe | ClientEventKind::TlsFallback => {
+                        entry.fallbacks.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ClientEventKind::AclBlocked | ClientEventKind::IpBanned => {}
+                }
+                entry.set_last_event(event_msg);
+            }
+        }
+    }
+
     /// Lock-free thread-local fast path for repeat clients, falling back to `DashMap` only on
     /// TLS cache miss, thread teardown (`try_with`), or after eviction bumps `clients_gen`.
     #[inline(always)]
@@ -336,14 +417,16 @@ impl ServerMetrics {
         now_secs: u64,
         protocol: &'static str,
         initial_event: Cow<'static, str>,
-        update: impl FnOnce(&ClientProfile),
+        op: ClientOp,
     ) {
         let instance_id = self.instance_id;
         let cur_gen = self.clients_gen.load(Ordering::Acquire);
-        let cached = TLS_CLIENT_CACHE
+        let mut op_slot = Some(op);
+        let hit = TLS_CLIENT_CACHE
             .try_with(|cell| {
-                // SAFETY: Leaf thread-local lookup/swap; no external callback or re-entrancy
-                // executes while `slots` is mutably borrowed.
+                // SAFETY: Leaf thread-local lookup/swap; `apply_client_op` is a closed internal
+                // helper that only updates atomic/`RwLock` fields of `ClientProfile` and cannot
+                // re-enter `TLS_CLIENT_CACHE` or yield across `.await`.
                 let slots = unsafe { &mut (&mut *cell.get()).slots };
                 for i in 0..TLS_CLIENT_CACHE_SLOTS {
                     if let Some(slot) = &slots[i]
@@ -351,22 +434,24 @@ impl ServerMetrics {
                         && slot.ip == ip
                         && slot.generation == cur_gen
                     {
-                        let profile = Arc::clone(&slot.profile);
+                        if let Some(op) = op_slot.take() {
+                            Self::apply_client_op(&slot.profile, op);
+                        }
                         if i > 0 {
                             slots.swap(0, i);
                         }
-                        return Some(profile);
+                        return true;
                     }
                 }
-                None
+                false
             })
-            .ok()
-            .flatten();
-        if let Some(profile) = cached {
-            update(&profile);
+            .unwrap_or(false);
+        if hit {
             return;
         }
-        self.with_client_slow(ip, now_secs, protocol, initial_event, cur_gen, update);
+        if let Some(op) = op_slot {
+            self.with_client_slow(ip, now_secs, protocol, initial_event, cur_gen, op);
+        }
     }
 
     #[cold]
@@ -377,12 +462,12 @@ impl ServerMetrics {
         protocol: &'static str,
         initial_event: Cow<'static, str>,
         cur_gen: u64,
-        update: impl FnOnce(&ClientProfile),
+        op: ClientOp,
     ) {
         if let Some(entry) = self.clients.get(&ip) {
             let profile = Arc::clone(entry.value());
             drop(entry);
-            update(&profile);
+            Self::apply_client_op(&profile, op);
             self.cache_tls_client(ip, &profile, cur_gen);
             return;
         }
@@ -394,19 +479,8 @@ impl ServerMetrics {
             });
             Arc::clone(entry.value())
         };
-        update(&profile);
+        Self::apply_client_op(&profile, op);
         self.cache_tls_client(ip, &profile, gen_after);
-    }
-
-    pub(super) fn with_client_mut(
-        &self,
-        ip: IpAddr,
-        now_secs: u64,
-        protocol: &'static str,
-        initial_event: Cow<'static, str>,
-        update: impl FnOnce(&ClientProfile),
-    ) {
-        self.with_client_fast(ip, now_secs, protocol, initial_event, update);
     }
 
     pub(super) fn add_client_closed_bytes(
@@ -418,11 +492,13 @@ impl ServerMetrics {
     ) {
         let ip = ip.to_canonical();
         let now_secs = self.fast_unix_secs();
-        self.with_client_fast(ip, now_secs, protocol, Cow::Borrowed("Closed"), |entry| {
-            entry.mark_protocol(protocol);
-            entry.closed_bytes_tx.fetch_add(tx, Ordering::Relaxed);
-            entry.closed_bytes_rx.fetch_add(rx, Ordering::Relaxed);
-        });
+        self.with_client_fast(
+            ip,
+            now_secs,
+            protocol,
+            Cow::Borrowed("Closed"),
+            ClientOp::ClosedBytes { protocol, tx, rx },
+        );
     }
 
     #[inline(always)]
@@ -437,9 +513,7 @@ impl ServerMetrics {
             now_secs,
             protocol,
             Cow::Borrowed("Connected"),
-            |entry| {
-                entry.touch_connection(now_secs, protocol);
-            },
+            ClientOp::Connection { now_secs, protocol },
         );
     }
 
@@ -454,18 +528,7 @@ impl ServerMetrics {
             now_secs,
             protocol,
             Cow::Borrowed("Authenticated"),
-            |entry| {
-                entry.mark_protocol(protocol);
-                if entry.last_seen_secs.load(Ordering::Relaxed) < now_secs {
-                    entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
-                }
-                entry.auth_successes.fetch_add(1, Ordering::Relaxed);
-                if entry.last_event_code.load(Ordering::Relaxed) != CLIENT_EVENT_AUTHENTICATED {
-                    entry
-                        .last_event_code
-                        .store(CLIENT_EVENT_AUTHENTICATED, Ordering::Release);
-                }
-            },
+            ClientOp::AuthSuccess { now_secs, protocol },
         );
     }
 
@@ -476,16 +539,14 @@ impl ServerMetrics {
         let ban_event: Cow<'static, str> = Cow::Owned(format!("IP Banned: {}", record.reason));
         if !record.auto {
             // Ensure manually banned IPs (even if unseen) appear in the dashboard Clients tab.
-            self.with_client_mut(
+            self.with_client_fast(
                 record.ip,
                 record.now_secs,
                 "Security",
                 ban_event.clone(),
-                |entry| {
-                    entry
-                        .last_seen_secs
-                        .fetch_max(record.now_secs, Ordering::Relaxed);
-                    entry.set_last_event(ban_event);
+                ClientOp::ManualBan {
+                    now_secs: record.now_secs,
+                    event: ban_event,
                 },
             );
         } else if let Some(entry) = self.clients.get(&record.ip) {
@@ -536,29 +597,24 @@ impl ServerMetrics {
         let detail = truncate_detail(detail.into(), 140);
         let event_type = kind.as_str();
         let ip = peer_addr.ip().to_canonical();
+        let event_msg = if detail.is_empty() {
+            Cow::Borrowed(event_type)
+        } else {
+            Cow::Owned(format!("{event_type}: {detail}"))
+        };
 
-        self.with_client_fast(ip, now_secs, protocol, Cow::Borrowed(event_type), |entry| {
-            entry.mark_protocol(protocol);
-            entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
-            match kind {
-                ClientEventKind::HandshakeFailed => {
-                    entry.handshake_failures.fetch_add(1, Ordering::Relaxed);
-                }
-                ClientEventKind::AuthFailed | ClientEventKind::RequestTimeout => {
-                    entry.auth_failures.fetch_add(1, Ordering::Relaxed);
-                }
-                ClientEventKind::PlaintextProbe | ClientEventKind::TlsFallback => {
-                    entry.fallbacks.fetch_add(1, Ordering::Relaxed);
-                }
-                ClientEventKind::AclBlocked | ClientEventKind::IpBanned => {}
-            }
-            let event_msg = if detail.is_empty() {
-                Cow::Borrowed(event_type)
-            } else {
-                Cow::Owned(format!("{event_type}: {detail}"))
-            };
-            entry.set_last_event(event_msg);
-        });
+        self.with_client_fast(
+            ip,
+            now_secs,
+            protocol,
+            Cow::Borrowed(event_type),
+            ClientOp::Event {
+                now_secs,
+                protocol,
+                kind,
+                event_msg,
+            },
+        );
 
         self.push_client_event(ClientEventSnapshot {
             id: self.next_event_id.fetch_add(1, Ordering::Relaxed),

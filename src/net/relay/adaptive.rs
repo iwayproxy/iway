@@ -116,35 +116,32 @@ impl AdaptiveCopyBuf {
         }
     }
 
-    #[inline]
-    fn prepare_empty_buf(&mut self) {
+    #[inline(always)]
+    fn prepare_empty_buf<const PRE_INIT: bool>(&mut self) {
         self.pos = 0;
         self.cap = 0;
-        match self.pool {
-            CopyBufPool::RelayUninit => {
-                self.buf.clear();
-                if self.buf.capacity() < self.max_cap {
-                    if self.buf.capacity() == 0 {
-                        self.buf = acquire_relay_buf(self.max_cap);
-                    } else {
-                        self.buf.reserve(self.max_cap - self.buf.len());
-                    }
+        if PRE_INIT {
+            if self.buf.len() < self.max_cap {
+                if self.buf.is_empty() {
+                    self.buf = crate::net::fast_tls::acquire_upload_slab(self.max_cap);
+                } else {
+                    self.buf.resize(self.max_cap, 0);
                 }
             }
-            CopyBufPool::TlsUploadPreInit => {
-                if self.buf.len() < self.max_cap {
-                    if self.buf.is_empty() {
-                        self.buf = crate::net::fast_tls::acquire_upload_slab(self.max_cap);
-                    } else {
-                        self.buf.resize(self.max_cap, 0);
-                    }
+        } else {
+            self.buf.clear();
+            if self.buf.capacity() < self.max_cap {
+                if self.buf.capacity() == 0 {
+                    self.buf = acquire_relay_buf(self.max_cap);
+                } else {
+                    self.buf.reserve(self.max_cap - self.buf.len());
                 }
             }
         }
     }
 
-    #[inline]
-    fn poll_copy_with<W, F>(
+    #[inline(always)]
+    fn poll_copy_with<const PRE_INIT: bool, W, F>(
         &mut self,
         cx: &mut Context<'_>,
         writer: &mut W,
@@ -160,7 +157,7 @@ impl AdaptiveCopyBuf {
                 if let Some(err) = self.pending_read_err.take() {
                     return Poll::Ready(Err(err));
                 }
-                self.prepare_empty_buf();
+                self.prepare_empty_buf::<PRE_INIT>();
                 // Coalesce immediately-ready small/TLS-record reads (<= 16 KiB) into a single larger
                 // write, while skipping speculative extra reads once a > 16 KiB chunk arrived
                 // (avoids guaranteed `EAGAIN` syscalls and clearing Tokio's READABLE bit on TCP).
@@ -229,7 +226,7 @@ impl AdaptiveCopyBuf {
                             {
                                 let rem = self.cap - self.pos;
                                 self.buf.copy_within(self.pos..self.cap, 0);
-                                if self.pool == CopyBufPool::RelayUninit {
+                                if !PRE_INIT {
                                     self.buf.truncate(rem);
                                 }
                                 self.pos = 0;
@@ -296,7 +293,7 @@ impl AdaptiveCopyBuf {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        self.poll_copy_with(cx, writer, |cx, buf, cap, max_cap| {
+        self.poll_copy_with::<false, _, _>(cx, writer, |cx, buf, cap, max_cap| {
             let remaining = max_cap - cap;
             let spare = &mut buf.spare_capacity_mut()[..remaining];
             let mut read_buf = ReadBuf::uninit(spare);
@@ -330,7 +327,7 @@ impl AdaptiveCopyBuf {
         W: AsyncWrite + Unpin,
         F: FnMut(&mut Context<'_>, &mut [u8]) -> Poll<io::Result<usize>>,
     {
-        self.poll_copy_with(cx, writer, |cx, buf, cap, max_cap| {
+        self.poll_copy_with::<true, _, _>(cx, writer, |cx, buf, cap, max_cap| {
             read_into_slice(cx, &mut buf[cap..max_cap])
         })
     }

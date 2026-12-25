@@ -34,7 +34,10 @@ const MAX_UNFLUSHED_KEY_UPDATES: u8 = 8;
 const MAX_TX_CIPHER_BYTES: usize = 1024 * 1024;
 
 #[derive(ZeroizeOnDrop)]
-struct RecordIv([u8; 12]);
+struct RecordIv {
+    hi: [u8; 4],
+    lo: u64,
+}
 
 struct RecordCipher {
     key: LessSafeKey,
@@ -57,10 +60,12 @@ impl RecordCipher {
             _ => return None,
         };
         let iv: [u8; 12] = iv_bytes.try_into().ok()?;
+        let hi: [u8; 4] = [iv[0], iv[1], iv[2], iv[3]];
+        let lo = u64::from_be_bytes([iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10], iv[11]]);
         let unbound = UnboundKey::new(alg, key_bytes).ok()?;
         Some(Self {
             key: LessSafeKey::new(unbound),
-            iv: RecordIv(iv),
+            iv: RecordIv { hi, lo },
             seq,
         })
     }
@@ -72,12 +77,12 @@ impl RecordCipher {
             return Err(io::Error::other("TLS 1.3 record sequence number exhausted"));
         }
         self.seq = seq + 1;
-        let mut nonce = self.iv.0;
-        let seq_be = seq.to_be_bytes();
-        for i in 0..8 {
-            nonce[4 + i] ^= seq_be[i];
-        }
-        Ok(Nonce::assume_unique_for_key(nonce))
+        let lo_be = (self.iv.lo ^ seq).to_be_bytes();
+        let hi = self.iv.hi;
+        Ok(Nonce::assume_unique_for_key([
+            hi[0], hi[1], hi[2], hi[3], lo_be[0], lo_be[1], lo_be[2], lo_be[3], lo_be[4], lo_be[5],
+            lo_be[6], lo_be[7],
+        ]))
     }
 }
 
@@ -158,29 +163,19 @@ impl DirectTlsEngine {
         self.unflushed_key_updates = 0;
     }
 
-    /// Encrypts a single TLS 1.3 record (`plain` + 1-byte `inner_type` + 16-byte AEAD tag)
-    /// directly into `tx_cipher[*tx_filled..]` with zero allocations and zero intermediate copies.
-    #[inline]
-    fn seal_record_into(
+    /// Encrypts a single TLS 1.3 record into `tx_cipher[*tx_filled..]` assuming caller already
+    /// ensured `tx_cipher.len() >= *tx_filled + TLS_HEADER_LEN + plain.len() + 1 + TLS_TAG_LEN`.
+    #[inline(always)]
+    fn seal_record_unchecked_cap(
         &mut self,
         inner_type: u8,
         plain: &[u8],
-        tx_cipher: &mut Vec<u8>,
+        tx_cipher: &mut [u8],
         tx_filled: &mut usize,
     ) -> io::Result<()> {
         debug_assert!(plain.len() <= TLS_RECORD_MAX_PLAINTEXT);
         let wire_payload_len = plain.len() + 1 + TLS_TAG_LEN;
         let total_wire = TLS_HEADER_LEN + wire_payload_len;
-        let required = tx_filled.saturating_add(total_wire);
-        if required > MAX_TX_CIPHER_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "TLS 1.3 TX ciphertext buffer limit exceeded",
-            ));
-        }
-        if tx_cipher.len() < required {
-            tx_cipher.resize(required, 0);
-        }
         let hdr = [
             CONTENT_TYPE_APPLICATION_DATA,
             0x03,
@@ -205,6 +200,31 @@ impl DirectTlsEngine {
             .map_err(|_| io::Error::other("TLS 1.3 record encryption failed"))?;
         *tx_filled += total_wire;
         Ok(())
+    }
+
+    /// Encrypts a single TLS 1.3 record (`plain` + 1-byte `inner_type` + 16-byte AEAD tag)
+    /// directly into `tx_cipher[*tx_filled..]` with zero allocations and zero intermediate copies.
+    #[inline]
+    fn seal_record_into(
+        &mut self,
+        inner_type: u8,
+        plain: &[u8],
+        tx_cipher: &mut Vec<u8>,
+        tx_filled: &mut usize,
+    ) -> io::Result<()> {
+        debug_assert!(plain.len() <= TLS_RECORD_MAX_PLAINTEXT);
+        let total_wire = TLS_HEADER_LEN + plain.len() + 1 + TLS_TAG_LEN;
+        let required = tx_filled.saturating_add(total_wire);
+        if required > MAX_TX_CIPHER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS 1.3 TX ciphertext buffer limit exceeded",
+            ));
+        }
+        if tx_cipher.len() < required {
+            tx_cipher.resize(required, 0);
+        }
+        self.seal_record_unchecked_cap(inner_type, plain, tx_cipher, tx_filled)
     }
 
     /// Emits a TLS 1.3 `KeyUpdate(update_not_requested)` handshake record and advances TX keys.
@@ -247,7 +267,14 @@ impl DirectTlsEngine {
         let avail = tx_cipher.len() - *tx_filled;
         let max_plain = max_plaintext_for_cipher_space(avail);
         if max_plain == 0 {
-            tx_cipher.resize(*tx_filled + TLS_RECORD_MAX_WIRE, 0);
+            let required = tx_filled.saturating_add(TLS_RECORD_MAX_WIRE);
+            if required > MAX_TX_CIPHER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TLS 1.3 TX ciphertext buffer limit exceeded",
+                ));
+            }
+            tx_cipher.resize(required, 0);
         }
         let avail = tx_cipher.len() - *tx_filled;
         let budget = plain
@@ -261,15 +288,24 @@ impl DirectTlsEngine {
             }
             let chunk_len = (budget - offset).min(TLS_RECORD_MAX_PLAINTEXT);
             let remaining_space = tx_cipher.len() - *tx_filled;
-            if offset > 0 && remaining_space < chunk_len + TLS_RECORD_OVERHEAD {
-                break;
+            if remaining_space < chunk_len + TLS_RECORD_OVERHEAD {
+                if offset > 0 {
+                    break;
+                }
+                self.seal_record_into(
+                    CONTENT_TYPE_APPLICATION_DATA,
+                    &plain[offset..offset + chunk_len],
+                    tx_cipher,
+                    tx_filled,
+                )?;
+            } else {
+                self.seal_record_unchecked_cap(
+                    CONTENT_TYPE_APPLICATION_DATA,
+                    &plain[offset..offset + chunk_len],
+                    tx_cipher,
+                    tx_filled,
+                )?;
             }
-            self.seal_record_into(
-                CONTENT_TYPE_APPLICATION_DATA,
-                &plain[offset..offset + chunk_len],
-                tx_cipher,
-                tx_filled,
-            )?;
             offset += chunk_len;
         }
         Ok(offset)
@@ -295,7 +331,26 @@ impl DirectTlsEngine {
     /// Strips RFC 8446 §5.4 trailing zero padding and extracts `(inner_content_type, payload_len)`.
     #[inline(always)]
     pub(super) fn strip_inner_plaintext(decrypted: &[u8]) -> io::Result<(u8, usize)> {
-        let mut idx = decrypted.len();
+        let len = decrypted.len();
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS 1.3 inner plaintext missing content type",
+            ));
+        }
+        // Fast path (99.999% of TLS 1.3 records): no trailing zero padding.
+        let last = len - 1;
+        let b = decrypted[last];
+        if b != 0 {
+            if last > TLS_RECORD_MAX_PLAINTEXT {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TLS 1.3 inner plaintext exceeds maximum record size",
+                ));
+            }
+            return Ok((b, last));
+        }
+        let mut idx = last;
         while idx > 0 {
             idx -= 1;
             let b = decrypted[idx];
