@@ -52,16 +52,16 @@ tcp_connect_timeout = 10
 tls_handshake_timeout = 10
 auth_timeout = 10
 shutdown_grace_period = 5
-# io_uring = true # Auto-enabled on Linux 5.10+ for batched UDP sends (Trojan UDP + TUIC native UDP bursts; falls back automatically)
-# ktls = false # Opt-in Linux kTLS 1.3 offload (recommended only for NICs with hardware kTLS; userspace FastTlsStream direct aws-lc-rs engine is faster than software kTLS)
+# io_uring = true # Auto-enabled on Linux 5.10+ for batched UDP sends (Trojan UDP + TUIC native UDP bursts; bounded queue with automatic fallback)
+# ktls = false # Opt-in Linux kTLS 1.3 offload (bare-metal hardware kTLS NICs only; userspace FastTlsStream direct aws-lc-rs engine is faster than software kTLS and supports in-place KeyUpdate)
 
 [monitor]
 # Requires the default `monitor` Cargo feature (disabled when built with `--no-default-features`).
 enabled = false
 listen_addr = "127.0.0.1:9090"
 # auth_token = "replace-with-strong-token" # Hot-reloadable; supports Bearer and Basic auth
-refresh_interval_ms = 1000 # Hot-reloadable (min 100 ms)
-max_clients = 16
+refresh_interval_ms = 1000 # Hot-reloadable (100..=3600000 ms)
+max_clients = 16 # 1..=4096
 # Default dashboard theme (hot-reloadable; also switchable live in the browser UI):
 #   midnight (default) | obsidian | terminal | daylight | nord | mono (Mono Instrument precision monochrome sheet)
 # theme = "midnight"
@@ -69,10 +69,10 @@ max_clients = 16
 [security]
 # All [security] fields are hot-reloadable via SIGHUP.
 auto_ban_enabled = true
-max_failures = 20
-window_secs = 300
-ban_duration_secs = 900
-# whitelist = ["127.0.0.1", "::1"]
-cert_check_interval_secs = 60
+max_failures = 20 # 1..=10000
+window_secs = 300 # 1..=2592000 (30d)
+ban_duration_secs = 900 # 1..=31536000 (365d)
+# whitelist = ["127.0.0.1", "::1"] # Loopback is also implicitly exempt from auto-ban
+cert_check_interval_secs = 60 # 1..=2592000 (30d)
 # block_private_outbound = false # Set true on cloud VPSes to block SSRF to private/loopback/IMDS IPs
 # blocked_outbound_cidrs = ["169.254.169.254/32"]

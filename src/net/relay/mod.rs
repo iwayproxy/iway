@@ -109,7 +109,7 @@ where
 }
 
 /// Total bytes transferred via Linux kernel `splice(2)` zero-copy TCP relays.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "monitor"))]
 #[inline]
 pub fn splice_bytes_total() -> u64 {
     splice::total_bytes()

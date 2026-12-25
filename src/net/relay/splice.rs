@@ -5,7 +5,9 @@ mod splice_imp {
     use std::io;
     use std::mem::MaybeUninit;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    #[cfg(feature = "monitor")]
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncWriteExt, Interest};
 
     const SPLICE_COUNTER_FLUSH_BYTES: u64 = 256 * 1024;
@@ -23,6 +25,7 @@ mod splice_imp {
     const TLS_ALERT_CLOSE_NOTIFY: u8 = 0;
     const TLS_ALERT_USER_CANCELED: u8 = 90;
 
+    #[cfg(feature = "monitor")]
     static SPLICE_BYTES: AtomicU64 = AtomicU64::new(0);
 
     thread_local! {
@@ -118,6 +121,7 @@ mod splice_imp {
         }
     }
 
+    #[cfg(feature = "monitor")]
     #[inline]
     pub(in crate::net::relay) fn total_bytes() -> u64 {
         SPLICE_BYTES.load(Ordering::Relaxed)
@@ -336,6 +340,7 @@ mod splice_imp {
             if *pending > 0 {
                 let delta = *pending;
                 *pending = 0;
+                #[cfg(feature = "monitor")]
                 SPLICE_BYTES.fetch_add(delta, Ordering::Relaxed);
                 on_bytes(delta);
             }
@@ -622,7 +627,7 @@ mod splice_imp {
 }
 
 pub(super) use splice_imp::relay_one_way;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "monitor"))]
 pub(super) use splice_imp::total_bytes;
 
 #[cfg(all(test, target_os = "linux"))]
