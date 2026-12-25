@@ -14,13 +14,29 @@ env:
 
 jobs:
   build:
-    name: Build on ${{ matrix.os }}
+    name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
 
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            native: true
+            macos_arch: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            native: true
+            macos_arch: ""
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            native: true
+            macos_arch: arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            native: false
+            macos_arch: x86_64
 
     steps:
       - name: Checkout code
@@ -30,6 +46,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+          targets: ${{ matrix.target }}
 
       - name: Install dependencies (Linux/macOS only)
         if: runner.os != 'Windows'
@@ -40,9 +57,11 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
       - name: Build project
-        run: cargo build --release
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Get executable name
         id: get-executable-name
@@ -53,39 +72,52 @@ jobs:
 
       - name: Smoke-test release binary
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
+          NATIVE: ${{ matrix.native }}
+          MACOS_ARCH: ${{ matrix.macos_arch }}
         run: |
-          BIN=target/release/${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
-          if [[ -f "$BIN.exe" ]]; then BIN="$BIN.exe"; fi
-          [[ -f "$BIN" ]] || { echo "Binary not found!"; exit 1; }
-          "$BIN" --version
-          "$BIN" --check config.toml
+          BIN="target/${TARGET}/release/${EXE_NAME}"
+          if [[ -f "${BIN}.exe" ]]; then BIN="${BIN}.exe"; fi
+          [[ -f "$BIN" ]] || { echo "Binary not found: $BIN"; exit 1; }
+          if [[ -n "$MACOS_ARCH" ]]; then
+            lipo -info "$BIN"
+            lipo -info "$BIN" | grep -q "$MACOS_ARCH"
+          fi
+          if [[ "$NATIVE" == "true" ]]; then
+            "$BIN" --version
+            "$BIN" --check config.toml
+          fi
 
       - name: Package binary (Linux)
         if: runner.os == 'Linux' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         env:
           TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
           EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
         run: |
           mkdir -p release
-          cp target/release/$EXE_NAME release/
+          cp "target/${TARGET}/release/${EXE_NAME}" release/
           cp README.md config.toml release/
           cd release
-          TAR=${EXE_NAME}-x86_64-unknown-linux-gnu-${TAG}.tar.gz
-          tar -czvf $TAR $EXE_NAME README.md config.toml
-          sha256sum $TAR > $TAR.sha256sum
+          TAR="${EXE_NAME}-${TARGET}-${TAG}.tar.gz"
+          tar -czvf "$TAR" "$EXE_NAME" README.md config.toml
+          sha256sum "$TAR" > "${TAR}.sha256sum"
 
       - name: Package binary (Windows)
         if: runner.os == 'Windows' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         env:
           TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
           EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path staging, release | Out-Null
-          Copy-Item "target/release/$env:EXE_NAME.exe" -Destination "staging/" -ErrorAction Stop
+          Copy-Item "target/$env:TARGET/release/$env:EXE_NAME.exe" -Destination "staging/" -ErrorAction Stop
           Copy-Item "config.toml" -Destination "staging/" -ErrorAction Stop
           Copy-Item "README.md" -Destination "staging/" -ErrorAction Stop
-          $zipName = "$env:EXE_NAME-x86_64-pc-windows-msvc-$env:TAG.zip"
+          $zipName = "$env:EXE_NAME-$env:TARGET-$env:TAG.zip"
           Compress-Archive -Path "staging/*" -DestinationPath "release/$zipName" -Force
           Get-FileHash "release/$zipName" -Algorithm SHA256 | ForEach-Object {
             "$($_.Hash)  $zipName" | Out-File -Encoding ascii "release/$zipName.sha256sum"
@@ -95,87 +127,23 @@ jobs:
         if: runner.os == 'macOS' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         env:
           TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
           EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
         run: |
           mkdir -p release
-          cp target/release/$EXE_NAME release/
+          cp "target/${TARGET}/release/${EXE_NAME}" release/
+          xattr -c "release/${EXE_NAME}"
           cp README.md config.toml release/
           cd release
-          ARCH=$(uname -m)
-          if [ "$ARCH" = "arm64" ]; then ARCH="aarch64"; fi
-          TAR=${EXE_NAME}-${ARCH}-apple-darwin-${TAG}.tar.gz
-          tar -czvf $TAR $EXE_NAME README.md config.toml
-          shasum -a 256 $TAR > $TAR.sha256sum
+          TAR="${EXE_NAME}-${TARGET}-${TAG}.tar.gz"
+          tar -czvf "$TAR" "$EXE_NAME" README.md config.toml
+          shasum -a 256 "$TAR" > "${TAR}.sha256sum"
 
       - name: Upload artifacts
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}-${{ runner.os }}
-          path: release/
-
-  macos-universal:
-    name: Build macOS Universal Binary
-    runs-on: macos-latest
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-          targets: x86_64-apple-darwin,aarch64-apple-darwin
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-all-crates: true
-
-      - name: Get executable name
-        id: get-executable-name
-        shell: bash
-        run: |
-          PROJECT_NAME=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].name')
-          echo "EXECUTABLE_NAME=$PROJECT_NAME" >> $GITHUB_OUTPUT
-
-      - name: Build x86_64
-        run: cargo build --release --target x86_64-apple-darwin
-
-      - name: Build aarch64
-        run: cargo build --release --target aarch64-apple-darwin
-
-      - name: Combine universal binary
-        env:
-          EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
-        run: |
-          mkdir -p release
-          lipo -create -output release/$EXE_NAME \
-            target/x86_64-apple-darwin/release/$EXE_NAME \
-            target/aarch64-apple-darwin/release/$EXE_NAME
-
-      - name: Remove quarantine flag
-        env:
-          EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
-        run: |
-          xattr -c release/$EXE_NAME
-
-      - name: Package universal binary
-        env:
-          TAG: ${{ github.ref_name }}
-          EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
-        run: |
-          cp README.md config.toml release/
-          cd release
-          TAR=${EXE_NAME}-universal-apple-darwin-${TAG}.tar.gz
-          tar -czvf $TAR $EXE_NAME README.md config.toml
-          shasum -a 256 $TAR > $TAR.sha256sum
-
-      - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}-macos-universal
+          name: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}-${{ matrix.target }}
           path: release/
 
   cross:
@@ -234,7 +202,7 @@ jobs:
   release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: [build, macos-universal, cross]
+    needs: [build, cross]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
