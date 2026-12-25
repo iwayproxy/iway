@@ -195,7 +195,20 @@ return `<tr data-row-key="${esc(key)}">` +
 `${banAction}` +
 `</div></td>` +
 `</tr>`;
-}).join('') : '<tr><td class="empty" colspan="6">No matching security or failure events</td></tr>'; } if (lastRenderedHead !== headHtml) { thead.innerHTML = headHtml;
+}).join('') : '<tr><td class="empty" colspan="6">No matching security or failure events</td></tr>'; }
+const totalForTab = activeTab === 'incoming' ? incoming.length
+  : activeTab === 'outgoing' ? outgoing.length
+  : activeTab === 'closed' ? closed.length
+  : activeTab === 'clients' ? clients.length
+  : activeTab === 'users' ? users.length
+  : events.length;
+const rowsMeta = $('rows-meta');
+if (rowsMeta) {
+  rowsMeta.textContent = lastVisibleRows.length === totalForTab
+    ? `${totalForTab} ${totalForTab === 1 ? 'row' : 'rows'}`
+    : `${lastVisibleRows.length} / ${totalForTab} shown`;
+}
+if (lastRenderedHead !== headHtml) { thead.innerHTML = headHtml;
 lastRenderedHead = headHtml; } if (lastRenderedBody !== bodyHtml) { tbody.innerHTML = bodyHtml; lastRenderedBody = bodyHtml; applySelectedRow(); } };
 const applySelectedRow = () => { const rows = $('conn-tbody').querySelectorAll('tr[data-row-key]');
 rows.forEach((tr) => tr.classList.toggle('selected', Boolean(selectedRowKey && tr.dataset.rowKey === selectedRowKey))); }; const downloadFile = (filename, content, mime) => {
@@ -349,10 +362,34 @@ updateChartIndicators(); }; plot.addEventListener('pointermove', onMove); plot.a
 hoverChartKey = null; hoverRatio = null; updateChartIndicators(); }); }); const applySnapshot = (s) => { latestSnap = s;
 $('version').textContent = `v${s.version}`;
 $('commit').textContent = s.git_commit; $('commit').title = s.git_commit_full || s.git_commit; $('uptime').textContent = fmtUptime(s.uptime_secs);
-$('workers').textContent = s.worker_threads; const serversHtml = (s.servers || []).map((srv) => {
+$('workers').textContent = s.worker_threads;
+const servers = s.servers || [];
+const runningCount = servers.filter((srv) => srv.status === 'Running').length;
+if ($('servers-count')) $('servers-count').textContent = `${runningCount}/${servers.length} running`;
+const serversHtml = servers.length ? servers.map((srv) => {
 const dot = srv.status === 'Running' ? 'dot-ok' : (srv.status === 'Stopped' ? 'dot-err' : 'dot-warn');
-return `<div class="srv-pill"><span class="dot ${dot}"></span><strong>${esc(srv.name)}</strong><span class="muted">${esc(srv.listen_addr)}</span><span class="tag">${esc(srv.status)}</span></div>`;
-}).join(''); if (serversHtml !== lastServersHtml) { $('servers').innerHTML = serversHtml; lastServersHtml = serversHtml; } if (s.process) {
+return `<div class="srv-pill"><div class="srv-main"><span class="dot ${dot}"></span><strong>${esc(srv.name)}</strong></div><span class="srv-addr mono muted">${esc(srv.listen_addr)}</span><span class="tag">${esc(srv.status)}</span></div>`;
+}).join('') : '<div class="sys-empty muted">No active listeners</div>';
+if (serversHtml !== lastServersHtml) { $('servers').innerHTML = serversHtml; lastServersHtml = serversHtml; }
+const syncProtoCard = (cardId, badgeId, key, totalConns) => {
+  const card = $(cardId);
+  const badge = $(badgeId);
+  if (!card || !badge) return;
+  const match = servers.find((srv) => String(srv.name || '').toLowerCase().includes(key));
+  badge.classList.remove('running', 'stopped', 'disabled');
+  if (match) {
+    badge.textContent = match.status;
+    badge.classList.add(match.status === 'Running' ? 'running' : 'stopped');
+    card.classList.remove('is-inactive');
+  } else {
+    badge.textContent = 'Disabled';
+    badge.classList.add('disabled');
+    card.classList.toggle('is-inactive', !totalConns);
+  }
+};
+syncProtoCard('proto-tuic', 'tuic-state-badge', 'tuic', s.tuic.total_connections);
+syncProtoCard('proto-trojan', 'trojan-state-badge', 'trojan', s.trojan.total_connections);
+if (s.process) {
 $('proc-rss').textContent = s.process.rss_bytes != null ? fmtBytes(s.process.rss_bytes) : 'N/A'; $('proc-fds').textContent = s.process.open_fds != null
 ? (s.process.fd_limit != null ? `${s.process.open_fds} / ${s.process.fd_limit}` : String(s.process.open_fds))
 : 'N/A'; const fdHigh = s.process.open_fds != null && s.process.fd_limit && (s.process.open_fds / s.process.fd_limit) > 0.8;
@@ -362,15 +399,17 @@ $('dns-summary').textContent = `${rate} · ${s.dns.entries || 0} entries`;
 $('dns-pill').title = `Hits: ${s.dns.hits || 0} · Stale: ${s.dns.stale_hits || 0} · Misses: ${s.dns.misses || 0} · Neg: ${s.dns.negative_hits || 0} (${s.dns.negative_entries || 0} cached)`; } if (s.security) { const secState = s.security.auto_ban_enabled ? 'On' : 'Off';
 const aclPart = s.security.acl_blocks ? ` · ${s.security.acl_blocks} ACL` : '';
 $('sec-summary').textContent = `${secState} · ${s.security.active_bans} banned · ${s.security.banned_rejections} blocked${aclPart}`;
-$('sec-pill').classList.toggle('warn', s.security.active_bans > 0 || s.security.acl_blocks > 0); } const certsHtml = (s.certificates || []).map((cert) => { let cls = '';
+$('sec-pill').classList.toggle('warn', s.security.active_bans > 0 || s.security.acl_blocks > 0); } const certs = s.certificates || [];
+const certsHtml = certs.length ? certs.map((cert) => { let cls = '';
 let txt = 'Loaded'; if (cert.days_remaining != null) { if (cert.days_remaining < 0) { cls = ' err'; txt = 'Expired'; }
 else if (cert.days_remaining === 0) { cls = ' err'; txt = '<1d left'; }
 else if (cert.days_remaining < 3) { cls = ' err'; txt = `${cert.days_remaining}d left`; }
 else if (cert.days_remaining < 14) { cls = ' warn'; txt = `${cert.days_remaining}d left`; }
 else { txt = `${cert.days_remaining}d left`; }
 }
-return `<div class="health-pill${cls}" title="${esc(cert.path)}">${esc(cert.protocol)} Cert <strong>${esc(txt)}</strong></div>`;
-}).join(''); if (certsHtml !== lastCertsHtml) { $('cert-pills').innerHTML = certsHtml; lastCertsHtml = certsHtml; } $('total-conns').textContent = s.total_active_connections;
+return `<div class="health-pill${cls}" title="${esc(cert.path)}"><span class="hp-k">${esc(cert.protocol)} Cert</span><strong>${esc(txt)}</strong></div>`;
+}).join('') : '<div class="sys-empty muted">No TLS certificates loaded</div>';
+if (certsHtml !== lastCertsHtml) { $('cert-pills').innerHTML = certsHtml; lastCertsHtml = certsHtml; } $('total-conns').textContent = s.total_active_connections;
 $('kpi-tuic-conns').textContent = s.tuic.active_connections; $('kpi-trojan-conns').textContent = s.trojan.active_connections;
 $('tx-bps').textContent = `${fmtBytes(s.tx_bps)}/s`;
 $('rx-bps').textContent = `${fmtBytes(s.rx_bps)}/s`;
