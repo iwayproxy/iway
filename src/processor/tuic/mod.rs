@@ -247,14 +247,15 @@ impl TuicConnectionProcessor {
             }
 
             // Burst path (2..=64 datagrams): coalesce fast-path packets targeting the same
-            // initialized dual-stack session into a single `sendmmsg`/`io_uring` submission
-            // using zero-copy `Bytes::slice_ref`.
+            // initialized dual-stack session and address family into a single `sendmmsg`/`io_uring`
+            // submission using zero-copy `Bytes::slice_ref`.
             let use_io_uring = self.app.io_uring_enabled();
             let mut batch_session: Option<(u16, UdpSession, SocketAddr)> = None;
             send_batch.clear();
+            send_meta.clear();
 
-            for bytes in burst.drain(..) {
-                if let Some(fast) = parse_fast_datagram_packet(&bytes)
+            for (burst_idx, bytes) in burst.iter().enumerate() {
+                if let Some(fast) = parse_fast_datagram_packet(bytes)
                     && let Some(raw_addr) = fast.target.resolve_cached(self.app.dns())
                 {
                     let Some(remote_addr) = allow_udp_target(
@@ -284,8 +285,9 @@ impl TuicConnectionProcessor {
                     }
                     let session = &cached_session.as_ref().expect("populated above").1;
                     if session.dual_socket_if_ready().is_some() {
-                        if let Some((cur_id, _, _)) = &batch_session
-                            && *cur_id != fast.assoc_id
+                        if let Some((cur_id, _, cur_remote)) = &batch_session
+                            && (*cur_id != fast.assoc_id
+                                || cur_remote.is_ipv6() != remote_addr.is_ipv6())
                         {
                             let (prev_assoc_id, prev_session, prev_remote) =
                                 batch_session.take().expect("checked above");
@@ -293,9 +295,11 @@ impl TuicConnectionProcessor {
                                 prev_assoc_id,
                                 &prev_session,
                                 prev_remote,
+                                &burst,
                                 &mut send_batch,
                                 &mut send_meta,
                                 &connection,
+                                &self.app,
                                 use_io_uring,
                             )
                             .await;
@@ -306,18 +310,13 @@ impl TuicConnectionProcessor {
                         } else if let Some((_, _, last_remote)) = &mut batch_session {
                             *last_remote = remote_addr;
                         }
-                        let v4_fallback = if remote_addr.is_ipv6() {
-                            lookup_allowed_v4_fallback(fast.target, remote_addr, Some(&self.app))
-                        } else {
-                            None
-                        };
                         send_batch.push((
                             map_for_dual_stack(remote_addr),
                             bytes.slice_ref(fast.payload),
                         ));
                         send_meta.push(TuicUdpBatchMeta {
                             orig_remote: remote_addr,
-                            v4_fallback,
+                            burst_idx,
                         });
                         continue;
                     }
@@ -330,21 +329,19 @@ impl TuicConnectionProcessor {
                         prev_assoc_id,
                         &prev_session,
                         prev_remote,
+                        &burst,
                         &mut send_batch,
                         &mut send_meta,
                         &connection,
+                        &self.app,
                         use_io_uring,
                     )
                     .await;
                 }
-                if !self.try_handle_fast_datagram(
-                    &bytes,
-                    &context,
-                    &connection,
-                    &mut cached_session,
-                ) {
+                if !self.try_handle_fast_datagram(bytes, &context, &connection, &mut cached_session)
+                {
                     self.handle_slow_datagram(
-                        bytes,
+                        bytes.clone(),
                         &context,
                         &connection,
                         &mut cached_session,
@@ -361,13 +358,16 @@ impl TuicConnectionProcessor {
                     prev_assoc_id,
                     &prev_session,
                     prev_remote,
+                    &burst,
                     &mut send_batch,
                     &mut send_meta,
                     &connection,
+                    &self.app,
                     use_io_uring,
                 )
                 .await;
             }
+            burst.clear();
             if conn_closed {
                 break;
             }
@@ -553,15 +553,34 @@ fn try_read_datagram_nowait(
 #[derive(Clone, Copy)]
 struct TuicUdpBatchMeta {
     orig_remote: SocketAddr,
-    v4_fallback: Option<SocketAddr>,
+    burst_idx: usize,
+}
+
+/// Lazily resolves an IPv4 fallback ONLY after an IPv6 UDP send has actually returned an
+/// unreachable error; calling `lookup_allowed_v4_fallback` speculatively on the hot path
+/// would mutate the DNS cache (demoting working IPv6) and invalidate thread-local DNS caches.
+#[cold]
+fn resolve_lazy_v4_fallback(
+    burst: &[Bytes],
+    meta: TuicUdpBatchMeta,
+    app: &AppContext,
+) -> Option<SocketAddr> {
+    if !meta.orig_remote.is_ipv6() {
+        return None;
+    }
+    let raw_frame = burst.get(meta.burst_idx)?;
+    let fast = parse_fast_datagram_packet(raw_frame)?;
+    lookup_allowed_v4_fallback(fast.target, meta.orig_remote, Some(app))
 }
 
 async fn send_single_tuic_udp_with_fallback(
     assoc_id: u16,
     session: &UdpSession,
+    burst: &[Bytes],
     meta: TuicUdpBatchMeta,
     payload: &[u8],
     connection: &Arc<Connection>,
+    app: &AppContext,
 ) {
     match session.try_send_packet_fast(meta.orig_remote, payload) {
         Ok(true) => {}
@@ -578,7 +597,7 @@ async fn send_single_tuic_udp_with_fallback(
                 .await
             {
                 if crate::net::util::is_udp_unreachable_error(&err)
-                    && let Some(v4) = meta.v4_fallback
+                    && let Some(v4) = resolve_lazy_v4_fallback(burst, meta, app)
                 {
                     let _ = session
                         .send_packet(
@@ -596,7 +615,7 @@ async fn send_single_tuic_udp_with_fallback(
         }
         Err(err) => {
             if crate::net::util::is_udp_unreachable_error(&err)
-                && let Some(v4) = meta.v4_fallback
+                && let Some(v4) = resolve_lazy_v4_fallback(burst, meta, app)
             {
                 match session.try_send_packet_fast(v4, payload) {
                     Ok(true) => {}
@@ -623,15 +642,18 @@ async fn send_single_tuic_udp_with_fallback(
 }
 
 /// Flushes a coalesced batch of fast-path TUIC native UDP datagrams via `sendmmsg`/`io_uring`
-/// when `>= 2` packets are queued, or direct `try_send_packet_fast` (with `WouldBlock` + IPv4
-/// fallback) for a single packet or on batch unreachable errors.
+/// when `>= 2` packets are queued, or direct `try_send_packet_fast` (with `WouldBlock` + lazy
+/// IPv4 fallback) for a single packet or on batch unreachable errors.
+#[allow(clippy::too_many_arguments)]
 async fn flush_tuic_udp_batch(
     assoc_id: u16,
     session: &UdpSession,
     last_remote: SocketAddr,
+    burst: &[Bytes],
     send_batch: &mut Vec<(SocketAddr, Bytes)>,
     send_meta: &mut Vec<TuicUdpBatchMeta>,
     connection: &Arc<Connection>,
+    app: &AppContext,
     use_io_uring: bool,
 ) {
     if send_batch.is_empty() {
@@ -641,7 +663,10 @@ async fn flush_tuic_udp_batch(
     if send_batch.len() == 1 {
         let (_, payload) = &send_batch[0];
         let meta = send_meta[0];
-        send_single_tuic_udp_with_fallback(assoc_id, session, meta, payload, connection).await;
+        send_single_tuic_udp_with_fallback(
+            assoc_id, session, burst, meta, payload, connection, app,
+        )
+        .await;
         send_batch.clear();
         send_meta.clear();
         return;
@@ -657,14 +682,15 @@ async fn flush_tuic_udp_batch(
             session.record_tx_batch(last_remote, batch_pkts, sent as u64);
         }
         Err(err) if is_udp_unreachable_io_error(&err) => {
-            // A mixed batch may contain one unreachable IPv6 destination alongside reachable
-            // targets; replay individually with IPv4 fallback so sibling packets are preserved.
+            // Replay individually with lazy IPv4 fallback (promoting IPv4 in DNS on failure).
             debug!(
                 "TUIC batched UDP send unreachable ({err}); retrying per-packet with IPv4 fallback"
             );
             for ((_, payload), &meta) in send_batch.iter().zip(send_meta.iter()) {
-                send_single_tuic_udp_with_fallback(assoc_id, session, meta, payload, connection)
-                    .await;
+                send_single_tuic_udp_with_fallback(
+                    assoc_id, session, burst, meta, payload, connection, app,
+                )
+                .await;
             }
         }
         Err(err) => {

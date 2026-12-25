@@ -233,7 +233,13 @@ impl Packet {
                 );
                 slab.advance_mut(needed);
             }
-            on_frame(slab.split_off(start).freeze());
+            let frame = if start == 0 {
+                // Fast path: preserve remaining tail capacity in `slab` for subsequent packets.
+                slab.split().freeze()
+            } else {
+                slab.split_off(start).freeze()
+            };
+            on_frame(frame);
             return Ok(());
         }
 
@@ -293,7 +299,12 @@ impl Packet {
             }
             slab.advance_mut(total_wire);
         }
-        let mut block = slab.split_off(start).freeze();
+        let mut block = if start == 0 {
+            // Fast path: preserve remaining tail capacity in `slab` for subsequent packets.
+            slab.split().freeze()
+        } else {
+            slab.split_off(start).freeze()
+        };
         let last_idx = frag_total as usize - 1;
         for &len in &frame_lens[..last_idx] {
             on_frame(block.split_to(len));
@@ -569,5 +580,43 @@ mod tests {
             joined.extend_from_slice(&pkt.payload);
         }
         assert_eq!(joined, big);
+    }
+
+    #[test]
+    fn encode_socket_packets_into_reuses_remaining_slab_capacity_when_empty() {
+        let src: SocketAddr = "198.51.100.12:4433".parse().unwrap();
+        let mut slab = BytesMut::with_capacity(64 * 1024);
+        let payload = [0x42u8; 1200];
+
+        let mut frames = Vec::new();
+        Packet::encode_socket_packets_into(&payload, 1, 1, src, Some(1350), &mut slab, |f| {
+            frames.push(f)
+        })
+        .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(slab.is_empty());
+        // `slab.split()` must leave the remaining ~62.8 KiB of the 64 KiB slab reusable so
+        // subsequent UDP packets do not allocate a fresh 64 KiB buffer per packet.
+        assert!(
+            slab.capacity() >= 60 * 1024,
+            "expected remaining slab capacity >= 60 KiB, got {}",
+            slab.capacity()
+        );
+
+        // Multi-fragment path on empty slab must also preserve tail capacity.
+        let big = [0x24u8; 2500];
+        let cap_before = slab.capacity();
+        frames.clear();
+        Packet::encode_socket_packets_into(&big, 1, 2, src, Some(1000), &mut slab, |f| {
+            frames.push(f)
+        })
+        .unwrap();
+        assert!(frames.len() >= 3);
+        assert!(slab.is_empty());
+        assert!(
+            slab.capacity() >= cap_before - 4096 && slab.capacity() >= 50 * 1024,
+            "expected multi-fragment encode to preserve slab tail capacity, got {}",
+            slab.capacity()
+        );
     }
 }

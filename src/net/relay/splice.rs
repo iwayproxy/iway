@@ -289,6 +289,29 @@ mod splice_imp {
         }
     }
 
+    /// Non-blocking `poll(2)` check for whether the private splice pipe has at least one free
+    /// page slot (`POLLOUT`). Because `relay_one_way` is the sole writer to `pipe.write_fd()`,
+    /// a `true` result guarantees a subsequent `splice(r_sock -> pipe)` cannot fail with `EAGAIN`
+    /// due to a full pipe, so `WouldBlock` unambiguously originates from `r_sock`.
+    #[inline]
+    fn pipe_has_write_space(fd: RawFd) -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: `pfd` is a valid stack-allocated `pollfd` for a 1-element non-blocking poll.
+            let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ret >= 0 {
+                return (pfd.revents & libc::POLLOUT) != 0;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+
     pub(in crate::net::relay) async fn relay_one_way<F>(
         reader: &mut tokio::net::tcp::ReadHalf<'_>,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
@@ -362,10 +385,48 @@ mod splice_imp {
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                             if buffered == 0 {
                                 read_blocked = true;
-                            } else {
-                                pipe_read_stalled = true;
+                                break;
                             }
-                            break;
+                            if !pipe_has_write_space(pipe.write_fd()) {
+                                // Pipe page slots are genuinely full: do NOT clear `r_sock`'s
+                                // `EPOLLET` READABLE bit; resume reading once `writer` drains.
+                                pipe_read_stalled = true;
+                                break;
+                            }
+                            // Pipe has free page slots (and only this task writes to it), so
+                            // `WouldBlock` came from `r_sock` being empty. Re-check inside
+                            // `r_sock.try_io(READABLE)` so Tokio clears `EPOLLET` READABLE cleanly
+                            // and `select!` keeps filling the 1 MiB pipe while `writer` is busy.
+                            match r_sock.try_io(Interest::READABLE, || {
+                                splice_nonblocking(
+                                    r_sock.as_raw_fd(),
+                                    pipe.write_fd(),
+                                    max_pull,
+                                    libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+                                )
+                            }) {
+                                Ok(0) => {
+                                    eof = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    buffered += n;
+                                    pipe.is_empty = false;
+                                    progress.store(true, Ordering::Relaxed);
+                                }
+                                Err(retry_err) if retry_err.kind() == io::ErrorKind::WouldBlock => {
+                                    read_blocked = true;
+                                    break;
+                                }
+                                Err(retry_err) if is_splice_unsupported(&retry_err) => {
+                                    defer_probe = true;
+                                    break;
+                                }
+                                Err(retry_err) => {
+                                    flush_splice_bytes(&mut pending_splice_bytes);
+                                    return Err(retry_err);
+                                }
+                            }
                         }
                         Err(err) if is_splice_unsupported(&err) => {
                             if buffered > 0 {

@@ -88,10 +88,9 @@ mod imp {
 
     #[inline]
     fn is_transient_sendmsg_errno(errno: i32) -> bool {
-        matches!(
-            errno,
-            libc::EAGAIN | libc::EWOULDBLOCK | libc::EINTR | libc::ENOBUFS
-        )
+        // On Linux `EWOULDBLOCK` is an alias for `EAGAIN`; matching both triggers
+        // `-D unreachable-patterns`.
+        matches!(errno, libc::EAGAIN | libc::EINTR | libc::ENOBUFS)
     }
 
     /// Owns the shared `UdpSocket`, payload buffers, and single contiguous `SendMsgBlock`
