@@ -3,12 +3,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
-use chrono::{NaiveDate, TimeZone, Utc};
 use rustls::ServerConfig;
 use rustls::crypto;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
+use time::{Date, Month, Time};
 
 use crate::server::resolver::PeerAwareCertResolver;
 
@@ -398,14 +398,15 @@ fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Option<u64> {
         _ => return None,
     };
 
-    let month: u32 = rest[0..2].parse().ok()?;
-    let day: u32 = rest[2..4].parse().ok()?;
-    let hour: u32 = rest[4..6].parse().ok()?;
-    let min: u32 = rest[6..8].parse().ok()?;
-    let sec: u32 = rest[8..10].parse().ok()?;
+    let month = Month::try_from(rest[0..2].parse::<u8>().ok()?).ok()?;
+    let day: u8 = rest[2..4].parse().ok()?;
+    let hour: u8 = rest[4..6].parse().ok()?;
+    let min: u8 = rest[6..8].parse().ok()?;
+    let sec: u8 = rest[8..10].parse().ok()?;
 
-    let naive = NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, min, sec)?;
-    let ts = Utc.from_utc_datetime(&naive).timestamp();
+    let date = Date::from_calendar_date(year, month, day).ok()?;
+    let time = Time::from_hms(hour, min, sec).ok()?;
+    let ts = date.with_time(time).assume_utc().unix_timestamp();
     u64::try_from(ts).ok()
 }
 
@@ -449,18 +450,20 @@ mod tests {
 
         let cert_utc = make_cert(wrap_tlv(0x17, b"270501123045Z"));
         let ts_utc = parse_cert_not_after_unix(&cert_utc).unwrap();
-        let expected_utc = Utc
-            .with_ymd_and_hms(2027, 5, 1, 12, 30, 45)
+        let expected_utc = Date::from_calendar_date(2027, Month::May, 1)
             .unwrap()
-            .timestamp() as u64;
+            .with_time(Time::from_hms(12, 30, 45).unwrap())
+            .assume_utc()
+            .unix_timestamp() as u64;
         assert_eq!(ts_utc, expected_utc);
 
         let cert_gen = make_cert(wrap_tlv(0x18, b"20550615080000Z"));
         let ts_gen = parse_cert_not_after_unix(&cert_gen).unwrap();
-        let expected_gen = Utc
-            .with_ymd_and_hms(2055, 6, 15, 8, 0, 0)
+        let expected_gen = Date::from_calendar_date(2055, Month::June, 15)
             .unwrap()
-            .timestamp() as u64;
+            .with_time(Time::from_hms(8, 0, 0).unwrap())
+            .assume_utc()
+            .unix_timestamp() as u64;
         assert_eq!(ts_gen, expected_gen);
     }
 

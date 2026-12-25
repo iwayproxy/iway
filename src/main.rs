@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use std::{env, io::ErrorKind};
 use tracing::{error, info};
 
-use chrono::Local;
+use time::{OffsetDateTime, UtcOffset};
 use tracing_appender::{
     non_blocking::WorkerGuard,
     rolling::{self, Rotation},
@@ -44,16 +44,42 @@ fn parse_log_filter(raw: Option<&str>, default_level: LevelFilter) -> Targets {
     }
 }
 
+fn format_offset_datetime(dt: OffsetDateTime, w: &mut impl std::fmt::Write) -> std::fmt::Result {
+    let offset = dt.offset();
+    let (offset_h, offset_m, _) = offset.as_hms();
+    let sign = if offset.is_negative() { '-' } else { '+' };
+    write!(
+        w,
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}{}{:02}:{:02}",
+        dt.year(),
+        u8::from(dt.month()),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        sign,
+        offset_h.unsigned_abs(),
+        offset_m.unsigned_abs(),
+    )
+}
+
 fn init_logger() -> Option<WorkerGuard> {
-    #[derive(Clone, Copy, Default)]
-    struct LocalTime;
+    #[derive(Clone, Copy)]
+    struct LocalTime {
+        offset: UtcOffset,
+    }
 
     impl FormatTime for LocalTime {
         fn format_time(&self, w: &mut Writer<'_>) -> std::fmt::Result {
-            let ts = Local::now().format("%Y-%m-%d %H:%M:%S%:z");
-            write!(w, "{ts}")
+            format_offset_datetime(OffsetDateTime::now_utc().to_offset(self.offset), w)
         }
     }
+
+    // Capture the process local UTC offset while still single-threaded (before spawning
+    // the non-blocking log writer or Tokio worker threads), falling back to UTC if unavailable.
+    let local_time = LocalTime {
+        offset: UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC),
+    };
 
     let default_console_level = if cfg!(debug_assertions) {
         LevelFilter::DEBUG
@@ -96,7 +122,7 @@ fn init_logger() -> Option<WorkerGuard> {
                 .with_level(true)
                 .with_line_number(true)
                 .with_thread_names(true)
-                .with_timer(LocalTime)
+                .with_timer(local_time)
                 .with_filter(file_filter);
             (Some(layer), Some(guard))
         }
@@ -113,7 +139,7 @@ fn init_logger() -> Option<WorkerGuard> {
         .with_target(false)
         .with_line_number(true)
         .pretty()
-        .with_timer(LocalTime)
+        .with_timer(local_time)
         .with_filter(console_filter);
 
     tracing_subscriber::registry()
@@ -794,5 +820,33 @@ mod tests {
         assert_eq!(empty.default_level(), Some(LevelFilter::INFO));
         let invalid = parse_log_filter(Some("not=a=valid=level"), LevelFilter::WARN);
         assert_eq!(invalid.default_level(), Some(LevelFilter::WARN));
+    }
+
+    #[test]
+    fn format_offset_datetime_matches_rfc3339_space_style() {
+        let utc = time::Date::from_calendar_date(2026, time::Month::December, 25)
+            .unwrap()
+            .with_time(time::Time::from_hms(8, 16, 41).unwrap())
+            .assume_utc();
+
+        let format_with = |offset: UtcOffset| {
+            let mut buf = String::new();
+            format_offset_datetime(utc.to_offset(offset), &mut buf).unwrap();
+            buf
+        };
+
+        assert_eq!(format_with(UtcOffset::UTC), "2026-12-25 08:16:41+00:00");
+        assert_eq!(
+            format_with(UtcOffset::from_hms(8, 0, 0).unwrap()),
+            "2026-12-25 16:16:41+08:00"
+        );
+        assert_eq!(
+            format_with(UtcOffset::from_hms(-5, -30, 0).unwrap()),
+            "2026-12-25 02:46:41-05:30"
+        );
+        assert_eq!(
+            format_with(UtcOffset::from_hms(0, -30, 0).unwrap()),
+            "2026-12-25 07:46:41-00:30"
+        );
     }
 }

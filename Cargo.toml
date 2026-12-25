@@ -65,7 +65,7 @@ subtle = "2.5"
 parking_lot = "0.13.0"
 if-addrs = "0.16.0"
 
-chrono = "0.4"
+time = { version = "0.3", features = ["local-offset"] }
 axum = { version = "0.8", optional = true, default-features = false, features = [
     "http1",
     "json",
@@ -88,7 +88,7 @@ flate2 = { version = "1", optional = true, default-features = false, features = 
 tar = { version = "0.4", optional = true, default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-zip = { version = "2", optional = true, default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", optional = true, default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"
