@@ -4,6 +4,7 @@ pub(crate) mod fast_tls;
 pub(crate) mod io_uring_engine;
 pub(crate) mod ktls;
 pub(crate) mod local_ip;
+pub(crate) mod quic_bpf;
 pub(crate) mod quic_cc;
 pub(crate) mod quic_udp;
 pub(crate) mod relay;

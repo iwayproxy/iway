@@ -169,29 +169,132 @@ fn is_private_or_reserved_v6(v6: Ipv6Addr) -> bool {
             )))
 }
 
-/// Runtime outbound IP access control policy.
+/// Case-insensitive exact or suffix domain matcher (e.g. `"example.com"`, `"*.example.com"`,
+/// `".example.com"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomainRule {
+    Exact(String),
+    Suffix(String),
+}
+
+impl DomainRule {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim().trim_end_matches('.');
+        if trimmed.is_empty() {
+            bail!("Domain rule must not be empty");
+        }
+        let (is_suffix, body) = if let Some(rest) = trimmed.strip_prefix("*.") {
+            (true, rest)
+        } else if let Some(rest) = trimmed.strip_prefix('.') {
+            (true, rest)
+        } else {
+            (false, trimmed)
+        };
+        if body.is_empty()
+            || body.contains('*')
+            || body.contains(char::is_whitespace)
+            || body.starts_with('.')
+            || body.ends_with('.')
+        {
+            bail!("Invalid domain pattern '{raw}'");
+        }
+        let lowered = body.to_ascii_lowercase();
+        Ok(if is_suffix {
+            Self::Suffix(lowered)
+        } else {
+            Self::Exact(lowered)
+        })
+    }
+
+    #[inline]
+    pub fn matches(&self, host: &str) -> bool {
+        let normalized = host.trim().trim_end_matches('.');
+        match self {
+            Self::Exact(pat) => normalized.eq_ignore_ascii_case(pat),
+            Self::Suffix(suffix) => {
+                if normalized.len() < suffix.len() {
+                    return false;
+                }
+                if normalized.len() == suffix.len() {
+                    return normalized.eq_ignore_ascii_case(suffix);
+                }
+                let split_at = normalized.len() - suffix.len();
+                normalized.as_bytes()[split_at - 1] == b'.'
+                    && normalized[split_at..].eq_ignore_ascii_case(suffix)
+            }
+        }
+    }
+}
+
+/// Runtime outbound IP & domain access control policy.
 #[derive(Debug, Clone, Default)]
 pub struct OutboundAcl {
     block_private: bool,
     blocked_cidrs: Vec<IpCidr>,
+    direct_cidrs: Vec<IpCidr>,
+    blocked_domains: Vec<DomainRule>,
+    direct_domains: Vec<DomainRule>,
 }
 
 impl OutboundAcl {
     pub fn from_raw(block_private: bool, cidrs: &[String]) -> Result<Self> {
-        let mut parsed = Vec::with_capacity(cidrs.len());
-        for raw in cidrs {
-            parsed.push(raw.parse::<IpCidr>()?);
+        Self::from_policies(block_private, cidrs, &[], &[], &[])
+    }
+
+    pub fn from_policies(
+        block_private: bool,
+        blocked_cidrs: &[String],
+        direct_cidrs: &[String],
+        blocked_domains: &[String],
+        direct_domains: &[String],
+    ) -> Result<Self> {
+        let mut parsed_blocked = Vec::with_capacity(blocked_cidrs.len());
+        for raw in blocked_cidrs {
+            parsed_blocked.push(raw.parse::<IpCidr>()?);
+        }
+        let mut parsed_direct = Vec::with_capacity(direct_cidrs.len());
+        for raw in direct_cidrs {
+            parsed_direct.push(raw.parse::<IpCidr>()?);
+        }
+        let mut parsed_blocked_doms = Vec::with_capacity(blocked_domains.len());
+        for raw in blocked_domains {
+            parsed_blocked_doms.push(DomainRule::parse(raw)?);
+        }
+        let mut parsed_direct_doms = Vec::with_capacity(direct_domains.len());
+        for raw in direct_domains {
+            parsed_direct_doms.push(DomainRule::parse(raw)?);
         }
         Ok(Self {
             block_private,
-            blocked_cidrs: parsed,
+            blocked_cidrs: parsed_blocked,
+            direct_cidrs: parsed_direct,
+            blocked_domains: parsed_blocked_doms,
+            direct_domains: parsed_direct_doms,
         })
     }
 
-    /// Fast check: returns `true` immediately when no rules are configured.
+    /// Fast check: returns `true` immediately when no blocking rules are configured.
     #[inline]
     pub fn is_permissive(&self) -> bool {
-        !self.block_private && self.blocked_cidrs.is_empty()
+        !self.block_private && self.blocked_cidrs.is_empty() && self.blocked_domains.is_empty()
+    }
+
+    #[inline]
+    pub fn is_domain_blocked(&self, host: &str) -> bool {
+        if self.blocked_domains.is_empty() {
+            return false;
+        }
+        if self.direct_domains.iter().any(|r| r.matches(host)) {
+            return false;
+        }
+        self.blocked_domains.iter().any(|r| r.matches(host))
+    }
+
+    #[inline]
+    fn matches_direct_cidr(&self, raw: IpAddr, canonical: IpAddr) -> bool {
+        self.direct_cidrs
+            .iter()
+            .any(|cidr| cidr.contains_with_canonical(raw, canonical))
     }
 
     #[inline]
@@ -207,7 +310,10 @@ impl OutboundAcl {
     #[inline]
     fn check_allowed(&self, ip: IpAddr) -> Option<(IpAddr, Option<bool>)> {
         let canonical = ip.to_canonical();
-        if self.is_permissive() {
+        if !self.block_private && self.blocked_cidrs.is_empty() {
+            return Some((canonical, None));
+        }
+        if !self.direct_cidrs.is_empty() && self.matches_direct_cidr(ip, canonical) {
             return Some((canonical, None));
         }
         if self.block_private && is_private_or_reserved_canonical(canonical) {
@@ -327,6 +433,14 @@ impl OutboundAclSlot {
         Some(crate::net::util::normalize_local_addr(addr))
     }
 
+    #[inline(always)]
+    pub fn is_domain_blocked(&self, host: &str) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        self.acl.load().is_domain_blocked(host)
+    }
+
     pub fn filter_allowed_addrs(&self, mut addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
         if addrs.is_empty() {
             return Ok(addrs);
@@ -443,5 +557,31 @@ mod tests {
         let block_all_v6: IpCidr = "::/0".parse().unwrap();
         assert!(block_all_v6.contains("::ffff:1.2.3.4".parse().unwrap()));
         assert!(!block_all_v6.contains("1.2.3.4".parse().unwrap()));
+    }
+
+    #[test]
+    fn domain_routing_and_direct_cidr_overrides_work() {
+        let acl = OutboundAcl::from_policies(
+            true,
+            &["198.51.100.0/24".into()],
+            &["10.42.0.0/16".into()],
+            &["ads.example.com".into(), "*.tracking.example".into()],
+            &["allow.tracking.example".into()],
+        )
+        .unwrap();
+
+        // Domain rules (case-insensitive, trailing dot normalized, direct overrides block)
+        assert!(acl.is_domain_blocked("ads.example.com"));
+        assert!(acl.is_domain_blocked("ADS.EXAMPLE.COM."));
+        assert!(!acl.is_domain_blocked("sub.ads.example.com"));
+        assert!(acl.is_domain_blocked("tracking.example"));
+        assert!(acl.is_domain_blocked("pixel.tracking.example"));
+        assert!(!acl.is_domain_blocked("nottracking.example"));
+        assert!(!acl.is_domain_blocked("allow.tracking.example"));
+
+        // Direct CIDR overrides block_private_outbound
+        assert!(!acl.is_blocked("10.42.1.5".parse().unwrap()));
+        assert!(acl.is_blocked("10.43.1.5".parse().unwrap()));
+        assert!(acl.is_blocked("198.51.100.9".parse().unwrap()));
     }
 }

@@ -18,11 +18,11 @@ use tracing::debug;
 
 use crate::common::{ActivityTracker, FxBuildHasher};
 use crate::config::DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION;
-use crate::metrics::{ActiveGuard, IncomingConnEntry, OutgoingConnGuard, ServerMetrics};
+use crate::metrics::{ActiveGuard, IncomingConnEntry, OutgoingConnGuard, ServerMetrics, UserStats};
 use crate::net::udp_batch::{RecvBatchControl, UdpRecvBatch};
 use crate::net::util::{
-    ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets,
-    is_transient_udp_recv_error, unmap_ipv4_mapped,
+    OutboundBindConfig, ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES,
+    bind_proxy_udp_sockets_with_bind, is_transient_udp_recv_error, unmap_ipv4_mapped,
 };
 use crate::processor::tuic::reassembly::FragmentStore;
 use crate::protocol::tuic::{address::Address, command::packet::Packet};
@@ -61,6 +61,8 @@ struct UdpSessionInner {
     registry: Option<Weak<UdpSessionMap>>,
     metrics: Option<Arc<ServerMetrics>>,
     outgoing: Option<OutgoingConnGuard>,
+    user: Option<Arc<UserStats>>,
+    outbound_bind: Option<Arc<OutboundBindConfig>>,
     _session_guard: Option<ActiveGuard>,
     global_permit: Mutex<Option<OwnedSemaphorePermit>>,
     recv_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -135,11 +137,27 @@ impl UdpSession {
                 registry: None,
                 metrics,
                 outgoing,
+                user: None,
+                outbound_bind: None,
                 _session_guard: session_guard,
                 global_permit: Mutex::new(None),
                 recv_tasks: Mutex::new(Vec::new()),
             }),
         }
+    }
+
+    pub fn with_user(mut self, user: Option<Arc<UserStats>>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.user = user;
+        }
+        self
+    }
+
+    pub fn with_outbound_bind(mut self, bind: Option<Arc<OutboundBindConfig>>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.outbound_bind = bind;
+        }
+        self
     }
 
     pub(crate) fn with_registry(mut self, registry: Weak<UdpSessionMap>) -> Self {
@@ -235,6 +253,9 @@ impl UdpSession {
                 .record_udp_tx(packets, bytes, self.inner.outgoing.as_ref());
         } else if let Some(outgoing) = &self.inner.outgoing {
             outgoing.add_tx(bytes);
+        }
+        if let Some(user) = &self.inner.user {
+            user.add_tx(bytes);
         }
     }
 
@@ -404,7 +425,13 @@ async fn init_persistent_sockets(
     relay_mode: UdpRelayMode,
     connection: Arc<Connection>,
 ) -> anyhow::Result<ProxyUdpSockets> {
-    let sockets = bind_proxy_udp_sockets(UDP_PROXY_SOCKET_BUF_BYTES)?;
+    let default_bind = OutboundBindConfig::default();
+    let bind = session
+        .inner
+        .outbound_bind
+        .as_deref()
+        .unwrap_or(&default_bind);
+    let sockets = bind_proxy_udp_sockets_with_bind(UDP_PROXY_SOCKET_BUF_BYTES, bind)?;
     let mut handles = Vec::new();
     sockets.for_each_socket(|socket| {
         handles.push(tokio::spawn(run_udp_recv_loop(
@@ -637,6 +664,10 @@ async fn run_udp_recv_loop(
                 );
             } else if let Some(outgoing) = &session.inner.outgoing {
                 outgoing.add_rx(burst_bytes);
+            }
+            if let Some(user) = &session.inner.user {
+                user.add_rx(burst_bytes);
+                user.pace(burst_bytes).await;
             }
         }
 

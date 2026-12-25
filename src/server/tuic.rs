@@ -1,13 +1,14 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::authenticate::tuic::TuicAuthenticationManager;
 use crate::common::SecretBytes;
 use crate::config::TuicCongestionControl;
 use crate::metrics::ClientEventKind;
+use crate::net::quic_bpf::TaggedCidGenerator;
 use crate::net::quic_cc::TuicBbrConfig;
 use crate::net::quic_udp::wrap_fast_quic_udp_socket;
 use crate::net::util::bind_tuned_udp_socket_with_reuse_port;
@@ -18,8 +19,8 @@ use crate::runtime::AppContext;
 use crate::server::tls::{StagedTlsReload, TlsCertManager, build_quic_tls_server_config};
 
 use super::{
-    ServerStatus, bind_reuse_port_shards, drain_connections, join_all_first_error,
-    wait_for_connection_slot,
+    ServerStatus, bind_reuse_port_shards, drain_connections, drain_connections_for_upgrade,
+    join_all_first_error, wait_for_connection_slot,
 };
 
 use anyhow::{Context, Error, Result, bail};
@@ -34,6 +35,11 @@ pub struct TuicServer {
     socket: SocketAddr,
     udp_endpoints: usize,
     allow_reuse_port: bool,
+    quic_generation: u8,
+    quic_dual_gen_upgrade: bool,
+    cbpf_active: bool,
+    #[cfg(target_os = "linux")]
+    cbpf_control_sock: Option<std::net::UdpSocket>,
     congestion_control: TuicCongestionControl,
     eps: Vec<Endpoint>,
     certs: TlsCertManager,
@@ -49,6 +55,8 @@ impl TuicServer {
         shutdown: CancellationToken,
         app: Arc<AppContext>,
         allow_reuse_port: bool,
+        quic_generation: u8,
+        quic_dual_gen_upgrade: bool,
     ) -> Result<Self, Error> {
         let socket: SocketAddr = config
             .tuic()
@@ -81,6 +89,7 @@ impl TuicServer {
             .max_sessions
             .saturating_mul(4)
             .clamp(1024, 16_384);
+        let accept_stop = shutdown.child_token();
         let accept_ctx = Arc::new(TuicAcceptContext {
             processor,
             udp: udp_settings,
@@ -90,6 +99,8 @@ impl TuicServer {
             connection_handshake_timeout: config.runtime().tls_handshake_timeout(),
             auth_timeout: config.runtime().auth_timeout(),
             shutdown_grace_period: config.runtime().shutdown_grace_period(),
+            accept_stop,
+            upgrade_drain_timeout_ms: AtomicU64::new(0),
             shutdown,
             app,
         });
@@ -99,6 +110,11 @@ impl TuicServer {
             socket,
             udp_endpoints: config.tuic().udp_endpoints().max(1),
             allow_reuse_port,
+            quic_generation: quic_generation & 1,
+            quic_dual_gen_upgrade,
+            cbpf_active: false,
+            #[cfg(target_os = "linux")]
+            cbpf_control_sock: None,
             congestion_control: config.tuic().congestion_control(),
             eps: Vec::new(),
             certs: TlsCertManager::new(
@@ -152,6 +168,8 @@ struct TuicAcceptContext {
     connection_handshake_timeout: Duration,
     auth_timeout: Duration,
     shutdown_grace_period: Duration,
+    accept_stop: CancellationToken,
+    upgrade_drain_timeout_ms: AtomicU64,
     shutdown: CancellationToken,
     app: Arc<AppContext>,
 }
@@ -163,7 +181,7 @@ async fn run_accept_loop(endpoint: Endpoint, ctx: Arc<TuicAcceptContext>) -> Res
         if !wait_for_connection_slot(
             &ctx.connection_slots,
             &mut connections,
-            &ctx.shutdown,
+            &ctx.accept_stop,
             "TUIC v5",
         )
         .await
@@ -173,7 +191,7 @@ async fn run_accept_loop(endpoint: Endpoint, ctx: Arc<TuicAcceptContext>) -> Res
 
         let incoming = tokio::select! {
             biased;
-            _ = ctx.shutdown.cancelled() => break,
+            _ = ctx.accept_stop.cancelled() => break,
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result {
                     debug!("TUIC connection task failed: {}", error);
@@ -214,8 +232,20 @@ async fn run_accept_loop(endpoint: Endpoint, ctx: Arc<TuicAcceptContext>) -> Res
         });
     }
 
-    ctx.shutdown.cancel();
-    drain_connections(&mut connections, ctx.shutdown_grace_period, "TUIC v5").await;
+    let upgrade_drain_ms = ctx.upgrade_drain_timeout_ms.load(Ordering::Acquire);
+    if upgrade_drain_ms > 0 && !ctx.shutdown.is_cancelled() {
+        drain_connections_for_upgrade(
+            &mut connections,
+            Duration::from_millis(upgrade_drain_ms),
+            &ctx.shutdown,
+            ctx.shutdown_grace_period,
+            "TUIC v5",
+        )
+        .await;
+    } else {
+        ctx.shutdown.cancel();
+        drain_connections(&mut connections, ctx.shutdown_grace_period, "TUIC v5").await;
+    }
     Ok(())
 }
 
@@ -593,6 +623,9 @@ impl TuicServer {
 
         const QUIC_UDP_SOCKET_BUF_BYTES: usize = 16 * 1024 * 1024;
         let cc_mode = self.congestion_control;
+        let quic_gen = self.quic_generation;
+        #[cfg(target_os = "linux")]
+        let mut control_sock: Option<std::net::UdpSocket> = None;
         let eps = bind_reuse_port_shards(
             self.udp_endpoints,
             self.socket,
@@ -607,6 +640,10 @@ impl TuicServer {
                 )
                 .with_context(|| format!("Failed to bind TUIC UDP socket #{idx} on {bind_addr}"))?;
                 let resolved = std_socket.local_addr().ok();
+                #[cfg(target_os = "linux")]
+                if idx == 0 && reuse_port {
+                    control_sock = std_socket.try_clone().ok();
+                }
                 if idx == 0 {
                     let sock_ref = socket2::SockRef::from(&std_socket);
                     if let (Ok(rcv), Ok(snd)) =
@@ -628,8 +665,12 @@ impl TuicServer {
                         }
                     }
                 }
+                let mut ep_cfg = build_tuic_endpoint_config()?;
+                if reuse_port {
+                    ep_cfg.cid_generator(move || Box::new(TaggedCidGenerator::new(quic_gen, idx)));
+                }
                 let ep = Endpoint::new_with_abstract_socket(
-                    build_tuic_endpoint_config()?,
+                    ep_cfg,
                     Some(config.clone()),
                     wrap_fast_quic_udp_socket(std_socket)?,
                     Arc::new(TokioRuntime),
@@ -637,6 +678,40 @@ impl TuicServer {
                 Ok((ep, resolved))
             },
         )?;
+
+        #[cfg(target_os = "linux")]
+        if let Some(ctrl) = control_sock {
+            use std::os::fd::AsRawFd;
+            let shards = eps.len() as u32;
+            let prog = if self.quic_dual_gen_upgrade {
+                let old_gen = self.quic_generation ^ 1;
+                crate::net::quic_bpf::build_dual_gen_filter(shards, old_gen)
+            } else {
+                crate::net::quic_bpf::build_single_gen_filter(shards)
+            };
+            match crate::net::quic_bpf::attach_reuseport_cbpf(ctrl.as_raw_fd(), &prog) {
+                Ok(()) => {
+                    self.cbpf_active = true;
+                    self.cbpf_control_sock = Some(ctrl);
+                    info!(
+                        "[TUIC v5] Attached unprivileged Linux SO_ATTACH_REUSEPORT_CBPF DCID filter (shards={}, gen={}, dual_gen={})",
+                        shards, self.quic_generation, self.quic_dual_gen_upgrade
+                    );
+                }
+                Err(err) => {
+                    self.cbpf_active = false;
+                    self.cbpf_control_sock = None;
+                    debug!(
+                        "[TUIC v5] SO_ATTACH_REUSEPORT_CBPF unavailable ({err}); using standard SO_REUSEPORT"
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self.quic_dual_gen_upgrade;
+            self.cbpf_active = false;
+        }
 
         let local_addr = eps[0].local_addr().unwrap_or(self.socket);
         self.eps = eps;
@@ -686,11 +761,91 @@ impl TuicServer {
         self.stop_with_reason(b"Server shutdown").await
     }
 
-    /// Gracefully closes active QUIC connections with an explicit `"Server upgrading"` reason
-    /// and releases UDP sockets immediately so clients reconnect to the replacement worker
-    /// without waiting for idle timeouts.
-    pub(super) async fn stop_for_upgrade(&mut self) -> Result<Instant, Error> {
-        self.stop_with_reason(b"Server upgrading").await
+    /// Re-attaches the steady-state single-generation Linux cBPF filter once any draining
+    /// predecessor worker has exited (or a failed upgrade rolled back).
+    pub(super) fn reattach_solo_cbpf(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.cbpf_active
+            && let Some(ctrl) = &self.cbpf_control_sock
+        {
+            use std::os::fd::AsRawFd;
+            let shards = self.eps.len().max(1) as u32;
+            let prog = crate::net::quic_bpf::build_single_gen_filter(shards);
+            match crate::net::quic_bpf::attach_reuseport_cbpf(ctrl.as_raw_fd(), &prog) {
+                Ok(()) => {
+                    self.quic_dual_gen_upgrade = false;
+                    info!(
+                        "[TUIC v5] Switched SO_ATTACH_REUSEPORT_CBPF to steady-state single-generation filter (shards={}, gen={})",
+                        shards, self.quic_generation
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        "[TUIC v5] Failed to switch SO_ATTACH_REUSEPORT_CBPF to solo mode: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Drains active TUIC connections during a rolling upgrade:
+    /// - When Linux cBPF DCID routing is active: stops accepting new handshakes while keeping
+    ///   100% of established 1-RTT QUIC connections alive until they drain (bounded by
+    ///   `drain_timeout` or `SIGTERM`), then drops UDP sockets in reverse order (`K-1..=0`)
+    ///   so the replacement worker's shards land in exact slots `0..K-1`.
+    /// - Otherwise (macOS, Windows, restricted container): sends graceful `CONNECTION_CLOSE`
+    ///   (`"Server upgrading"`) and releases UDP sockets immediately so clients reconnect cleanly.
+    pub(super) async fn drain_for_upgrade(
+        &mut self,
+        drain_timeout: Duration,
+    ) -> Result<Instant, Error> {
+        if !self.cbpf_active {
+            return self.stop_with_reason(b"Server upgrading").await;
+        }
+        let instant = Instant::now();
+        if matches!(self.status, ServerStatus::Stopped(_)) {
+            return Ok(instant);
+        }
+
+        info!(
+            "[TUIC v5] Entering zero-drop cBPF upgrade drain mode (max {:?}); established 1-RTT QUIC connections preserved",
+            drain_timeout
+        );
+        let timeout_ms = drain_timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.accept_ctx
+            .upgrade_drain_timeout_ms
+            .store(timeout_ms, Ordering::Release);
+        self.accept_ctx.accept_stop.cancel();
+        self.status = ServerStatus::Stopped(instant);
+        self.accept_ctx
+            .app
+            .metrics()
+            .set_server_status(self.name, "Draining");
+
+        join_all_first_error(
+            self.accept_tasks.drain(..),
+            "TUIC accept loop task failed during upgrade drain",
+        )
+        .await?;
+
+        self.accept_ctx.shutdown.cancel();
+        #[cfg(target_os = "linux")]
+        {
+            self.cbpf_control_sock = None;
+        }
+        // Close and drop endpoints in REVERSE order (`K-1` down to `0`) so Linux's
+        // `reuseport_detach_sock` (`socks[i] = socks[--num_socks]`) moves the new worker's
+        // shards `K..2K-1` into exact slots `0..K-1` without permuting shard indices.
+        while let Some(ep) = self.eps.pop() {
+            ep.close(0u32.into(), b"Server upgrading");
+            drop(ep);
+        }
+        self.accept_ctx
+            .app
+            .metrics()
+            .set_server_status(self.name, "Stopped");
+        info!("[TUIC v5] Zero-drop upgrade drain completed");
+        Ok(Instant::now())
     }
 
     async fn stop_with_reason(&mut self, close_reason: &[u8]) -> Result<Instant, Error> {
@@ -707,14 +862,20 @@ impl TuicServer {
             .set_server_status(self.name, "Stopped");
         self.accept_ctx.shutdown.cancel();
 
+        #[cfg(target_os = "linux")]
+        {
+            self.cbpf_control_sock = None;
+        }
         for ep in &self.eps {
             ep.close(0u32.into(), close_reason);
         }
         if !self.eps.is_empty() {
             info!("TUIC endpoint(s) closed");
         }
-        self.eps.clear();
         join_all_first_error(self.accept_tasks.drain(..), "TUIC accept loop task failed").await?;
+        while let Some(ep) = self.eps.pop() {
+            drop(ep);
+        }
         Ok(Instant::now())
     }
 

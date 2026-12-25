@@ -1168,8 +1168,7 @@ password = "{password}"
 
     let reuse_opts = || ServerOptions {
         allow_reuse_port: true,
-        #[cfg(feature = "monitor")]
-        updater: None,
+        ..ServerOptions::default()
     };
 
     let old_mgr = Arc::new(

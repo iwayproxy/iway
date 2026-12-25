@@ -20,6 +20,7 @@ macro_rules! config_getters {
 }
 
 mod monitor;
+mod outbound;
 mod runtime;
 mod security;
 mod trojan;
@@ -35,6 +36,7 @@ use std::path::Path;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 pub use monitor::MonitorConfig;
+pub use outbound::OutboundConfig;
 pub use runtime::{RuntimeConfig, UdpSessionConfig};
 pub use security::SecurityConfig;
 pub use trojan::TrojanConfig;
@@ -126,6 +128,12 @@ pub(super) fn validate_tls_endpoint(
 pub struct UserConfig {
     uuid: String,
     password: SecretString,
+    /// Optional maximum concurrent connections allowed for this user (`None` = unlimited).
+    #[serde(default)]
+    max_connections: Option<usize>,
+    /// Optional aggregate bandwidth cap in bytes/sec for this user (`None` = unlimited).
+    #[serde(default)]
+    max_bytes_per_sec: Option<u64>,
 }
 
 impl UserConfig {
@@ -135,6 +143,32 @@ impl UserConfig {
 
     pub fn password(&self) -> &str {
         self.password.as_str()
+    }
+
+    pub fn max_connections(&self) -> Option<usize> {
+        self.max_connections
+    }
+
+    pub fn max_bytes_per_sec(&self) -> Option<u64> {
+        self.max_bytes_per_sec
+    }
+
+    pub(super) fn validate_limits(&self, section: &str) -> Result<()> {
+        if let Some(max_conns) = self.max_connections {
+            ensure_nonzero(
+                &format!("[{section}.users] ({}).max_connections", self.uuid),
+                max_conns as u64,
+            )?;
+        }
+        if let Some(max_bps) = self.max_bytes_per_sec
+            && max_bps < 1024
+        {
+            bail!(
+                "[{section}.users] ({}).max_bytes_per_sec must be >= 1024 bytes/s when set",
+                self.uuid
+            );
+        }
+        Ok(())
     }
 }
 
@@ -147,6 +181,7 @@ pub struct Config {
     runtime: RuntimeConfig,
     monitor: MonitorConfig,
     security: SecurityConfig,
+    outbound: OutboundConfig,
 }
 
 impl Config {
@@ -157,6 +192,7 @@ impl Config {
         ref runtime -> &RuntimeConfig;
         ref monitor -> &MonitorConfig;
         ref security -> &SecurityConfig;
+        ref outbound -> &OutboundConfig;
     }
 
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
@@ -220,6 +256,7 @@ impl Config {
         self.tuic.validate()?;
         self.monitor.validate()?;
         self.security.validate()?;
+        self.outbound.validate()?;
         self.udp_session.validate()?;
         self.runtime.validate()?;
         Ok(())
@@ -296,6 +333,8 @@ mod tests {
         config.tuic.users = vec![UserConfig {
             uuid: "not-a-uuid".to_string(),
             password: "password".into(),
+            max_connections: None,
+            max_bytes_per_sec: None,
         }];
 
         let error = config.validate().unwrap_err();
@@ -307,6 +346,8 @@ mod tests {
         let user = UserConfig {
             uuid: "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b".to_string(),
             password: "super-secret-password".into(),
+            max_connections: None,
+            max_bytes_per_sec: None,
         };
         let debug_str = format!("{user:?}");
         assert!(!debug_str.contains("super-secret-password"));
@@ -533,5 +574,52 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_outbound_config_and_per_user_limits() {
+        let valid: Config = toml::from_str(
+            r#"
+[tuic]
+enabled = true
+[[tuic.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "pw"
+max_connections = 16
+max_bytes_per_sec = 1048576
+
+[outbound]
+bind_v4 = "127.0.0.1"
+bind_v6 = "::1"
+bind_interface = "lo0"
+blocked_domains = ["*.ads.example", "bad.example"]
+direct_domains = ["ok.ads.example"]
+direct_cidrs = ["10.0.0.0/8"]
+"#,
+        )
+        .unwrap();
+        assert!(valid.validate().is_ok());
+
+        let bad_rate: Config = toml::from_str(
+            r#"
+[tuic]
+enabled = true
+[[tuic.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "pw"
+max_bytes_per_sec = 512
+"#,
+        )
+        .unwrap();
+        assert!(bad_rate.validate().is_err());
+
+        let bad_domain: Config = toml::from_str(
+            r#"
+[outbound]
+blocked_domains = ["bad.*.example"]
+"#,
+        )
+        .unwrap();
+        assert!(bad_domain.validate().is_err());
     }
 }

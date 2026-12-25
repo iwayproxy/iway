@@ -1,0 +1,55 @@
+# Production systemd service unit for iWay
+#
+# Quick install:
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin iway
+#   sudo install -d -o iway -g iway -m 0755 /opt/iway /etc/iway /var/log/iway
+#   sudo install -o iway -g iway -m 0755 iway /opt/iway/iway
+#   sudo install -o iway -g iway -m 0600 config.toml /etc/iway/config.toml
+#   sudo cp deploy/iway.service /etc/systemd/system/iway.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now iway
+#
+# Hot-reload users, TLS certs, fallback_addr, ACL/routing, and monitor settings:
+#   sudo systemctl reload iway
+
+[Unit]
+Description=iWay High-Performance TUIC v5 & Trojan Proxy Server
+Documentation=https://github.com/iwayproxy/iway
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=iway
+Group=iway
+WorkingDirectory=/etc/iway
+Environment=IWAY_LOG_DIR=/var/log/iway
+Environment=RUST_LOG=info
+
+ExecStartPre=/opt/iway/iway --check /etc/iway/config.toml
+ExecStart=/opt/iway/iway /etc/iway/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=330s
+LimitNOFILE=1048576
+
+# CAP_NET_BIND_SERVICE: bind port 443 without root
+# CAP_NET_ADMIN: allow SO_RCVBUFFORCE / SO_SNDBUFFORCE (16 MiB UDP buffers) and SO_BINDTODEVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+
+# Hardening (ReadWritePaths includes /opt/iway so Monitor one-click self-update works;
+# remove /opt/iway from ReadWritePaths if you prefer immutable external package upgrades)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ReadOnlyPaths=/etc/iway
+ReadWritePaths=/opt/iway /var/log/iway
+
+[Install]
+WantedBy=multi-user.target

@@ -9,12 +9,15 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
+use arc_swap::ArcSwap;
+
 use crate::config::{RuntimeConfig, SecurityConfig};
 use crate::metrics::{
     ClientEventKind, MetricsSnapshot, PrometheusSnapshot, ServerMetrics, StatusPayload,
 };
 use crate::net::acl::OutboundAcl;
 use crate::net::dns::DnsResolver;
+use crate::net::util::OutboundBindConfig;
 use crate::security::SecurityManager;
 
 /// Shared per-instance runtime services owned by a `ServerManager` and passed to
@@ -23,6 +26,7 @@ pub struct AppContext {
     metrics: Arc<ServerMetrics>,
     security: Arc<SecurityManager>,
     dns: Arc<DnsResolver>,
+    outbound_bind: ArcSwap<OutboundBindConfig>,
     ktls_enabled: bool,
     io_uring_enabled: bool,
 }
@@ -39,6 +43,7 @@ impl AppContext {
             metrics: Arc::new(ServerMetrics::new()),
             security: Arc::new(SecurityManager::new()),
             dns: Arc::new(DnsResolver::new()),
+            outbound_bind: ArcSwap::from_pointee(OutboundBindConfig::default()),
             ktls_enabled: false,
             io_uring_enabled: false,
         }
@@ -53,6 +58,7 @@ impl AppContext {
             metrics: Arc::new(ServerMetrics::new()),
             security: Arc::new(SecurityManager::new()),
             dns: Arc::new(DnsResolver::new()),
+            outbound_bind: ArcSwap::from_pointee(OutboundBindConfig::default()),
             ktls_enabled,
             io_uring_enabled,
         }
@@ -67,6 +73,7 @@ impl AppContext {
             metrics,
             security,
             dns,
+            outbound_bind: ArcSwap::from_pointee(OutboundBindConfig::default()),
             ktls_enabled: false,
             io_uring_enabled: false,
         }
@@ -99,6 +106,15 @@ impl AppContext {
 
     pub fn install_outbound_acl(&self, acl: OutboundAcl) {
         self.security.install_outbound_acl(acl);
+    }
+
+    pub fn install_outbound_bind(&self, bind: OutboundBindConfig) {
+        self.outbound_bind.store(Arc::new(bind));
+    }
+
+    #[inline]
+    pub fn outbound_bind(&self) -> Arc<OutboundBindConfig> {
+        self.outbound_bind.load_full()
     }
 
     pub fn configure_security(&self, cfg: &SecurityConfig) {

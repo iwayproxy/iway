@@ -87,6 +87,25 @@ impl AuthenticateProcessor {
         buff.zeroize();
 
         if password_opt.is_some() && matches!(verified, Ok(true)) {
+            let uuid_str = authenticate.uuid().to_string();
+            let Some(user_guard) = self
+                .app
+                .metrics()
+                .try_acquire_user_connection(&uuid_str, "TUIC v5")
+            else {
+                context
+                    .fail_auth_once(
+                        &connection,
+                        &self.app,
+                        ClientEventKind::AclBlocked,
+                        false,
+                        format!("User {uuid_str} reached max_connections limit"),
+                        b"connection limit exceeded",
+                    )
+                    .await;
+                bail!("TUIC user {uuid_str} reached max_connections limit");
+            };
+            context.set_user_guard(user_guard);
             if context.auth_done(true).await {
                 if context.mark_auth_recorded() {
                     self.app

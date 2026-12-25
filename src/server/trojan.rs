@@ -105,8 +105,8 @@ impl TrojanServer {
             .parse()
             .with_context(|| "Failed to parse server address")?;
 
-        let passwords = config.trojan().parse_passwords()?;
-        let auth = Arc::new(TrojanAuthenticationManager::from_secrets(passwords));
+        let user_secrets = config.trojan().parse_user_secrets()?;
+        let auth = Arc::new(TrojanAuthenticationManager::from_user_secrets(user_secrets));
         let parsed_fallback = config.trojan().parse_fallback_addr()?;
         validate_fallback_not_self(socket, parsed_fallback)?;
         let fallback_addr = Arc::new(ArcSwap::from_pointee(parsed_fallback));
@@ -342,7 +342,7 @@ impl TrojanServer {
         if !config.trojan().enabled() {
             bail!("Cannot disable running Trojan server via hot-reload; restart required");
         }
-        let passwords = config.trojan().parse_passwords()?;
+        let user_secrets = config.trojan().parse_user_secrets()?;
         let next_fallback = config.trojan().parse_fallback_addr()?;
         validate_fallback_not_self(self.socket_addr, next_fallback)?;
         let cert_path = PathBuf::from(config.trojan().cert_path());
@@ -352,20 +352,20 @@ impl TrojanServer {
                 .await
                 .context("Trojan TLS reload task panicked")??;
         Ok(StagedTrojanReload {
-            passwords,
+            user_secrets,
             next_fallback,
             staged_tls,
         })
     }
 
     pub(super) fn commit_reload(&mut self, staged: StagedTrojanReload) {
-        let user_count = staged.passwords.len();
+        let user_count = staged.user_secrets.len();
         let next_fallback = staged.next_fallback;
         let cert_snap = self.certs.commit_reload(staged.staged_tls);
         self.app
             .metrics()
             .register_certificate(self.name, cert_snap.path, cert_snap.expires_at);
-        self.auth.update_secrets(staged.passwords);
+        self.auth.update_user_secrets(staged.user_secrets);
         self.fallback_addr.store(Arc::new(next_fallback));
         info!(
             "[Trojan] Hot-reloaded TLS certificate, {} user(s), fallback={}",
@@ -388,7 +388,7 @@ impl TrojanServer {
 }
 
 pub(super) struct StagedTrojanReload {
-    passwords: Vec<Zeroizing<String>>,
+    user_secrets: Vec<(String, Zeroizing<String>)>,
     next_fallback: Option<SocketAddr>,
     staged_tls: StagedTlsReload,
 }

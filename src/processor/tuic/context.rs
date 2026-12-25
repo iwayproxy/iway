@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 
 use crate::common::FxBuildHasher;
 use crate::config::UdpSessionConfig;
-use crate::metrics::{ClientEventKind, IncomingConnEntry};
+use crate::metrics::{ClientEventKind, IncomingConnEntry, UserConnGuard, UserStats};
 use crate::processor::tuic::{
     notifier::{AuthWaitResult, OneShotNotifier},
     session::{UdpSession, UdpSessionMap},
@@ -43,6 +43,7 @@ pub(crate) struct RuntimeContext {
     task_slots: Arc<Semaphore>,
     app: Option<Arc<AppContext>>,
     incoming: Option<Arc<IncomingConnEntry>>,
+    user: OnceLock<UserConnGuard>,
     handshake_done: Option<watch::Receiver<Option<bool>>>,
     handshake_meta: Option<Arc<str>>,
     auth_recorded: AtomicBool,
@@ -67,6 +68,7 @@ impl RuntimeContext {
             task_slots: Arc::new(Semaphore::new(max_tasks_per_connection.max(1))),
             app,
             incoming,
+            user: OnceLock::new(),
             handshake_done: None,
             handshake_meta: None,
             auth_recorded: AtomicBool::new(false),
@@ -95,6 +97,14 @@ impl RuntimeContext {
 
     pub fn handshake_meta(&self) -> Option<&str> {
         self.handshake_meta.as_deref()
+    }
+
+    pub fn set_user_guard(&self, guard: UserConnGuard) {
+        let _ = self.user.set(guard);
+    }
+
+    pub fn user_stats(&self) -> Option<Arc<UserStats>> {
+        self.user.get().map(|g| Arc::clone(g.stats()))
     }
 
     pub fn auth_timeout(&self) -> Duration {
@@ -267,6 +277,8 @@ impl RuntimeContext {
             associate_id,
             self.incoming.clone(),
         )
+        .with_user(self.user_stats())
+        .with_outbound_bind(self.app.as_ref().map(|a| a.outbound_bind()))
         .with_registry(Arc::downgrade(&self.udp_sessions));
         if let Some(permit) = global_permit {
             session = session.with_global_permit(permit);

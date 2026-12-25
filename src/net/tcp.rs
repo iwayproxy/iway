@@ -1,6 +1,7 @@
+use crate::net::util::{OutboundBindConfig, bind_socket_to_interface};
 use anyhow::{Result, bail};
-use std::{net::SocketAddr, time::Duration};
-use tokio::net::{TcpListener, TcpStream};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::JoinSet;
 
 /// Default TCP listen backlog sized to absorb connection bursts cleanly.
@@ -57,6 +58,41 @@ pub async fn connect(addr: SocketAddr) -> Result<TcpStream> {
     Ok(stream)
 }
 
+/// Connects an outbound TCP stream while honoring optional source-IP (`bind_v4` / `bind_v6`)
+/// and outbound interface (`bind_interface`) settings. Takes the zero-overhead default path
+/// when `bind.is_default()`.
+pub async fn connect_with_bind(addr: SocketAddr, bind: &OutboundBindConfig) -> Result<TcpStream> {
+    if bind.is_default() {
+        return connect(addr).await;
+    }
+    let is_v6 = addr.is_ipv6();
+    let socket = if is_v6 {
+        TcpSocket::new_v6()?
+    } else {
+        TcpSocket::new_v4()?
+    };
+    if let Some(iface) = bind.bind_interface.as_deref() {
+        let sock_ref = socket2::SockRef::from(&socket);
+        let raw_clone = sock_ref.try_clone()?;
+        bind_socket_to_interface(&raw_clone, is_v6, iface)?;
+    }
+    match addr {
+        SocketAddr::V4(_) => {
+            if let Some(ip) = bind.bind_v4 {
+                socket.bind(SocketAddr::new(std::net::IpAddr::V4(ip), 0))?;
+            }
+        }
+        SocketAddr::V6(_) => {
+            if let Some(ip) = bind.bind_v6 {
+                socket.bind(SocketAddr::new(std::net::IpAddr::V6(ip), 0))?;
+            }
+        }
+    }
+    let stream = socket.connect(addr).await?;
+    configure_tcp_stream(&stream);
+    Ok(stream)
+}
+
 /// Interleaves IPv4 and IPv6 addresses (RFC 8305) while preserving the leading family's
 /// priority and deduplicating identical socket addresses with minimal allocations.
 fn interleave_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
@@ -103,8 +139,9 @@ async fn connect_single(
     addr: SocketAddr,
     deadline: tokio::time::Instant,
     timeout: Duration,
+    bind: &OutboundBindConfig,
 ) -> Result<TcpStream> {
-    match tokio::time::timeout_at(deadline, connect(addr)).await {
+    match tokio::time::timeout_at(deadline, connect_with_bind(addr, bind)).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(error)) => Err(error
             .context(format!("Failed to connect to {addr}"))
@@ -120,10 +157,12 @@ fn spawn_next_attempt(
     remaining: &mut std::vec::IntoIter<SocketAddr>,
     in_flight: &mut JoinSet<Result<TcpStream>>,
     deadline: tokio::time::Instant,
+    bind: &Arc<OutboundBindConfig>,
 ) -> Option<tokio::time::Instant> {
     let addr = remaining.next()?;
+    let bind = Arc::clone(bind);
     in_flight.spawn(async move {
-        connect(addr)
+        connect_with_bind(addr, &bind)
             .await
             .map_err(|e| e.context(format!("Failed to connect to {addr}")))
     });
@@ -134,6 +173,14 @@ pub async fn connect_any(
     addrs: impl IntoIterator<Item = SocketAddr>,
     timeout: Duration,
 ) -> Result<TcpStream> {
+    connect_any_with_bind(addrs, timeout, &OutboundBindConfig::default()).await
+}
+
+pub async fn connect_any_with_bind(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    timeout: Duration,
+    bind: &OutboundBindConfig,
+) -> Result<TcpStream> {
     let mut iter = addrs.into_iter();
     let Some(first) = iter.next() else {
         bail!("No addresses available to connect");
@@ -141,19 +188,21 @@ pub async fn connect_any(
 
     let deadline = tokio::time::Instant::now() + timeout;
     let Some(second) = iter.next() else {
-        return connect_single(first, deadline, timeout).await;
+        return connect_single(first, deadline, timeout, bind).await;
     };
 
     let ordered = interleave_addrs([first, second].into_iter().chain(iter));
     if ordered.len() == 1 {
-        return connect_single(ordered[0], deadline, timeout).await;
+        return connect_single(ordered[0], deadline, timeout, bind).await;
     }
 
+    let shared_bind = Arc::new(bind.clone());
     let mut remaining = ordered.into_iter();
     let mut in_flight = JoinSet::new();
     let mut last_error = None;
     let mut next_attempt_at =
-        spawn_next_attempt(&mut remaining, &mut in_flight, deadline).unwrap_or(deadline);
+        spawn_next_attempt(&mut remaining, &mut in_flight, deadline, &shared_bind)
+            .unwrap_or(deadline);
 
     while !in_flight.is_empty() || remaining.len() > 0 {
         if tokio::time::Instant::now() >= deadline {
@@ -164,7 +213,9 @@ pub async fn connect_any(
         }
 
         if remaining.len() > 0 && in_flight.is_empty() {
-            if let Some(next) = spawn_next_attempt(&mut remaining, &mut in_flight, deadline) {
+            if let Some(next) =
+                spawn_next_attempt(&mut remaining, &mut in_flight, deadline, &shared_bind)
+            {
                 next_attempt_at = next;
             }
             continue;
@@ -179,7 +230,7 @@ pub async fn connect_any(
                     Some(Ok(Err(err))) => {
                         last_error = Some(err);
                         // Launch the next address immediately instead of waiting out the stagger delay.
-                        if let Some(next) = spawn_next_attempt(&mut remaining, &mut in_flight, deadline) {
+                        if let Some(next) = spawn_next_attempt(&mut remaining, &mut in_flight, deadline, &shared_bind) {
                             next_attempt_at = next;
                         }
                     }
@@ -190,7 +241,7 @@ pub async fn connect_any(
                 }
             }
             _ = tokio::time::sleep_until(next_attempt_at), if has_more => {
-                if let Some(next) = spawn_next_attempt(&mut remaining, &mut in_flight, deadline) {
+                if let Some(next) = spawn_next_attempt(&mut remaining, &mut in_flight, deadline, &shared_bind) {
                     next_attempt_at = next;
                 }
             }

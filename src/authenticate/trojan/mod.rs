@@ -62,17 +62,20 @@ fn encode_sha224_lower_hex_words(digest: &[u8; 28]) -> [u64; 7] {
 }
 
 /// Cache-line-aligned (64-byte) slot holding one 56-byte lowercase ASCII hex SHA-224 digest
-/// as seven aligned `u64` words so every open-addressed probe hits a single L1 cache line.
+/// as seven aligned `u64` words plus a 4-byte `user_idx` tucked inside the alignment padding
+/// so every open-addressed probe still hits a single L1 cache line.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct DigestSlot {
     words: [u64; 7],
+    user_idx: u32,
     occupied: u8,
 }
 
 impl DigestSlot {
     const EMPTY: Self = Self {
         words: [0u64; 7],
+        user_idx: 0,
         occupied: 0,
     };
 }
@@ -85,26 +88,42 @@ struct ZeroizingHashTable {
     mask: usize,
     user_count: usize,
     slots: Box<[DigestSlot]>,
+    user_ids: Box<[Arc<str>]>,
 }
 
 impl ZeroizingHashTable {
     fn from_password_slice<S: AsRef<str>>(passwords: &[S]) -> Self {
-        let count = passwords.len();
+        let entries: Vec<(String, &str)> = passwords
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (format!("trojan-user-{i}"), p.as_ref()))
+            .collect();
+        Self::from_user_entries(&entries)
+    }
+
+    fn from_user_entries<I, S>(entries: &[(I, S)]) -> Self
+    where
+        I: AsRef<str>,
+        S: AsRef<str>,
+    {
+        let count = entries.len();
         if count == 0 {
             return Self {
                 seed: 0,
                 mask: 0,
                 user_count: 0,
                 slots: Box::new([]),
+                user_ids: Box::new([]),
             };
         }
         let seed = RandomState::new().hash_one(count as u64 ^ 0xA5A5_5A5A_1234_5678);
         let cap = (count.saturating_mul(4)).next_power_of_two().max(16);
         let mask = cap - 1;
         let mut slots = vec![DigestSlot::EMPTY; cap].into_boxed_slice();
+        let mut user_ids = Vec::with_capacity(count);
         let mut inserted = 0usize;
 
-        for pwd in passwords {
+        for (user_id, pwd) in entries {
             let mut hasher = Sha224::new();
             hasher.update(pwd.as_ref().as_bytes());
             let mut raw: [u8; 28] = hasher.finalize().into();
@@ -114,7 +133,13 @@ impl ZeroizingHashTable {
             let mut idx = hash_words_slot(seed, &words) & mask;
             loop {
                 if slots[idx].occupied == 0 {
-                    slots[idx] = DigestSlot { words, occupied: 1 };
+                    let uid_idx = user_ids.len() as u32;
+                    user_ids.push(Arc::from(user_id.as_ref()));
+                    slots[idx] = DigestSlot {
+                        words,
+                        user_idx: uid_idx,
+                        occupied: 1,
+                    };
                     inserted += 1;
                     break;
                 }
@@ -130,6 +155,7 @@ impl ZeroizingHashTable {
             mask,
             user_count: inserted,
             slots,
+            user_ids: user_ids.into_boxed_slice(),
         }
     }
 
@@ -148,22 +174,36 @@ impl ZeroizingHashTable {
     }
 
     #[inline(always)]
-    fn contains_words(&self, candidate: &[u64; 7]) -> bool {
+    fn lookup_user_words(&self, candidate: &[u64; 7]) -> Option<Arc<str>> {
         if self.user_count == 0 {
-            return false;
+            return None;
         }
         let mut idx = hash_words_slot(self.seed, candidate) & self.mask;
         let mut matched = Choice::from(0u8);
+        let mut matched_idx = 0usize;
         loop {
             // SAFETY: `self.slots.len()` is a non-zero power of two and `self.mask = len - 1`.
             let slot = unsafe { self.slots.get_unchecked(idx) };
             if slot.occupied == 0 {
                 break;
             }
-            matched |= Self::ct_eq_words(&slot.words, candidate);
+            let eq = Self::ct_eq_words(&slot.words, candidate);
+            if bool::from(eq) {
+                matched_idx = slot.user_idx as usize;
+            }
+            matched |= eq;
             idx = (idx + 1) & self.mask;
         }
-        bool::from(matched)
+        if bool::from(matched) {
+            self.user_ids.get(matched_idx).cloned()
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn contains_words(&self, candidate: &[u64; 7]) -> bool {
+        self.lookup_user_words(candidate).is_some()
     }
 }
 
@@ -208,6 +248,13 @@ impl TrojanAuthenticationManager {
         }
     }
 
+    pub fn from_user_secrets(entries: Vec<(String, Zeroizing<String>)>) -> Self {
+        let table = ZeroizingHashTable::from_user_entries(&entries);
+        Self {
+            valid_hashes: ArcSwap::from(Arc::new(table)),
+        }
+    }
+
     pub fn update_passwords(&self, mut passwords: Vec<String>) {
         let table = ZeroizingHashTable::from_password_slice(&passwords);
         for pwd in &mut passwords {
@@ -218,6 +265,11 @@ impl TrojanAuthenticationManager {
 
     pub fn update_secrets(&self, passwords: Vec<Zeroizing<String>>) {
         let table = ZeroizingHashTable::from_password_slice(&passwords);
+        self.valid_hashes.store(Arc::new(table));
+    }
+
+    pub fn update_user_secrets(&self, entries: Vec<(String, Zeroizing<String>)>) {
+        let table = ZeroizingHashTable::from_user_entries(&entries);
         self.valid_hashes.store(Arc::new(table));
     }
 
@@ -241,6 +293,23 @@ impl TrojanAuthenticationManager {
         }
 
         result
+    }
+
+    /// Constant-time 56-byte SHA-224 hex verification returning the matched user's identifier.
+    #[inline(always)]
+    pub fn authenticate_hash_bytes(&self, received_hash: &[u8]) -> Option<Arc<str>> {
+        let Ok(received_arr): Result<&[u8; HEX_HASH_LEN], _> = received_hash.try_into() else {
+            log_invalid_hash_len();
+            return None;
+        };
+
+        let candidate = load_lowered_words(received_arr);
+        let table = self.valid_hashes.load();
+        let matched = table.lookup_user_words(&candidate);
+        if matched.is_none() {
+            log_no_matching_hash();
+        }
+        matched
     }
 }
 

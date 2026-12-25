@@ -4,6 +4,7 @@ mod history;
 mod process;
 mod protocol;
 mod stream;
+mod users;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
@@ -32,6 +33,7 @@ pub use protocol::{
 };
 pub(crate) use stream::BatchedByteCounter;
 pub use stream::CountingStream;
+pub use users::{UserConnGuard, UserLimits, UserRegistry, UserSnapshot, UserStats};
 
 use crate::common::{
     FxBuildHasher, coarse_elapsed_secs, coarse_now_ns, truncate_detail, unix_now_secs,
@@ -113,6 +115,7 @@ pub struct MetricsSnapshot {
     pub outgoing_connections: Vec<OutgoingConnectionSnapshot>,
     pub recent_closed: Vec<ClosedConnectionSnapshot>,
     pub clients: Vec<ClientProfileSnapshot>,
+    pub users: Vec<UserSnapshot>,
     pub recent_client_events: Vec<ClientEventSnapshot>,
 }
 
@@ -134,6 +137,7 @@ pub struct PrometheusSnapshot {
     pub tuic: TuicSnapshot,
     pub process: ProcessHealthSnapshot,
     pub certificates: Vec<CertInfoSnapshot>,
+    pub users: Vec<UserSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,6 +173,7 @@ pub struct ServerMetrics {
     recent_events_count: AtomicUsize,
     pub trojan: TrojanMetrics,
     pub tuic: TuicMetrics,
+    users: UserRegistry,
     history: RwLock<HistoryState>,
 }
 
@@ -215,8 +220,19 @@ impl ServerMetrics {
             recent_events_count: AtomicUsize::new(0),
             trojan: TrojanMetrics::default(),
             tuic: TuicMetrics::default(),
+            users: UserRegistry::new(),
             history: RwLock::new(HistoryState::new(now)),
         }
+    }
+
+    #[inline]
+    pub fn users(&self) -> &UserRegistry {
+        &self.users
+    }
+
+    pub fn try_acquire_user_connection(&self, uuid: &str, protocol: &str) -> Option<UserConnGuard> {
+        self.users
+            .try_acquire_connection(uuid, protocol, self.fast_unix_secs())
     }
 
     /// Controls whether per-connection and per-client detail tables are populated.
@@ -393,6 +409,7 @@ impl ServerMetrics {
             tuic: self.tuic.snapshot(),
             process: self.process_health.snapshot_coarse(now_ns),
             certificates: self.snapshot_certificates(now_secs),
+            users: self.users.snapshots(),
         }
     }
 
@@ -451,6 +468,7 @@ impl ServerMetrics {
             outgoing_connections,
             recent_closed,
             clients,
+            users: self.users.snapshots(),
             recent_client_events,
         }
     }

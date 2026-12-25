@@ -148,6 +148,11 @@ impl SecurityManager {
         self.outbound_acl.allow_and_normalize(addr)
     }
 
+    #[inline]
+    pub fn is_domain_blocked(&self, host: &str) -> bool {
+        self.outbound_acl.is_domain_blocked(host)
+    }
+
     pub fn filter_allowed_addrs(&self, addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
         self.outbound_acl.filter_allowed_addrs(addrs)
     }

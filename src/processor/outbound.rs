@@ -181,6 +181,18 @@ pub(crate) async fn resolve_udp_target(
     client_addr: SocketAddr,
     app: Option<&AppContext>,
 ) -> Result<SocketAddr> {
+    if let (Some(host), Some(ctx)) = (target.domain_host(), app)
+        && ctx.security().is_domain_blocked(host)
+    {
+        ctx.record_acl_block(
+            protocol_label,
+            client_addr,
+            format!("Blocked UDP domain {target}"),
+        );
+        return Err(anyhow!(
+            "Blocked {protocol_label} UDP destination {target} by outbound domain policy"
+        ));
+    }
     let dns: &DnsResolver = match app {
         Some(ctx) => ctx.dns().as_ref(),
         None => DnsResolver::global(),
@@ -265,9 +277,10 @@ async fn retry_with_fresh_dns(
     if allowed == previous_addrs {
         return None;
     }
+    let bind = ctx.app.outbound_bind();
     run_cancellable(
         ctx.shutdown,
-        net_tcp::connect_any(allowed, remaining_budget(dial_deadline)),
+        net_tcp::connect_any_with_bind(allowed, remaining_budget(dial_deadline), &bind),
     )
     .await
 }
@@ -281,6 +294,22 @@ pub(crate) async fn dial_outbound_tcp(
     ctx: &TcpDialContext<'_>,
 ) -> Result<Option<TcpStream>> {
     let dial_deadline = tokio::time::Instant::now() + ctx.timeout;
+    let bind = ctx.app.outbound_bind();
+
+    if let Some(host) = target.domain_host()
+        && ctx.app.security().is_domain_blocked(host)
+    {
+        ctx.app.record_acl_block(
+            ctx.protocol_label,
+            ctx.client_addr,
+            format!("Blocked TCP domain {target}"),
+        );
+        ctx.record_failure("Outbound destination blocked by domain routing policy");
+        return Err(anyhow!(
+            "Blocked {} TCP target {target} by domain policy",
+            ctx.protocol_label
+        ));
+    }
 
     // Fast path for IP-literal targets: skip `Vec<SocketAddr>` allocation and `filter_allowed_addrs`.
     if let OutboundTarget::Socket(raw_addr) = target {
@@ -298,7 +327,7 @@ pub(crate) async fn dial_outbound_tcp(
         };
         let Some(res) = run_cancellable(
             ctx.shutdown,
-            net_tcp::connect_any([allowed], remaining_budget(dial_deadline)),
+            net_tcp::connect_any_with_bind([allowed], remaining_budget(dial_deadline), &bind),
         )
         .await
         else {
@@ -364,9 +393,10 @@ pub(crate) async fn dial_outbound_tcp(
 
     let Some(first_result) = run_cancellable(
         ctx.shutdown,
-        net_tcp::connect_any(
+        net_tcp::connect_any_with_bind(
             target_addrs.iter().copied(),
             remaining_budget(dial_deadline),
+            &bind,
         ),
     )
     .await

@@ -333,12 +333,16 @@ async fn async_main(
         #[cfg(all(unix, feature = "monitor"))]
         {
             let handoff = supervisor_bridge.as_ref().map(|b| b.handoff_callback());
+            let (quic_generation, quic_dual_gen_upgrade) =
+                iway::updater::supervisor::worker_quic_generation_from_env();
             let updater = Arc::new(iway::updater::UpdateManager::new(
                 Some(config_path.clone()),
                 handoff,
             ));
             ServerOptions {
                 allow_reuse_port: supervisor_bridge.is_some(),
+                quic_generation,
+                quic_dual_gen_upgrade,
                 updater: Some(updater),
             }
         }
@@ -354,6 +358,8 @@ async fn async_main(
             ));
             ServerOptions {
                 allow_reuse_port: false,
+                quic_generation: 0,
+                quic_dual_gen_upgrade: false,
                 updater: Some(updater),
             }
         }
@@ -386,11 +392,12 @@ async fn async_main(
                 start_time.elapsed()
             );
             #[cfg(all(unix, feature = "monitor"))]
-            let drain_rx = if let Some(bridge) = supervisor_bridge {
+            let (drain_rx, solo_rx) = if let Some(bridge) = supervisor_bridge {
                 bridge.notify_ready().await?;
-                Some(bridge.take_drain_receiver())
+                let (drain, solo) = bridge.into_receivers();
+                (Some(drain), Some(solo))
             } else {
-                None
+                (None, None)
             };
             let (cert_interval_tx, cert_interval_rx) =
                 watch::channel(config.security().cert_check_interval());
@@ -405,6 +412,8 @@ async fn async_main(
                 &cert_interval_tx,
                 #[cfg(all(unix, feature = "monitor"))]
                 drain_rx,
+                #[cfg(all(unix, feature = "monitor"))]
+                solo_rx,
                 #[cfg(all(windows, feature = "monitor"))]
                 windows_upgrade_stop,
             )
@@ -524,6 +533,7 @@ async fn run_signal_loop(
     config_path: &Path,
     cert_interval_tx: &watch::Sender<std::time::Duration>,
     #[cfg(all(unix, feature = "monitor"))] mut drain_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(all(unix, feature = "monitor"))] mut solo_rx: Option<tokio::sync::mpsc::Receiver<()>>,
     #[cfg(all(windows, feature = "monitor"))] upgrade_stop: CancellationToken,
 ) -> Result<StopReason> {
     #[cfg(unix)]
@@ -550,6 +560,16 @@ async fn run_signal_loop(
             #[cfg(not(feature = "monitor"))]
             let drain_fut = std::future::pending::<bool>();
 
+            #[cfg(feature = "monitor")]
+            let solo_fut = async {
+                match &mut solo_rx {
+                    Some(rx) => rx.recv().await.is_some(),
+                    None => std::future::pending().await,
+                }
+            };
+            #[cfg(not(feature = "monitor"))]
+            let solo_fut = std::future::pending::<bool>();
+
             tokio::select! {
                 _ = sigterm.recv() => {
                     info!("Received SIGTERM signal, shutting down");
@@ -570,6 +590,20 @@ async fn run_signal_loop(
                     #[cfg(not(feature = "monitor"))]
                     {
                         let _ = should_drain;
+                    }
+                }
+                solo_event = solo_fut => {
+                    #[cfg(feature = "monitor")]
+                    {
+                        if solo_event {
+                            server_manager.finalize_quic_solo().await;
+                        } else {
+                            solo_rx = None;
+                        }
+                    }
+                    #[cfg(not(feature = "monitor"))]
+                    {
+                        let _ = solo_event;
                     }
                 }
                 sig = sighup.recv(), if sighup_active => {

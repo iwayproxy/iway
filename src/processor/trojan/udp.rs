@@ -12,11 +12,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::common::ActivityTracker;
-use crate::metrics::{IncomingConnEntry, OutgoingConnGuard};
+use crate::metrics::{IncomingConnEntry, OutgoingConnGuard, UserStats};
 use crate::net::io_uring_engine::send_udp_batch_owned_with;
 use crate::net::udp_batch::{RecvBatchControl, UDP_BATCH_SIZE, UdpRecvBatch};
 use crate::net::util::{
-    ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets,
+    ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets_with_bind,
     is_transient_udp_recv_error, is_udp_unreachable_io_error, map_for_dual_stack,
     unmap_ipv4_mapped,
 };
@@ -36,6 +36,7 @@ pub(super) struct UdpAssociateConfig {
     pub app: Arc<AppContext>,
     pub client_addr: SocketAddr,
     pub incoming: Option<Arc<IncomingConnEntry>>,
+    pub user: Option<Arc<UserStats>>,
 }
 
 struct UdpAssocState {
@@ -44,6 +45,7 @@ struct UdpAssocState {
     client_aborted: AtomicBool,
     app: Arc<AppContext>,
     outgoing: OutgoingConnGuard,
+    user: Option<Arc<UserStats>>,
     activity: ActivityTracker,
 }
 
@@ -98,7 +100,8 @@ where
     let cancel = cfg.shutdown.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
 
-    let sockets = bind_proxy_udp_sockets(UDP_PROXY_SOCKET_BUF_BYTES)?;
+    let sockets =
+        bind_proxy_udp_sockets_with_bind(UDP_PROXY_SOCKET_BUF_BYTES, &cfg.app.outbound_bind())?;
     // Track all child UDP recv/send tasks in a `JoinSet` so external cancellation or drop
     // aborts every task automatically rather than leaving detached workers behind.
     let mut assoc_tasks = tokio::task::JoinSet::new();
@@ -116,6 +119,7 @@ where
         client_aborted: AtomicBool::new(false),
         app: cfg.app,
         outgoing,
+        user: cfg.user,
         activity: ActivityTracker::new(),
     });
     let send_ctx = UdpSendContext {
@@ -246,11 +250,15 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
 impl UdpSendContext {
     #[inline]
     fn record_sent(&self, packets: u64, bytes: usize) {
-        self.state.app.metrics().trojan.record_udp_tx(
-            packets,
-            bytes as u64,
-            Some(&self.state.outgoing),
-        );
+        let delta = bytes as u64;
+        self.state
+            .app
+            .metrics()
+            .trojan
+            .record_udp_tx(packets, delta, Some(&self.state.outgoing));
+        if let Some(u) = &self.state.user {
+            u.add_tx(delta);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -398,6 +406,10 @@ async fn run_udp_write_loop<W: AsyncWrite + Unpin>(
                     }
                 }
                 state.app.metrics().trojan.record_udp_rx(rx_packets, total_rx, Some(&state.outgoing));
+                if let Some(u) = &state.user {
+                    u.add_rx(total_rx);
+                    u.pace(total_rx).await;
+                }
                 let write_res = tokio::select! {
                     biased;
                     _ = state.cancel.cancelled() => break,
@@ -760,6 +772,7 @@ mod tests {
                 app,
                 client_addr,
                 incoming: None,
+                user: None,
             },
         ));
 
@@ -832,6 +845,7 @@ mod tests {
                 app,
                 client_addr,
                 incoming: None,
+                user: None,
             },
         ));
 
@@ -941,6 +955,7 @@ mod tests {
                 app,
                 client_addr,
                 incoming: None,
+                user: None,
             },
         ));
 

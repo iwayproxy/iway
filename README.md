@@ -25,7 +25,7 @@ Note:
     - Tolerates up to `5%` steady-state (`8%` `Startup`) random WAN/ISP UDP loss without collapsing `cwnd`, floors `inflight_hi` at delivered BDP under heavy congestion, holds `2.50×` `ProbeBw` upward probes for 2 full RTTs with `Startup` re-entry on `>= 25%` bandwidth discovery, and uses a pacer-safe `1.0× BDP` `ProbeRtt` every 20 s
   - `64 MiB` stream / `128 MiB` connection / `128 MiB` send flow-control windows, `8 MiB` QUIC datagram buffers, `16 MiB` tuned UDP socket buffers (with automatic startup warning if OS buffers fall below `1 MiB`), `send_fairness = true` (prevents bulk streams from starving sibling TCP/UDP streams), `initial_rtt = 100ms`, RFC-safe `initial_mtu = 1200` / `min_mtu = 1200`, Internet-safe PLPMTUD (`upper_bound = 1452`, `600s` RFC 8899 re-probe interval), and `AckFrequencyConfig` (`ack_eliciting_threshold = 15`, `max_ack_delay = 500µs`, `reordering_threshold = 4` — cutting bulk ACK packets by 8× while keeping tail ACK delay ≤ 0.5 ms and immediate loss recovery)
   - Zero-overhead `FastQuicUdpSocket` (`AsyncUdpSocket`) backed by `quinn-udp` with socket-level `EcnSockCache` (`IP_TOS`/`IPV6_TCLASS` caching on macOS & Linux eliminating per-packet ECN `cmsg` setup), direct `sendto(2)` single-packet sends, direct Linux `UDP_SEGMENT` GSO `sendmsg(2)` fast path with a minimal stack `cmsg` (auto-delegating NIC errors to `quinn-udp` GSO fallback), `fast-apple-datapath` zero-`bzero` `MaybeUninit` `sendmsg_x` on macOS, `UDP_GRO` + `recvmmsg` on Linux, and `readable_armed` single-syscall empty-drain `poll_recv`
-  - Opt-in multi-socket `SO_REUSEPORT` sharding (`[tuic].udp_endpoints`, `1..=64`) for multi-core Linux scaling (`2.5×+` throughput on 4 cores vs 1 endpoint, scaling linearly across independent `EndpointDriver` tasks)
+  - Opt-in multi-socket `SO_REUSEPORT` sharding (`[tuic].udp_endpoints`, `1..=64`) for multi-core Linux scaling (`2.5×+` throughput on 4 cores vs 1 endpoint, scaling linearly across independent `EndpointDriver` tasks), paired with unprivileged Linux `SO_ATTACH_REUSEPORT_CBPF` tagged-DCID routing (`TaggedCidGenerator`) for seamless Wi-Fi ↔ 5G QUIC connection migration and **zero-drop rolling upgrades** on Linux (old 1-RTT QUIC streams drain uninterrupted while new handshakes route to the new worker)
   - Direct IPv4/IPv6 slice address parsing, allocation-free `Packet::parse_bytes` with 64 KiB slab reuse across UDP bursts, zero-spawn Native UDP fast path with lock-free IPv4 target caching (`AtomicU64`), IP-family-split **batched burst draining** with lazy IPv4 fallback (drains up to 64 already-queued QUIC datagrams via `Waker::noop()` + zero-copy `Bytes::slice_ref` into a single `sendmmsg`/`io_uring` submission while preserving a 0-latency single-packet path), and capacity-capped zero-copy in-order UDP fragment reassembly (`BytesMut` fast path with lazy out-of-order spill and coarse-clock O(1) expiry tracking)
 - **Trojan** over TLS 1.3:
   - TCP and UDP relay (with TX/RX UDP packet counters) and transparent plaintext & failed-auth HTTP/HTTPS fallback (with hot-reloadable `fallback_addr` and bounded pre-auth header/body limits)
@@ -56,8 +56,8 @@ Note:
 - **Built-in security controls**:
   - Automatic IP banning on repeated authentication failures with IP whitelist support (and implicit loopback exemption)
   - Strict pre-authentication resource limits (bounded TLS handshake/control buffers, bounded HTTP fallback headers/bodies, bounded TUIC pre-auth buffering, and capacity-accounted UDP reassembly limits), `Zeroizing` plaintext config & secret buffers (`SecretString` / `SecretBytes`), and exclusive `0600` Unix permissions when generating new config templates
-  - Lock-free per-`ServerManager` outbound SSRF/private-network & CIDR ACL blocking (`block_private_outbound`, `blocked_outbound_cidrs`) enforced across TUIC TCP/UDP and Trojan TCP/UDP (canonicalizing IPv4-mapped IPv6 addresses), with audit-only `ACL Blocked` client events and counters
-  - Per-client bandwidth and security event tracking
+  - Lock-free per-`ServerManager` outbound SSRF/private-network, CIDR & pre-DNS domain routing/ACL (`[security].block_private_outbound`, `blocked_outbound_cidrs`, plus hot-reloadable `[outbound]` `blocked_domains`, `direct_domains`, `direct_cidrs`, `bind_v4`, `bind_v6`, and `bind_interface`) enforced across TUIC TCP/UDP and Trojan TCP/UDP (canonicalizing IPv4-mapped IPv6 addresses), with audit-only `ACL Blocked` client events and counters
+  - Per-client IP and per-user UUID traffic telemetry, optional hot-reloadable per-user `max_connections` caps, and zero-overhead lock-free GCRA `max_bytes_per_sec` bandwidth pacing
 - **Real-time runtime monitor & observability**:
   - Optional Axum HTTP/SSE dashboard (`/`), JSON status/history/events APIs, health check (`/healthz`), and alert-ready Prometheus exposition endpoint (`/metrics`, with `# HELP` descriptions, rolling `tx`/`rx` bytes/sec gauges, `iway_server_up`, configured connection caps, TUIC/Trojan TCP & UDP packet/byte counters, process health, TLS cert expiry, security ACL/ban counters, DNS cache stats, and Linux `io_uring`/splice/kTLS counters)
   - 6 built-in themes (`midnight`, `obsidian`, `terminal`, `daylight`, `nord`, and `mono` — *Mono Instrument* flat monochrome sheet) with live theme switching, `Comfortable`/`Compact` density toggle, tactile micro-visualizations (2×22 live TX/RX dot strip, 2×16 dot-matrix connection slot gauges, 8-column vertical relay block meter, segmented split bars), interactive hover-crosshair SVG charts (`5m`–`7d`), live connection/client/security inspection with search, CSV/JSON export, and manual IP ban/unban controls
@@ -227,6 +227,15 @@ benches/
    cert_check_interval_secs = 60 # 1..=2592000 (30d)
    # block_private_outbound = false # Set true on cloud VPSes to block SSRF to private/loopback/IMDS IPs
    # blocked_outbound_cidrs = ["169.254.169.254/32"]
+
+   [outbound]
+   # All [outbound] fields are optional and hot-reloadable via SIGHUP.
+   # bind_v4 = "203.0.113.10" # Optional source IPv4 for outbound TCP & UDP sockets
+   # bind_v6 = "2001:db8::10" # Optional source IPv6 for outbound TCP & UDP sockets
+   # bind_interface = "eth0" # Optional Linux SO_BINDTODEVICE / macOS IP_BOUND_IF outbound interface
+   # blocked_domains = ["ads.example.com", "*.tracking.example"] # Exact or suffix (*.domain) blocks checked before DNS
+   # direct_domains = ["allow.tracking.example"] # Explicit domain allow overrides before blocked_domains
+   # direct_cidrs = ["198.51.100.0/24"] # Explicit CIDR allow overrides before block_private_outbound/blocked_outbound_cidrs
    ```
 
 4. **Validate & Run the Binary**
@@ -266,6 +275,10 @@ For maximum TUIC (QUIC/UDP) and Trojan (TLS/TCP) throughput on Linux servers:
 
 2. **Scale across CPU cores with `SO_REUSEPORT`**: on multi-core Linux servers serving many concurrent connections, set `[tuic].udp_endpoints = 4` (or up to your core count) and `[trojan].tcp_listeners = 4` to shard QUIC `EndpointDriver` tasks and TCP acceptors across cores (`2.5×+` aggregate QUIC throughput on 4 cores vs 1 endpoint).
 3. **Congestion control A/B testing**: `[tuic].congestion_control` defaults to `"bbr"` (tuned for lossy WANs), and can be switched to `"cubic"` or `"new_reno"` per deployment if your ISP path behaves better with loss-based control.
+4. **Deployment templates (`systemd` & Docker)**:
+   - See [deploy/iway.service](deploy/iway.service) for a hardened `systemd` unit (`CAP_NET_BIND_SERVICE` + `CAP_NET_ADMIN`, `LimitNOFILE=1048576`, `SIGHUP` hot-reload, and self-update writable `/opt/iway`).
+   - Build a multi-stage container image via `docker build -t iway .` (or headless: `docker build --build-arg CARGO_ARGS="--no-default-features" -t iway:headless .`).
+   - Prebuilt GitHub Release binaries cover Linux (`x86_64` & `aarch64`, both `gnu` and `musl`), macOS (`aarch64` & `x86_64`), and Windows (`x86_64`).
 
 ## Monitor & Prometheus Endpoints
 
@@ -304,7 +317,7 @@ Dashboard highlights:
 
 - **Tactile micro-visualizations**: 2×22 live TX/RX activity dot strip on the Throughput card, 2×16 rounded-square dot-matrix gauges for TUIC & Trojan connection slots in `mono` mode, an 8-column vertical fill block meter for Active Relays & UDP, and horizontal segmented split bars for Active Connections and Total Transferred.
 - **Interactive multi-range history (`5m`, `15m`, `1h`, `6h`, `24h`, `7d`)**: hover crosshairs, peak/live readouts, and automatic zero-allocation history sampling when no browser is connected.
-- **Live inspection & operations**: `Comfortable` / `Compact` density toggle, tabbed `Outgoing`, `Incoming`, `Recent Closed`, `Clients`, and `Security Events` views, instant search & `Failures Only` filtering, automatic pause while text is selected, one-click `CSV` / `JSON` export, manual `+ Ban IP` / unban actions, and one-click **Check Update / Update** (HTTPS + `.sha256sum` verification, `--version`/`--check` pre-flight validation, automatic `.bak` rollback on failure, and transparent Unix supervisor rolling handoff that drains active Trojan TCP connections without dropping while TUIC QUIC clients reconnect cleanly).
+- **Live inspection & operations**: `Comfortable` / `Compact` density toggle, tabbed `Outgoing`, `Incoming`, `Recent Closed`, `Clients`, `Users` (per-UUID traffic & limits), and `Security Events` views, instant search & `Failures Only` filtering, automatic pause while text is selected, one-click `CSV` / `JSON` export, manual `+ Ban IP` / unban actions, and one-click **Check Update / Update** (HTTPS + `.sha256sum` verification, `--version`/`--check` pre-flight validation, automatic `.bak` rollback on failure, and transparent Unix supervisor rolling handoff that drains active Trojan TCP connections—and on Linux, established 1-RTT TUIC QUIC connections via unprivileged `SO_ATTACH_REUSEPORT_CBPF`—without dropping).
 
 ## Testing & Benchmarks
 

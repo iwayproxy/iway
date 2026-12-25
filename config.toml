@@ -15,6 +15,8 @@ key_path = "server.key"
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "password1"
+# max_connections = 64 # Optional per-user concurrent connection limit (hot-reloadable)
+# max_bytes_per_sec = 20971520 # Optional per-user aggregate bandwidth cap in bytes/s (min 1024; hot-reloadable)
 
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a88"
@@ -31,6 +33,8 @@ key_path = "server.key"
 [[tuic.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "password1"
+# max_connections = 64 # Optional per-user concurrent connection limit (hot-reloadable)
+# max_bytes_per_sec = 20971520 # Optional per-user aggregate bandwidth cap in bytes/s (min 1024; hot-reloadable)
 
 [[tuic.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a88"
@@ -77,3 +81,12 @@ ban_duration_secs = 900 # 1..=31536000 (365d)
 cert_check_interval_secs = 60 # 1..=2592000 (30d)
 # block_private_outbound = false # Set true on cloud VPSes to block SSRF to private/loopback/IMDS IPs
 # blocked_outbound_cidrs = ["169.254.169.254/32"]
+
+[outbound]
+# All [outbound] fields are optional and hot-reloadable via SIGHUP.
+# bind_v4 = "203.0.113.10" # Optional source IPv4 for outbound TCP & UDP sockets
+# bind_v6 = "2001:db8::10" # Optional source IPv6 for outbound TCP & UDP sockets
+# bind_interface = "eth0" # Optional Linux SO_BINDTODEVICE / macOS IP_BOUND_IF outbound interface
+# blocked_domains = ["ads.example.com", "*.tracking.example"] # Exact or suffix (*.domain) blocks checked before DNS
+# direct_domains = ["allow.tracking.example"] # Explicit domain allow overrides before blocked_domains
+# direct_cidrs = ["198.51.100.0/24"] # Explicit CIDR allow overrides before block_private_outbound/blocked_outbound_cidrs

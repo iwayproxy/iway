@@ -63,9 +63,27 @@ impl TrojanConfig {
             if user.password().is_empty() {
                 bail!("Trojan user passwords must not be empty");
             }
+            user.validate_limits("trojan")?;
             passwords.push(Zeroizing::new(user.password().to_string()));
         }
         Ok(passwords)
+    }
+
+    pub fn parse_user_secrets(&self) -> Result<Vec<(String, Zeroizing<String>)>> {
+        let mut out = Vec::with_capacity(self.users.len());
+        for (idx, user) in self.users.iter().enumerate() {
+            if user.password().is_empty() {
+                bail!("Trojan user passwords must not be empty");
+            }
+            user.validate_limits("trojan")?;
+            let id = if user.uuid().trim().is_empty() {
+                format!("trojan-user-{idx}")
+            } else {
+                user.uuid().trim().to_string()
+            };
+            out.push((id, Zeroizing::new(user.password().to_string())));
+        }
+        Ok(out)
     }
 
     pub(super) fn validate(&self) -> Result<()> {
@@ -85,6 +103,7 @@ impl TrojanConfig {
             if user.password().is_empty() {
                 bail!("Trojan user passwords must not be empty");
             }
+            user.validate_limits("trojan")?;
         }
         Ok(())
     }

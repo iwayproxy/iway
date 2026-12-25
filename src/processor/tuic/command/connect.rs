@@ -1,5 +1,6 @@
 use crate::metrics::{
     BatchedByteCounter, ClientEventKind, IncomingConnEntry, OutgoingConnGuard, ServerMetrics,
+    UserStats,
 };
 use crate::net::relay::{DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT, drain_with_idle_timeout};
 use crate::processor::outbound::{
@@ -173,6 +174,7 @@ impl ConnectProcessor {
 
         let conn_task_slots = context.task_slots();
         let incoming = context.incoming();
+        let user_stats = context.user_stats();
         let mut relay_tasks = TaskGroup::new("TUIC TCP relay");
         loop {
             relay_tasks.reap_ready();
@@ -205,6 +207,7 @@ impl ConnectProcessor {
                 connect_timeout: self.connect_timeout,
                 app: Arc::clone(&self.app),
                 incoming: incoming.clone(),
+                user: user_stats.clone(),
             };
             relay_tasks.spawn(async move {
                 let _permits = (conn_permit, permit);
@@ -223,6 +226,7 @@ struct ConnectStreamConfig {
     connect_timeout: Duration,
     app: Arc<AppContext>,
     incoming: Option<Arc<IncomingConnEntry>>,
+    user: Option<Arc<UserStats>>,
 }
 
 async fn setup_connect_upstream<F>(
@@ -355,6 +359,7 @@ async fn handle_connect_stream(
         tcp_stream,
         cfg.app.metrics(),
         &outgoing,
+        cfg.user,
     )
     .await;
     Ok(())
@@ -367,6 +372,7 @@ async fn relay_quic_tcp<F>(
     mut tcp_stream: TcpStream,
     metrics: &ServerMetrics,
     outgoing: &OutgoingConnGuard,
+    user: Option<Arc<UserStats>>,
 ) where
     F: Future<Output = std::result::Result<Option<quinn::VarInt>, quinn::StoppedError>>,
 {
@@ -377,9 +383,11 @@ async fn relay_quic_tcp<F>(
     let tcp_to_quic_progress = AtomicBool::new(false);
 
     let tx_counters =
-        BatchedByteCounter::with_sharded_tx(Arc::clone(&metrics.tuic.bytes_tx), outgoing);
+        BatchedByteCounter::with_sharded_tx(Arc::clone(&metrics.tuic.bytes_tx), outgoing)
+            .with_user(user.clone());
     let rx_counters =
-        BatchedByteCounter::with_sharded_rx(Arc::clone(&metrics.tuic.bytes_rx), outgoing);
+        BatchedByteCounter::with_sharded_rx(Arc::clone(&metrics.tuic.bytes_rx), outgoing)
+            .with_user(user);
 
     let mut quic_to_tcp = Box::pin(copy_quic_to_tcp_counted(
         &mut quic_recv,
@@ -610,6 +618,7 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
             progress.store(true, Ordering::Relaxed);
             let delta = written as u64;
             counters.record_bulk(delta);
+            counters.pace_user(delta).await;
             total += delta;
         }
     }
@@ -733,6 +742,7 @@ async fn copy_tcp_to_quic_counted(
         progress.store(true, Ordering::Relaxed);
         let delta = chunk_len as u64;
         counters.record_bulk(delta);
+        counters.pace_user(delta).await;
         total += delta;
         if let Some(err) = pending_err {
             counters.flush();
@@ -884,6 +894,7 @@ mod tests {
                 connect_timeout: Duration::from_secs(5),
                 app: Arc::clone(&app),
                 incoming: None,
+                user: None,
             },
         ));
 
@@ -932,6 +943,7 @@ mod tests {
                 connect_timeout: Duration::from_secs(5),
                 app: Arc::clone(&app),
                 incoming: None,
+                user: None,
             },
         ));
 

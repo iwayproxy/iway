@@ -4,6 +4,7 @@ mod udp;
 use crate::authenticate::trojan::TrojanAuthenticationManager;
 use crate::metrics::{
     ActiveGuard, ClientEventKind, CountingStream, IncomingConnEntry, OutgoingConnGuard,
+    UserConnGuard, UserStats,
 };
 use crate::net::relay::is_peer_abort_error;
 use crate::processor::outbound::{
@@ -110,12 +111,13 @@ impl TrojanConnectionProcessor {
         shutdown: CancellationToken,
     ) -> Result<()> {
         let mut prefixed = PrefixedStream::new(initial_plaintext, tcp_stream);
-        let Some((trojan_request, mut initial_payload)) = self
+        let Some((trojan_request, mut initial_payload, _user_guard)) = self
             .read_request_or_fallback(&mut prefixed, &context, &shutdown)
             .await?
         else {
             return Ok(());
         };
+        let user_stats = _user_guard.as_ref().map(|g| Arc::clone(g.stats()));
 
         match trojan_request.command {
             CommandType::Connect => {
@@ -125,6 +127,8 @@ impl TrojanConnectionProcessor {
                 }
                 let tx_global = Arc::clone(&self.app.metrics().trojan.bytes_tx);
                 let rx_global = Arc::clone(&self.app.metrics().trojan.bytes_rx);
+                let user_tx = user_stats.clone();
+                let user_rx = user_stats;
                 self.run_connect_relay(
                     &trojan_request,
                     &initial_payload,
@@ -137,10 +141,16 @@ impl TrojanConnectionProcessor {
                             |n| {
                                 tx_global.add(n);
                                 outgoing.add_tx(n);
+                                if let Some(u) = &user_tx {
+                                    u.add_tx(n);
+                                }
                             },
                             |n| {
                                 rx_global.add(n);
                                 outgoing.add_rx(n);
+                                if let Some(u) = &user_rx {
+                                    u.add_rx(n);
+                                }
                             },
                         )
                         .await
@@ -150,7 +160,7 @@ impl TrojanConnectionProcessor {
                 .await
             }
             CommandType::UdpAssociate => {
-                self.handle_udp_associate(prefixed, initial_payload, &context, shutdown)
+                self.handle_udp_associate(prefixed, initial_payload, &context, user_stats, shutdown)
                     .await
             }
         }
@@ -167,12 +177,13 @@ impl TrojanConnectionProcessor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let Some((trojan_request, initial_payload)) = self
+        let Some((trojan_request, initial_payload, _user_guard)) = self
             .read_request_or_fallback(&mut stream, &context, &shutdown)
             .await?
         else {
             return Ok(());
         };
+        let user_stats = _user_guard.as_ref().map(|g| Arc::clone(g.stats()));
 
         match trojan_request.command {
             CommandType::Connect => {
@@ -186,7 +197,8 @@ impl TrojanConnectionProcessor {
                     |server_stream, outgoing| async move {
                         let counted_upstream =
                             CountingStream::with_sharded(server_stream, bytes_rx, bytes_tx)
-                                .with_outgoing(&outgoing);
+                                .with_outgoing(&outgoing)
+                                .with_user(user_stats);
                         crate::net::fast_tls::relay_fast_tls(stream, counted_upstream, 256 * 1024)
                             .await
                     },
@@ -194,7 +206,7 @@ impl TrojanConnectionProcessor {
                 .await
             }
             CommandType::UdpAssociate => {
-                self.handle_udp_associate(stream, initial_payload, &context, shutdown)
+                self.handle_udp_associate(stream, initial_payload, &context, user_stats, shutdown)
                     .await
             }
         }
@@ -210,12 +222,13 @@ impl TrojanConnectionProcessor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let Some((trojan_request, initial_payload)) = self
+        let Some((trojan_request, initial_payload, _user_guard)) = self
             .read_request_or_fallback(&mut stream, &context, &shutdown)
             .await?
         else {
             return Ok(());
         };
+        let user_stats = _user_guard.as_ref().map(|g| Arc::clone(g.stats()));
 
         match trojan_request.command {
             CommandType::Connect => {
@@ -229,14 +242,15 @@ impl TrojanConnectionProcessor {
                     |server_stream, outgoing| async move {
                         let counted_upstream =
                             CountingStream::with_sharded(server_stream, bytes_rx, bytes_tx)
-                                .with_outgoing(&outgoing);
+                                .with_outgoing(&outgoing)
+                                .with_user(user_stats);
                         relay_tcp(stream, counted_upstream, 512 * 1024).await
                     },
                 )
                 .await
             }
             CommandType::UdpAssociate => {
-                self.handle_udp_associate(stream, initial_payload, &context, shutdown)
+                self.handle_udp_associate(stream, initial_payload, &context, user_stats, shutdown)
                     .await
             }
         }
@@ -247,6 +261,7 @@ impl TrojanConnectionProcessor {
         stream: S,
         initial_payload: Vec<u8>,
         context: &RuntimeContext,
+        user: Option<Arc<UserStats>>,
         shutdown: CancellationToken,
     ) -> Result<()>
     where
@@ -262,6 +277,7 @@ impl TrojanConnectionProcessor {
                 app: Arc::clone(&self.app),
                 client_addr: context.client_addr,
                 incoming: context.incoming.clone(),
+                user,
             },
         )
         .await
@@ -272,16 +288,22 @@ impl TrojanConnectionProcessor {
         stream: &mut S,
         context: &Arc<RuntimeContext>,
         shutdown: &CancellationToken,
-    ) -> Result<Option<(TrojanRequest, Vec<u8>)>>
+    ) -> Result<Option<(TrojanRequest, Vec<u8>, Option<UserConnGuard>)>>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let mut matched_user: Option<Arc<str>> = None;
         let Some(read_result) = run_cancellable(
             Some(shutdown),
             tokio::time::timeout(
                 self.request_timeout,
                 TrojanRequest::read_from_with_verifier(&mut *stream, |hash| {
-                    self.auth.verify_password_hash_bytes(hash)
+                    if let Some(uid) = self.auth.authenticate_hash_bytes(hash) {
+                        matched_user = Some(uid);
+                        true
+                    } else {
+                        false
+                    }
                 }),
             ),
         )
@@ -313,6 +335,24 @@ impl TrojanConnectionProcessor {
                 request,
                 initial_payload,
             })) => {
+                let user_guard = if let Some(uid) = matched_user.as_deref() {
+                    let Some(guard) = self
+                        .app
+                        .metrics()
+                        .try_acquire_user_connection(uid, "Trojan")
+                    else {
+                        self.app.record_client_event(
+                            "Trojan",
+                            ClientEventKind::AclBlocked,
+                            context.client_addr,
+                            format!("User {uid} reached max_connections limit"),
+                        );
+                        bail!("Trojan user {uid} reached max_connections limit");
+                    };
+                    Some(guard)
+                } else {
+                    None
+                };
                 self.app
                     .metrics()
                     .trojan
@@ -323,7 +363,7 @@ impl TrojanConnectionProcessor {
                 if let Some(incoming) = &context.incoming {
                     incoming.set_state("Active");
                 }
-                Ok(Some((request, initial_payload)))
+                Ok(Some((request, initial_payload, user_guard)))
             }
             Ok(Err(error)) if is_peer_abort_error(&error) => {
                 tracing::debug!(

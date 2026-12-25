@@ -3,7 +3,7 @@ const savedRange = localStorage.getItem('iway-monitor-range'); if (savedRange &&
 let activeWindowSecs = 3600; let activeBucketSecs = 10; let historyReqSeq = 0; let latestSnap = null; let activeTab = 'outgoing'; let paused = false; let failuresOnly = false;
 let selectingInTable = false; let deferredRender = false; let selectedRowKey = null; let lastRenderedHead = null; let lastRenderedBody = null; let lastServersHtml = null;
 let lastCertsHtml = null; let lastVisibleRows = []; const sortState = { outgoing: { col: 'id', dir: 'desc' }, incoming: { col: 'id', dir: 'desc' },
-closed: { col: 'id', dir: 'desc' }, clients: { col: 'last_seen_secs', dir: 'desc' }, events: { col: 'timestamp_secs', dir: 'desc' }, };
+closed: { col: 'id', dir: 'desc' }, clients: { col: 'last_seen_secs', dir: 'desc' }, users: { col: 'bytes', dir: 'desc' }, events: { col: 'timestamp_secs', dir: 'desc' }, };
 const $ = (id) => document.getElementById(id);
 const ICON_COPY = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="1.5"/><path d="M3 11H2.5A1.5 1.5 0 0 1 1 9.5v-7A1.5 1.5 0 0 1 2.5 1h7A1.5 1.5 0 0 1 11 2.5V3"/></svg>';
 const ICON_CHECK = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.5 3.5L13 4.5"/></svg>';
@@ -38,7 +38,7 @@ else if (low.includes('probe') || low.includes('fallback') || low.includes('bloc
 return `<span class="pill ${cls}">${esc(st)}</span>`;
 }; const updateTabCounts = (s) => { if (!s) return; $('cnt-incoming').textContent = (s.incoming_connections || []).length;
 $('cnt-outgoing').textContent = (s.outgoing_connections || []).length; $('cnt-closed').textContent = (s.recent_closed || []).length;
-$('cnt-clients').textContent = (s.clients || []).length; $('cnt-events').textContent = (s.recent_client_events || []).length; }; const extractIp = (addr) => {
+$('cnt-clients').textContent = (s.clients || []).length; if ($('cnt-users')) $('cnt-users').textContent = (s.users || []).length; $('cnt-events').textContent = (s.recent_client_events || []).length; }; const extractIp = (addr) => {
 const s = String(addr || '').trim(); let ip = s; if (s.startsWith('[')) { const end = s.indexOf(']'); ip = end > 1 ? s.slice(1, end) : s; } else { const lastColon = s.lastIndexOf(':');
 if (lastColon > 0 && s.indexOf(':') === lastColon) ip = s.slice(0, lastColon); } return ip.toLowerCase().startsWith('::ffff:') && ip.includes('.') ? ip.slice(7) : ip; }; const cmpVal = (a, b) => {
 if (typeof a === 'number' && typeof b === 'number') return a - b; return String(a ?? '').localeCompare(String(b ?? ''), undefined, { numeric: true, sensitivity: 'base' }); };
@@ -53,7 +53,7 @@ document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active'
 renderConnections(true); }; const renderConnections = (force = false) => { if (!latestSnap) return; updateTabCounts(latestSnap);
 $('ban-ip-btn').style.display = activeTab === 'clients' ? '' : 'none'; $('failures-only-btn').style.display = activeTab === 'clients' ? '' : 'none'; if (!force && (selectingInTable || hasTableSelection())) { deferredRender = true;
 updateHoldIndicator(); return; } deferredRender = false; updateHoldIndicator(); const incoming = latestSnap.incoming_connections || [];
-const outgoing = latestSnap.outgoing_connections || []; const closed = latestSnap.recent_closed || []; const clients = latestSnap.clients || [];
+const outgoing = latestSnap.outgoing_connections || []; const closed = latestSnap.recent_closed || []; const clients = latestSnap.clients || []; const users = latestSnap.users || [];
 const events = latestSnap.recent_client_events || []; const q = ($('conn-filter').value || '').trim().toLowerCase(); const thead = $('conn-thead'); const tbody = $('conn-tbody');
 let headHtml = ''; let bodyHtml = ''; if (activeTab === 'incoming') { headHtml = renderHead([
 { col: 'id', label: 'ID' }, { col: 'protocol', label: 'Protocol' }, { col: 'peer_addr', label: 'Client Address' }, { col: 'state', label: 'State' },
@@ -149,7 +149,31 @@ return `<tr data-row-key="${esc(key)}">` +
 `${banBtn}` +
 `</div></td>` +
 `</tr>`;
-}).join('') : '<tr><td class="empty" colspan="11">No matching client records</td></tr>'; } else { headHtml = renderHead([
+}).join('') : '<tr><td class="empty" colspan="11">No matching client records</td></tr>'; } else if (activeTab === 'users') { headHtml = renderHead([
+{ col: 'uuid', label: 'User UUID' }, { col: 'protocols', label: 'Protocols' }, { col: 'active_connections', label: 'Active Conns', num: true },
+{ col: 'total_connections', label: 'Total Conns', num: true }, { col: 'bytes', label: '↑ TX / ↓ RX', num: true },
+{ col: 'max_bytes_per_sec', label: 'Limits' }, { col: 'last_seen_secs', label: 'Last Seen', num: true }, ], 'users');
+const filtered = users.filter((u) => !q || `${u.uuid} ${(u.protocols || []).join(' ')}`.toLowerCase().includes(q));
+const rows = sortRows(filtered, 'users', { uuid: (u) => u.uuid, protocols: (u) => (u.protocols || []).join(','),
+active_connections: (u) => u.active_connections, total_connections: (u) => u.total_connections,
+bytes: (u) => (u.bytes_tx || 0) + (u.bytes_rx || 0), max_bytes_per_sec: (u) => u.max_bytes_per_sec || 0, last_seen_secs: (u) => u.last_seen_secs || 0, });
+lastVisibleRows = rows; bodyHtml = rows.length ? rows.map((u) => {
+const key = `usr:${u.uuid}`;
+const protos = (u.protocols || []).map((p) => `<span class="tag">${esc(p)}</span>`).join('');
+const limParts = [];
+if (u.max_connections) limParts.push(`max ${u.max_connections} conns`);
+if (u.max_bytes_per_sec) limParts.push(`${fmtBytes(u.max_bytes_per_sec)}/s`);
+const limText = limParts.length ? limParts.join(' · ') : 'Unlimited';
+return `<tr data-row-key="${esc(key)}">` +
+`<td class="mono">${copyCell(u.uuid)}</td>` +
+`<td><div class="tag-list">${protos || '<span class="muted">—</span>'}</div></td>` +
+`<td class="num">${u.active_connections}${u.max_connections ? ` <span class="muted">/ ${u.max_connections}</span>` : ''}</td>` +
+`<td class="num">${u.total_connections}</td>` +
+`<td class="num"><span class="c-cyan">${fmtBytes(u.bytes_tx || 0)}</span> / <span class="c-green">${fmtBytes(u.bytes_rx || 0)}</span></td>` +
+`<td class="mono muted">${esc(limText)}</td>` +
+`<td class="num muted">${u.last_seen_secs ? esc(fmtTimestamp(u.last_seen_secs)) : '—'}</td>` +
+`</tr>`;
+}).join('') : '<tr><td class="empty" colspan="7">No configured or active user records</td></tr>'; } else { headHtml = renderHead([
 { col: 'timestamp_secs', label: 'Time' }, { col: 'protocol', label: 'Protocol' }, { col: 'event_type', label: 'Event' }, { col: 'client_addr', label: 'Client Address' },
 { col: 'detail', label: 'Detail' }, { col: null, label: 'Actions' }, ], 'events');
 const filtered = events.filter((e) => !q || `${e.protocol} ${e.event_type} ${e.client_ip} ${e.client_addr} ${e.detail}`.toLowerCase().includes(q));

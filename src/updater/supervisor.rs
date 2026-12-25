@@ -9,15 +9,30 @@
 
 pub const SUPERVISOR_FD_ENV: &str = "IWAY_SUPERVISOR_FD";
 pub const SUPERVISED_MODE_ENV: &str = "IWAY_SUPERVISED";
+pub const QUIC_GEN_ENV: &str = "IWAY_QUIC_GEN";
+pub const QUIC_UPGRADE_ENV: &str = "IWAY_QUIC_UPGRADE";
 
 /// Returns `true` when this process is running as a worker spawned by the iWay supervisor.
 pub fn is_supervised_worker() -> bool {
     std::env::var_os(SUPERVISED_MODE_ENV).is_some()
 }
 
+/// Returns `(quic_generation, quic_dual_gen_upgrade)` assigned by the supervisor for this worker.
+pub fn worker_quic_generation_from_env() -> (u8, bool) {
+    let generation = std::env::var(QUIC_GEN_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or(0)
+        & 1;
+    let dual = std::env::var(QUIC_UPGRADE_ENV)
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
+    (generation, dual)
+}
+
 #[cfg(unix)]
 mod unix_imp {
-    use super::{SUPERVISED_MODE_ENV, SUPERVISOR_FD_ENV};
+    use super::{QUIC_GEN_ENV, QUIC_UPGRADE_ENV, SUPERVISED_MODE_ENV, SUPERVISOR_FD_ENV};
     use crate::updater::{UpgradeHandoffFn, cleanup_stale_update_files, rollback_executable};
     use anyhow::{Context, Result, anyhow, bail};
     use std::io::{BufRead, BufReader, Write};
@@ -155,14 +170,26 @@ mod unix_imp {
         }
     }
 
-    fn spawn_worker(exe_path: &Path, config_path: &Path) -> Result<ManagedWorker> {
+    fn spawn_worker(
+        exe_path: &Path,
+        config_path: &Path,
+        quic_gen: u8,
+        dual_gen_upgrade: bool,
+    ) -> Result<ManagedWorker> {
         let (parent_stream, child_fd) = create_ipc_socketpair()?;
         let child_raw_fd = child_fd.as_raw_fd();
 
-        let child = Command::new(exe_path)
-            .arg(config_path)
+        let mut cmd = Command::new(exe_path);
+        cmd.arg(config_path)
             .env(SUPERVISED_MODE_ENV, "1")
             .env(SUPERVISOR_FD_ENV, child_raw_fd.to_string())
+            .env(QUIC_GEN_ENV, (quic_gen & 1).to_string());
+        if dual_gen_upgrade {
+            cmd.env(QUIC_UPGRADE_ENV, "1");
+        } else {
+            cmd.env_remove(QUIC_UPGRADE_ENV);
+        }
+        let child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn iWay worker {}", exe_path.display()))?;
 
@@ -333,7 +360,8 @@ mod unix_imp {
             return ExitCode::FAILURE;
         }
 
-        let mut active = match spawn_worker(&exe_path, config_path) {
+        let mut active_quic_gen: u8 = 0;
+        let mut active = match spawn_worker(&exe_path, config_path, active_quic_gen, false) {
             Ok(w) => w,
             Err(err) => {
                 eprintln!("[Supervisor] Failed to start initial worker: {err:#}");
@@ -361,8 +389,14 @@ mod unix_imp {
         }
 
         let mut draining: Vec<Child> = Vec::new();
+        let mut pending_solo_notify = false;
         let exit_code = loop {
+            let had_draining = !draining.is_empty();
             reap_draining_children(&mut draining);
+            if (had_draining || pending_solo_notify) && draining.is_empty() {
+                let _ = active.send_line("SOLO");
+                pending_solo_notify = false;
+            }
             if let Ok(Some(status)) = active.child.try_wait() {
                 let code = status.code().unwrap_or(1);
                 for child in draining.iter_mut() {
@@ -428,7 +462,8 @@ mod unix_imp {
                         let trimmed = line.trim();
                         if let Some(backup_str) = trimmed.strip_prefix("UPGRADE ") {
                             let backup_path = PathBuf::from(backup_str.trim());
-                            match spawn_worker(&exe_path, config_path) {
+                            let next_gen = active_quic_gen ^ 1;
+                            match spawn_worker(&exe_path, config_path, next_gen, true) {
                                 Ok(mut next_worker) => {
                                     match wait_for_worker_ready(
                                         &mut next_worker,
@@ -439,12 +474,15 @@ mod unix_imp {
                                             let _ = std::fs::remove_file(&backup_path);
                                             let _ = active.send_line("DRAIN");
                                             let old = std::mem::replace(&mut active, next_worker);
+                                            active_quic_gen = next_gen;
                                             draining.push(old.child);
+                                            pending_solo_notify = true;
                                         }
                                         Err(err) => {
                                             let _ = next_worker.child.kill();
                                             let _ = next_worker.child.wait();
                                             let _ = rollback_executable(&exe_path, &backup_path);
+                                            let _ = active.send_line("SOLO");
                                             let msg = err.to_string().replace('\n', " ");
                                             let _ = active.send_line(&format!("UPGRADE_ERR {msg}"));
                                         }
@@ -476,6 +514,7 @@ mod unix_imp {
         writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
         pending_reply: Arc<Mutex<Option<oneshot::Sender<Result<()>>>>>,
         drain_rx: oneshot::Receiver<()>,
+        solo_rx: tokio::sync::mpsc::Receiver<()>,
     }
 
     impl WorkerSupervisorBridge {
@@ -504,6 +543,7 @@ mod unix_imp {
             let pending_reply: Arc<Mutex<Option<oneshot::Sender<Result<()>>>>> =
                 Arc::new(Mutex::new(None));
             let (drain_tx, drain_rx) = oneshot::channel();
+            let (solo_tx, solo_rx) = tokio::sync::mpsc::channel(4);
 
             let reader_pending = Arc::clone(&pending_reply);
             tokio::spawn(async move {
@@ -524,6 +564,8 @@ mod unix_imp {
                                     let _ = tx.send(());
                                 }
                                 break;
+                            } else if trimmed == "SOLO" {
+                                let _ = solo_tx.try_send(());
                             } else if let Some(err_msg) = trimmed.strip_prefix("UPGRADE_ERR ")
                                 && let Some(tx) = reader_pending.lock().await.take()
                             {
@@ -538,6 +580,7 @@ mod unix_imp {
                 writer: Arc::new(Mutex::new(write_half)),
                 pending_reply,
                 drain_rx,
+                solo_rx,
             }))
         }
 
@@ -591,10 +634,9 @@ mod unix_imp {
             })
         }
 
-        /// Takes the one-shot receiver that resolves when the supervisor instructs this worker
-        /// to enter graceful connection-draining mode (`DRAIN`).
-        pub fn take_drain_receiver(self) -> oneshot::Receiver<()> {
-            self.drain_rx
+        /// Takes the `DRAIN` and `SOLO` receivers driven by the supervisor IPC reader task.
+        pub fn into_receivers(self) -> (oneshot::Receiver<()>, tokio::sync::mpsc::Receiver<()>) {
+            (self.drain_rx, self.solo_rx)
         }
     }
 }

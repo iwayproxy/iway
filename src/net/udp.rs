@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use crate::net::local_ip::{map_for_dual_stack, unmap_ipv4_mapped};
+use crate::net::util::{OutboundBindConfig, bind_socket_to_interface};
 
 /// Target kernel send/receive buffer size for outbound proxy UDP sockets.
 pub const UDP_PROXY_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
@@ -67,6 +68,7 @@ fn bind_udp_socket_raw(
     desired_buf_bytes: usize,
     dual_stack: DualStackMode,
     reuse_port: bool,
+    bind_interface: Option<&str>,
 ) -> io::Result<std::net::UdpSocket> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
@@ -90,6 +92,9 @@ fn bind_udp_socket_raw(
             socket.set_reuse_address(true)?;
             socket.set_reuse_port(true)?;
         }
+    }
+    if let Some(iface) = bind_interface {
+        bind_socket_to_interface(&socket, addr.is_ipv6(), iface)?;
     }
     tune_udp_socket_buffers(&socket, desired_buf_bytes);
     socket.bind(&socket2::SockAddr::from(addr))?;
@@ -117,6 +122,7 @@ pub fn bind_tuned_udp_socket_with_reuse_port(
         desired_buf_bytes,
         DualStackMode::BestEffort,
         reuse_port,
+        None,
     )
 }
 
@@ -200,19 +206,43 @@ impl ProxyUdpSockets {
 /// Binds an ephemeral dual-stack UDP socket with tuned kernel buffers, falling back
 /// to separate IPv4 and IPv6 sockets if dual-stack is unsupported by the OS.
 pub fn bind_proxy_udp_sockets(desired_buf_bytes: usize) -> io::Result<ProxyUdpSockets> {
+    bind_proxy_udp_sockets_with_bind(desired_buf_bytes, &OutboundBindConfig::default())
+}
+
+/// Binds outbound proxy UDP socket(s) honoring optional source-IP (`bind_v4`/`bind_v6`) and
+/// interface (`bind_interface`) bindings.
+pub fn bind_proxy_udp_sockets_with_bind(
+    desired_buf_bytes: usize,
+    bind: &OutboundBindConfig,
+) -> io::Result<ProxyUdpSockets> {
+    let iface = bind.bind_interface.as_deref();
     let bind_tokio = |addr: SocketAddr, dual_stack: DualStackMode| {
-        let std_sock = bind_udp_socket_raw(addr, desired_buf_bytes, dual_stack, false)?;
+        let std_sock = bind_udp_socket_raw(addr, desired_buf_bytes, dual_stack, false, iface)?;
         Ok::<_, io::Error>(Arc::new(tokio::net::UdpSocket::from_std(std_sock)?))
     };
 
-    let v6_bind = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
-    if let Ok(dual_sock) = bind_tokio(v6_bind, DualStackMode::Required) {
-        return Ok(ProxyUdpSockets::Dual(dual_sock));
+    if bind.bind_v4.is_none() && bind.bind_v6.is_none() {
+        let v6_bind = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+        if let Ok(dual_sock) = bind_tokio(v6_bind, DualStackMode::Required) {
+            return Ok(ProxyUdpSockets::Dual(dual_sock));
+        }
     }
 
-    let v4_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-    let v4 = bind_tokio(v4_bind, DualStackMode::Disabled).ok();
-    let v6 = bind_tokio(v6_bind, DualStackMode::Disabled).ok();
+    let v4_ip = bind.bind_v4.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let v6_ip = bind.bind_v6.unwrap_or(Ipv6Addr::UNSPECIFIED);
+    let v4_bind = SocketAddr::new(IpAddr::V4(v4_ip), 0);
+    let v6_bind = SocketAddr::new(IpAddr::V6(v6_ip), 0);
+
+    let v4 = if bind.bind_v4.is_some() || bind.bind_v6.is_none() {
+        bind_tokio(v4_bind, DualStackMode::Disabled).ok()
+    } else {
+        None
+    };
+    let v6 = if bind.bind_v6.is_some() || bind.bind_v4.is_none() {
+        bind_tokio(v6_bind, DualStackMode::Disabled).ok()
+    } else {
+        None
+    };
 
     if v4.is_none() && v6.is_none() {
         return Err(io::Error::other(

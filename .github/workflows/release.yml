@@ -25,6 +25,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
             native: true
             macos_arch: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            native: true
+            macos_arch: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             native: true
@@ -147,9 +151,15 @@ jobs:
           path: release/
 
   cross:
-    name: Cross-compile (x86_64-unknown-linux-musl)
+    name: Cross-compile (${{ matrix.target }})
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
 
     steps:
       - uses: actions/checkout@v6
@@ -167,6 +177,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.target }}
           cache-all-crates: true
 
       - name: Get executable name
@@ -178,25 +189,26 @@ jobs:
       - name: Build (musl)
         env:
           CROSS_CONTAINER_OPTS: -e IWAY_GIT_COMMIT=${{ github.sha }}
-        run: cross build --release --target x86_64-unknown-linux-musl
+        run: cross build --release --target ${{ matrix.target }}
 
       - name: Package (musl)
         env:
           TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
           EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
         run: |
           mkdir -p release
-          cp target/x86_64-unknown-linux-musl/release/$EXE_NAME release/
+          cp "target/${TARGET}/release/${EXE_NAME}" release/
           cp README.md config.toml release/
           cd release
-          TAR=${EXE_NAME}-x86_64-unknown-linux-musl-${TAG}.tar.gz
-          tar -czvf $TAR $EXE_NAME README.md config.toml
-          sha256sum $TAR > $TAR.sha256sum
+          TAR="${EXE_NAME}-${TARGET}-${TAG}.tar.gz"
+          tar -czvf "$TAR" "$EXE_NAME" README.md config.toml
+          sha256sum "$TAR" > "${TAR}.sha256sum"
 
       - name: Upload musl artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}-musl
+          name: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}-${{ matrix.target }}
           path: release/
 
   release:

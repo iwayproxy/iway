@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::common::ShardedCounter;
-use crate::metrics::{IncomingConnEntry, OutgoingConnEntry, OutgoingConnGuard};
+use crate::metrics::{IncomingConnEntry, OutgoingConnEntry, OutgoingConnGuard, UserStats};
 
 const COUNTER_FLUSH_THRESHOLD: u64 = 256 * 1024;
 const INTERACTIVE_CHUNK_THRESHOLD: u64 = 8 * 1024;
@@ -35,6 +35,7 @@ pub(crate) struct BatchedByteCounter {
     primary: PrimaryCounter,
     outgoing: Option<Arc<OutgoingConnEntry>>,
     parent: Option<Arc<IncomingConnEntry>>,
+    user: Option<Arc<UserStats>>,
     direction: CounterDirection,
     pending: u64,
 }
@@ -50,8 +51,21 @@ impl BatchedByteCounter {
             primary,
             outgoing,
             parent,
+            user: None,
             direction,
             pending: 0,
+        }
+    }
+
+    pub(crate) fn with_user(mut self, user: Option<Arc<UserStats>>) -> Self {
+        self.user = user;
+        self
+    }
+
+    #[inline(always)]
+    pub(crate) async fn pace_user(&self, bytes: u64) {
+        if let Some(u) = &self.user {
+            u.pace(bytes).await;
         }
     }
 
@@ -146,6 +160,9 @@ impl BatchedByteCounter {
                 if let Some(p) = &self.parent {
                     p.add_tx(delta);
                 }
+                if let Some(u) = &self.user {
+                    u.add_tx(delta);
+                }
             }
             CounterDirection::Rx => {
                 if let Some(c) = &self.outgoing {
@@ -153,6 +170,9 @@ impl BatchedByteCounter {
                 }
                 if let Some(p) = &self.parent {
                     p.add_rx(delta);
+                }
+                if let Some(u) = &self.user {
+                    u.add_rx(delta);
                 }
             }
         }
@@ -181,6 +201,8 @@ pub struct CountingStream<S> {
     inner: S,
     read: BatchedByteCounter,
     write: BatchedByteCounter,
+    read_pace: Option<Pin<Box<tokio::time::Sleep>>>,
+    write_pace: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<S> CountingStream<S> {
@@ -189,6 +211,8 @@ impl<S> CountingStream<S> {
             inner,
             read: BatchedByteCounter::with_atomic(read_bytes),
             write: BatchedByteCounter::with_atomic(write_bytes),
+            read_pace: None,
+            write_pace: None,
         }
     }
 
@@ -203,6 +227,8 @@ impl<S> CountingStream<S> {
             inner,
             read: BatchedByteCounter::with_sharded(read_bytes),
             write: BatchedByteCounter::with_sharded(write_bytes),
+            read_pace: None,
+            write_pace: None,
         }
     }
 
@@ -225,6 +251,8 @@ impl<S> CountingStream<S> {
                 parent,
                 CounterDirection::Tx,
             ),
+            read_pace: None,
+            write_pace: None,
         }
     }
 
@@ -241,6 +269,43 @@ impl<S> CountingStream<S> {
         self.write.parent = parent;
         self
     }
+
+    /// Attaches per-user traffic accounting and optional lock-free GCRA bandwidth pacing.
+    pub fn with_user(mut self, user: Option<Arc<UserStats>>) -> Self {
+        self.read.user = user.as_ref().map(Arc::clone);
+        self.write.user = user;
+        self
+    }
+}
+
+#[inline]
+fn poll_pacing(
+    sleep_slot: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    cx: &mut Context<'_>,
+) -> Poll<()> {
+    let Some(sleep) = sleep_slot.as_mut() else {
+        return Poll::Ready(());
+    };
+    if std::future::Future::poll(sleep.as_mut(), cx).is_ready() {
+        *sleep_slot = None;
+        Poll::Ready(())
+    } else {
+        Poll::Pending
+    }
+}
+
+#[inline]
+fn arm_pacing(
+    sleep_slot: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    user: Option<&Arc<UserStats>>,
+    delta: u64,
+) {
+    if let Some(u) = user {
+        let delay = u.consume_delay(delta);
+        if !delay.is_zero() {
+            *sleep_slot = Some(Box::pin(tokio::time::sleep(delay)));
+        }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
@@ -250,6 +315,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if self.read_pace.is_some() && poll_pacing(&mut self.read_pace, cx).is_pending() {
+            return Poll::Pending;
+        }
         let before = buf.filled().len();
         let res = Pin::new(&mut self.inner).poll_read(cx, buf);
         match &res {
@@ -257,6 +325,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
                 let delta = buf.filled().len().saturating_sub(before) as u64;
                 if delta > 0 {
                     self.read.record(delta);
+                    let this = self.get_mut();
+                    arm_pacing(&mut this.read_pace, this.read.user.as_ref(), delta);
                 } else {
                     self.read.flush();
                 }
@@ -274,8 +344,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if self.write_pace.is_some() && poll_pacing(&mut self.write_pace, cx).is_pending() {
+            return Poll::Pending;
+        }
         let res = Pin::new(&mut self.inner).poll_write(cx, buf);
         self.write.record_write_poll(&res);
+        if let Poll::Ready(Ok(n)) = &res
+            && *n > 0
+        {
+            let this = self.get_mut();
+            arm_pacing(&mut this.write_pace, this.write.user.as_ref(), *n as u64);
+        }
         res
     }
 
@@ -285,8 +364,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
+        if self.write_pace.is_some() && poll_pacing(&mut self.write_pace, cx).is_pending() {
+            return Poll::Pending;
+        }
         let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
         self.write.record_write_poll(&res);
+        if let Poll::Ready(Ok(n)) = &res
+            && *n > 0
+        {
+            let this = self.get_mut();
+            arm_pacing(&mut this.write_pace, this.write.user.as_ref(), *n as u64);
+        }
         res
     }
 

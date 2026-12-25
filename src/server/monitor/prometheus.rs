@@ -404,6 +404,44 @@ pub(super) fn render_prometheus_metrics(app: &AppContext) -> String {
             .filter_map(|c| c.expires_at_secs.map(|ts| (c.protocol.as_str(), ts))),
     );
 
+    if !snap.users.is_empty() {
+        write_labeled_gauges(
+            &mut out,
+            "iway_user_active_connections",
+            "Currently active incoming connections per configured user UUID.",
+            "user",
+            snap.users
+                .iter()
+                .map(|u| (u.uuid.as_str(), u.active_connections as u64)),
+        );
+        let _ = writeln!(
+            out,
+            "# HELP iway_user_bytes_tx_total Total bytes uploaded per configured user UUID."
+        );
+        let _ = writeln!(out, "# TYPE iway_user_bytes_tx_total counter");
+        for u in &snap.users {
+            let _ = writeln!(
+                out,
+                "iway_user_bytes_tx_total{{user=\"{}\"}} {}",
+                escape_prom_label(&u.uuid),
+                u.bytes_tx
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP iway_user_bytes_rx_total Total bytes downloaded per configured user UUID."
+        );
+        let _ = writeln!(out, "# TYPE iway_user_bytes_rx_total counter");
+        for u in &snap.users {
+            let _ = writeln!(
+                out,
+                "iway_user_bytes_rx_total{{user=\"{}\"}} {}",
+                escape_prom_label(&u.uuid),
+                u.bytes_rx
+            );
+        }
+    }
+
     out
 }
 

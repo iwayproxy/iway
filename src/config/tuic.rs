@@ -77,6 +77,7 @@ impl TuicConfig {
             if user.password().is_empty() {
                 bail!("TUIC user passwords must not be empty");
             }
+            user.validate_limits("tuic")?;
             parsed.push((
                 id,
                 Arc::new(SecretBytes::from_slice(user.password().as_bytes())),

@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 use trojan::TrojanServer;
 use tuic::TuicServer;
 
-use crate::metrics::ServerMetrics;
+use crate::metrics::{ServerMetrics, UserLimits};
 use crate::net::dns::DnsResolver;
 use crate::runtime::AppContext;
 use crate::security::SecurityManager;
@@ -60,6 +60,11 @@ pub struct ServerOptions {
     /// Enables `SO_REUSEPORT` even on single-shard listeners/endpoints so a newly spawned
     /// supervised worker can bind the same addresses before the previous worker drains.
     pub allow_reuse_port: bool,
+    /// Alternating QUIC DCID generation bit (`0` or `1`) used with Linux `SO_ATTACH_REUSEPORT_CBPF`.
+    pub quic_generation: u8,
+    /// When `true` on Linux, attaches the dual-generation cBPF filter routing Long Header
+    /// handshakes to this replacement worker while preserving old-gen 1-RTT QUIC streams.
+    pub quic_dual_gen_upgrade: bool,
     #[cfg(feature = "monitor")]
     pub updater: Option<Arc<crate::updater::UpdateManager>>,
 }
@@ -310,12 +315,18 @@ impl ManagedServer {
 
     async fn drain_for_upgrade(&mut self, drain_timeout: Duration) -> Result<Instant, Error> {
         match self {
-            Self::Tuic(s) => s.stop_for_upgrade().await,
+            Self::Tuic(s) => s.drain_for_upgrade(drain_timeout).await,
             Self::Trojan(s) => s.drain_for_upgrade(drain_timeout).await,
             #[cfg(feature = "monitor")]
             Self::Monitor(s) => s.stop().await,
             #[cfg(test)]
             Self::Mock(_) => self.stop().await,
+        }
+    }
+
+    fn finalize_quic_solo(&mut self) {
+        if let Self::Tuic(s) = self {
+            s.reattach_solo_cbpf();
         }
     }
 
@@ -387,6 +398,40 @@ fn format_cert_expiry_status(expires: Option<u64>) -> String {
         None => format!("{ts} [WARNING: certificate expired]"),
         Some(days) => format!("{ts} ({days}d remaining)"),
     }
+}
+
+fn configure_user_limits(metrics: &ServerMetrics, config: &crate::config::Config) {
+    let mut entries = Vec::new();
+    if config.tuic().enabled() {
+        for user in config.tuic().users() {
+            if let Ok(id) = uuid::Uuid::parse_str(user.uuid()) {
+                entries.push((
+                    id.to_string(),
+                    UserLimits {
+                        max_connections: user.max_connections(),
+                        max_bytes_per_sec: user.max_bytes_per_sec(),
+                    },
+                ));
+            }
+        }
+    }
+    if config.trojan().enabled() {
+        for (idx, user) in config.trojan().users().iter().enumerate() {
+            let id = if user.uuid().trim().is_empty() {
+                format!("trojan-user-{idx}")
+            } else {
+                user.uuid().trim().to_string()
+            };
+            entries.push((
+                id,
+                UserLimits {
+                    max_connections: user.max_connections(),
+                    max_bytes_per_sec: user.max_bytes_per_sec(),
+                },
+            ));
+        }
+    }
+    metrics.users().configure_limits(entries);
 }
 
 impl ServerManager {
@@ -475,11 +520,18 @@ impl ServerManager {
             bail!("No servers are enabled");
         }
 
-        let acl = crate::net::acl::OutboundAcl::from_raw(
+        let acl = crate::net::acl::OutboundAcl::from_policies(
             config.security().block_private_outbound(),
             config.security().blocked_outbound_cidrs(),
+            config.outbound().direct_cidrs(),
+            config.outbound().blocked_domains(),
+            config.outbound().direct_domains(),
         )
         .context("Failed to configure outbound ACL")?;
+        let outbound_bind = config
+            .outbound()
+            .to_bind_config()
+            .context("Failed to configure outbound socket binding")?;
 
         let shutdown = CancellationToken::new();
         let app = Arc::new(AppContext::from_runtime_config(config.runtime()));
@@ -493,6 +545,8 @@ impl ServerManager {
                 shutdown.child_token(),
                 Arc::clone(&app),
                 options.allow_reuse_port,
+                options.quic_generation,
+                options.quic_dual_gen_upgrade,
             )
             .context("Failed to create TUIC server")?;
             servers.push(Arc::new(Mutex::new(ManagedServer::Tuic(Box::new(server)))));
@@ -537,6 +591,8 @@ impl ServerManager {
         // Only install security subsystems after every server has been constructed cleanly.
         app.configure_security(config.security());
         app.install_outbound_acl(acl);
+        app.install_outbound_bind(outbound_bind);
+        configure_user_limits(app.metrics(), &config);
 
         Ok(Self {
             servers,
@@ -579,11 +635,18 @@ impl ServerManager {
 
         // Phase 1: Validate every candidate subsystem (ACL + all running servers) and stage
         // all external resources (certs/keys) once before mutating any live state.
-        let acl = crate::net::acl::OutboundAcl::from_raw(
+        let acl = crate::net::acl::OutboundAcl::from_policies(
             config.security().block_private_outbound(),
             config.security().blocked_outbound_cidrs(),
+            config.outbound().direct_cidrs(),
+            config.outbound().blocked_domains(),
+            config.outbound().direct_domains(),
         )
         .context("Failed to validate outbound ACL")?;
+        let outbound_bind = config
+            .outbound()
+            .to_bind_config()
+            .context("Failed to validate outbound socket binding")?;
 
         let mut staged_updates = Vec::with_capacity(self.servers.len());
         for server in &self.servers {
@@ -607,7 +670,9 @@ impl ServerManager {
         // Phase 2: Infallibly commit validated changes atomically across ACL, security policy,
         // and all servers.
         self.app.install_outbound_acl(acl);
+        self.app.install_outbound_bind(outbound_bind);
         self.app.configure_security(config.security());
+        configure_user_limits(self.app.metrics(), config);
         for (server, staged) in self.servers.iter().zip(staged_updates) {
             let mut server = server.lock().await;
             server.commit_reload(staged);
@@ -764,6 +829,15 @@ impl ServerManager {
         join_all_first_error(handles, "Server upgrade drain task panicked").await?;
         self.shutdown.cancel();
         Ok(Instant::now())
+    }
+
+    /// Re-attaches the steady-state single-generation Linux QUIC cBPF filter once any draining
+    /// predecessor worker has exited (or a failed upgrade rolled back).
+    pub async fn finalize_quic_solo(&self) {
+        for server in &self.servers {
+            let mut server = server.lock().await;
+            server.finalize_quic_solo();
+        }
     }
 }
 
