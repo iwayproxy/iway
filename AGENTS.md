@@ -174,6 +174,8 @@ Pay particular attention to:
 - Avoid excessive abstraction and dynamic dispatch in performance-critical paths.
 - Avoid unnecessary locking.
 - Prefer efficient buffer management.
+- When slicing reusable `BytesMut` slabs into read-only chunks, never use `split_off(0)` (it transfers all remaining spare capacity out of the slab); use `split().freeze()` or `split_to(len).freeze()` to preserve backing capacity and cover slab reuse with a regression test.
+- Avoid speculative fallback lookups or cache-mutating probes on steady-state packet hot paths; trigger fallback resolution lazily only on an actual send/connect error, and split mixed IPv4/IPv6 batches by address family.
 - Preserve protocol correctness.
 
 ### Network Resource Management
@@ -184,8 +186,9 @@ Pay particular attention to:
 - Avoid resource leaks.
 - Handle malformed and adversarial input safely.
 - Define UDP packet and stream lifecycle explicitly.
-- With edge-triggered readiness (`EPOLLET` / Tokio `try_io`), only clear socket readiness when `WouldBlock` is unambiguously caused by that socket itself (e.g. never clear `READABLE` when a `splice` pipe is full).
+- With edge-triggered readiness (`EPOLLET` / Tokio `try_io`), disambiguate `WouldBlock` before mutating readiness or stall state: never clear `READABLE` when a `splice` pipe is full, and never stall upstream reads when `buffered > 0` without first checking pipe write space (e.g. non-blocking `poll(POLLOUT, 0)`).
 - For kernel-offload data planes (`io_uring`, `kTLS`, `splice`), enforce explicit drop ordering (close ring/submissions before freeing referenced buffers), bounded submission queues, and explicit handling of protocol control records (e.g. TLS 1.3 `KeyUpdate`, `SOL_TLS` alerts).
+- Custom direct-syscall fast paths wrapping a transport library (e.g. `FastQuicUdpSocket` over `quinn-udp`) must preserve protocol metadata (`ECN`, `src_ip`) and delegate unexpected syscall errors (such as `EIO`/`EINVAL` on GSO) back to the wrapped stack so automatic capability downgrade remains intact.
 - For thread-local buffer/FD pools, document per-thread memory/FD upper bounds and enforce minimum capacity thresholds on release so small buffers cannot pollute bulk pools.
 
 ### Performance Engineering
@@ -218,8 +221,10 @@ Pay particular attention to:
 - Preserve existing naming and directory conventions.
 - Avoid unrelated formatting or dependency changes.
 - Do not modify generated files unless required.
-- Treat `--no-default-features` (headless mode without `monitor`) as a first-class build target; optional observability features should not leave avoidable hot-path allocations or locking when disabled or compiled out.
+- Treat `--no-default-features` (headless mode without `monitor`) as a first-class build target; optional observability features should not leave avoidable hot-path allocations, atomic updates, or locking when disabled or compiled out.
+- Gate items that depend on both a platform and an optional feature with the combined intersection (`#[cfg(all(target_os = "linux", feature = "monitor"))]`) so cross-OS headless builds never fail `-D dead-code` or `-D unused-imports`; in Linux errno `match` arms, never match both `libc::EAGAIN` and `libc::EWOULDBLOCK` (they share a value on Linux and fail `-D unreachable-patterns`).
 - Keep `src/lib.rs` exports minimal; distinguish stable public APIs from crate-internal or test/bench-only helpers.
+- Keep `config.toml` and `README.md` aligned whenever configuration bounds, defaults, or operator-visible behavior change; in CI/release matrices where multiple targets share one runner OS, isolate cache keys, artifact names, and archive filenames by explicit target triple (`matrix.target`) rather than `runner.os` or `uname -m`, and avoid assuming emulation/Rosetta for non-native smoke tests.
 
 ## 9. Testing and Verification
 
@@ -287,6 +292,7 @@ Check:
 12. Have unrelated files or behaviors been changed?
 13. Could thread teardown or graceful shutdown trigger thread-local `.with()` panics or leave detached background tasks?
 14. Are lock-free caches and concurrent tables immune to torn reads and stale-generation misses under concurrent refresh/eviction?
+15. When editing platform-specific (`#[cfg(target_os = ...)]`) or feature-gated code from a different host OS, have non-host imports, casts, `os × feature` `cfg` intersections, and Linux errno aliases been audited against `-D warnings`?
 
 Fix identified problems before reporting completion.
 
