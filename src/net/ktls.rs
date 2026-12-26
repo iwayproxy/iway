@@ -402,15 +402,43 @@ mod imp {
     const TLS_RECORD_TYPE_ALERT: u8 = 21;
     const ALERT_CLOSE_NOTIFY: [u8; 2] = [1, 0];
 
+    /// Returns `true` if `fd` currently has the Linux `tls` ULP attached (`TCP_ULP == "tls"`).
+    /// Guards `send_close_notify` so calling it on a plain non-kTLS TCP socket (e.g. in unit
+    /// tests) never injects raw `[1, 0]` bytes because plain `tcp_sendmsg` ignores `SOL_TLS` cmsg.
+    fn is_ktls_socket(fd: std::os::fd::RawFd) -> bool {
+        let mut ulp = [0u8; 16];
+        let mut len = ulp.len() as libc::socklen_t;
+        // SAFETY: `ulp` is an initialized 16-byte buffer and `len` holds its exact capacity.
+        let ret = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                TCP_ULP,
+                ulp.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if ret != 0 {
+            return false;
+        }
+        let n = (len as usize).min(ulp.len());
+        let name = ulp[..n].split(|&b| b == 0).next().unwrap_or(&[]);
+        name == b"tls"
+    }
+
     /// Emits an encrypted TLS 1.3 `close_notify` warning alert (`[1, 0]`) over a Linux kTLS
     /// TX socket using `sendmsg(2)` with `SOL_TLS` / `TLS_SET_RECORD_TYPE = 21`.
     /// Linux kTLS does not automatically emit `close_notify` on `shutdown(SHUT_WR)`.
+    /// No-ops safely if the socket does not have the `tls` ULP attached.
     pub async fn send_close_notify(writer: &mut tokio::net::tcp::WriteHalf<'_>) -> io::Result<()> {
         #[repr(C, align(8))]
         struct AlertCmsgBuf([u8; 32]);
 
         let sock = writer.as_ref();
         let fd = sock.as_raw_fd();
+        if !is_ktls_socket(fd) {
+            return Ok(());
+        }
         // SAFETY: `CMSG_SPACE` is a pure size calculation for a 1-byte ancillary payload.
         let cmsg_space = unsafe { libc::CMSG_SPACE(1) as usize };
         if cmsg_space > std::mem::size_of::<AlertCmsgBuf>() {
@@ -863,5 +891,32 @@ mod tests {
             plaintext.len()
         );
         let _client = client_task.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn send_close_notify_is_noop_on_plain_non_ktls_tcp_socket() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_task = tokio::spawn(async move {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut buf = Vec::new();
+            client.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+
+        let (mut server, _) = listener.accept().await.unwrap();
+        let (_, mut writer) = server.split();
+        send_close_notify(&mut writer).await.unwrap();
+        writer.shutdown().await.unwrap();
+        drop(server);
+
+        let received = client_task.await.unwrap();
+        assert!(
+            received.is_empty(),
+            "send_close_notify must not write raw alert bytes onto a non-kTLS TCP socket: {received:?}"
+        );
     }
 }
