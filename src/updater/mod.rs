@@ -34,6 +34,7 @@ const MAX_CHECKSUM_BYTES: usize = 4 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 100 * 1024 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 150 * 1024 * 1024;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -215,6 +216,24 @@ impl Drop for InProgressGuard<'_> {
     }
 }
 
+struct CheckInProgressGuard<'a> {
+    in_progress: &'a AtomicBool,
+    inner: &'a Mutex<UpdateInner>,
+}
+
+impl Drop for CheckInProgressGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.inner.lock();
+            if guard.phase == UpdatePhase::Checking {
+                guard.phase = UpdatePhase::Idle;
+                guard.message = "Update check cancelled".to_string();
+            }
+        }
+        self.in_progress.store(false, AtomicOrdering::Release);
+    }
+}
+
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -240,7 +259,7 @@ pub fn validate_download_url(raw_url: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn build_http_client() -> Result<reqwest::Client> {
+fn build_http_client(request_timeout: Duration) -> Result<reqwest::Client> {
     // Ensure rustls has aws-lc-rs installed as its default crypto provider so `reqwest`
     // (`rustls-tls-webpki-roots-no-provider`) never panics or pulls in `ring`.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -258,7 +277,7 @@ fn build_http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(format!("iway/{}", crate::VERSION))
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .timeout(HTTP_REQUEST_TIMEOUT)
+        .timeout(request_timeout)
         .redirect(redirect_policy)
         .https_only(true)
         .build()
@@ -901,7 +920,10 @@ impl UpdateManager {
         {
             bail!("Another update operation is already in progress");
         }
-        let _guard = InProgressGuard(&self.in_progress);
+        let _guard = CheckInProgressGuard {
+            in_progress: &self.in_progress,
+            inner: &self.inner,
+        };
         self.set_phase(UpdatePhase::Checking, "Checking GitHub Releases…");
 
         let res = self.check_latest_inner().await;
@@ -915,7 +937,7 @@ impl UpdateManager {
     }
 
     async fn check_latest_inner(&self) -> Result<()> {
-        let client = build_http_client()?;
+        let client = build_http_client(HTTP_CHECK_TIMEOUT)?;
         let body = download_bounded_bytes(&client, GITHUB_LATEST_RELEASE_URL, MAX_API_JSON_BYTES)
             .await
             .context("Failed to query GitHub latest release")?;
@@ -1072,7 +1094,7 @@ impl UpdateManager {
         }
         let _cleanup = CleanupFiles(vec![tmp_archive.clone(), tmp_binary.clone()]);
 
-        let client = build_http_client()?;
+        let client = build_http_client(HTTP_REQUEST_TIMEOUT)?;
 
         info!(
             "[Updater] Downloading {} ({})",

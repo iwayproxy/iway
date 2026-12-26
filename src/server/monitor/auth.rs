@@ -189,34 +189,6 @@ pub(super) async fn auth_and_headers(
     response
 }
 
-fn is_loopback_host_header(host: &str) -> bool {
-    let trimmed = host.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let bare = if let Some(rest) = trimmed.strip_prefix('[') {
-        // IPv6 literal with optional `:port`, e.g. `[::1]` or `[::1]:9090`.
-        let Some((inside, after)) = rest.split_once(']') else {
-            return false;
-        };
-        if !after.is_empty() && !after.starts_with(':') {
-            return false;
-        }
-        inside
-    } else if let Some((h, port)) = trimmed.rsplit_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        h
-    } else {
-        trimmed
-    };
-    bare.eq_ignore_ascii_case("localhost")
-        || bare
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.to_canonical().is_loopback())
-}
-
 fn check_auth_and_origin(state: &MonitorState, request: &Request) -> Result<(), Response> {
     if matches!(
         *request.method(),
@@ -233,23 +205,6 @@ fn check_auth_and_origin(state: &MonitorState, request: &Request) -> Result<(), 
 
     let token_guard = state.auth_token.load();
     let Some(expected) = token_guard.as_deref() else {
-        // Without `auth_token`, restrict loopback listeners to loopback `Host` headers to block
-        // browser DNS rebinding attacks (`http://evil.example:9090` resolving to `127.0.0.1`).
-        if state.loopback_listener {
-            let host_ok = request
-                .headers()
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(is_loopback_host_header);
-            if !host_ok {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    [(header::CONNECTION, "close")],
-                    "Non-loopback Host header rejected without auth_token (DNS rebinding protection)",
-                )
-                    .into_response());
-            }
-        }
         return Ok(());
     };
 

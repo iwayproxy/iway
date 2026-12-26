@@ -331,6 +331,7 @@ mod splice_imp {
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
         progress: &AtomicBool,
         send_ktls_close_notify: bool,
+        user_pace: Option<&std::sync::Arc<crate::metrics::UserStats>>,
         on_bytes: F,
     ) -> io::Result<()>
     where
@@ -365,7 +366,8 @@ mod splice_imp {
             if !eof && !defer_probe && !read_blocked && !pipe_read_stalled {
                 let r_sock = reader.as_ref();
                 while buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= pipe_cap {
-                    let max_pull = pipe_cap.saturating_sub(buffered).max(16 * 1024);
+                    let base_pull = pipe_cap.saturating_sub(buffered).max(16 * 1024);
+                    let max_pull = user_pace.map_or(base_pull, |u| u.max_paced_chunk(base_pull));
                     // Only call `r_sock.try_io(Interest::READABLE, ...)` when the pipe is empty
                     // (`buffered == 0`). When `buffered > 0`, Linux pipe page slots can be full
                     // from many small TCP packets while `buffered < pipe_cap - 64 KiB`; passing
@@ -495,6 +497,7 @@ mod splice_imp {
             }
 
             // 2. Drain buffered pipe pages into `writer` (`kTLS` TX or plain TCP).
+            let mut written_this_iter: u64 = 0;
             if buffered > 0 && !write_blocked {
                 let w_sock = writer.as_ref();
                 // Never pass `SPLICE_F_MORE` here: Linux `tls_sw` (`ctx->open_rec`) has no
@@ -521,6 +524,7 @@ mod splice_imp {
                         }
                         Ok(n) => {
                             buffered -= n;
+                            written_this_iter += n as u64;
                             pipe_read_stalled = false;
                             if buffered == 0 {
                                 pipe.is_empty = true;
@@ -560,6 +564,14 @@ mod splice_imp {
                         }
                     }
                 }
+            }
+
+            if written_this_iter > 0
+                && let Some(u) = user_pace
+                && u.has_rate_limit()
+            {
+                flush_splice_bytes(&mut pending_splice_bytes);
+                u.pace(written_this_iter).await;
             }
 
             if eof && buffered == 0 {
@@ -629,6 +641,7 @@ mod splice_imp {
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
         progress: &AtomicBool,
         _send_ktls_close_notify: bool,
+        _user_pace: Option<&std::sync::Arc<crate::metrics::UserStats>>,
         on_bytes: F,
     ) -> io::Result<()>
     where
@@ -679,7 +692,7 @@ mod tests {
             let (mut r, _) = srv_in.split();
             let (_, mut w) = srv_out.split();
             let progress = AtomicBool::new(false);
-            relay_one_way(&mut r, &mut w, &progress, false, |_| {}).await
+            relay_one_way(&mut r, &mut w, &progress, false, None, |_| {}).await
         });
 
         let writer_task = tokio::spawn(async move {

@@ -30,31 +30,35 @@ use quinn_proto::RttEstimator;
 const BTLBW_FILTER_ROUNDS: u64 = 10;
 const MIN_RTT_FILTER_WINDOW: Duration = Duration::from_secs(20);
 const PROBE_RTT_MIN_DURATION: Duration = Duration::from_millis(80);
-const PROBE_RTT_MAX_DURATION: Duration = Duration::from_millis(200);
+const PROBE_RTT_MAX_DURATION: Duration = Duration::from_millis(500);
 const STARTUP_CWND_GAIN: f64 = 2.89;
 const STARTUP_GROWTH_TARGET: f64 = 1.25;
 const STARTUP_ROUNDS_WITHOUT_GROWTH: u32 = 3;
 const STARTUP_EXIT_LOSS_RATE: f64 = 0.08;
 const CONGESTION_LOSS_RATE_THRESHOLD: f64 = 0.05;
 const INFLIGHT_HI_BETA: f64 = 0.85;
-/// Cruise gain kept tightly at 1.25x BDP so Quinn's `1.25 * cwnd / smoothed_rtt` pacer sustains
-/// 100% link utilization while bounding standing bottleneck queues to <= 0.25 RTT (low jitter).
-const PROBE_BW_CRUISE_GAIN: f64 = 1.25;
+/// Cruise gain at 1.35x BDP keeps Quinn's hardcoded `1.25 * cwnd / smoothed_rtt` pacer above
+/// `1.0 * BtlBw` across jittery Wi-Fi / WAN links (`srtt` up to `1.69 * min_rtt`), sustaining
+/// full link speed while keeping steady-state standing queues shallow (~0.35 RTT).
+const PROBE_BW_CRUISE_GAIN: f64 = 1.35;
 /// BBRv2-inspired ProbeBw `cwnd_gain` cycle adapted for Quinn's `1.25 * cwnd / smoothed_rtt`
-/// pacer: probes up to 1.50x BDP to discover additional bandwidth cleanly without multi-RTT
-/// bufferbloat, drains at 1.00x BDP (with zero ACK-aggregation headroom) so standing queues
-/// flush back to `min_rtt` without under-filling the pipe, then cruises flat at 1.25x BDP.
-const PROBE_BW_CWND_GAINS: [f64; 8] = [1.50, 1.00, 1.25, 1.25, 1.25, 1.25, 1.25, 1.25];
+/// pacer: probes up to 1.65x BDP to discover additional bandwidth promptly without 2.50x
+/// multi-RTT bufferbloat, drains at 1.00x BDP (with zero ACK-aggregation headroom) so standing
+/// queues flush back toward `min_rtt`, then cruises flat at 1.35x BDP.
+const PROBE_BW_CWND_GAINS: [f64; 8] = [1.65, 1.00, 1.35, 1.35, 1.35, 1.35, 1.35, 1.35];
 /// Floor used for BDP math on ultra-low-RTT loopback/LAN links so `cwnd` never collapses to tiny
 /// values when `min_rtt` is tens of microseconds and OS scheduling / ACK batching leaves Quinn's
 /// `1.25 * cwnd / smoothed_rtt` pacer starved, while having zero effect on >= 6 ms WAN links.
 const MIN_EFFECTIVE_RTT: Duration = Duration::from_millis(6);
 /// Floor for bandwidth sampling intervals so batched GSO/`sendmsg_x` bursts are averaged cleanly.
 const MIN_BW_SAMPLE_WINDOW: Duration = Duration::from_millis(2);
+/// Tolerance above `min_rtt` for raw unadjusted `now - sent` samples (absorbs QUIC peer
+/// `ack_delay` without misclassifying a clean path as stale or migrated).
+const MIN_RTT_REFRESH_TOLERANCE: Duration = Duration::from_millis(15);
 /// Upper bound on ACK-aggregation cwnd headroom so Wi-Fi / GRO ACK bursts do not stall pacing
 /// while preventing full-RTT queue bloat on high-BDP WAN links.
 const MAX_ACK_AGG_BYTES: u64 = 256 * 1024;
-const DEFAULT_INITIAL_WINDOW: u64 = 256 * 1024;
+const DEFAULT_INITIAL_WINDOW: u64 = 512 * 1024;
 const MAX_CWND_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,9 +172,11 @@ pub struct TuicBbrController {
     min_rtt: Option<Duration>,
     smoothed_rtt: Option<Duration>,
     min_rtt_stamp: Instant,
+    probe_rtt_entered_at: Option<Instant>,
+    probe_rtt_drained_at: Option<Instant>,
     probe_rtt_done_at: Option<Instant>,
-    /// Minimum per-ACK RTT sample observed while draining inside `Mode::ProbeRtt`, used to
-    /// re-seed `min_rtt` accurately if the client migrated onto a higher-RTT path.
+    /// Minimum per-ACK RTT sample observed strictly for packets sent AFTER `in_flight` drained
+    /// inside `Mode::ProbeRtt`, preventing pre-drain queued packets from inflating `min_rtt`.
     probe_rtt_min_rtt: Option<Duration>,
     /// Round-trip counter driven by acknowledged packet numbers.
     round_count: u64,
@@ -222,6 +228,8 @@ impl TuicBbrController {
             min_rtt: None,
             smoothed_rtt: None,
             min_rtt_stamp: now,
+            probe_rtt_entered_at: None,
+            probe_rtt_drained_at: None,
             probe_rtt_done_at: None,
             probe_rtt_min_rtt: None,
             round_count: 0,
@@ -461,22 +469,37 @@ impl TuicBbrController {
         sent: Instant,
         bytes: u64,
         _app_limited: bool,
-        sample_rtt: Duration,
+        pkt_rtt: Duration,
     ) {
         self.batch_acked = self.batch_acked.saturating_add(bytes);
         self.round_acked = self.round_acked.saturating_add(bytes);
         self.batch_first_sent = Some(self.batch_first_sent.map_or(sent, |prev| prev.min(sent)));
 
-        if !sample_rtt.is_zero() {
-            if self.mode == Mode::ProbeRtt {
+        // Derive `min_rtt` solely from actual per-ACK `pkt_rtt` (`now - sent`), NEVER from
+        // `quinn-proto`'s `rtt.min()`: on the first ACK `quinn-proto` invokes `on_ack` BEFORE
+        // `RttEstimator::update`, so `rtt.min()` is still the fake `initial_rtt = 100ms` (which
+        // would poison `min_rtt` on every >100ms WAN link and undo `ProbeRtt` re-seeds).
+        if !pkt_rtt.is_zero() {
+            if self.min_rtt.is_none_or(|prev| pkt_rtt < prev) {
+                self.min_rtt = Some(pkt_rtt);
+                self.min_rtt_stamp = now;
+            } else if self
+                .min_rtt
+                .is_some_and(|prev| pkt_rtt <= prev.saturating_add(MIN_RTT_REFRESH_TOLERANCE))
+            {
+                self.min_rtt_stamp = now;
+            }
+            // Only measure drained `ProbeRtt` samples from packets sent STRICTLY AFTER
+            // `in_flight` finished draining; pre-drain packets still carry standing-queue delay.
+            if self.mode == Mode::ProbeRtt
+                && self
+                    .probe_rtt_drained_at
+                    .is_some_and(|drained_at| sent >= drained_at)
+            {
                 self.probe_rtt_min_rtt = Some(
                     self.probe_rtt_min_rtt
-                        .map_or(sample_rtt, |prev| prev.min(sample_rtt)),
+                        .map_or(pkt_rtt, |prev| prev.min(pkt_rtt)),
                 );
-            }
-            if self.min_rtt.is_none_or(|prev| sample_rtt <= prev) {
-                self.min_rtt = Some(sample_rtt);
-                self.min_rtt_stamp = now;
             }
         }
     }
@@ -549,35 +572,89 @@ impl TuicBbrController {
                         self.probe_up_start_round = self.round_count;
                     }
                 }
-                // Enter a brief ProbeRtt lasting ~1 RTT (80..=200 ms) if min_rtt has aged >20s
-                // during active saturated traffic so standing queues flush and min_rtt stays fresh.
-                if self.min_rtt.is_some()
+                // Enter a true draining ProbeRtt only when `min_rtt` has aged >20s AND
+                // `smoothed_rtt` is persistently elevated above `min_rtt` (standing queue or
+                // path migration). If `smoothed_rtt` is already near `min_rtt`, simply refresh
+                // `min_rtt_stamp` so clean links suffer zero periodic stalls.
+                if let Some(min_rtt) = self.min_rtt
                     && !app_limited
                     && round_saturated
                     && now.saturating_duration_since(self.min_rtt_stamp) > MIN_RTT_FILTER_WINDOW
                 {
-                    let probe_dur = self
-                        .effective_rtt()
-                        .clamp(PROBE_RTT_MIN_DURATION, PROBE_RTT_MAX_DURATION);
-                    self.mode = Mode::ProbeRtt;
-                    self.probe_rtt_done_at = Some(now + probe_dur);
-                    self.probe_rtt_min_rtt = None;
+                    let elevated_rtt = self.smoothed_rtt.is_none_or(|srtt| {
+                        srtt > min_rtt
+                            .saturating_mul(5)
+                            .checked_div(4)
+                            .unwrap_or(min_rtt)
+                            .saturating_add(Duration::from_millis(10))
+                    });
+                    if elevated_rtt {
+                        self.mode = Mode::ProbeRtt;
+                        self.probe_rtt_entered_at = Some(now);
+                        self.probe_rtt_drained_at = None;
+                        self.probe_rtt_done_at = None;
+                        self.probe_rtt_min_rtt = None;
+                    } else {
+                        self.min_rtt_stamp = now;
+                    }
                 }
             }
             Mode::ProbeRtt => {
-                if self.probe_rtt_done_at.is_some_and(|done| now >= done) {
+                let probe_cwnd = self.probe_rtt_cwnd();
+                let srtt = self.smoothed_rtt.unwrap_or_else(|| self.effective_rtt());
+                if self.probe_rtt_drained_at.is_none() {
+                    let drain_wait_limit = srtt
+                        .saturating_mul(2)
+                        .clamp(Duration::from_millis(100), Duration::from_millis(500));
+                    let timed_out_draining = self
+                        .probe_rtt_entered_at
+                        .is_some_and(|t| now.saturating_duration_since(t) >= drain_wait_limit);
+                    if in_flight <= probe_cwnd.saturating_add(2 * self.current_mtu)
+                        || timed_out_draining
+                    {
+                        let probe_dur = srtt.clamp(PROBE_RTT_MIN_DURATION, PROBE_RTT_MAX_DURATION);
+                        self.probe_rtt_drained_at = Some(now);
+                        self.probe_rtt_done_at = Some(now + probe_dur);
+                        self.probe_rtt_min_rtt = None;
+                    }
+                }
+                let probe_ready_to_exit = self.probe_rtt_done_at.is_some_and(|done| now >= done)
+                    && (self.probe_rtt_min_rtt.is_some()
+                        || self.probe_rtt_drained_at.is_some_and(|d| {
+                            now.saturating_duration_since(d)
+                                >= srtt.saturating_mul(2).max(PROBE_RTT_MAX_DURATION)
+                        }));
+                if probe_ready_to_exit {
+                    self.probe_rtt_entered_at = None;
+                    self.probe_rtt_drained_at = None;
                     self.probe_rtt_done_at = None;
-                    // Re-seed `min_rtt` from the drained ProbeRtt measurement so path migrations
-                    // onto higher-RTT networks (e.g., 20ms Wi-Fi -> 120ms cellular) raise
-                    // `min_rtt` instead of permanently underestimating BDP.
+                    // Only raise `min_rtt` if the genuinely drained post-drain measurement is
+                    // >= 1.5x higher (real path migration such as 20ms Wi-Fi -> 120ms cellular).
+                    // Never ratchet `min_rtt` upward from 15-25ms QUIC `ack_delay` or mild jitter,
+                    // which would otherwise cause a runaway bufferbloat spiral.
                     if let Some(measured) = self.probe_rtt_min_rtt.take() {
-                        self.min_rtt = Some(measured);
+                        match self.min_rtt {
+                            None => self.min_rtt = Some(measured),
+                            Some(prev) if measured < prev => self.min_rtt = Some(measured),
+                            Some(prev)
+                                if measured
+                                    >= prev.saturating_mul(3).checked_div(2).unwrap_or(prev) =>
+                            {
+                                self.min_rtt = Some(measured);
+                            }
+                            Some(_) => {}
+                        }
                     }
                     self.min_rtt_stamp = now;
                     self.enter_probe_bw(now);
                 }
             }
         }
+    }
+
+    #[inline]
+    fn probe_rtt_cwnd(&self) -> u64 {
+        (self.bdp_bytes() / 2).max(4 * self.current_mtu)
     }
 
     fn update_cwnd(&mut self, acked: u64) {
@@ -616,10 +693,10 @@ impl TuicBbrController {
                 self.cwnd = self.cwnd.clamp(self.min_cwnd, MAX_CWND_BYTES);
             }
             Mode::ProbeRtt => {
-                // Drain briefly to 0.85 * BDP so standing bottleneck queues actually empty and
-                // reveal the true propagation `min_rtt`, without collapsing to 4*MTU.
-                let shallow = ((self.bdp_bytes() as f64) * 0.85) as u64;
-                self.cwnd = shallow.max(self.min_cwnd).min(self.cwnd).max(self.min_cwnd);
+                // Drain to 0.50 * BDP (floored at 4*MTU) so standing bottleneck queues genuinely
+                // empty before sampling post-drain RTT.
+                let target = self.probe_rtt_cwnd();
+                self.cwnd = target.min(self.cwnd).max(4 * self.current_mtu);
             }
         }
     }
@@ -652,9 +729,6 @@ impl Controller for TuicBbrController {
         rtt: &RttEstimator,
     ) {
         self.smoothed_rtt = Some(rtt.get());
-        // Use the per-ACK RTT sample (`now - sent`) rather than `rtt.min()`, which in
-        // `quinn-proto` is a non-expiring connection-lifetime minimum that would refresh
-        // `min_rtt_stamp` on every ACK and render `Mode::ProbeRtt` unreachable dead code.
         let pkt_rtt = now.saturating_duration_since(sent);
         let sample_rtt = if !pkt_rtt.is_zero() {
             pkt_rtt
@@ -706,12 +780,21 @@ impl Controller for TuicBbrController {
             || self.round_acked >= self.cwnd / 2
             || in_flight_before_ack >= self.cwnd / 2;
 
+        let prev_mode = self.mode;
         if is_round_start {
             self.evaluate_round_loss(in_flight);
             self.round_saturated = false;
         }
-
-        self.advance_mode(now, in_flight, app_limited, is_round_start, round_saturated);
+        // If `evaluate_round_loss` just transitioned `Startup -> Drain` on this round boundary,
+        // do not immediately count the entry round as a completed `Mode::Drain` round.
+        let mode_round_start = is_round_start && self.mode == prev_mode;
+        self.advance_mode(
+            now,
+            in_flight,
+            app_limited,
+            mode_round_start,
+            round_saturated,
+        );
         self.update_cwnd(acked);
     }
 
@@ -1116,8 +1199,8 @@ mod tests {
         sim.bbr.cycle_index = 2;
         let cruising_cwnd = sim.bbr.target_cwnd(PROBE_BW_CWND_GAINS[2]);
         assert!(
-            cruising_cwnd >= link_cap * 5 / 4 && cruising_cwnd <= link_cap * 16 / 10,
-            "ProbeBw cruising cwnd must stay tightly bounded around 1.25*BDP without chasing 4x srtt: got {cruising_cwnd}"
+            cruising_cwnd >= link_cap * 135 / 100 && cruising_cwnd <= link_cap * 17 / 10,
+            "ProbeBw cruising cwnd must stay bounded around 1.35*BDP without chasing 4x srtt: got {cruising_cwnd}"
         );
     }
 
@@ -1175,12 +1258,124 @@ mod tests {
             "steady-state throughput must remain >= 95% of link capacity: avg={avg_delivered}, bdp={bdp}"
         );
         assert!(
-            avg_queue_ms <= 25.0,
-            "average standing queue delay must stay low (<= 25 ms on 50 ms RTT link): got {avg_queue_ms:.1} ms"
+            avg_queue_ms <= 30.0,
+            "average standing queue delay must stay low (<= 30 ms on 50 ms RTT link): got {avg_queue_ms:.1} ms"
         );
         assert!(
-            max_queue_ms <= 45.0,
-            "peak ProbeBw queueing jitter must stay bounded (<= 45 ms on 50 ms RTT link): got {max_queue_ms:.1} ms"
+            max_queue_ms <= 55.0,
+            "peak ProbeBw queueing jitter must stay bounded (<= 55 ms on 50 ms RTT link): got {max_queue_ms:.1} ms"
+        );
+    }
+
+    #[test]
+    fn tuic_bbr_long_flow_with_ack_delay_never_ratchets_min_rtt_or_jitter() {
+        // Reproduces the 60-second persistent-tunnel scenario: 50 ms base RTT, 200 Mbps link,
+        // 15 ms QUIC peer ack_delay, and router FIFO queueing. Even across 3x MIN_RTT_FILTER_WINDOW
+        // (60 s), `min_rtt` must NEVER ratchet upward from queued/ack-delayed packets, and both
+        // throughput and queueing jitter must remain stable.
+        let base_rtt = Duration::from_millis(50);
+        let ack_delay = Duration::from_millis(15);
+        let link_bytes_per_sec: u64 = 25_000_000;
+        let bdp = bytes_in_duration(link_bytes_per_sec, base_rtt);
+        let mut sim = SimLink::new(50);
+        let mut srtt = base_rtt + ack_delay;
+        let mut delivered_steady = Vec::new();
+        let mut queue_delays_ms = Vec::new();
+
+        for round in 0..1100u64 {
+            let in_flight = sim.bbr.window();
+            let queue_bytes = in_flight.saturating_sub(bdp);
+            let queue_delay = Duration::from_nanos(
+                ((u128::from(queue_bytes) * 1_000_000_000) / u128::from(link_bytes_per_sec)) as u64,
+            );
+            let pkt_rtt = base_rtt + queue_delay + ack_delay;
+            srtt = Duration::from_nanos(((srtt.as_nanos() * 7 + pkt_rtt.as_nanos()) / 8) as u64);
+            sim.bbr.smoothed_rtt = Some(srtt);
+
+            let delivered = in_flight.min(bdp);
+            sim.now += pkt_rtt;
+            let sent_at = sim.now - pkt_rtt;
+            let pkts = (delivered / sim.mtu).max(1);
+            sim.pn += pkts;
+            sim.bbr.on_sent(sent_at, in_flight, sim.pn);
+            sim.bbr
+                .on_ack_with_min_rtt(sim.now, sent_at, delivered, false, pkt_rtt);
+            sim.bbr.on_end_acks(
+                sim.now,
+                in_flight.saturating_sub(delivered),
+                false,
+                Some(sim.pn),
+            );
+
+            if round >= 30 {
+                delivered_steady.push(delivered);
+                queue_delays_ms.push(queue_delay.as_secs_f64() * 1000.0);
+            }
+        }
+
+        let avg_delivered = delivered_steady.iter().sum::<u64>() / delivered_steady.len() as u64;
+        let avg_queue_ms = queue_delays_ms.iter().sum::<f64>() / queue_delays_ms.len() as f64;
+        let max_queue_ms = queue_delays_ms.iter().copied().fold(0.0_f64, f64::max);
+
+        assert!(
+            sim.bbr.min_rtt.is_some_and(|m| m <= base_rtt + ack_delay),
+            "min_rtt must never ratchet upward from ack_delay/queueing over a 60s flow: {:?}",
+            sim.bbr.min_rtt
+        );
+        assert!(
+            avg_delivered >= (bdp * 95) / 100,
+            "60s flow throughput must remain >= 95% of link capacity: avg={avg_delivered}, bdp={bdp}"
+        );
+        assert!(
+            avg_queue_ms <= 35.0,
+            "60s flow average standing queue delay must stay <= 35 ms: got {avg_queue_ms:.1} ms"
+        );
+        assert!(
+            max_queue_ms <= 65.0,
+            "60s flow peak queueing jitter must stay <= 65 ms: got {max_queue_ms:.1} ms"
+        );
+    }
+
+    #[test]
+    fn tuic_bbr_high_rtt_probe_rtt_reseeds_and_startup_loss_enters_drain() {
+        // Trigger >= 8% loss in Startup on a round boundary while `in_flight > target_cwnd(1.0)`
+        // and confirm Mode::Drain is entered and NOT bypassed on the same round boundary.
+        let mut sim = SimLink::new(50);
+        let link_cap = 1_000_000u64;
+        for _ in 0..3 {
+            sim.step_packets(link_cap, |_| false);
+        }
+        assert_eq!(sim.bbr.mode, Mode::Startup);
+        let sent_at = sim.now;
+        sim.now += sim.rtt;
+        let acked = 800_000u64;
+        let lost = 200_000u64; // 20% loss
+        sim.pn += 100;
+        sim.bbr.on_sent(sent_at, acked + lost, sim.pn);
+        sim.bbr
+            .on_ack_with_min_rtt(sim.now, sent_at, acked, false, sim.rtt);
+        sim.bbr.on_congestion_event(sim.now, sent_at, false, lost);
+        // Simulate remaining in-flight > target_cwnd(1.0) at round boundary.
+        let high_in_flight = sim.bbr.target_cwnd(1.0).saturating_mul(2);
+        sim.bbr
+            .on_end_acks(sim.now, high_in_flight, false, Some(sim.pn));
+        assert_eq!(
+            sim.bbr.mode,
+            Mode::Drain,
+            "Startup loss exit with in_flight > BDP must stay in Mode::Drain instead of skipping straight to ProbeBw"
+        );
+
+        // Migrate from 50 ms to a 300 ms transpacific path (> 200 ms) and verify ProbeRtt waits
+        // long enough to observe a post-drain ACK and re-seed `min_rtt` to 300 ms.
+        sim.rtt = Duration::from_millis(300);
+        let wan_bdp = bytes_in_duration(10_000_000, Duration::from_millis(300));
+        for _ in 0..100 {
+            sim.step_packets(wan_bdp, |_| false);
+        }
+        assert_eq!(
+            sim.bbr.min_rtt,
+            Some(Duration::from_millis(300)),
+            "ProbeRtt must wait for post-drain ACK and re-seed min_rtt on >200 ms WAN paths"
         );
     }
 

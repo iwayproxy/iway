@@ -136,29 +136,57 @@ pub(crate) fn lookup_allowed_v4_fallback(
     }
 }
 
-/// Validates a resolved UDP target against the active ACL policy, recording an ACL block
-/// event on `app` if rejected.
-#[inline]
-pub(crate) fn allow_udp_target(
-    raw_addr: SocketAddr,
+/// Synchronous result of resolving and ACL-checking a cached UDP destination.
+pub(crate) enum CachedUdpTarget {
+    /// Allowed destination normalized for local hairpinning.
+    Allowed(SocketAddr),
+    /// Explicitly blocked by domain policy or IP ACL (after checking all cached IPs).
+    Blocked,
+    /// Domain is not yet in the DNS cache; caller should fall back to async resolution.
+    Uncached,
+}
+
+/// Synchronously checks domain ACL, resolves cached IP(s) (scanning all cached dual-stack IPs
+/// when the primary family is ACL-blocked so IPv4/IPv6 failover never drops fast-path packets),
+/// and records ACL blocks on `app`.
+pub(crate) fn resolve_cached_udp_target(
+    target: OutboundTarget<'_>,
     protocol_label: &'static str,
     client_addr: SocketAddr,
-    app: Option<&AppContext>,
-) -> Option<SocketAddr> {
-    let allowed = match app {
-        Some(ctx) => ctx.security().allow_and_normalize(raw_addr),
-        None => Some(crate::net::util::normalize_local_addr(raw_addr)),
-    };
-    if allowed.is_none()
-        && let Some(ctx) = app
+    app: &AppContext,
+) -> CachedUdpTarget {
+    if let Some(host) = target.domain_host()
+        && app.security().is_domain_blocked(host)
     {
-        ctx.record_acl_block(
+        app.record_acl_block(
             protocol_label,
             client_addr,
-            format!("Blocked UDP target {raw_addr}"),
+            format!("Blocked UDP domain {target}"),
         );
+        return CachedUdpTarget::Blocked;
     }
-    allowed
+    let dns = app.dns().as_ref();
+    let Some(cached) = target.resolve_cached(dns) else {
+        return CachedUdpTarget::Uncached;
+    };
+    if let Some(allowed) = app.security().allow_and_normalize(cached) {
+        return CachedUdpTarget::Allowed(allowed);
+    }
+    if let Some(all_cached) = target.resolve_cached_all(dns) {
+        for candidate in all_cached {
+            if candidate != cached
+                && let Some(allowed) = app.security().allow_and_normalize(candidate)
+            {
+                return CachedUdpTarget::Allowed(allowed);
+            }
+        }
+    }
+    app.record_acl_block(
+        protocol_label,
+        client_addr,
+        format!("Blocked UDP target {cached}"),
+    );
+    CachedUdpTarget::Blocked
 }
 
 /// Resolves a UDP target (using the zero-allocation DNS cache first), enforces the

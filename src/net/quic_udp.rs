@@ -508,15 +508,14 @@ mod fast_send {
     use std::ptr;
 
     #[repr(C, align(8))]
-    struct GsoCmsgBuf([u8; 32]);
+    struct ControlCmsgBuf([u8; 64]);
 
-    /// Direct Linux QUIC transmit fast path when `src_ip.is_none()` and socket-level `IP_TOS` /
-    /// `IPV6_TCLASS` matches `transmit.ecn`:
-    /// - Single-segment packets: direct `libc::sendto(2)` (0 `msghdr`, 0 `cmsg`).
-    /// - Multi-segment GSO batches: direct `libc::sendmsg(2)` with a minimal 24-byte stack
-    ///   `UDP_SEGMENT` `cmsg` (no `IP_TOS` cmsg, no full `quinn-udp` setup). Any unexpected error
-    ///   (e.g. `EIO`/`EINVAL` on NICs rejecting GSO) delegates to `inner.send` so `quinn-udp`'s
-    ///   GSO auto-disable fallback remains intact.
+    /// Direct Linux QUIC transmit fast path when `src_ip.is_none()` and `EcnSockCache` is clean:
+    /// - Single-segment packets with matching socket TOS/TCLASS: direct `libc::sendto(2)` (0 cmsg).
+    /// - Multi-segment GSO batches and/or inline per-packet ECN (`MIXED_CLEAN`): direct
+    ///   `libc::sendmsg(2)` using a 64-byte stack control buffer (carrying optional `UDP_SEGMENT`
+    ///   and optional `IP_TOS` / `IPV6_TCLASS`). Any unexpected error (e.g. `EIO`/`EINVAL` on NICs
+    ///   rejecting GSO) delegates to `inner.send` so `quinn-udp`'s GSO auto-disable remains intact.
     pub(super) fn try_send_fast(
         io_sock: &tokio::net::UdpSocket,
         inner: &quinn_udp::UdpSocketState,
@@ -528,11 +527,15 @@ mod fast_send {
         }
 
         let fd = io_sock.as_raw_fd();
-        if ecn_cache.ensure_synced(fd, transmit.destination, transmit.ecn)
-            != super::EcnSyncOutcome::OmitCmsg
-        {
+        let ecn_outcome = ecn_cache.ensure_synced(fd, transmit.destination, transmit.ecn);
+        if ecn_outcome == super::EcnSyncOutcome::DelegateFallback {
             return inner.send(io_sock.into(), transmit);
         }
+        let inline_ecn = if ecn_outcome == super::EcnSyncOutcome::InlineCmsg {
+            transmit.ecn
+        } else {
+            None
+        };
 
         let mut addr_storage = MaybeUninit::<libc::sockaddr_storage>::uninit();
         let addr_len = crate::net::udp_batch::socket_addr_to_sockaddr_uninit(
@@ -544,17 +547,30 @@ mod fast_send {
             .segment_size
             .filter(|&seg| seg < transmit.contents.len());
 
-        if let Some(seg_size) = gso_seg {
-            let Ok(seg_u16) = u16::try_from(seg_size) else {
-                return inner.send(io_sock.into(), transmit);
+        if gso_seg.is_some() || inline_ecn.is_some() {
+            let seg_u16 = match gso_seg {
+                Some(seg_size) => match u16::try_from(seg_size) {
+                    Ok(v) => Some(v),
+                    Err(_) => return inner.send(io_sock.into(), transmit),
+                },
+                None => None,
             };
-            let data_len = mem::size_of::<u16>() as libc::c_uint;
-            // SAFETY: `CMSG_SPACE` is a pure size calculation.
-            let cmsg_space = unsafe { libc::CMSG_SPACE(data_len) as usize };
-            if cmsg_space > mem::size_of::<GsoCmsgBuf>() {
+            let gso_data_len = mem::size_of::<u16>() as libc::c_uint;
+            let ecn_data_len = mem::size_of::<libc::c_int>() as libc::c_uint;
+            let mut total_cmsg_space = 0usize;
+            if seg_u16.is_some() {
+                // SAFETY: `CMSG_SPACE` is a pure size calculation.
+                total_cmsg_space += unsafe { libc::CMSG_SPACE(gso_data_len) as usize };
+            }
+            if inline_ecn.is_some() {
+                // SAFETY: `CMSG_SPACE` is a pure size calculation.
+                total_cmsg_space += unsafe { libc::CMSG_SPACE(ecn_data_len) as usize };
+            }
+            if total_cmsg_space > mem::size_of::<ControlCmsgBuf>() {
                 return inner.send(io_sock.into(), transmit);
             }
-            let mut cmsg_buf = GsoCmsgBuf([0u8; 32]);
+
+            let mut cmsg_buf = ControlCmsgBuf([0u8; 64]);
             let mut iov = libc::iovec {
                 iov_base: transmit.contents.as_ptr() as *mut libc::c_void,
                 iov_len: transmit.contents.len(),
@@ -567,20 +583,51 @@ mod fast_send {
             hdr.msg_iov = &mut iov;
             hdr.msg_iovlen = 1 as _;
             hdr.msg_control = cmsg_buf.0.as_mut_ptr().cast();
-            hdr.msg_controllen = cmsg_space as _;
+            hdr.msg_controllen = total_cmsg_space as _;
+            // SAFETY: `cmsg_buf` is 8-byte aligned and sized >= `total_cmsg_space` bytes;
+            // `CMSG_FIRSTHDR`/`CMSG_NXTHDR` stay strictly within `hdr.msg_controllen`.
             unsafe {
-                let cmsg = libc::CMSG_FIRSTHDR(&hdr);
-                if cmsg.is_null() {
-                    return inner.send(io_sock.into(), transmit);
+                let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
+                if let Some(seg) = seg_u16 {
+                    if cmsg.is_null() {
+                        return inner.send(io_sock.into(), transmit);
+                    }
+                    (*cmsg).cmsg_level = libc::SOL_UDP;
+                    (*cmsg).cmsg_type = libc::UDP_SEGMENT;
+                    (*cmsg).cmsg_len = libc::CMSG_LEN(gso_data_len) as _;
+                    ptr::copy_nonoverlapping(
+                        (&seg as *const u16).cast::<u8>(),
+                        libc::CMSG_DATA(cmsg),
+                        mem::size_of::<u16>(),
+                    );
+                    if inline_ecn.is_some() {
+                        cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
+                    }
                 }
-                (*cmsg).cmsg_level = libc::SOL_UDP;
-                (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-                (*cmsg).cmsg_len = libc::CMSG_LEN(data_len) as _;
-                ptr::copy_nonoverlapping(
-                    (&seg_u16 as *const u16).cast::<u8>(),
-                    libc::CMSG_DATA(cmsg),
-                    mem::size_of::<u16>(),
-                );
+                if let Some(ecn) = inline_ecn {
+                    if cmsg.is_null() {
+                        return inner.send(io_sock.into(), transmit);
+                    }
+                    let is_v4 = transmit.destination.is_ipv4()
+                        || matches!(
+                            transmit.destination.ip(),
+                            std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()
+                        );
+                    let (level, opt) = if is_v4 {
+                        (libc::IPPROTO_IP, libc::IP_TOS)
+                    } else {
+                        (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+                    };
+                    let val: libc::c_int = ecn as libc::c_int;
+                    (*cmsg).cmsg_level = level;
+                    (*cmsg).cmsg_type = opt;
+                    (*cmsg).cmsg_len = libc::CMSG_LEN(ecn_data_len) as _;
+                    ptr::copy_nonoverlapping(
+                        (&val as *const libc::c_int).cast::<u8>(),
+                        libc::CMSG_DATA(cmsg),
+                        mem::size_of::<libc::c_int>(),
+                    );
+                }
             }
             loop {
                 // SAFETY: `hdr` references initialized stack buffers valid during `sendmsg`.

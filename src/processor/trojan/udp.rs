@@ -21,8 +21,8 @@ use crate::net::util::{
     unmap_ipv4_mapped,
 };
 use crate::processor::outbound::{
-    OutboundTarget, allow_udp_target, lookup_allowed_v4_fallback, outgoing_client_addr,
-    resolve_udp_target,
+    CachedUdpTarget, OutboundTarget, lookup_allowed_v4_fallback, outgoing_client_addr,
+    resolve_cached_udp_target, resolve_udp_target,
 };
 use crate::protocol::trojan::address::{Address, AddressType};
 use crate::runtime::AppContext;
@@ -553,25 +553,17 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
         let Some((consumed, raw_target, payload)) = parse_buffered_trojan_udp_frame(buf) else {
             break;
         };
-        if let Some(host) = raw_target.domain_host()
-            && app.security().is_domain_blocked(host)
+        let allowed_target = match resolve_cached_udp_target(raw_target, "Trojan", client_addr, app)
         {
-            app.record_acl_block(
-                "Trojan",
-                client_addr,
-                format!("Blocked UDP domain {raw_target}"),
-            );
-            std::pin::Pin::new(&mut *buf_reader).consume(consumed);
-            continue;
-        }
-        let Some(target) = raw_target.resolve_cached(app.dns()) else {
-            // Uncached domain: stop batching so the normal async path resolves it.
-            break;
-        };
-        let Some(allowed_target) = allow_udp_target(target, "Trojan", client_addr, Some(app))
-        else {
-            std::pin::Pin::new(&mut *buf_reader).consume(consumed);
-            continue;
+            CachedUdpTarget::Allowed(addr) => addr,
+            CachedUdpTarget::Blocked => {
+                std::pin::Pin::new(&mut *buf_reader).consume(consumed);
+                continue;
+            }
+            CachedUdpTarget::Uncached => {
+                // Uncached domain: stop batching so the normal async path resolves it.
+                break;
+            }
         };
         let mapped = map_for_dual_stack(allowed_target);
         if mapped != expected_destination {

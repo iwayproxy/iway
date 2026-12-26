@@ -19,7 +19,9 @@ use crate::metrics::ClientEventKind;
 use crate::net::io_uring_engine::send_udp_batch_owned_with;
 use crate::net::udp_batch::UDP_BATCH_SIZE;
 use crate::net::util::{is_udp_unreachable_io_error, map_for_dual_stack};
-use crate::processor::outbound::{OutboundTarget, allow_udp_target, lookup_allowed_v4_fallback};
+use crate::processor::outbound::{
+    CachedUdpTarget, OutboundTarget, lookup_allowed_v4_fallback, resolve_cached_udp_target,
+};
 use crate::processor::tuic::command::CommandUniprocessor;
 use crate::processor::tuic::context::{RuntimeContext, TaskGroup};
 use crate::processor::tuic::session::{UdpRelayMode, UdpSession};
@@ -256,26 +258,20 @@ impl TuicConnectionProcessor {
 
             for (burst_idx, bytes) in burst.iter().enumerate() {
                 if let Some(fast) = parse_fast_datagram_packet(bytes) {
-                    if let Some(host) = fast.target.domain_host()
-                        && self.app.security().is_domain_blocked(host)
-                    {
-                        self.app.record_acl_block(
-                            "TUIC v5",
-                            connection.remote_address(),
-                            format!("Blocked UDP domain {}", fast.target),
-                        );
-                        continue;
-                    }
-                    if let Some(raw_addr) = fast.target.resolve_cached(self.app.dns()) {
-                        let Some(remote_addr) = allow_udp_target(
-                            raw_addr,
-                            "TUIC v5",
-                            connection.remote_address(),
-                            Some(&self.app),
-                        ) else {
-                            debug!("Blocked TUIC fast-path UDP destination {}", raw_addr);
+                    let remote_addr = match resolve_cached_udp_target(
+                        fast.target,
+                        "TUIC v5",
+                        connection.remote_address(),
+                        &self.app,
+                    ) {
+                        CachedUdpTarget::Allowed(addr) => Some(addr),
+                        CachedUdpTarget::Blocked => {
+                            debug!("Blocked TUIC fast-path UDP destination {}", fast.target);
                             continue;
-                        };
+                        }
+                        CachedUdpTarget::Uncached => None,
+                    };
+                    if let Some(remote_addr) = remote_addr {
                         let session_ok = match &cached_session {
                             Some((id, s)) if *id == fast.assoc_id && !s.is_closed() => true,
                             _ => match context.get_session(fast.assoc_id) {
@@ -470,27 +466,18 @@ impl TuicConnectionProcessor {
         let Some(fast) = parse_fast_datagram_packet(bytes) else {
             return false;
         };
-        if let Some(host) = fast.target.domain_host()
-            && self.app.security().is_domain_blocked(host)
-        {
-            self.app.record_acl_block(
-                "TUIC v5",
-                connection.remote_address(),
-                format!("Blocked UDP domain {}", fast.target),
-            );
-            return true;
-        }
-        let Some(raw_addr) = fast.target.resolve_cached(self.app.dns()) else {
-            return false;
-        };
-        let Some(remote_addr) = allow_udp_target(
-            raw_addr,
+        let remote_addr = match resolve_cached_udp_target(
+            fast.target,
             "TUIC v5",
             connection.remote_address(),
-            Some(&self.app),
-        ) else {
-            debug!("Blocked TUIC fast-path UDP destination {}", raw_addr);
-            return true;
+            &self.app,
+        ) {
+            CachedUdpTarget::Allowed(addr) => addr,
+            CachedUdpTarget::Blocked => {
+                debug!("Blocked TUIC fast-path UDP destination {}", fast.target);
+                return true;
+            }
+            CachedUdpTarget::Uncached => return false,
         };
         let session_ref: &UdpSession = match cached_session {
             Some((id, session)) if *id == fast.assoc_id && !session.is_closed() => session,

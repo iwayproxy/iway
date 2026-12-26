@@ -136,22 +136,11 @@ impl TrojanConnectionProcessor {
                     &context,
                     &shutdown,
                     |mut server_stream, outgoing| async move {
-                        if user_stats.as_ref().is_some_and(|u| u.has_rate_limit()) {
-                            // Rate-limited users fall back from unpaced kernel `splice(2)` to
-                            // paced `CountingStream` (still backed by kTLS encrypt/decrypt).
-                            let counted_server =
-                                CountingStream::with_sharded(server_stream, rx_global, tx_global)
-                                    .with_outgoing(&outgoing)
-                                    .with_user(user_stats);
-                            let res =
-                                crate::net::relay::relay_tcp(client_tcp, counted_server, 64 * 1024)
-                                    .await;
-                            return res;
-                        }
                         crate::net::relay::relay_tcp_zero_copy_ktls(
                             &mut client_tcp,
                             &mut server_stream,
                             peer_closed,
+                            user_stats.as_ref(),
                             |n| {
                                 tx_global.add(n);
                                 outgoing.add_tx(n);

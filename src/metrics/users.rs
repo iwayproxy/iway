@@ -97,15 +97,15 @@ impl UserStats {
         self.max_bytes_per_sec.load(Ordering::Relaxed) != 0
     }
 
-    /// Returns a pacing-friendly per-I/O chunk cap (~250ms of quota, floored at 1 KiB) when
-    /// rate-limited, or `default_max` unchanged when unlimited.
+    /// Returns a pacing-friendly per-I/O chunk cap (~250ms of quota, floored at 1 KiB when
+    /// `default_max >= 1024`) when rate-limited, or `default_max` unchanged when unlimited.
     #[inline(always)]
     pub fn max_paced_chunk(&self, default_max: usize) -> usize {
         let rate = self.max_bytes_per_sec.load(Ordering::Relaxed);
         if rate == 0 {
             return default_max;
         }
-        (rate / 4).clamp(1024, default_max as u64) as usize
+        (rate / 4).max(1024).min(default_max as u64) as usize
     }
 
     /// Advances this user's lock-free GCRA token bucket by `bytes` and returns the exact
@@ -428,6 +428,10 @@ mod tests {
             big_deadline.saturating_sub(now) > RATE_LIMIT_MAX_SLEEP.as_nanos() as u64,
             "deadline must preserve full debt beyond RATE_LIMIT_MAX_SLEEP"
         );
+        assert_eq!(capped.max_paced_chunk(0), 0);
+        assert_eq!(capped.max_paced_chunk(1), 1);
+        assert_eq!(capped.max_paced_chunk(512), 512);
+        assert_eq!(capped.max_paced_chunk(1024), 1024);
         assert_eq!(capped.max_paced_chunk(256 * 1024), 25_000);
 
         // Removing a user on hot-reload must preserve their existing bandwidth cap on active sessions.

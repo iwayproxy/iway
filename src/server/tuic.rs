@@ -538,7 +538,7 @@ pub fn build_tuic_transport_config_with_cc(
         .interval(Duration::from_secs(600))
         .black_hole_cooldown(Duration::from_secs(60));
 
-    const INITIAL_CONGESTION_WINDOW: u64 = 256 * 1024;
+    const INITIAL_CONGESTION_WINDOW: u64 = 512 * 1024;
     let cc_factory: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> = match cc {
         TuicCongestionControl::Bbr => {
             let mut bbr = TuicBbrConfig::default();
@@ -951,12 +951,30 @@ impl TuicServer {
         // socket's actual FD closure (`SocketDropSignal`) before moving to the next shard so
         // Linux's `reuseport_detach_sock` (`socks[i] = socks[--num_socks]`) moves the new
         // worker's shards `K..2K-1` into exact slots `0..K-1` without permuting shard indices.
+        // If a higher shard's `3*PTO` ConnectionDriver outlives the wait bound on Linux, stop
+        // dropping lower shards so remaining FDs stay alive until process exit (`exit_files()`
+        // closes FDs in ascending numerical order = reverse shard order thanks to
+        // `bind_tuned_udp_shards_reverse_fd`).
+        let per_shard_wait = drain_timeout.min(Duration::from_millis(1500));
         while let Some(ep) = self.eps.pop() {
             let drop_notify = self.ep_drop_signals.pop();
             ep.close(0u32.into(), b"Server upgrading");
             drop(ep);
             if let Some(notify) = drop_notify {
-                let _ = tokio::time::timeout(Duration::from_millis(250), notify.notified()).await;
+                let closed = tokio::time::timeout(per_shard_wait, notify.notified())
+                    .await
+                    .is_ok();
+                #[cfg(target_os = "linux")]
+                if !closed && !self.eps.is_empty() {
+                    // Close remaining endpoints (sending CONNECTION_CLOSE) without dropping their
+                    // handles prematurely so OS teardown preserves strict reverse shard order.
+                    for rem in &self.eps {
+                        rem.close(0u32.into(), b"Server upgrading");
+                    }
+                    break;
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = closed;
             }
         }
         self.accept_ctx

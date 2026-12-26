@@ -137,6 +137,7 @@ where
             &mut right_w,
             &l2r_progress,
             false,
+            None,
             on_left_to_right,
         ),
         &l2r_progress,
@@ -145,6 +146,7 @@ where
             &mut left_w,
             &r2l_progress,
             false,
+            None,
             on_right_to_left,
         ),
         &r2l_progress,
@@ -160,11 +162,14 @@ where
 ///   handshake), half-closes `upstream` immediately instead of stalling on kTLS RX.
 /// - On upstream EOF, emits an explicit TLS 1.3 `close_notify` alert via `SOL_TLS` before
 ///   `shutdown(SHUT_WR)` so strict TLS 1.3 clients do not report `UnexpectedEof`.
+/// - When `user_stats` has a per-user bandwidth cap, paces both directions in-place while
+///   preserving full `SOL_TLS` control-record and `close_notify` semantics.
 #[cfg(any(target_os = "linux", test))]
 pub async fn relay_tcp_zero_copy_ktls<FL, FR>(
     client_ktls: &mut TcpStream,
     upstream: &mut TcpStream,
     client_peer_closed: bool,
+    user_stats: Option<&std::sync::Arc<crate::metrics::UserStats>>,
     on_client_to_upstream: FL,
     on_upstream_to_client: FR,
 ) -> io::Result<()>
@@ -188,6 +193,7 @@ where
                 &mut right_w,
                 &l2r_progress,
                 false,
+                user_stats,
                 on_client_to_upstream,
             )
             .await
@@ -201,6 +207,7 @@ where
             &mut left_w,
             &r2l_progress,
             true,
+            user_stats,
             on_upstream_to_client,
         ),
         &r2l_progress,

@@ -699,7 +699,7 @@ mod unix_imp {
         pub fn handoff_callback(&self) -> UpgradeHandoffFn {
             let writer = Arc::clone(&self.writer);
             let pending = Arc::clone(&self.pending_reply);
-            Arc::new(move |_exe_path, _backup_path| {
+            Arc::new(move |_exe_path, backup_path| {
                 let writer = Arc::clone(&writer);
                 let pending = Arc::clone(&pending);
                 Box::pin(async move {
@@ -711,9 +711,14 @@ mod unix_imp {
                         }
                         *slot = Some(tx);
                     }
+                    // Keep sending the backup path argument for backward compatibility with
+                    // long-lived `<= v4.7.3` parent supervisors (which never restart during
+                    // rolling upgrades and match `strip_prefix("UPGRADE ")`). New supervisors
+                    // accept `UPGRADE ...` and derive `.iway.bak` locally.
+                    let cmd = format!("UPGRADE {}\n", backup_path.display());
                     {
                         let mut w = writer.lock().await;
-                        if let Err(err) = w.write_all(b"UPGRADE\n").await {
+                        if let Err(err) = w.write_all(cmd.as_bytes()).await {
                             let _ = pending.lock().await.take();
                             return Err(err)
                                 .context("Failed to send UPGRADE command to supervisor");

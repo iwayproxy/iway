@@ -33,7 +33,6 @@ struct MonitorState {
     sse_slots: Arc<Semaphore>,
     sse_revocation: Arc<ArcSwap<CancellationToken>>,
     default_theme: Arc<ArcSwap<String>>,
-    loopback_listener: bool,
 }
 
 pub struct MonitorServer {
@@ -183,7 +182,6 @@ impl MonitorServer {
             sse_slots: Arc::new(Semaphore::new(self.max_clients.max(1))),
             sse_revocation: Arc::clone(&self.sse_revocation),
             default_theme: Arc::clone(&self.default_theme),
-            loopback_listener: self.listen_addr.ip().to_canonical().is_loopback(),
         };
 
         // Prime the history buffer with an initial sample so the page renders populated immediately.
@@ -512,7 +510,6 @@ mod tests {
                 sse_slots: Arc::new(Semaphore::new(4)),
                 sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
                 default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
-                loopback_listener: addr.ip().to_canonical().is_loopback(),
             };
             let server_shutdown = shutdown.clone();
             let task = tokio::spawn(async move {
@@ -697,26 +694,22 @@ mod tests {
 
     #[tokio::test]
     async fn monitor_allows_reverse_proxy_host_and_blocks_cross_origin_post() {
-        // Without `auth_token`, a loopback listener rejects non-loopback `Host` headers to stop
-        // browser DNS rebinding attacks.
+        // Loopback monitor without `auth_token` must work behind reverse proxies (e.g. Nginx,
+        // Caddy, Cloudflare Tunnel) that forward custom `Host` headers and terminate auth.
         let unauth = TestMonitor::spawn(Arc::new(AppContext::new()), None).await;
-        let rebind = unauth
-            .get("/api/status", "Host: attacker.example:8080\r\n")
+        let r1 = unauth
+            .get("/api/status", "Host: monitor.example.com\r\n")
             .await;
         assert!(
-            rebind.starts_with("HTTP/1.1 403"),
-            "unauthenticated loopback monitor must reject DNS rebinding Host: {rebind}"
+            r1.starts_with("HTTP/1.1 200"),
+            "reverse-proxy Host header must succeed without auth_token: {r1}"
         );
-        assert!(rebind.to_ascii_lowercase().contains("connection: close"));
 
         let body = r#"{"ip":"198.51.100.1","duration_secs":60}"#;
         let r2 = unauth
             .post_json(
                 "/api/security/ban",
-                &format!(
-                    "Host: 127.0.0.1:{}\r\nOrigin: https://monitor.example.com\r\nSec-Fetch-Site: same-origin\r\n",
-                    unauth.addr.port()
-                ),
+                "Host: monitor.example.com\r\nOrigin: https://monitor.example.com\r\nSec-Fetch-Site: same-origin\r\n",
                 body,
             )
             .await;
@@ -725,10 +718,7 @@ mod tests {
         let r3 = unauth
             .post_json(
                 "/api/security/ban",
-                &format!(
-                    "Host: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n",
-                    unauth.addr.port()
-                ),
+                "Host: monitor.example.com\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n",
                 body,
             )
             .await;
@@ -736,18 +726,7 @@ mod tests {
         assert!(r3.to_ascii_lowercase().contains("connection: close"));
         unauth.stop().await;
 
-        // With `auth_token` configured, reverse-proxied custom Host headers are allowed.
         let authed = TestMonitor::spawn(Arc::new(AppContext::new()), Some(b"proxy-secret")).await;
-        let r_proxy = authed
-            .get(
-                "/api/status",
-                "Host: monitor.example.com\r\nAuthorization: Bearer proxy-secret\r\n",
-            )
-            .await;
-        assert!(
-            r_proxy.starts_with("HTTP/1.1 200"),
-            "authenticated reverse-proxy Host must succeed, got {r_proxy}"
-        );
         let r_unauth = authed
             .get("/api/status", "Host: monitor.example.com\r\n")
             .await;
@@ -865,7 +844,6 @@ theme = "nord"
             sse_slots: Arc::new(Semaphore::new(1)),
             sse_revocation: Arc::clone(&sse_revocation),
             default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
-            loopback_listener: addr.ip().to_canonical().is_loopback(),
         };
         let server_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {

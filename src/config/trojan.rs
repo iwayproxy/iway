@@ -70,7 +70,8 @@ impl TrojanConfig {
     }
 
     /// Canonicalizes a Trojan user identifier so valid UUIDs (with or without hyphens, any case)
-    /// match TUIC's canonical hyphenated lowercase UUID form in `UserRegistry`.
+    /// match TUIC's canonical hyphenated lowercase UUID form in `UserRegistry`, while preserving
+    /// original casing for non-UUID custom Trojan user labels.
     pub fn canonicalize_user_id(raw_uuid: &str, idx: usize) -> String {
         let trimmed = raw_uuid.trim();
         if trimmed.is_empty() {
@@ -78,7 +79,7 @@ impl TrojanConfig {
         } else if let Ok(parsed) = uuid::Uuid::parse_str(trimmed) {
             parsed.to_string()
         } else {
-            trimmed.to_ascii_lowercase()
+            trimmed.to_string()
         }
     }
 
