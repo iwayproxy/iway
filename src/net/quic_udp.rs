@@ -16,53 +16,100 @@ use std::task::{Context, Poll};
 ///
 /// Passing per-packet `IP_TOS` / `IPV6_TCLASS` control messages (`cmsg`) on every `sendmsg_x`
 /// (macOS XNU) or `sendmsg` (Linux) forces the kernel to allocate/copyin/parse ancillary data
-/// for every packet even though QUIC sends 99.99% of packets with the same ECN codepoint.
-/// Setting `setsockopt(IP_TOS / IPV6_TCLASS)` only when the codepoint actually transitions lets
-/// `sendmsg_x` / `sendto` / Linux GSO `sendmsg` omit ECN `cmsg` completely on the hot path.
+/// for every packet even though homogeneous QUIC workloads use a single ECN codepoint.
+/// Setting `setsockopt(IP_TOS / IPV6_TCLASS)` once on the first transition lets `sendto` /
+/// `sendmsg_x` / Linux GSO `sendmsg` omit ECN `cmsg` on the hot path with zero locking.
 ///
-/// Values: `-1` = uninitialized, `-2` = `setsockopt` unsupported (fall back to inline `cmsg`),
-/// `0..=255` = active TOS/TCLASS byte configured on the socket.
+/// Because `quinn::AsyncUdpSocket::try_send` is called concurrently across Tokio worker threads
+/// from multiple `ConnectionDriver` tasks sharing one socket, all state transitions are
+/// serialized by `lock`. If mixed ECN codepoints are ever observed on the same address family
+/// (e.g., an ECN-capable client alongside a client whose path black-holed ECN), the socket's
+/// default TOS/TCLASS is reset to `0` (`Not-ECT`) and latched into `MIXED_CLEAN` so `None`
+/// packets stay cmsg-free while `Some(ecn)` packets use per-packet inline `cmsg` — preventing
+/// concurrent `setsockopt` races and cross-connection ECN bleed.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug)]
 struct EcnSockCache {
     v4_tos: AtomicI32,
     v6_tclass: AtomicI32,
+    lock: parking_lot::Mutex<()>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EcnSyncOutcome {
+    /// Socket-level TOS/TCLASS matches `transmit.ecn`; caller may omit inline ECN `cmsg`.
+    OmitCmsg,
+    /// Socket-level TOS/TCLASS is `0` (`Not-ECT`), but `transmit.ecn` is `Some(_)` and must
+    /// be passed via inline per-packet `cmsg`.
+    InlineCmsg,
+    /// Socket-level TOS/TCLASS could not be reset cleanly; caller must delegate to `inner.send`
+    /// even for `transmit.ecn == None`.
+    DelegateFallback,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl EcnSockCache {
     const UNINIT: i32 = -1;
-    const UNSUPPORTED: i32 = -2;
+    /// Mixed ECN observed and socket TOS/TCLASS cleanly reset to `0` (`Not-ECT`).
+    const MIXED_CLEAN: i32 = -2;
+    /// `setsockopt` failed while leaving socket TOS/TCLASS potentially non-zero; always delegate.
+    const UNSUPPORTED_DIRTY: i32 = -3;
 
     const fn new() -> Self {
         Self {
             v4_tos: AtomicI32::new(Self::UNINIT),
             v6_tclass: AtomicI32::new(Self::UNINIT),
+            lock: parking_lot::Mutex::new(()),
         }
     }
 
-    /// Ensures the socket's default `IP_TOS` (for IPv4 / IPv4-mapped IPv6) or `IPV6_TCLASS`
-    /// (for native IPv6) matches `ecn`. Returns `true` if the socket option matches so the
-    /// caller can omit the per-packet ECN `cmsg`, or `false` if inline `cmsg` is required.
     #[inline]
     fn ensure_synced(
         &self,
         fd: std::os::fd::RawFd,
         dest: SocketAddr,
         ecn: Option<quinn_udp::EcnCodepoint>,
-    ) -> bool {
+    ) -> EcnSyncOutcome {
         let is_v4 = dest.is_ipv4()
             || matches!(dest.ip(), std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
         let desired = ecn.map_or(0, |e| e as i32);
         let slot = if is_v4 { &self.v4_tos } else { &self.v6_tclass };
-        let cur = slot.load(Ordering::Relaxed);
+        let cur = slot.load(Ordering::Acquire);
         if cur == desired {
-            return true;
+            return EcnSyncOutcome::OmitCmsg;
         }
-        if cur == Self::UNSUPPORTED {
-            return false;
+        if cur == Self::MIXED_CLEAN {
+            return if desired == 0 {
+                EcnSyncOutcome::OmitCmsg
+            } else {
+                EcnSyncOutcome::InlineCmsg
+            };
+        }
+        if cur == Self::UNSUPPORTED_DIRTY {
+            return EcnSyncOutcome::DelegateFallback;
         }
         self.update_slow(fd, is_v4, desired, slot)
+    }
+
+    fn set_sock_tos(fd: std::os::fd::RawFd, is_v4: bool, val: i32) -> bool {
+        let (level, opt) = if is_v4 {
+            (libc::IPPROTO_IP, libc::IP_TOS)
+        } else {
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+        };
+        let raw: libc::c_int = val;
+        // SAFETY: `fd` is an open UDP socket owned by `FastQuicUdpSocket` and `raw` is a valid `c_int`.
+        let ret = unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                opt,
+                (&raw as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        ret == 0
     }
 
     #[cold]
@@ -73,30 +120,64 @@ impl EcnSockCache {
         is_v4: bool,
         desired: i32,
         slot: &AtomicI32,
-    ) -> bool {
-        let (level, opt) = if is_v4 {
-            (libc::IPPROTO_IP, libc::IP_TOS)
-        } else {
-            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
-        };
-        let val: libc::c_int = desired;
-        // SAFETY: `fd` is an open UDP socket owned by `FastQuicUdpSocket` and `val` is a valid `c_int`.
-        let ret = unsafe {
-            libc::setsockopt(
-                fd,
-                level,
-                opt,
-                (&val as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if ret == 0 {
-            slot.store(desired, Ordering::Relaxed);
-            true
-        } else {
-            slot.store(Self::UNSUPPORTED, Ordering::Relaxed);
-            false
+    ) -> EcnSyncOutcome {
+        let _guard = self.lock.lock();
+        let cur = slot.load(Ordering::Acquire);
+        if cur == desired {
+            return EcnSyncOutcome::OmitCmsg;
         }
+        if cur == Self::MIXED_CLEAN {
+            return if desired == 0 {
+                EcnSyncOutcome::OmitCmsg
+            } else {
+                EcnSyncOutcome::InlineCmsg
+            };
+        }
+        if cur == Self::UNSUPPORTED_DIRTY {
+            return EcnSyncOutcome::DelegateFallback;
+        }
+
+        if cur == Self::UNINIT {
+            // First packet on this address family: configure socket-level TOS/TCLASS once.
+            if Self::set_sock_tos(fd, is_v4, desired) {
+                slot.store(desired, Ordering::Release);
+                return EcnSyncOutcome::OmitCmsg;
+            }
+            // Socket was never modified away from default 0 (`Not-ECT`).
+            slot.store(Self::MIXED_CLEAN, Ordering::Release);
+            return if desired == 0 {
+                EcnSyncOutcome::OmitCmsg
+            } else {
+                EcnSyncOutcome::InlineCmsg
+            };
+        }
+
+        // Mixed ECN observed on a socket already configured to `cur >= 0`: reset socket-level
+        // TOS/TCLASS back to 0 (`Not-ECT`) once and permanently stop mutating socket state so
+        // concurrent connections never race or corrupt each other's ECN codepoints.
+        if cur == 0 || Self::set_sock_tos(fd, is_v4, 0) {
+            slot.store(Self::MIXED_CLEAN, Ordering::Release);
+            if desired == 0 {
+                EcnSyncOutcome::OmitCmsg
+            } else {
+                EcnSyncOutcome::InlineCmsg
+            }
+        } else {
+            slot.store(Self::UNSUPPORTED_DIRTY, Ordering::Release);
+            EcnSyncOutcome::DelegateFallback
+        }
+    }
+}
+
+/// Signals waiting upgrade-drain tasks strictly AFTER `FastQuicUdpSocket::io` has been dropped
+/// and its OS file descriptor closed (relies on Rust's struct field drop order).
+#[derive(Debug)]
+struct SocketDropSignal(Arc<tokio::sync::Notify>);
+
+impl Drop for SocketDropSignal {
+    fn drop(&mut self) {
+        // `notify_one()` stores a permit so callers awaiting `notified()` after drop return immediately.
+        self.0.notify_one();
     }
 }
 
@@ -104,9 +185,8 @@ impl EcnSockCache {
 /// 1. Skips per-transmit `Arc` clones, `writable()` future allocations, and Tokio reactor readiness
 ///    checks on the 99.99% non-blocking UDP send fast path, falling back to Tokio's multi-waiter
 ///    `writable()` notification only when the OS actually returns `WouldBlock`.
-/// 2. Caches socket-level `IP_TOS` / `IPV6_TCLASS` (`EcnSockCache`) and uses zero-`bzero`
-///    `MaybeUninit` `sendmsg_x` / `sendto` on macOS and direct `sendto` / `UDP_SEGMENT` GSO
-///    `sendmsg` on Linux, eliminating per-packet ECN `cmsg` setup/copyin on both platforms.
+/// 2. Caches socket-level `IP_TOS` / `IPV6_TCLASS` (`EcnSockCache`) for homogeneous single-ECN
+///    workloads and safely latches to per-packet inline `cmsg` if mixed ECN codepoints appear.
 /// 3. Tracks `readable_armed` so `poll_recv` clears Tokio's cached readiness bit on the first
 ///    `WouldBlock` after wakeup and falls back to direct `recv` + `poll_recv_ready` while unarmed.
 #[derive(Debug)]
@@ -117,6 +197,9 @@ struct FastQuicUdpSocket {
     ecn_cache: EcnSockCache,
     send_blocked: AtomicBool,
     readable_armed: AtomicBool,
+    // IMPORTANT: Must remain declared AFTER `io` so `io` drops and closes the OS UDP FD
+    // BEFORE `_drop_signal` notifies waiters (used by Linux reverse-order cBPF drain).
+    _drop_signal: Option<SocketDropSignal>,
 }
 
 type WritableFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync + 'static>>;
@@ -263,13 +346,17 @@ mod fast_send {
         }
 
         let fd = io_sock.as_raw_fd();
-        let ecn_synced = ecn_cache.ensure_synced(fd, transmit.destination, transmit.ecn);
+        let ecn_outcome = ecn_cache.ensure_synced(fd, transmit.destination, transmit.ecn);
+        if ecn_outcome == super::EcnSyncOutcome::DelegateFallback {
+            return inner.send(io_sock.into(), transmit);
+        }
+        let ecn_synced = ecn_outcome == super::EcnSyncOutcome::OmitCmsg;
         let mut addr_storage = MaybeUninit::<libc::sockaddr_storage>::uninit();
         let addr_len = write_sockaddr(transmit.destination, &mut addr_storage);
         let addr_ptr = addr_storage.as_ptr().cast::<libc::sockaddr>();
 
-        // Fastest path: single datagram with ECN already configured on the socket -> `sendto(2)`.
-        if seg_count == 1 && (ecn_synced || transmit.ecn.is_none()) {
+        // Fastest path: single datagram whose socket-level TOS/TCLASS already matches `transmit.ecn`.
+        if seg_count == 1 && ecn_synced {
             loop {
                 // SAFETY: `contents` and `addr_storage` are initialized and valid for `sendto`.
                 let n = unsafe {
@@ -441,8 +528,9 @@ mod fast_send {
         }
 
         let fd = io_sock.as_raw_fd();
-        let ecn_synced = ecn_cache.ensure_synced(fd, transmit.destination, transmit.ecn);
-        if !ecn_synced && transmit.ecn.is_some() {
+        if ecn_cache.ensure_synced(fd, transmit.destination, transmit.ecn)
+            != super::EcnSyncOutcome::OmitCmsg
+        {
             return inner.send(io_sock.into(), transmit);
         }
 
@@ -686,6 +774,24 @@ fn is_transient_quic_recv_error(err: &io::Error) -> bool {
 /// backed by `quinn-udp` (`sendmsg_x`/`recvmsg_x` on Apple, `UDP_SEGMENT` GSO + `UDP_GRO` +
 /// `recvmmsg` on Linux).
 pub fn wrap_fast_quic_udp_socket(sock: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    wrap_fast_quic_udp_socket_inner(sock, None)
+}
+
+/// Variant of [`wrap_fast_quic_udp_socket`] that also returns a [`tokio::sync::Notify`] signalled
+/// immediately after the underlying OS UDP socket FD is closed on drop.
+pub fn wrap_fast_quic_udp_socket_with_drop_signal(
+    sock: std::net::UdpSocket,
+) -> io::Result<(Arc<dyn AsyncUdpSocket>, Arc<tokio::sync::Notify>)> {
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let wrapped =
+        wrap_fast_quic_udp_socket_inner(sock, Some(SocketDropSignal(Arc::clone(&notify))))?;
+    Ok((wrapped, notify))
+}
+
+fn wrap_fast_quic_udp_socket_inner(
+    sock: std::net::UdpSocket,
+    drop_signal: Option<SocketDropSignal>,
+) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     let inner = quinn_udp::UdpSocketState::new((&sock).into())?;
     let io = tokio::net::UdpSocket::from_std(sock)?;
     Ok(Arc::new(FastQuicUdpSocket {
@@ -695,6 +801,7 @@ pub fn wrap_fast_quic_udp_socket(sock: std::net::UdpSocket) -> io::Result<Arc<dy
         ecn_cache: EcnSockCache::new(),
         send_blocked: AtomicBool::new(false),
         readable_armed: AtomicBool::new(false),
+        _drop_signal: drop_signal,
     }))
 }
 
@@ -732,20 +839,63 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn ecn_sock_cache_syncs_valid_socket_and_handles_invalid_fd_gracefully() {
+    fn ecn_sock_cache_latches_mixed_ecn_and_handles_invalid_fd_safely() {
         use std::os::fd::AsRawFd;
 
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let dest = sock.local_addr().unwrap();
         let cache = EcnSockCache::new();
 
-        assert!(cache.ensure_synced(sock.as_raw_fd(), dest, Some(quinn_udp::EcnCodepoint::Ect0)));
-        assert!(cache.ensure_synced(sock.as_raw_fd(), dest, Some(quinn_udp::EcnCodepoint::Ect0)));
-        assert!(cache.ensure_synced(sock.as_raw_fd(), dest, None));
+        // Homogeneous ECT0 stays lock-free `OmitCmsg`.
+        assert_eq!(
+            cache.ensure_synced(sock.as_raw_fd(), dest, Some(quinn_udp::EcnCodepoint::Ect0)),
+            EcnSyncOutcome::OmitCmsg
+        );
+        assert_eq!(
+            cache.ensure_synced(sock.as_raw_fd(), dest, Some(quinn_udp::EcnCodepoint::Ect0)),
+            EcnSyncOutcome::OmitCmsg
+        );
 
-        // Invalid fd must fail closed to UNSUPPORTED without panicking so caller falls back to cmsg.
+        // Observing a different ECN codepoint (`None`) resets socket TOS to 0 and permanently
+        // latches `MIXED_CLEAN` so concurrent connections never race or bleed ECN markings.
+        assert_eq!(
+            cache.ensure_synced(sock.as_raw_fd(), dest, None),
+            EcnSyncOutcome::OmitCmsg
+        );
+        assert_eq!(
+            cache.ensure_synced(sock.as_raw_fd(), dest, Some(quinn_udp::EcnCodepoint::Ect0)),
+            EcnSyncOutcome::InlineCmsg
+        );
+        assert_eq!(
+            cache.ensure_synced(sock.as_raw_fd(), dest, None),
+            EcnSyncOutcome::OmitCmsg
+        );
+
+        // Invalid fd on UNINIT never modified socket TOS from 0 -> `MIXED_CLEAN`.
         let bad_cache = EcnSockCache::new();
-        assert!(!bad_cache.ensure_synced(-1, dest, Some(quinn_udp::EcnCodepoint::Ect0)));
-        assert!(!bad_cache.ensure_synced(-1, dest, None));
+        assert_eq!(
+            bad_cache.ensure_synced(-1, dest, Some(quinn_udp::EcnCodepoint::Ect0)),
+            EcnSyncOutcome::InlineCmsg
+        );
+        assert_eq!(
+            bad_cache.ensure_synced(-1, dest, None),
+            EcnSyncOutcome::OmitCmsg
+        );
+
+        // If a socket was already set to ECT0 and resetting to 0 fails, it latches
+        // `UNSUPPORTED_DIRTY` so even `None` delegates to `inner.send` instead of sending stale ECT0.
+        let dirty_cache = EcnSockCache::new();
+        assert_eq!(
+            dirty_cache.ensure_synced(sock.as_raw_fd(), dest, Some(quinn_udp::EcnCodepoint::Ect0)),
+            EcnSyncOutcome::OmitCmsg
+        );
+        assert_eq!(
+            dirty_cache.ensure_synced(-1, dest, None),
+            EcnSyncOutcome::DelegateFallback
+        );
+        assert_eq!(
+            dirty_cache.ensure_synced(sock.as_raw_fd(), dest, None),
+            EcnSyncOutcome::DelegateFallback
+        );
     }
 }

@@ -20,10 +20,10 @@ Note:
 - **TUIC v5** over QUIC:
   - TCP relay, native UDP datagrams, and QUIC-stream UDP relay with 0-RTT early data (`ServerSessionMemoryCache`) and ALPN `h3` / `h3-29` / `tuic`
   - Configurable congestion control (`[tuic].congestion_control`: `bbr` default | `cubic` | `new_reno`), defaulting to a custom **WAN-resilient BBRv2-style controller** (`TuicBbrController`):
-    - `512 KiB` initial window, `128 KiB` `min_cwnd`, `128 MiB` max cwnd, and `2.0× BDP` steady-state cruising with pacer-safe `smoothed_rtt` alignment so Wi-Fi/cellular jitter never starves Quinn's pacer
+    - `256 KiB` initial window, `64 KiB` `min_cwnd`, `128 MiB` max cwnd, and `1.25× BDP` steady-state cruising (`1.50×` upward probes with `1.00×` drain, keeping queue depth shallow for low-jitter video/VoIP/gaming while sustaining full WAN throughput)
     - Per-ACK-batch `sent`-timestamped delivery-rate estimation with exact pre-ACK in-flight app-limited detection so sparse/medium web-browsing bursts and idle gaps never dilute `BtlBw` or prematurely exit `Startup`
-    - Tolerates up to `5%` steady-state (`8%` `Startup`) random WAN/ISP UDP loss without collapsing `cwnd`, floors `inflight_hi` at delivered BDP under heavy congestion, holds `2.50×` `ProbeBw` upward probes for 2 full RTTs with `Startup` re-entry on `>= 25%` bandwidth discovery, and uses a pacer-safe `1.0× BDP` `ProbeRtt` every 20 s
-  - `64 MiB` stream / `128 MiB` connection / `128 MiB` send flow-control windows, `8 MiB` QUIC datagram buffers, `16 MiB` tuned UDP socket buffers (with automatic startup warning if OS buffers fall below `1 MiB`), `send_fairness = true` (prevents bulk streams from starving sibling TCP/UDP streams), `initial_rtt = 100ms`, RFC-safe `initial_mtu = 1200` / `min_mtu = 1200`, Internet-safe PLPMTUD (`upper_bound = 1452`, `600s` RFC 8899 re-probe interval), and `AckFrequencyConfig` (`ack_eliciting_threshold = 15`, `max_ack_delay = 500µs`, `reordering_threshold = 4` — cutting bulk ACK packets by 8× while keeping tail ACK delay ≤ 0.5 ms and immediate loss recovery)
+    - Tolerates up to `5%` steady-state (`8%` `Startup`) random WAN/ISP UDP loss without collapsing `cwnd`, floors `inflight_hi` at delivered BDP under heavy congestion, holds `1.50×` `ProbeBw` upward probes for 2 full RTTs with `Startup` re-entry on `>= 25%` bandwidth discovery, and periodically re-probes `min_rtt` every 20 s (`ProbeRtt`, re-seeding baseline RTT cleanly across Wi-Fi ↔ cellular migrations)
+  - `64 MiB` stream / `128 MiB` connection / `128 MiB` send flow-control windows, `1 MiB` TX / `2 MiB` RX QUIC datagram buffers (preventing multi-second UDP bufferbloat), `16 MiB` tuned UDP socket buffers (with automatic startup warning if OS buffers fall below `1 MiB`), `send_fairness = true` (prevents bulk streams from starving sibling TCP/UDP streams), `initial_rtt = 100ms`, RFC-safe `initial_mtu = 1200` / `min_mtu = 1200`, Internet-safe PLPMTUD (`upper_bound = 1452`, `600s` RFC 8899 re-probe interval), and RFC 9000 standard ACK cadence (`ack_frequency_config(None)`, `packet_threshold = 3`) for minimal ACK-induced jitter
   - Zero-overhead `FastQuicUdpSocket` (`AsyncUdpSocket`) backed by `quinn-udp` with socket-level `EcnSockCache` (`IP_TOS`/`IPV6_TCLASS` caching on macOS & Linux eliminating per-packet ECN `cmsg` setup), direct `sendto(2)` single-packet sends, direct Linux `UDP_SEGMENT` GSO `sendmsg(2)` fast path with a minimal stack `cmsg` (auto-delegating NIC errors to `quinn-udp` GSO fallback), `fast-apple-datapath` zero-`bzero` `MaybeUninit` `sendmsg_x` on macOS, `UDP_GRO` + `recvmmsg` on Linux, and `readable_armed` single-syscall empty-drain `poll_recv`
   - Opt-in multi-socket `SO_REUSEPORT` sharding (`[tuic].udp_endpoints`, `1..=64`) for multi-core Linux scaling (`2.5×+` throughput on 4 cores vs 1 endpoint, scaling linearly across independent `EndpointDriver` tasks), paired with unprivileged Linux `SO_ATTACH_REUSEPORT_CBPF` tagged-DCID routing (`TaggedCidGenerator`) for seamless Wi-Fi ↔ 5G QUIC connection migration and **zero-drop rolling upgrades** on Linux (old 1-RTT QUIC streams drain uninterrupted while new handshakes route to the new worker)
   - Direct IPv4/IPv6 slice address parsing, allocation-free `Packet::parse_bytes` with 64 KiB slab reuse across UDP bursts, zero-spawn Native UDP fast path with lock-free IPv4 target caching (`AtomicU64`), IP-family-split **batched burst draining** with lazy IPv4 fallback (drains up to 64 already-queued QUIC datagrams via `Waker::noop()` + zero-copy `Bytes::slice_ref` into a single `sendmmsg`/`io_uring` submission while preserving a 0-latency single-packet path), and capacity-capped zero-copy in-order UDP fragment reassembly (`BytesMut` fast path with lazy out-of-order spill and coarse-clock O(1) expiry tracking)
@@ -83,6 +83,7 @@ src/
 │   ├── tuic.rs                  # TUIC v5 & congestion control config
 │   ├── trojan.rs                # Trojan listener, users, & fallback config
 │   ├── runtime.rs               # Runtime, task caps, kTLS/io_uring, & UDP session config
+│   ├── outbound.rs              # Hot-reloadable outbound domain/CIDR routing & source binding config
 │   ├── security.rs              # Auto-ban, whitelist, & outbound ACL config
 │   └── monitor.rs               # Monitor dashboard & auth config
 ├── lib.rs / main.rs             # Library & binary entry points (CLI, signals, logging, mimalloc, Tokio runtime)
@@ -95,7 +96,8 @@ src/
 │   ├── history.rs               # Multi-tier throughput ring buffers
 │   ├── process.rs               # Process RSS & open-FD sampling (coarse-clock cached)
 │   ├── protocol.rs              # Per-protocol counters & RAII active-count guards
-│   └── stream.rs                # Cold-outlined BatchedByteCounter & CountingStream wrapper
+│   ├── stream.rs                # Cold-outlined BatchedByteCounter & CountingStream wrapper
+│   └── users.rs                 # Per-user traffic counters, connection caps, & GCRA rate limiting
 ├── net/                         # Networking primitives
 │   ├── acl.rs                   # Lock-free per-instance outbound SSRF/private-IP & CIDR ACL
 │   ├── dns/                     # Per-instance SWR + negative-cached DNS resolver
@@ -111,6 +113,7 @@ src/
 │   ├── io_uring_engine.rs       # Runtime-probed Linux io_uring UDP engine
 │   ├── ktls.rs                  # Opt-in Linux Kernel TLS 1.3 offload (SOL_TLS TX+RX)
 │   ├── local_ip.rs              # Single-cache-line local IPv4 table & IPv4-mapped helpers
+│   ├── quic_bpf.rs              # Linux SO_ATTACH_REUSEPORT_CBPF tagged-DCID routing & rolling upgrades
 │   ├── quic_cc.rs               # Custom WAN-resilient BBRv2-style QUIC congestion controller
 │   ├── quic_udp.rs              # FastQuicUdpSocket (EcnSockCache, Linux GSO sendmsg, macOS sendmsg_x/sendto)
 │   ├── relay/                   # Bidirectional stream relays

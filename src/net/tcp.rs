@@ -62,6 +62,7 @@ pub async fn connect(addr: SocketAddr) -> Result<TcpStream> {
 /// and outbound interface (`bind_interface`) settings. Takes the zero-overhead default path
 /// when `bind.is_default()`.
 pub async fn connect_with_bind(addr: SocketAddr, bind: &OutboundBindConfig) -> Result<TcpStream> {
+    let addr = crate::net::local_ip::unmap_ipv4_mapped(addr);
     if bind.is_default() {
         return connect(addr).await;
     }

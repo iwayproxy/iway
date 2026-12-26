@@ -197,12 +197,14 @@ impl Drop for BatchedByteCounter {
 /// updates during bulk transfers while flushing small/interactive transfers immediately
 /// and flushing any remainder on idle, shutdown, or drop.
 /// `read_bytes` counts bytes read from the inner stream; `write_bytes` counts bytes written to it.
+type PacingState = Option<(u64, Pin<Box<tokio::time::Sleep>>)>;
+
 pub struct CountingStream<S> {
     inner: S,
     read: BatchedByteCounter,
     write: BatchedByteCounter,
-    read_pace: Option<Pin<Box<tokio::time::Sleep>>>,
-    write_pace: Option<Pin<Box<tokio::time::Sleep>>>,
+    read_pace: PacingState,
+    write_pace: PacingState,
 }
 
 impl<S> CountingStream<S> {
@@ -280,30 +282,36 @@ impl<S> CountingStream<S> {
 
 #[inline]
 fn poll_pacing(
-    sleep_slot: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    sleep_slot: &mut PacingState,
+    user: Option<&Arc<UserStats>>,
     cx: &mut Context<'_>,
 ) -> Poll<()> {
-    let Some(sleep) = sleep_slot.as_mut() else {
-        return Poll::Ready(());
-    };
-    if std::future::Future::poll(sleep.as_mut(), cx).is_ready() {
-        *sleep_slot = None;
-        Poll::Ready(())
-    } else {
-        Poll::Pending
+    loop {
+        let Some((deadline_ns, sleep)) = sleep_slot.as_mut() else {
+            return Poll::Ready(());
+        };
+        if std::future::Future::poll(sleep.as_mut(), cx).is_pending() {
+            return Poll::Pending;
+        }
+        let next_delay = user
+            .map(|u| u.remaining_delay(*deadline_ns))
+            .unwrap_or(std::time::Duration::ZERO);
+        if next_delay.is_zero() {
+            *sleep_slot = None;
+            return Poll::Ready(());
+        }
+        *sleep = Box::pin(tokio::time::sleep(next_delay));
     }
 }
 
 #[inline]
-fn arm_pacing(
-    sleep_slot: &mut Option<Pin<Box<tokio::time::Sleep>>>,
-    user: Option<&Arc<UserStats>>,
-    delta: u64,
-) {
-    if let Some(u) = user {
-        let delay = u.consume_delay(delta);
+fn arm_pacing(sleep_slot: &mut PacingState, user: Option<&Arc<UserStats>>, delta: u64) {
+    if let Some(u) = user
+        && let Some(deadline_ns) = u.consume_deadline_ns(delta)
+    {
+        let delay = u.remaining_delay(deadline_ns);
         if !delay.is_zero() {
-            *sleep_slot = Some(Box::pin(tokio::time::sleep(delay)));
+            *sleep_slot = Some((deadline_ns, Box::pin(tokio::time::sleep(delay))));
         }
     }
 }
@@ -315,23 +323,42 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if self.read_pace.is_some() && poll_pacing(&mut self.read_pace, cx).is_pending() {
+        let this = self.as_mut().get_mut();
+        if this.read_pace.is_some()
+            && poll_pacing(&mut this.read_pace, this.read.user.as_ref(), cx).is_pending()
+        {
             return Poll::Pending;
         }
+        let max_len = this
+            .read
+            .user
+            .as_ref()
+            .map_or(buf.remaining(), |u| u.max_paced_chunk(buf.remaining()));
         let before = buf.filled().len();
-        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let res = if max_len < buf.remaining() {
+            let mut capped = buf.take(max_len);
+            let r = Pin::new(&mut this.inner).poll_read(cx, &mut capped);
+            let n = capped.filled().len();
+            if n > 0 {
+                // SAFETY: `capped` initialized the next `n` bytes of `buf`'s unfilled slice.
+                unsafe { buf.assume_init(n) };
+                buf.advance(n);
+            }
+            r
+        } else {
+            Pin::new(&mut this.inner).poll_read(cx, buf)
+        };
         match &res {
             Poll::Ready(Ok(())) => {
                 let delta = buf.filled().len().saturating_sub(before) as u64;
                 if delta > 0 {
-                    self.read.record(delta);
-                    let this = self.get_mut();
+                    this.read.record(delta);
                     arm_pacing(&mut this.read_pace, this.read.user.as_ref(), delta);
                 } else {
-                    self.read.flush();
+                    this.read.flush();
                 }
             }
-            Poll::Ready(Err(_)) | Poll::Pending => self.read.flush(),
+            Poll::Ready(Err(_)) | Poll::Pending => this.read.flush(),
         }
         res
     }
@@ -344,15 +371,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if self.write_pace.is_some() && poll_pacing(&mut self.write_pace, cx).is_pending() {
+        let this = self.as_mut().get_mut();
+        if this.write_pace.is_some()
+            && poll_pacing(&mut this.write_pace, this.write.user.as_ref(), cx).is_pending()
+        {
             return Poll::Pending;
         }
-        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        self.write.record_write_poll(&res);
+        let max_len = this
+            .write
+            .user
+            .as_ref()
+            .map_or(buf.len(), |u| u.max_paced_chunk(buf.len()));
+        let res = Pin::new(&mut this.inner).poll_write(cx, &buf[..max_len]);
+        this.write.record_write_poll(&res);
         if let Poll::Ready(Ok(n)) = &res
             && *n > 0
         {
-            let this = self.get_mut();
             arm_pacing(&mut this.write_pace, this.write.user.as_ref(), *n as u64);
         }
         res
@@ -364,15 +398,29 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        if self.write_pace.is_some() && poll_pacing(&mut self.write_pace, cx).is_pending() {
+        let this = self.as_mut().get_mut();
+        if this.write_pace.is_some()
+            && poll_pacing(&mut this.write_pace, this.write.user.as_ref(), cx).is_pending()
+        {
             return Poll::Pending;
         }
-        let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        self.write.record_write_poll(&res);
+        let res = if this.write.user.as_ref().is_some_and(|u| u.has_rate_limit()) {
+            // Fall back to capped single-slice write when rate-limited so oversized vectored
+            // writes cannot bypass `max_paced_chunk`.
+            let first = bufs.iter().find(|s| !s.is_empty()).map_or(&[][..], |s| s);
+            let max_len = this
+                .write
+                .user
+                .as_ref()
+                .map_or(first.len(), |u| u.max_paced_chunk(first.len()));
+            Pin::new(&mut this.inner).poll_write(cx, &first[..max_len])
+        } else {
+            Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
+        };
+        this.write.record_write_poll(&res);
         if let Poll::Ready(Ok(n)) = &res
             && *n > 0
         {
-            let this = self.get_mut();
             arm_pacing(&mut this.write_pace, this.write.user.as_ref(), *n as u64);
         }
         res

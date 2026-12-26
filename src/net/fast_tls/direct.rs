@@ -407,57 +407,8 @@ impl DirectTlsEngine {
                 }
             }
             CONTENT_TYPE_HANDSHAKE => {
-                if self.pending_hs.len() + payload.len() > 4096 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Post-handshake TLS 1.3 control message too large",
-                    ));
-                }
-                let slice: &[u8] = if self.pending_hs.is_empty() {
-                    payload
-                } else {
-                    self.pending_hs.extend_from_slice(payload);
-                    &self.pending_hs
-                };
-                let mut pos = 0usize;
-                let mut rotate_rx = false;
-                let mut reply_key_update = false;
-                while slice.len() - pos >= 4 {
-                    let msg_type = slice[pos];
-                    let msg_len = ((slice[pos + 1] as usize) << 16)
-                        | ((slice[pos + 2] as usize) << 8)
-                        | (slice[pos + 3] as usize);
-                    if slice.len() - pos < 4 + msg_len {
-                        break;
-                    }
-                    let body = &slice[pos + 4..pos + 4 + msg_len];
-                    pos += 4 + msg_len;
-                    if msg_type != HANDSHAKE_KEY_UPDATE || body.len() != 1 || body[0] > 1 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("Unexpected post-handshake TLS 1.3 message type {msg_type}"),
-                        ));
-                    }
-                    if rotate_rx {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Multiple TLS 1.3 KeyUpdate messages coalesced in one record",
-                        ));
-                    }
-                    rotate_rx = true;
-                    if body[0] == 1 {
-                        reply_key_update = true;
-                    }
-                }
-                if self.pending_hs.is_empty() {
-                    if pos < payload.len() {
-                        self.pending_hs.extend_from_slice(&payload[pos..]);
-                    }
-                } else if pos == self.pending_hs.len() {
-                    self.pending_hs.clear();
-                } else if pos > 0 {
-                    self.pending_hs.drain(..pos);
-                }
+                let (rotate_rx, reply_key_update) =
+                    parse_post_handshake_control(&mut self.pending_hs, payload)?;
                 if rotate_rx {
                     self.rotate_rx_keys()?;
                 }
@@ -757,5 +708,100 @@ impl DirectTlsEngine {
             *rx_needs_more = false;
         }
         Ok(written)
+    }
+}
+
+/// Parses a post-handshake TLS 1.3 handshake record (such as `KeyUpdate`), enforcing RFC 8446
+/// §5.1 key-boundary alignment: a `KeyUpdate` must end cleanly at the record boundary with no
+/// trailing handshake bytes from the same record.
+fn parse_post_handshake_control(
+    pending_hs: &mut Vec<u8>,
+    payload: &[u8],
+) -> io::Result<(bool, bool)> {
+    if pending_hs.len() + payload.len() > 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Post-handshake TLS 1.3 control message too large",
+        ));
+    }
+    let slice: &[u8] = if pending_hs.is_empty() {
+        payload
+    } else {
+        pending_hs.extend_from_slice(payload);
+        pending_hs
+    };
+    let mut pos = 0usize;
+    let mut rotate_rx = false;
+    let mut reply_key_update = false;
+    while slice.len() - pos >= 4 {
+        let msg_type = slice[pos];
+        let msg_len = ((slice[pos + 1] as usize) << 16)
+            | ((slice[pos + 2] as usize) << 8)
+            | (slice[pos + 3] as usize);
+        if slice.len() - pos < 4 + msg_len {
+            break;
+        }
+        let body = &slice[pos + 4..pos + 4 + msg_len];
+        pos += 4 + msg_len;
+        if msg_type != HANDSHAKE_KEY_UPDATE || body.len() != 1 || body[0] > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unexpected post-handshake TLS 1.3 message type {msg_type}"),
+            ));
+        }
+        if rotate_rx {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Multiple TLS 1.3 KeyUpdate messages coalesced in one record",
+            ));
+        }
+        rotate_rx = true;
+        if body[0] == 1 {
+            reply_key_update = true;
+        }
+    }
+    if rotate_rx && pos < slice.len() {
+        pending_hs.clear();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TLS 1.3 KeyUpdate must not share a record with trailing handshake bytes",
+        ));
+    }
+    if pending_hs.is_empty() {
+        if pos < payload.len() {
+            pending_hs.extend_from_slice(&payload[pos..]);
+        }
+    } else if pos == pending_hs.len() {
+        pending_hs.clear();
+    } else if pos > 0 {
+        pending_hs.drain(..pos);
+    }
+    Ok((rotate_rx, reply_key_update))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_update_rejects_trailing_handshake_bytes_in_same_record() {
+        let mut pending = Vec::new();
+        // Valid 5-byte KeyUpdate (update_requested = 1) alone succeeds.
+        assert_eq!(
+            parse_post_handshake_control(&mut pending, &[HANDSHAKE_KEY_UPDATE, 0, 0, 1, 1])
+                .unwrap(),
+            (true, true)
+        );
+        assert!(pending.is_empty());
+
+        // KeyUpdate followed by partial trailing handshake header in the same record MUST fail
+        // per RFC 8446 §5.1 (cannot carry bytes across key-rotation boundary).
+        let err = parse_post_handshake_control(
+            &mut pending,
+            &[HANDSHAKE_KEY_UPDATE, 0, 0, 1, 0, HANDSHAKE_KEY_UPDATE, 0],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(pending.is_empty());
     }
 }

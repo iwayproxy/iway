@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use rustls::ServerConfig;
@@ -49,6 +49,8 @@ pub struct TlsCertManager {
     cert_path: PathBuf,
     key_path: PathBuf,
     identities: (Option<FileIdentity>, Option<FileIdentity>),
+    expires_at: Option<u64>,
+    last_expiry_warn: Option<Instant>,
     resolver: Option<Arc<PeerAwareCertResolver>>,
 }
 
@@ -59,6 +61,8 @@ impl TlsCertManager {
             cert_path,
             key_path,
             identities: (None, None),
+            expires_at: None,
+            last_expiry_warn: None,
             resolver: None,
         }
     }
@@ -109,10 +113,22 @@ impl TlsCertManager {
         self.cert_path = staged.cert_path;
         self.key_path = staged.key_path;
         self.identities = staged.identities;
-        warn_if_cert_expiring(self.protocol, &self.cert_path, staged.expires_at);
+        self.expires_at = staged.expires_at;
+        self.last_expiry_warn =
+            warn_if_cert_expiring(self.protocol, &self.cert_path, self.expires_at)
+                .then(Instant::now);
         CertSnapshot {
             path: self.cert_path.display().to_string(),
             expires_at: staged.expires_at,
+        }
+    }
+
+    fn maybe_warn_expiring(&mut self) {
+        let should_check = self
+            .last_expiry_warn
+            .is_none_or(|t| t.elapsed() >= CERT_EXPIRY_WARN_INTERVAL);
+        if should_check && warn_if_cert_expiring(self.protocol, &self.cert_path, self.expires_at) {
+            self.last_expiry_warn = Some(Instant::now());
         }
     }
 
@@ -134,6 +150,7 @@ impl TlsCertManager {
     /// changed — catching symlink swaps (Certbot/ACME) and same-second atomic replacements.
     pub fn reload_if_changed(&mut self) -> Result<Option<CertSnapshot>> {
         let Some((cert_path, key_path)) = self.changed_paths() else {
+            self.maybe_warn_expiring();
             return Ok(None);
         };
         let staged = Self::stage_reload(cert_path, key_path)?;
@@ -159,7 +176,13 @@ impl TlsCertManager {
         })
         .await
         .context("Certificate reload task panicked")??;
-        Ok(staged.map(|s| self.commit_reload(s)))
+        match staged {
+            Some(s) => Ok(Some(self.commit_reload(s))),
+            None => {
+                self.maybe_warn_expiring();
+                Ok(None)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -180,6 +203,7 @@ impl TlsCertManager {
 }
 
 const CERT_EXPIRY_WARN_DAYS: u64 = 14;
+const CERT_EXPIRY_WARN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Returns whole days remaining until `expires_at` (Unix seconds), or `None` if already expired.
 pub fn cert_remaining_days(expires_at: u64) -> Option<u64> {
@@ -190,24 +214,30 @@ pub fn cert_remaining_days(expires_at: u64) -> Option<u64> {
     (expires_at > now).then(|| (expires_at - now) / 86_400)
 }
 
-fn warn_if_cert_expiring(protocol: &str, cert_path: &Path, expires_at: Option<u64>) {
+fn warn_if_cert_expiring(protocol: &str, cert_path: &Path, expires_at: Option<u64>) -> bool {
     let Some(exp) = expires_at else {
-        return;
+        return false;
     };
     match cert_remaining_days(exp) {
-        None => tracing::warn!(
-            "[{}] TLS certificate {} has EXPIRED (notAfter={}); renew immediately",
-            protocol,
-            cert_path.display(),
-            exp
-        ),
-        Some(days) if days <= CERT_EXPIRY_WARN_DAYS => tracing::warn!(
-            "[{}] TLS certificate {} expires in {} day(s); schedule renewal soon",
-            protocol,
-            cert_path.display(),
-            days
-        ),
-        Some(_) => {}
+        None => {
+            tracing::warn!(
+                "[{}] TLS certificate {} has EXPIRED (notAfter={}); renew immediately",
+                protocol,
+                cert_path.display(),
+                exp
+            );
+            true
+        }
+        Some(days) if days <= CERT_EXPIRY_WARN_DAYS => {
+            tracing::warn!(
+                "[{}] TLS certificate {} expires in {} day(s); schedule renewal soon",
+                protocol,
+                cert_path.display(),
+                days
+            );
+            true
+        }
+        Some(_) => false,
     }
 }
 

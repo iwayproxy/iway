@@ -33,6 +33,7 @@ struct MonitorState {
     sse_slots: Arc<Semaphore>,
     sse_revocation: Arc<ArcSwap<CancellationToken>>,
     default_theme: Arc<ArcSwap<String>>,
+    loopback_listener: bool,
 }
 
 pub struct MonitorServer {
@@ -182,6 +183,7 @@ impl MonitorServer {
             sse_slots: Arc::new(Semaphore::new(self.max_clients.max(1))),
             sse_revocation: Arc::clone(&self.sse_revocation),
             default_theme: Arc::clone(&self.default_theme),
+            loopback_listener: self.listen_addr.ip().to_canonical().is_loopback(),
         };
 
         // Prime the history buffer with an initial sample so the page renders populated immediately.
@@ -300,9 +302,12 @@ impl MonitorServer {
     }
 }
 
-/// Bounded `TcpListener` wrapper for `axum::serve` that caps concurrent HTTP connections
-/// and enforces an initial HTTP header read deadline to neutralize Slowloris probes.
+/// Bounded `TcpListener` wrapper for `axum::serve` that caps concurrent HTTP connections,
+/// enforces an initial HTTP header read deadline (15s) to neutralize Slowloris probes, and
+/// enforces an idle keep-alive timeout (30s, refreshed on read/write progress so 15s SSE
+/// keep-alives remain open) so unauthenticated keep-alive sockets cannot exhaust permits.
 const MONITOR_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const MONITOR_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MonitorPeerAddr(pub(super) SocketAddr);
@@ -323,7 +328,8 @@ struct BoundedMonitorListener {
 struct BoundedMonitorStream {
     inner: tokio::net::TcpStream,
     _permit: tokio::sync::OwnedSemaphorePermit,
-    header_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    awaiting_first_headers: bool,
     header_tail: [u8; 3],
     header_tail_len: usize,
 }
@@ -333,14 +339,23 @@ impl BoundedMonitorStream {
         Self {
             inner,
             _permit: permit,
-            header_deadline: Some(Box::pin(tokio::time::sleep(MONITOR_HEADER_READ_TIMEOUT))),
+            deadline: Box::pin(tokio::time::sleep(MONITOR_HEADER_READ_TIMEOUT)),
+            awaiting_first_headers: true,
             header_tail: [0u8; 3],
             header_tail_len: 0,
         }
     }
 
+    fn reset_idle_deadline(&mut self) {
+        if !self.awaiting_first_headers {
+            self.deadline
+                .as_mut()
+                .reset(tokio::time::Instant::now() + MONITOR_KEEPALIVE_IDLE_TIMEOUT);
+        }
+    }
+
     fn scan_header_end(&mut self, chunk: &[u8]) {
-        if self.header_deadline.is_none() || chunk.is_empty() {
+        if !self.awaiting_first_headers || chunk.is_empty() {
             return;
         }
         let mut window = [0u8; 4];
@@ -355,7 +370,8 @@ impl BoundedMonitorStream {
                 window[3] = b;
             }
             if len == 4 && window == *b"\r\n\r\n" {
-                self.header_deadline = None;
+                self.awaiting_first_headers = false;
+                self.reset_idle_deadline();
                 return;
             }
         }
@@ -375,17 +391,24 @@ impl tokio::io::AsyncRead for BoundedMonitorStream {
         match std::pin::Pin::new(&mut self.inner).poll_read(cx, buf) {
             std::task::Poll::Ready(Ok(())) => {
                 let newly_read = &buf.filled()[before..];
-                self.scan_header_end(newly_read);
+                if self.awaiting_first_headers {
+                    self.scan_header_end(newly_read);
+                } else if !newly_read.is_empty() {
+                    self.reset_idle_deadline();
+                }
                 std::task::Poll::Ready(Ok(()))
             }
             std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
             std::task::Poll::Pending => {
-                if let Some(deadline) = self.header_deadline.as_mut()
-                    && deadline.as_mut().poll(cx).is_ready()
-                {
+                if self.deadline.as_mut().poll(cx).is_ready() {
+                    let msg = if self.awaiting_first_headers {
+                        "monitor HTTP request header read timed out"
+                    } else {
+                        "monitor HTTP keep-alive connection timed out"
+                    };
                     return std::task::Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        "monitor HTTP request header read timed out",
+                        msg,
                     )));
                 }
                 std::task::Poll::Pending
@@ -400,7 +423,11 @@ impl tokio::io::AsyncWrite for BoundedMonitorStream {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, std::task::Poll::Ready(Ok(n)) if n > 0) {
+            self.reset_idle_deadline();
+        }
+        res
     }
 
     fn poll_flush(
@@ -485,6 +512,7 @@ mod tests {
                 sse_slots: Arc::new(Semaphore::new(4)),
                 sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
                 default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
+                loopback_listener: addr.ip().to_canonical().is_loopback(),
             };
             let server_shutdown = shutdown.clone();
             let task = tokio::spawn(async move {
@@ -669,39 +697,63 @@ mod tests {
 
     #[tokio::test]
     async fn monitor_allows_reverse_proxy_host_and_blocks_cross_origin_post() {
-        let mon = TestMonitor::spawn(Arc::new(AppContext::new()), None).await;
-
-        let r1 = mon
-            .get("/api/status", "Host: monitor.example.com\r\n")
+        // Without `auth_token`, a loopback listener rejects non-loopback `Host` headers to stop
+        // browser DNS rebinding attacks.
+        let unauth = TestMonitor::spawn(Arc::new(AppContext::new()), None).await;
+        let rebind = unauth
+            .get("/api/status", "Host: attacker.example:8080\r\n")
             .await;
-        assert!(r1.starts_with("HTTP/1.1 200"), "expected 200, got {r1}");
+        assert!(
+            rebind.starts_with("HTTP/1.1 403"),
+            "unauthenticated loopback monitor must reject DNS rebinding Host: {rebind}"
+        );
+        assert!(rebind.to_ascii_lowercase().contains("connection: close"));
 
         let body = r#"{"ip":"198.51.100.1","duration_secs":60}"#;
-        let r2 = mon
+        let r2 = unauth
             .post_json(
                 "/api/security/ban",
                 &format!(
                     "Host: 127.0.0.1:{}\r\nOrigin: https://monitor.example.com\r\nSec-Fetch-Site: same-origin\r\n",
-                    mon.addr.port()
+                    unauth.addr.port()
                 ),
                 body,
             )
             .await;
         assert!(r2.starts_with("HTTP/1.1 200"), "expected 200, got {r2}");
 
-        let r3 = mon
+        let r3 = unauth
             .post_json(
                 "/api/security/ban",
                 &format!(
                     "Host: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n",
-                    mon.addr.port()
+                    unauth.addr.port()
                 ),
                 body,
             )
             .await;
         assert!(r3.starts_with("HTTP/1.1 403"), "expected 403, got {r3}");
+        assert!(r3.to_ascii_lowercase().contains("connection: close"));
+        unauth.stop().await;
 
-        mon.stop().await;
+        // With `auth_token` configured, reverse-proxied custom Host headers are allowed.
+        let authed = TestMonitor::spawn(Arc::new(AppContext::new()), Some(b"proxy-secret")).await;
+        let r_proxy = authed
+            .get(
+                "/api/status",
+                "Host: monitor.example.com\r\nAuthorization: Bearer proxy-secret\r\n",
+            )
+            .await;
+        assert!(
+            r_proxy.starts_with("HTTP/1.1 200"),
+            "authenticated reverse-proxy Host must succeed, got {r_proxy}"
+        );
+        let r_unauth = authed
+            .get("/api/status", "Host: monitor.example.com\r\n")
+            .await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401"));
+        assert!(r_unauth.to_ascii_lowercase().contains("connection: close"));
+        authed.stop().await;
     }
 
     #[tokio::test]
@@ -813,6 +865,7 @@ theme = "nord"
             sse_slots: Arc::new(Semaphore::new(1)),
             sse_revocation: Arc::clone(&sse_revocation),
             default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
+            loopback_listener: addr.ip().to_canonical().is_loopback(),
         };
         let server_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {

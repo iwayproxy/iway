@@ -21,11 +21,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             native: true
             macos_arch: ""
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             native: true
             macos_arch: ""
@@ -65,7 +65,7 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build project
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Get executable name
         id: get-executable-name
@@ -153,7 +153,6 @@ jobs:
   cross:
     name: Cross-compile (${{ matrix.target }})
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     strategy:
       fail-fast: false
       matrix:
@@ -189,9 +188,10 @@ jobs:
       - name: Build (musl)
         env:
           CROSS_CONTAINER_OPTS: -e IWAY_GIT_COMMIT=${{ github.sha }}
-        run: cross build --release --target ${{ matrix.target }}
+        run: cross build --release --locked --target ${{ matrix.target }}
 
       - name: Package (musl)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
@@ -206,6 +206,7 @@ jobs:
           sha256sum "$TAR" > "${TAR}.sha256sum"
 
       - name: Upload musl artifacts
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}-${{ matrix.target }}

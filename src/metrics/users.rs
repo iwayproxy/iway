@@ -73,6 +73,9 @@ impl UserStats {
             .store(limits.max_connections.unwrap_or(0), Ordering::Release);
         self.max_bytes_per_sec
             .store(limits.max_bytes_per_sec.unwrap_or(0), Ordering::Release);
+        // Reset accumulated GCRA debt on hot-reload so newly tightened/loosened limits apply immediately.
+        self.next_allowed_ns
+            .store(coarse_now_ns(), Ordering::Release);
     }
 
     #[inline(always)]
@@ -94,14 +97,25 @@ impl UserStats {
         self.max_bytes_per_sec.load(Ordering::Relaxed) != 0
     }
 
-    /// Consumes `bytes` from this user's lock-free GCRA token bucket and returns how long
-    /// the caller should sleep to honor `max_bytes_per_sec` (`Duration::ZERO` when unlimited
-    /// or within the 1-second burst window).
+    /// Returns a pacing-friendly per-I/O chunk cap (~250ms of quota, floored at 1 KiB) when
+    /// rate-limited, or `default_max` unchanged when unlimited.
+    #[inline(always)]
+    pub fn max_paced_chunk(&self, default_max: usize) -> usize {
+        let rate = self.max_bytes_per_sec.load(Ordering::Relaxed);
+        if rate == 0 {
+            return default_max;
+        }
+        (rate / 4).clamp(1024, default_max as u64) as usize
+    }
+
+    /// Advances this user's lock-free GCRA token bucket by `bytes` and returns the exact
+    /// monotonic deadline (`coarse_now_ns`) when the caller may proceed (`None` when unlimited
+    /// or within the 1-second burst allowance).
     #[inline]
-    pub fn consume_delay(&self, bytes: u64) -> Duration {
+    pub fn consume_deadline_ns(&self, bytes: u64) -> Option<u64> {
         let rate = self.max_bytes_per_sec.load(Ordering::Relaxed);
         if rate == 0 || bytes == 0 {
-            return Duration::ZERO;
+            return None;
         }
         let cost_ns = ((bytes as u128).saturating_mul(1_000_000_000) / (rate as u128))
             .clamp(1, u64::MAX as u128) as u64;
@@ -118,23 +132,50 @@ impl UserStats {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => {
-                    if next > now {
-                        return Duration::from_nanos(next - now).min(RATE_LIMIT_MAX_SLEEP);
-                    }
-                    return Duration::ZERO;
-                }
+                Ok(_) => return (next > now).then_some(next),
                 Err(actual) => cur = actual,
             }
         }
     }
 
-    /// Asynchronously paces `bytes` when `max_bytes_per_sec` is configured; zero-cost fast
-    /// return when unlimited.
+    /// Returns the next bounded sleep increment (`<= RATE_LIMIT_MAX_SLEEP`) remaining until
+    /// `deadline_ns` is reached, or `Duration::ZERO` once ready or if the rate limit is removed.
+    #[inline]
+    pub fn remaining_delay(&self, deadline_ns: u64) -> Duration {
+        if !self.has_rate_limit() {
+            return Duration::ZERO;
+        }
+        let now = coarse_now_ns();
+        if deadline_ns > now {
+            Duration::from_nanos(deadline_ns - now).min(RATE_LIMIT_MAX_SLEEP)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// Consumes `bytes` from this user's lock-free GCRA token bucket and returns how long
+    /// the caller should sleep on the next step (`Duration::ZERO` when unlimited or within burst).
+    #[inline]
+    pub fn consume_delay(&self, bytes: u64) -> Duration {
+        match self.consume_deadline_ns(bytes) {
+            Some(deadline_ns) => self.remaining_delay(deadline_ns),
+            None => Duration::ZERO,
+        }
+    }
+
+    /// Asynchronously paces `bytes` in bounded increments until the exact GCRA deadline is
+    /// satisfied (preventing multi-stream or large-chunk `RATE_LIMIT_MAX_SLEEP` bypasses while
+    /// still reacting promptly to hot-reloaded rate removals); zero-cost when unlimited.
     #[inline]
     pub async fn pace(&self, bytes: u64) {
-        let delay = self.consume_delay(bytes);
-        if !delay.is_zero() {
+        let Some(deadline_ns) = self.consume_deadline_ns(bytes) else {
+            return;
+        };
+        loop {
+            let delay = self.remaining_delay(deadline_ns);
+            if delay.is_zero() {
+                break;
+            }
             tokio::time::sleep(delay).await;
         }
     }
@@ -253,10 +294,15 @@ impl UserRegistry {
             };
         }
 
-        // Clear limits on any previously tracked user no longer present in the new config.
+        // For users removed from the reloaded config, preserve their existing bandwidth cap on
+        // any still-active sessions rather than lifting `max_bytes_per_sec` to unlimited.
         for item in self.users.iter() {
             if !configured.contains_key(item.key().as_ref()) {
-                item.value().apply_limits(UserLimits::default());
+                let prev_rate = item.value().max_bytes_per_sec.load(Ordering::Acquire);
+                item.value().apply_limits(UserLimits {
+                    max_connections: None,
+                    max_bytes_per_sec: (prev_rate > 0).then_some(prev_rate),
+                });
             }
         }
 
@@ -372,6 +418,34 @@ mod tests {
         assert!(
             delay >= Duration::from_millis(800) && delay <= Duration::from_secs(2),
             "expected ~1s delay, got {delay:?}"
+        );
+
+        // Large-chunk / multi-stream bursts must accumulate exact deadline > RATE_LIMIT_MAX_SLEEP
+        // rather than silently dropping excess debt on a single clamped sleep.
+        let big_deadline = capped.consume_deadline_ns(600_000).unwrap();
+        let now = coarse_now_ns();
+        assert!(
+            big_deadline.saturating_sub(now) > RATE_LIMIT_MAX_SLEEP.as_nanos() as u64,
+            "deadline must preserve full debt beyond RATE_LIMIT_MAX_SLEEP"
+        );
+        assert_eq!(capped.max_paced_chunk(256 * 1024), 25_000);
+
+        // Removing a user on hot-reload must preserve their existing bandwidth cap on active sessions.
+        let reg = UserRegistry::new();
+        reg.configure_limits([(
+            "revoked-user".to_string(),
+            UserLimits {
+                max_connections: Some(2),
+                max_bytes_per_sec: Some(50_000),
+            },
+        )]);
+        let guard = reg
+            .try_acquire_connection("revoked-user", "Trojan", 1)
+            .unwrap();
+        reg.configure_limits(std::iter::empty());
+        assert!(
+            guard.stats().has_rate_limit(),
+            "hot-reload user removal must not lift max_bytes_per_sec on active sessions"
         );
     }
 }

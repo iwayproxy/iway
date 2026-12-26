@@ -88,17 +88,6 @@ impl<'a> OutboundTarget<'a> {
             Self::Domain(host, port) => dns.resolve_host(host, port).await,
         }
     }
-
-    pub(crate) async fn resolve_one(self, dns: &DnsResolver) -> Result<SocketAddr> {
-        if let Some(addr) = self.resolve_cached(dns) {
-            return Ok(addr);
-        }
-        self.resolve_all(dns)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("No addresses found for {self}"))
-    }
 }
 
 impl fmt::Display for OutboundTarget<'_> {
@@ -197,17 +186,62 @@ pub(crate) async fn resolve_udp_target(
         Some(ctx) => ctx.dns().as_ref(),
         None => DnsResolver::global(),
     };
-    let raw_addr = if let Some(cached) = target.resolve_cached(dns) {
-        cached
-    } else {
-        tokio::time::timeout(resolve_timeout, target.resolve_one(dns))
-            .await
-            .with_context(|| format!("Timed out resolving UDP target address {target}"))??
+    let check_candidate = |raw_addr: SocketAddr| -> Option<SocketAddr> {
+        match app {
+            Some(ctx) => ctx.security().allow_and_normalize(raw_addr),
+            None => Some(crate::net::util::normalize_local_addr(raw_addr)),
+        }
     };
 
-    allow_udp_target(raw_addr, protocol_label, client_addr, app).ok_or_else(|| {
-        anyhow!("Blocked {protocol_label} UDP destination {raw_addr} by security ACL policy")
-    })
+    // Fast path: check cached primary address first (zero allocation).
+    if let Some(cached) = target.resolve_cached(dns) {
+        if let Some(allowed) = check_candidate(cached) {
+            return Ok(allowed);
+        }
+        // If one address family (e.g. IPv6) is ACL-blocked on a dual-stack domain, scan remaining
+        // cached addresses so IPv4 failover works identically to TCP `dial_outbound_tcp`.
+        if let Some(all_cached) = target.resolve_cached_all(dns) {
+            for candidate in all_cached {
+                if candidate != cached
+                    && let Some(allowed) = check_candidate(candidate)
+                {
+                    return Ok(allowed);
+                }
+            }
+        }
+        if let Some(ctx) = app {
+            ctx.record_acl_block(
+                protocol_label,
+                client_addr,
+                format!("Blocked UDP target {cached}"),
+            );
+        }
+        return Err(anyhow!(
+            "Blocked {protocol_label} UDP destination {cached} by security ACL policy"
+        ));
+    }
+
+    let resolved = tokio::time::timeout(resolve_timeout, target.resolve_all(dns))
+        .await
+        .with_context(|| format!("Timed out resolving UDP target address {target}"))??;
+    let Some(&first) = resolved.first() else {
+        return Err(anyhow!("No addresses found for {target}"));
+    };
+    for &candidate in &resolved {
+        if let Some(allowed) = check_candidate(candidate) {
+            return Ok(allowed);
+        }
+    }
+    if let Some(ctx) = app {
+        ctx.record_acl_block(
+            protocol_label,
+            client_addr,
+            format!("Blocked UDP target {first}"),
+        );
+    }
+    Err(anyhow!(
+        "Blocked {protocol_label} UDP destination {first} by security ACL policy"
+    ))
 }
 
 pub(crate) struct TcpDialContext<'a> {

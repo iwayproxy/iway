@@ -10,7 +10,7 @@ use crate::config::TuicCongestionControl;
 use crate::metrics::ClientEventKind;
 use crate::net::quic_bpf::TaggedCidGenerator;
 use crate::net::quic_cc::TuicBbrConfig;
-use crate::net::quic_udp::wrap_fast_quic_udp_socket;
+use crate::net::quic_udp::wrap_fast_quic_udp_socket_with_drop_signal;
 use crate::net::util::bind_tuned_udp_socket_with_reuse_port;
 use crate::processor::tuic::TuicConnectionProcessor;
 use crate::processor::tuic::context::{RuntimeContext, UdpSessionSettings};
@@ -42,6 +42,7 @@ pub struct TuicServer {
     cbpf_control_sock: Option<std::net::UdpSocket>,
     congestion_control: TuicCongestionControl,
     eps: Vec<Endpoint>,
+    ep_drop_signals: Vec<Arc<tokio::sync::Notify>>,
     certs: TlsCertManager,
     auth: Arc<TuicAuthenticationManager>,
     status: ServerStatus,
@@ -117,6 +118,7 @@ impl TuicServer {
             cbpf_control_sock: None,
             congestion_control: config.tuic().congestion_control(),
             eps: Vec::new(),
+            ep_drop_signals: Vec::new(),
             certs: TlsCertManager::new(
                 "TUIC v5",
                 PathBuf::from(config.tuic().cert_path()),
@@ -620,8 +622,152 @@ impl TuicServer {
         const QUIC_UDP_SOCKET_BUF_BYTES: usize = 16 * 1024 * 1024;
         let cc_mode = self.congestion_control;
         let quic_gen = self.quic_generation;
+        let mut ep_drop_signals = Vec::with_capacity(self.udp_endpoints);
         #[cfg(target_os = "linux")]
         let mut control_sock: Option<std::net::UdpSocket> = None;
+
+        let build_endpoint = |idx: usize,
+                              std_socket: std::net::UdpSocket,
+                              reuse_port: bool,
+                              endpoint_count: usize,
+                              control_sock_out: &mut Option<std::net::UdpSocket>,
+                              drop_signals: &mut Vec<Arc<tokio::sync::Notify>>|
+         -> Result<(Endpoint, Option<SocketAddr>), Error> {
+            let resolved = std_socket.local_addr().ok();
+            #[cfg(target_os = "linux")]
+            if idx == 0 && reuse_port {
+                *control_sock_out = std_socket.try_clone().ok();
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = control_sock_out;
+            if idx == 0 {
+                let sock_ref = socket2::SockRef::from(&std_socket);
+                if let (Ok(rcv), Ok(snd)) =
+                    (sock_ref.recv_buffer_size(), sock_ref.send_buffer_size())
+                {
+                    info!(
+                        "[TUIC v5] UDP socket buffers: rcvbuf={} KiB, sndbuf={} KiB (endpoints={}, cc={})",
+                        rcv / 1024,
+                        snd / 1024,
+                        endpoint_count,
+                        cc_mode
+                    );
+                    if rcv < 1024 * 1024 || snd < 1024 * 1024 {
+                        warn!(
+                            "[TUIC v5] OS UDP socket buffer is small (rcvbuf={} KiB, sndbuf={} KiB) and will throttle QUIC throughput under bursty WAN traffic; raise net.core.rmem_max and net.core.wmem_max (e.g. `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216`)",
+                            rcv / 1024,
+                            snd / 1024
+                        );
+                    }
+                }
+            }
+            let mut ep_cfg = build_tuic_endpoint_config()?;
+            if reuse_port {
+                ep_cfg.cid_generator(move || Box::new(TaggedCidGenerator::new(quic_gen, idx)));
+            }
+            let (wrapped_sock, drop_notify) =
+                wrap_fast_quic_udp_socket_with_drop_signal(std_socket)?;
+            let ep = Endpoint::new_with_abstract_socket(
+                ep_cfg,
+                Some(config.clone()),
+                wrapped_sock,
+                Arc::new(TokioRuntime),
+            )?;
+            drop_signals.push(drop_notify);
+            Ok((ep, resolved))
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let mut control_sock: Option<std::net::UdpSocket> = None;
+
+        #[cfg(target_os = "linux")]
+        let eps = if self.udp_endpoints > 1 || self.allow_reuse_port {
+            match crate::net::udp::bind_tuned_udp_shards_reverse_fd(
+                self.socket,
+                self.udp_endpoints,
+                QUIC_UDP_SOCKET_BUF_BYTES,
+            ) {
+                Ok(sockets) => {
+                    let count = sockets.len();
+                    let mut out = Vec::with_capacity(count);
+                    for (idx, std_socket) in sockets.into_iter().enumerate() {
+                        let (ep, _) = build_endpoint(
+                            idx,
+                            std_socket,
+                            true,
+                            count,
+                            &mut control_sock,
+                            &mut ep_drop_signals,
+                        )?;
+                        out.push(ep);
+                    }
+                    out
+                }
+                Err(err) if self.udp_endpoints > 1 => {
+                    warn!(
+                        "[TUIC v5] Multi-shard SO_REUSEPORT bind failed ({err}); falling back to single endpoint"
+                    );
+                    bind_reuse_port_shards(
+                        1,
+                        self.socket,
+                        self.allow_reuse_port,
+                        "TUIC v5",
+                        "endpoint",
+                        |idx, bind_addr, reuse_port, endpoint_count| {
+                            let std_socket = bind_tuned_udp_socket_with_reuse_port(
+                                bind_addr,
+                                QUIC_UDP_SOCKET_BUF_BYTES,
+                                reuse_port,
+                            )
+                            .with_context(|| {
+                                format!("Failed to bind TUIC UDP socket #{idx} on {bind_addr}")
+                            })?;
+                            build_endpoint(
+                                idx,
+                                std_socket,
+                                reuse_port,
+                                endpoint_count,
+                                &mut control_sock,
+                                &mut ep_drop_signals,
+                            )
+                        },
+                    )?
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("Failed to bind TUIC UDP socket #0 on {}", self.socket)
+                    });
+                }
+            }
+        } else {
+            bind_reuse_port_shards(
+                self.udp_endpoints,
+                self.socket,
+                self.allow_reuse_port,
+                "TUIC v5",
+                "endpoint",
+                |idx, bind_addr, reuse_port, endpoint_count| {
+                    let std_socket = bind_tuned_udp_socket_with_reuse_port(
+                        bind_addr,
+                        QUIC_UDP_SOCKET_BUF_BYTES,
+                        reuse_port,
+                    )
+                    .with_context(|| {
+                        format!("Failed to bind TUIC UDP socket #{idx} on {bind_addr}")
+                    })?;
+                    build_endpoint(
+                        idx,
+                        std_socket,
+                        reuse_port,
+                        endpoint_count,
+                        &mut control_sock,
+                        &mut ep_drop_signals,
+                    )
+                },
+            )?
+        };
+
+        #[cfg(not(target_os = "linux"))]
         let eps = bind_reuse_port_shards(
             self.udp_endpoints,
             self.socket,
@@ -635,43 +781,14 @@ impl TuicServer {
                     reuse_port,
                 )
                 .with_context(|| format!("Failed to bind TUIC UDP socket #{idx} on {bind_addr}"))?;
-                let resolved = std_socket.local_addr().ok();
-                #[cfg(target_os = "linux")]
-                if idx == 0 && reuse_port {
-                    control_sock = std_socket.try_clone().ok();
-                }
-                if idx == 0 {
-                    let sock_ref = socket2::SockRef::from(&std_socket);
-                    if let (Ok(rcv), Ok(snd)) =
-                        (sock_ref.recv_buffer_size(), sock_ref.send_buffer_size())
-                    {
-                        info!(
-                            "[TUIC v5] UDP socket buffers: rcvbuf={} KiB, sndbuf={} KiB (endpoints={}, cc={})",
-                            rcv / 1024,
-                            snd / 1024,
-                            endpoint_count,
-                            cc_mode
-                        );
-                        if rcv < 1024 * 1024 || snd < 1024 * 1024 {
-                            warn!(
-                                "[TUIC v5] OS UDP socket buffer is small (rcvbuf={} KiB, sndbuf={} KiB) and will throttle QUIC throughput under bursty WAN traffic; raise net.core.rmem_max and net.core.wmem_max (e.g. `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216`)",
-                                rcv / 1024,
-                                snd / 1024
-                            );
-                        }
-                    }
-                }
-                let mut ep_cfg = build_tuic_endpoint_config()?;
-                if reuse_port {
-                    ep_cfg.cid_generator(move || Box::new(TaggedCidGenerator::new(quic_gen, idx)));
-                }
-                let ep = Endpoint::new_with_abstract_socket(
-                    ep_cfg,
-                    Some(config.clone()),
-                    wrap_fast_quic_udp_socket(std_socket)?,
-                    Arc::new(TokioRuntime),
-                )?;
-                Ok((ep, resolved))
+                build_endpoint(
+                    idx,
+                    std_socket,
+                    reuse_port,
+                    endpoint_count,
+                    &mut control_sock,
+                    &mut ep_drop_signals,
+                )
             },
         )?;
 
@@ -711,6 +828,7 @@ impl TuicServer {
 
         let local_addr = eps[0].local_addr().unwrap_or(self.socket);
         self.eps = eps;
+        self.ep_drop_signals = ep_drop_signals;
         self.status = ServerStatus::Initialized(Instant::now());
         self.accept_ctx.app.metrics().register_server(
             self.name,
@@ -829,12 +947,17 @@ impl TuicServer {
         {
             self.cbpf_control_sock = None;
         }
-        // Close and drop endpoints in REVERSE order (`K-1` down to `0`) so Linux's
-        // `reuseport_detach_sock` (`socks[i] = socks[--num_socks]`) moves the new worker's
-        // shards `K..2K-1` into exact slots `0..K-1` without permuting shard indices.
+        // Close and drop endpoints in REVERSE order (`K-1` down to `0`), awaiting each OS UDP
+        // socket's actual FD closure (`SocketDropSignal`) before moving to the next shard so
+        // Linux's `reuseport_detach_sock` (`socks[i] = socks[--num_socks]`) moves the new
+        // worker's shards `K..2K-1` into exact slots `0..K-1` without permuting shard indices.
         while let Some(ep) = self.eps.pop() {
+            let drop_notify = self.ep_drop_signals.pop();
             ep.close(0u32.into(), b"Server upgrading");
             drop(ep);
+            if let Some(notify) = drop_notify {
+                let _ = tokio::time::timeout(Duration::from_millis(250), notify.notified()).await;
+            }
         }
         self.accept_ctx
             .app
@@ -870,7 +993,11 @@ impl TuicServer {
         }
         join_all_first_error(self.accept_tasks.drain(..), "TUIC accept loop task failed").await?;
         while let Some(ep) = self.eps.pop() {
+            let drop_notify = self.ep_drop_signals.pop();
             drop(ep);
+            if let Some(notify) = drop_notify {
+                let _ = tokio::time::timeout(Duration::from_millis(250), notify.notified()).await;
+            }
         }
         Ok(Instant::now())
     }

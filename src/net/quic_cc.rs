@@ -169,6 +169,9 @@ pub struct TuicBbrController {
     smoothed_rtt: Option<Duration>,
     min_rtt_stamp: Instant,
     probe_rtt_done_at: Option<Instant>,
+    /// Minimum per-ACK RTT sample observed while draining inside `Mode::ProbeRtt`, used to
+    /// re-seed `min_rtt` accurately if the client migrated onto a higher-RTT path.
+    probe_rtt_min_rtt: Option<Duration>,
     /// Round-trip counter driven by acknowledged packet numbers.
     round_count: u64,
     max_sent_pn: u64,
@@ -220,6 +223,7 @@ impl TuicBbrController {
             smoothed_rtt: None,
             min_rtt_stamp: now,
             probe_rtt_done_at: None,
+            probe_rtt_min_rtt: None,
             round_count: 0,
             max_sent_pn: 0,
             max_acked_pn: 0,
@@ -463,9 +467,17 @@ impl TuicBbrController {
         self.round_acked = self.round_acked.saturating_add(bytes);
         self.batch_first_sent = Some(self.batch_first_sent.map_or(sent, |prev| prev.min(sent)));
 
-        if !sample_rtt.is_zero() && self.min_rtt.is_none_or(|prev| sample_rtt <= prev) {
-            self.min_rtt = Some(sample_rtt);
-            self.min_rtt_stamp = now;
+        if !sample_rtt.is_zero() {
+            if self.mode == Mode::ProbeRtt {
+                self.probe_rtt_min_rtt = Some(
+                    self.probe_rtt_min_rtt
+                        .map_or(sample_rtt, |prev| prev.min(sample_rtt)),
+                );
+            }
+            if self.min_rtt.is_none_or(|prev| sample_rtt <= prev) {
+                self.min_rtt = Some(sample_rtt);
+                self.min_rtt_stamp = now;
+            }
         }
     }
 
@@ -549,12 +561,19 @@ impl TuicBbrController {
                         .clamp(PROBE_RTT_MIN_DURATION, PROBE_RTT_MAX_DURATION);
                     self.mode = Mode::ProbeRtt;
                     self.probe_rtt_done_at = Some(now + probe_dur);
-                    self.min_rtt_stamp = now;
+                    self.probe_rtt_min_rtt = None;
                 }
             }
             Mode::ProbeRtt => {
                 if self.probe_rtt_done_at.is_some_and(|done| now >= done) {
                     self.probe_rtt_done_at = None;
+                    // Re-seed `min_rtt` from the drained ProbeRtt measurement so path migrations
+                    // onto higher-RTT networks (e.g., 20ms Wi-Fi -> 120ms cellular) raise
+                    // `min_rtt` instead of permanently underestimating BDP.
+                    if let Some(measured) = self.probe_rtt_min_rtt.take() {
+                        self.min_rtt = Some(measured);
+                    }
+                    self.min_rtt_stamp = now;
                     self.enter_probe_bw(now);
                 }
             }
@@ -633,7 +652,16 @@ impl Controller for TuicBbrController {
         rtt: &RttEstimator,
     ) {
         self.smoothed_rtt = Some(rtt.get());
-        self.on_ack_with_min_rtt(now, sent, bytes, app_limited, rtt.min());
+        // Use the per-ACK RTT sample (`now - sent`) rather than `rtt.min()`, which in
+        // `quinn-proto` is a non-expiring connection-lifetime minimum that would refresh
+        // `min_rtt_stamp` on every ACK and render `Mode::ProbeRtt` unreachable dead code.
+        let pkt_rtt = now.saturating_duration_since(sent);
+        let sample_rtt = if !pkt_rtt.is_zero() {
+            pkt_rtt
+        } else {
+            rtt.get()
+        };
+        self.on_ack_with_min_rtt(now, sent, bytes, app_limited, sample_rtt);
     }
 
     fn on_end_acks(
@@ -1153,6 +1181,46 @@ mod tests {
         assert!(
             max_queue_ms <= 45.0,
             "peak ProbeBw queueing jitter must stay bounded (<= 45 ms on 50 ms RTT link): got {max_queue_ms:.1} ms"
+        );
+    }
+
+    #[test]
+    fn tuic_bbr_enters_probe_rtt_and_reseeds_min_rtt_after_path_migration() {
+        // Start on a 20 ms Wi-Fi link at 100 Mbps (BDP = 250 KB), then migrate onto a 120 ms
+        // cellular link at 100 Mbps (BDP = 1.5 MB). Because `on_ack` uses per-ACK `now - sent`
+        // samples rather than `quinn-proto`'s non-expiring `rtt.min()`, `min_rtt_stamp` ages
+        // past `MIN_RTT_FILTER_WINDOW` (20 s), enters `ProbeRtt`, and re-seeds `min_rtt` to 120 ms.
+        let mut sim = SimLink::new(20);
+        let link_bytes_per_sec: u64 = 12_500_000;
+        let wifi_bdp = bytes_in_duration(link_bytes_per_sec, Duration::from_millis(20));
+        for _ in 0..20 {
+            sim.step_packets(wifi_bdp, |_| false);
+        }
+        assert_eq!(sim.bbr.min_rtt, Some(Duration::from_millis(20)));
+
+        // Migrate to 120 ms RTT path and run > 20 seconds of traffic.
+        sim.rtt = Duration::from_millis(120);
+        let cell_bdp = bytes_in_duration(link_bytes_per_sec, Duration::from_millis(120));
+        let mut saw_probe_rtt = false;
+        for _ in 0..220 {
+            sim.step_packets(cell_bdp, |_| false);
+            if sim.bbr.mode == Mode::ProbeRtt {
+                saw_probe_rtt = true;
+            }
+        }
+        assert!(
+            saw_probe_rtt,
+            "TuicBbr must enter Mode::ProbeRtt after MIN_RTT_FILTER_WINDOW when RTT rises"
+        );
+        assert_eq!(
+            sim.bbr.min_rtt,
+            Some(Duration::from_millis(120)),
+            "ProbeRtt must re-seed min_rtt to the new 120 ms path RTT"
+        );
+        assert!(
+            sim.bbr.window() >= cell_bdp,
+            "cwnd must recover to >= new cellular BDP ({cell_bdp}), got {}",
+            sim.bbr.window()
         );
     }
 }

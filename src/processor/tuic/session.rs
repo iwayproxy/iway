@@ -278,9 +278,21 @@ impl UdpSession {
         self.record_tx_packets(last_remote_addr, packets, bytes);
     }
 
+    #[inline]
+    pub(crate) fn has_tx_rate_limit(&self) -> bool {
+        self.inner.user.as_ref().is_some_and(|u| u.has_rate_limit())
+    }
+
+    #[inline]
+    pub(crate) async fn pace_tx(&self, bytes: u64) {
+        if let Some(user) = &self.inner.user {
+            user.pace(bytes).await;
+        }
+    }
+
     /// Attempts a non-blocking, zero-spawn send on an already-initialized persistent UDP socket.
     /// Returns `Ok(true)` if sent immediately, or `Ok(false)` when the caller should fall back
-    /// to the async `send_packet` path (first packet socket init or `WouldBlock`).
+    /// to the async `send_packet` path (first packet socket init, rate-limited user, or `WouldBlock`).
     pub fn try_send_packet_fast(
         &self,
         remote_addr: SocketAddr,
@@ -288,6 +300,9 @@ impl UdpSession {
     ) -> anyhow::Result<bool> {
         if self.is_closed() {
             anyhow::bail!("TUIC UDP association {} is closed", self.inner.assoc_id);
+        }
+        if self.has_tx_rate_limit() {
+            return Ok(false);
         }
         let Some(sockets) = self.inner.sockets.get() else {
             return Ok(false);
@@ -342,7 +357,9 @@ impl UdpSession {
 
         self.touch_if_active(Instant::now(), self.inner.reassembly_timeout);
         let sent = sockets.send_to(data, remote_addr).await?;
-        self.record_tx(remote_addr, sent as u64);
+        let sent_u64 = sent as u64;
+        self.record_tx(remote_addr, sent_u64);
+        self.pace_tx(sent_u64).await;
         Ok(())
     }
 

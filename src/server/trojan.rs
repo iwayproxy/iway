@@ -79,11 +79,15 @@ fn validate_fallback_not_self(listen: SocketAddr, fallback: Option<SocketAddr>) 
     }
     let listen_ip = listen.ip().to_canonical();
     let fb_ip = fb.ip().to_canonical();
+    let same_family = listen_ip.is_ipv4() == fb_ip.is_ipv4();
     let points_to_self = listen_ip == fb_ip
         || (listen_ip.is_unspecified()
             && (fb_ip.is_unspecified()
                 || fb_ip.is_loopback()
-                || crate::net::local_ip::is_local_canonical_ip(fb_ip)));
+                || crate::net::local_ip::is_local_canonical_ip(fb_ip)))
+        || (fb_ip.is_unspecified()
+            && same_family
+            && (listen_ip.is_loopback() || crate::net::local_ip::is_local_canonical_ip(listen_ip)));
     if points_to_self {
         bail!(
             "Invalid [trojan].fallback_addr ({fb}): must not point to Trojan's own listener ({listen})"
@@ -708,6 +712,7 @@ async fn handle_connection(
             .process_connection_ktls_with_shutdown(
                 ktls.stream,
                 ktls.initial_plaintext,
+                ktls.peer_closed,
                 context,
                 shutdown,
             )
@@ -1073,8 +1078,12 @@ password = "updated-password"
 
         assert!(validate_fallback_not_self(exact, Some(exact)).is_err());
         assert!(validate_fallback_not_self(wildcard_v4, Some(exact)).is_err());
+        assert!(validate_fallback_not_self(exact, Some(wildcard_v4)).is_err());
         assert!(
             validate_fallback_not_self(wildcard_v6, Some("[::1]:8443".parse().unwrap())).is_err()
+        );
+        assert!(
+            validate_fallback_not_self("[::1]:8443".parse().unwrap(), Some(wildcard_v6)).is_err()
         );
         assert!(validate_fallback_not_self(wildcard_v4, Some(other_port)).is_ok());
         assert!(validate_fallback_not_self(exact, None).is_ok());

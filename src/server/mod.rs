@@ -417,11 +417,7 @@ fn configure_user_limits(metrics: &ServerMetrics, config: &crate::config::Config
     }
     if config.trojan().enabled() {
         for (idx, user) in config.trojan().users().iter().enumerate() {
-            let id = if user.uuid().trim().is_empty() {
-                format!("trojan-user-{idx}")
-            } else {
-                user.uuid().trim().to_string()
-            };
+            let id = crate::config::TrojanConfig::canonicalize_user_id(user.uuid(), idx);
             entries.push((
                 id,
                 UserLimits {
@@ -481,6 +477,11 @@ impl ServerManager {
         }
 
         if config.monitor().enabled() {
+            #[cfg(not(feature = "monitor"))]
+            bail!(
+                "Monitor server is enabled in configuration, but this binary was compiled without the 'monitor' feature"
+            );
+            #[cfg(feature = "monitor")]
             summary.push(format!(
                 "Monitor: listen={}, auth={}, theme={}",
                 config.monitor().listen_addr(),

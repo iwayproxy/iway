@@ -255,70 +255,82 @@ impl TuicConnectionProcessor {
             send_meta.clear();
 
             for (burst_idx, bytes) in burst.iter().enumerate() {
-                if let Some(fast) = parse_fast_datagram_packet(bytes)
-                    && let Some(raw_addr) = fast.target.resolve_cached(self.app.dns())
-                {
-                    let Some(remote_addr) = allow_udp_target(
-                        raw_addr,
-                        "TUIC v5",
-                        connection.remote_address(),
-                        Some(&self.app),
-                    ) else {
-                        debug!("Blocked TUIC fast-path UDP destination {}", raw_addr);
-                        continue;
-                    };
-                    let session_ok = match &cached_session {
-                        Some((id, s)) if *id == fast.assoc_id && !s.is_closed() => true,
-                        _ => match context.get_session(fast.assoc_id) {
-                            Ok(s) => {
-                                cached_session = Some((fast.assoc_id, s));
-                                true
-                            }
-                            Err(error) => {
-                                debug!("Dropped TUIC fast-path UDP datagram: {}", error);
-                                false
-                            }
-                        },
-                    };
-                    if !session_ok {
+                if let Some(fast) = parse_fast_datagram_packet(bytes) {
+                    if let Some(host) = fast.target.domain_host()
+                        && self.app.security().is_domain_blocked(host)
+                    {
+                        self.app.record_acl_block(
+                            "TUIC v5",
+                            connection.remote_address(),
+                            format!("Blocked UDP domain {}", fast.target),
+                        );
                         continue;
                     }
-                    let session = &cached_session.as_ref().expect("populated above").1;
-                    if session.dual_socket_if_ready().is_some() {
-                        if let Some((cur_id, _, cur_remote)) = &batch_session
-                            && (*cur_id != fast.assoc_id
-                                || cur_remote.is_ipv6() != remote_addr.is_ipv6())
-                        {
-                            let (prev_assoc_id, prev_session, prev_remote) =
-                                batch_session.take().expect("checked above");
-                            flush_tuic_udp_batch(
-                                prev_assoc_id,
-                                &prev_session,
-                                prev_remote,
-                                &burst,
-                                &mut send_batch,
-                                &mut send_meta,
-                                &connection,
-                                &self.app,
-                                use_io_uring,
-                            )
-                            .await;
+                    if let Some(raw_addr) = fast.target.resolve_cached(self.app.dns()) {
+                        let Some(remote_addr) = allow_udp_target(
+                            raw_addr,
+                            "TUIC v5",
+                            connection.remote_address(),
+                            Some(&self.app),
+                        ) else {
+                            debug!("Blocked TUIC fast-path UDP destination {}", raw_addr);
+                            continue;
+                        };
+                        let session_ok = match &cached_session {
+                            Some((id, s)) if *id == fast.assoc_id && !s.is_closed() => true,
+                            _ => match context.get_session(fast.assoc_id) {
+                                Ok(s) => {
+                                    cached_session = Some((fast.assoc_id, s));
+                                    true
+                                }
+                                Err(error) => {
+                                    debug!("Dropped TUIC fast-path UDP datagram: {}", error);
+                                    false
+                                }
+                            },
+                        };
+                        if !session_ok {
+                            continue;
                         }
-                        session.set_last_target_if_changed(remote_addr, || fast.target.to_string());
-                        if batch_session.is_none() {
-                            batch_session = Some((fast.assoc_id, session.clone(), remote_addr));
-                        } else if let Some((_, _, last_remote)) = &mut batch_session {
-                            *last_remote = remote_addr;
+                        let session = &cached_session.as_ref().expect("populated above").1;
+                        if session.dual_socket_if_ready().is_some() {
+                            if let Some((cur_id, _, cur_remote)) = &batch_session
+                                && (*cur_id != fast.assoc_id
+                                    || cur_remote.is_ipv6() != remote_addr.is_ipv6())
+                            {
+                                let (prev_assoc_id, prev_session, prev_remote) =
+                                    batch_session.take().expect("checked above");
+                                flush_tuic_udp_batch(
+                                    prev_assoc_id,
+                                    &prev_session,
+                                    prev_remote,
+                                    &burst,
+                                    &mut send_batch,
+                                    &mut send_meta,
+                                    &connection,
+                                    &self.app,
+                                    use_io_uring,
+                                )
+                                .await;
+                            }
+                            session.set_last_target_if_changed(remote_addr, || {
+                                fast.target.to_string()
+                            });
+                            if batch_session.is_none() {
+                                batch_session = Some((fast.assoc_id, session.clone(), remote_addr));
+                            } else if let Some((_, _, last_remote)) = &mut batch_session {
+                                *last_remote = remote_addr;
+                            }
+                            send_batch.push((
+                                map_for_dual_stack(remote_addr),
+                                bytes.slice_ref(fast.payload),
+                            ));
+                            send_meta.push(TuicUdpBatchMeta {
+                                orig_remote: remote_addr,
+                                burst_idx,
+                            });
+                            continue;
                         }
-                        send_batch.push((
-                            map_for_dual_stack(remote_addr),
-                            bytes.slice_ref(fast.payload),
-                        ));
-                        send_meta.push(TuicUdpBatchMeta {
-                            orig_remote: remote_addr,
-                            burst_idx,
-                        });
-                        continue;
                     }
                 }
 
@@ -458,6 +470,16 @@ impl TuicConnectionProcessor {
         let Some(fast) = parse_fast_datagram_packet(bytes) else {
             return false;
         };
+        if let Some(host) = fast.target.domain_host()
+            && self.app.security().is_domain_blocked(host)
+        {
+            self.app.record_acl_block(
+                "TUIC v5",
+                connection.remote_address(),
+                format!("Blocked UDP domain {}", fast.target),
+            );
+            return true;
+        }
         let Some(raw_addr) = fast.target.resolve_cached(self.app.dns()) else {
             return false;
         };
@@ -679,7 +701,9 @@ async fn flush_tuic_udp_batch(
     let batch_pkts = send_batch.len() as u64;
     match send_udp_batch_owned_with(dual, send_batch, use_io_uring).await {
         Ok(sent) => {
-            session.record_tx_batch(last_remote, batch_pkts, sent as u64);
+            let sent_u64 = sent as u64;
+            session.record_tx_batch(last_remote, batch_pkts, sent_u64);
+            session.pace_tx(sent_u64).await;
         }
         Err(err) if is_udp_unreachable_io_error(&err) => {
             // Replay individually with lazy IPv4 fallback (promoting IPv4 in DNS on failure).

@@ -316,10 +316,21 @@ mod splice_imp {
         }
     }
 
+    async fn shutdown_writer(
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        send_ktls_close_notify: bool,
+    ) {
+        if send_ktls_close_notify {
+            let _ = crate::net::ktls::send_close_notify(writer).await;
+        }
+        let _ = writer.shutdown().await;
+    }
+
     pub(in crate::net::relay) async fn relay_one_way<F>(
         reader: &mut tokio::net::tcp::ReadHalf<'_>,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
         progress: &AtomicBool,
+        send_ktls_close_notify: bool,
         on_bytes: F,
     ) -> io::Result<()>
     where
@@ -538,7 +549,7 @@ mod splice_imp {
                             pipe.is_empty = true;
                             drop(pipe);
                             if eof {
-                                let _ = writer.shutdown().await;
+                                shutdown_writer(writer, send_ktls_close_notify).await;
                                 return Ok(());
                             }
                             return copy_one_way(reader, writer, progress, on_bytes).await;
@@ -553,7 +564,7 @@ mod splice_imp {
 
             if eof && buffered == 0 {
                 flush_splice_bytes(&mut pending_splice_bytes);
-                let _ = writer.shutdown().await;
+                shutdown_writer(writer, send_ktls_close_notify).await;
                 return Ok(());
             }
 
@@ -599,7 +610,7 @@ mod splice_imp {
                     }
                 }
                 (false, false) => {
-                    let _ = writer.shutdown().await;
+                    shutdown_writer(writer, send_ktls_close_notify).await;
                     return Ok(());
                 }
             }
@@ -617,6 +628,7 @@ mod splice_imp {
         reader: &mut tokio::net::tcp::ReadHalf<'_>,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
         progress: &AtomicBool,
+        _send_ktls_close_notify: bool,
         on_bytes: F,
     ) -> io::Result<()>
     where
@@ -667,7 +679,7 @@ mod tests {
             let (mut r, _) = srv_in.split();
             let (_, mut w) = srv_out.split();
             let progress = AtomicBool::new(false);
-            relay_one_way(&mut r, &mut w, &progress, |_| {}).await
+            relay_one_way(&mut r, &mut w, &progress, false, |_| {}).await
         });
 
         let writer_task = tokio::spawn(async move {

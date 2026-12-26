@@ -116,7 +116,7 @@ pub fn splice_bytes_total() -> u64 {
 }
 
 /// Zero-copy bidirectional TCP relay (`splice(2)` on Linux, `copy_one_way` fallback on
-/// non-Linux) for raw `TcpStream` pairs such as Trojan plaintext fallback and kTLS offload.
+/// non-Linux) for raw `TcpStream` pairs such as Trojan plaintext fallback.
 pub async fn relay_tcp_zero_copy<FL, FR>(
     left: &mut TcpStream,
     right: &mut TcpStream,
@@ -132,9 +132,77 @@ where
     let l2r_progress = AtomicBool::new(false);
     let r2l_progress = AtomicBool::new(false);
     relay_bidirectional_half_close(
-        splice::relay_one_way(&mut left_r, &mut right_w, &l2r_progress, on_left_to_right),
+        splice::relay_one_way(
+            &mut left_r,
+            &mut right_w,
+            &l2r_progress,
+            false,
+            on_left_to_right,
+        ),
         &l2r_progress,
-        splice::relay_one_way(&mut right_r, &mut left_w, &r2l_progress, on_right_to_left),
+        splice::relay_one_way(
+            &mut right_r,
+            &mut left_w,
+            &r2l_progress,
+            false,
+            on_right_to_left,
+        ),
+        &r2l_progress,
+        DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT,
+    )
+    .await
+}
+
+/// Zero-copy bidirectional relay between a Linux kTLS-offloaded client `TcpStream` (`client_ktls`)
+/// and a plain upstream `TcpStream` (`upstream`).
+///
+/// - When `client_peer_closed` is `true` (client pipelined a TLS 1.3 `close_notify` during
+///   handshake), half-closes `upstream` immediately instead of stalling on kTLS RX.
+/// - On upstream EOF, emits an explicit TLS 1.3 `close_notify` alert via `SOL_TLS` before
+///   `shutdown(SHUT_WR)` so strict TLS 1.3 clients do not report `UnexpectedEof`.
+#[cfg(any(target_os = "linux", test))]
+pub async fn relay_tcp_zero_copy_ktls<FL, FR>(
+    client_ktls: &mut TcpStream,
+    upstream: &mut TcpStream,
+    client_peer_closed: bool,
+    on_client_to_upstream: FL,
+    on_upstream_to_client: FR,
+) -> io::Result<()>
+where
+    FL: Fn(u64),
+    FR: Fn(u64),
+{
+    use tokio::io::AsyncWriteExt;
+
+    let (mut left_r, mut left_w) = client_ktls.split();
+    let (mut right_r, mut right_w) = upstream.split();
+    let l2r_progress = AtomicBool::new(false);
+    let r2l_progress = AtomicBool::new(false);
+    let c2u = async {
+        if client_peer_closed {
+            let _ = right_w.shutdown().await;
+            Ok(())
+        } else {
+            splice::relay_one_way(
+                &mut left_r,
+                &mut right_w,
+                &l2r_progress,
+                false,
+                on_client_to_upstream,
+            )
+            .await
+        }
+    };
+    relay_bidirectional_half_close(
+        c2u,
+        &l2r_progress,
+        splice::relay_one_way(
+            &mut right_r,
+            &mut left_w,
+            &r2l_progress,
+            true,
+            on_upstream_to_client,
+        ),
         &r2l_progress,
         DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT,
     )

@@ -204,15 +204,19 @@ fn partial_record_remaining(incoming: &[u8]) -> Option<usize> {
 /// Any TLS 1.3 ApplicationData records pipelined by the client right behind `ClientFinished`
 /// are decrypted and returned in `initial_plaintext` so zero bytes are lost on kTLS handoff.
 #[cfg(any(target_os = "linux", test))]
+pub(crate) struct ExtractedKtlsHandshake {
+    pub secrets: rustls::ExtractedSecrets,
+    pub initial_plaintext: Vec<u8>,
+    pub kx: Option<rustls::NamedGroup>,
+    pub suite: Option<rustls::CipherSuite>,
+    pub peer_closed: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
 pub(crate) async fn handshake_and_extract_secrets<S>(
     stream: &mut S,
     config: std::sync::Arc<rustls::ServerConfig>,
-) -> anyhow::Result<(
-    rustls::ExtractedSecrets,
-    Vec<u8>,
-    Option<rustls::NamedGroup>,
-    Option<rustls::CipherSuite>,
-)>
+) -> anyhow::Result<ExtractedKtlsHandshake>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -229,6 +233,7 @@ where
     let mut out_len = 0usize;
     let mut initial_plaintext = Vec::new();
     let mut draining_partial_record = false;
+    let mut peer_closed = false;
 
     loop {
         let UnbufferedStatus { mut discard, state } =
@@ -280,10 +285,21 @@ where
             }
             ConnectionState::PeerClosed => {
                 need_flush = true;
-                if conn.negotiated_cipher_suite().is_some() && bufs.rx.len() - rx_pos == discard {
-                    ready_for_ktls = true;
-                } else {
+                if conn.negotiated_cipher_suite().is_none() {
                     bail!("Peer closed connection during TLS 1.3 handshake");
+                }
+                if peer_closed {
+                    // Repeated PeerClosed with no remaining buffered bytes: ready to extract.
+                    if bufs.rx.len() - rx_pos == discard {
+                        ready_for_ktls = true;
+                    } else {
+                        bail!("Peer closed connection with trailing unconsumed TLS bytes");
+                    }
+                } else {
+                    // Record pipelined `close_notify` and keep driving the state machine so any
+                    // pending server `EncodeTlsData` (e.g., `NewSessionTicket`) drains cleanly
+                    // before extracting kTLS secrets.
+                    peer_closed = true;
                 }
             }
             ConnectionState::Closed => {
@@ -312,7 +328,13 @@ where
             let (secrets, _kernel_conn) = conn
                 .dangerous_into_kernel_connection()
                 .context("Failed to extract TLS 1.3 traffic secrets for kTLS")?;
-            return Ok((secrets, initial_plaintext, kx, suite));
+            return Ok(ExtractedKtlsHandshake {
+                secrets,
+                initial_plaintext,
+                kx,
+                suite,
+                peer_closed,
+            });
         }
 
         if need_read {
@@ -376,6 +398,64 @@ mod imp {
     const SOL_TLS: libc::c_int = 282;
     const TLS_TX: libc::c_int = 1;
     const TLS_RX: libc::c_int = 2;
+    const TLS_SET_RECORD_TYPE: libc::c_int = 1;
+    const TLS_RECORD_TYPE_ALERT: u8 = 21;
+    const ALERT_CLOSE_NOTIFY: [u8; 2] = [1, 0];
+
+    /// Emits an encrypted TLS 1.3 `close_notify` warning alert (`[1, 0]`) over a Linux kTLS
+    /// TX socket using `sendmsg(2)` with `SOL_TLS` / `TLS_SET_RECORD_TYPE = 21`.
+    /// Linux kTLS does not automatically emit `close_notify` on `shutdown(SHUT_WR)`.
+    pub async fn send_close_notify(writer: &mut tokio::net::tcp::WriteHalf<'_>) -> io::Result<()> {
+        #[repr(C, align(8))]
+        struct AlertCmsgBuf([u8; 32]);
+
+        let sock = writer.as_ref();
+        let fd = sock.as_raw_fd();
+        // SAFETY: `CMSG_SPACE` is a pure size calculation for a 1-byte ancillary payload.
+        let cmsg_space = unsafe { libc::CMSG_SPACE(1) as usize };
+        if cmsg_space > std::mem::size_of::<AlertCmsgBuf>() {
+            return Err(io::Error::other("TLS_SET_RECORD_TYPE cmsg exceeds buffer"));
+        }
+
+        loop {
+            let res = sock.try_io(tokio::io::Interest::WRITABLE, || {
+                let mut payload = ALERT_CLOSE_NOTIFY;
+                let mut iov = libc::iovec {
+                    iov_base: payload.as_mut_ptr().cast(),
+                    iov_len: payload.len(),
+                };
+                let mut cmsg_buf = AlertCmsgBuf([0u8; 32]);
+                // SAFETY: `msghdr` is a POD C struct; zeroing handles musl padding fields safely.
+                let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+                msg.msg_iov = &mut iov;
+                msg.msg_iovlen = 1 as _;
+                msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+                msg.msg_controllen = cmsg_space as _;
+                // SAFETY: `cmsg_buf` is aligned and sized to hold `CMSG_SPACE(1)` bytes.
+                unsafe {
+                    let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                    if cmsg.is_null() {
+                        return Err(io::Error::other("missing CMSG_FIRSTHDR for kTLS alert"));
+                    }
+                    (*cmsg).cmsg_level = SOL_TLS;
+                    (*cmsg).cmsg_type = TLS_SET_RECORD_TYPE;
+                    (*cmsg).cmsg_len = libc::CMSG_LEN(1) as _;
+                    *libc::CMSG_DATA(cmsg) = TLS_RECORD_TYPE_ALERT;
+                }
+                crate::net::util::retry_eintr(|| {
+                    // SAFETY: `msg` references initialized stack buffers valid during `sendmsg`.
+                    unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) }
+                })
+            });
+            match res {
+                Ok(_) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    sock.writable().await?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
 
     static PROBED: OnceLock<bool> = OnceLock::new();
 
@@ -445,19 +525,21 @@ mod imp {
         pub initial_plaintext: Vec<u8>,
         pub kx: Option<rustls::NamedGroup>,
         pub suite: Option<rustls::CipherSuite>,
+        pub peer_closed: bool,
     }
 
     pub async fn accept_ktls(
         mut stream: TcpStream,
         config: Arc<rustls::ServerConfig>,
     ) -> Result<KtlsAccepted> {
-        let (secrets, initial_plaintext, kx, suite) =
-            handshake_and_extract_secrets(&mut stream, config).await?;
+        let extracted = handshake_and_extract_secrets(&mut stream, config).await?;
 
-        let tx_info = KernelCryptoInfo::from_rustls(secrets.tx.0, &secrets.tx.1)
-            .context("Unsupported TLS 1.3 TX cipher for Linux kTLS")?;
-        let rx_info = KernelCryptoInfo::from_rustls(secrets.rx.0, &secrets.rx.1)
-            .context("Unsupported TLS 1.3 RX cipher for Linux kTLS")?;
+        let tx_info =
+            KernelCryptoInfo::from_rustls(extracted.secrets.tx.0, &extracted.secrets.tx.1)
+                .context("Unsupported TLS 1.3 TX cipher for Linux kTLS")?;
+        let rx_info =
+            KernelCryptoInfo::from_rustls(extracted.secrets.rx.0, &extracted.secrets.rx.1)
+                .context("Unsupported TLS 1.3 RX cipher for Linux kTLS")?;
 
         let fd = stream.as_raw_fd();
         set_tcp_ulp_tls(fd).context("Failed to attach Linux TCP_ULP=tls")?;
@@ -467,9 +549,10 @@ mod imp {
         KTLS_OFFLOADED_CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(KtlsAccepted {
             stream,
-            initial_plaintext,
-            kx,
-            suite,
+            initial_plaintext: extracted.initial_plaintext,
+            kx: extracted.kx,
+            suite: extracted.suite,
+            peer_closed: extracted.peer_closed,
         })
     }
 }
@@ -506,7 +589,7 @@ pub fn stats_for(enabled: bool) -> KtlsStats {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::accept_ktls;
+pub use imp::{accept_ktls, send_close_notify};
 
 #[cfg(test)]
 mod tests {
@@ -655,25 +738,75 @@ mod tests {
             tls
         });
 
-        let (secrets, plaintext, kx, suite) =
-            handshake_and_extract_secrets(&mut server_io, server_cfg)
-                .await
-                .unwrap();
+        let extracted = handshake_and_extract_secrets(&mut server_io, server_cfg)
+            .await
+            .unwrap();
         let _client = client_task.await.unwrap();
 
-        let tx_info = KernelCryptoInfo::from_rustls(secrets.tx.0, &secrets.tx.1).unwrap();
-        let rx_info = KernelCryptoInfo::from_rustls(secrets.rx.0, &secrets.rx.1).unwrap();
+        let tx_info =
+            KernelCryptoInfo::from_rustls(extracted.secrets.tx.0, &extracted.secrets.tx.1).unwrap();
+        let rx_info =
+            KernelCryptoInfo::from_rustls(extracted.secrets.rx.0, &extracted.secrets.rx.1).unwrap();
         assert_eq!(tx_info.as_bytes().len(), 40);
         assert_eq!(rx_info.as_bytes().len(), 40);
-        let kx_dbg = format!("{kx:?}");
-        let suite_dbg = format!("{suite:?}");
+        let kx_dbg = format!("{:?}", extracted.kx);
+        let suite_dbg = format!("{:?}", extracted.suite);
         assert!(kx_dbg.contains("X25519MLKEM768"), "unexpected kx: {kx_dbg}");
         assert!(
             suite_dbg.contains("AES_128_GCM"),
             "unexpected suite: {suite_dbg}"
         );
+        assert!(!extracted.peer_closed);
         // Pipelined bytes (if they arrived with Finished) are preserved intact, never dropped.
-        assert!(plaintext.is_empty() || plaintext == b"pipelined-trojan-request");
+        assert!(
+            extracted.initial_plaintext.is_empty()
+                || extracted.initial_plaintext == b"pipelined-trojan-request"
+        );
+    }
+
+    #[tokio::test]
+    async fn unbuffered_tls13_handshake_preserves_pipelined_peer_closed_flag() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let certs = load_certs(&manifest_dir.join("server.crt")).unwrap();
+        let key = load_key(&manifest_dir.join("server.key")).unwrap();
+        let resolver = Arc::new(PeerAwareCertResolver::new(
+            build_certified_key(certs, key).unwrap(),
+        ));
+        let mut server_cfg = build_tls_server_config(resolver).unwrap();
+        server_cfg.enable_secret_extraction = true;
+        let server_cfg = Arc::new(server_cfg);
+
+        let provider = build_tls_provider();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(TestAcceptAny(provider)))
+                .with_no_client_auth(),
+        );
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let client_task = tokio::spawn(async move {
+            let mut tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), client_io)
+                .await
+                .unwrap();
+            tls.write_all(b"half-closed-req").await.unwrap();
+            tls.shutdown().await.unwrap();
+            tls
+        });
+
+        let extracted = handshake_and_extract_secrets(&mut server_io, server_cfg)
+            .await
+            .unwrap();
+        let _client = client_task.await.unwrap();
+        // Either `close_notify` arrived pipelined (peer_closed == true with full payload) or
+        // arrived after handoff (initial_plaintext empty or partial, peer_closed == false).
+        if extracted.peer_closed {
+            assert_eq!(extracted.initial_plaintext, b"half-closed-req");
+        }
     }
 
     #[tokio::test]
@@ -715,13 +848,14 @@ mod tests {
             tls
         });
 
-        let (_secrets, plaintext, _kx, _suite) = tokio::time::timeout(
+        let extracted = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             handshake_and_extract_secrets(&mut server_io, server_cfg),
         )
         .await
         .expect("kTLS handoff must stop on exact first record boundary without trapping upload")
         .unwrap();
+        let plaintext = extracted.initial_plaintext;
         // Must have stopped after at most the header + 1 partial 16 KiB record (never buffering all 160 KiB).
         assert!(
             plaintext.len() <= 75 + 16 * 1024 + 64,

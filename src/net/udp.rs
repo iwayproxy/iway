@@ -126,6 +126,59 @@ pub fn bind_tuned_udp_socket_with_reuse_port(
     )
 }
 
+/// Allocates `count` non-blocking `SO_REUSEPORT` UDP sockets up front and binds them in
+/// **reverse FD order** (`highest FD -> shard 0`, ..., `lowest FD -> shard count-1`).
+///
+/// On Linux, `reuseport_detach_sock()` fills a removed slot with the tail socket
+/// (`socks[i] = socks[--num_socks]`). Binding in reverse FD order guarantees that even if a
+/// draining worker is abruptly terminated (`SIGKILL`/OOM) and kernel `exit_files()` closes
+/// FDs in ascending numerical order, the old shards detach from `socks[count-1]` down to
+/// `socks[0]` so a replacement worker's shards `[count..2*count)` shift into exact slots
+/// `[0..count)` without permuting cBPF shard indices.
+#[cfg(target_os = "linux")]
+pub fn bind_tuned_udp_shards_reverse_fd(
+    addr: SocketAddr,
+    count: usize,
+    desired_buf_bytes: usize,
+) -> io::Result<Vec<std::net::UdpSocket>> {
+    let count = count.max(1);
+    let mut raw_sockets = Vec::with_capacity(count);
+    for _ in 0..count {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(addr),
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        if let SocketAddr::V6(v6) = addr
+            && v6.ip().is_unspecified()
+        {
+            let _ = socket.set_only_v6(false);
+        }
+        socket.set_reuse_address(true)?;
+        socket.set_reuse_port(true)?;
+        tune_udp_socket_buffers(&socket, desired_buf_bytes);
+        raw_sockets.push(socket);
+    }
+
+    let mut bound = Vec::with_capacity(count);
+    let mut bind_addr = addr;
+    // Pop from the back (highest FD first) so shard 0 holds the highest FD and shard K-1
+    // holds the lowest FD.
+    while let Some(socket) = raw_sockets.pop() {
+        socket.bind(&socket2::SockAddr::from(bind_addr))?;
+        socket.set_nonblocking(true)?;
+        let std_sock: std::net::UdpSocket = socket.into();
+        if bound.is_empty()
+            && bind_addr.port() == 0
+            && let Ok(local) = std_sock.local_addr()
+        {
+            bind_addr = local;
+        }
+        bound.push(std_sock);
+    }
+    Ok(bound)
+}
+
 /// Outbound proxy UDP socket binding: either a single dual-stack IPv6/IPv4 socket
 /// or separate IPv4 / IPv6 sockets when dual-stack is unavailable.
 pub enum ProxyUdpSockets {
@@ -221,7 +274,13 @@ pub fn bind_proxy_udp_sockets_with_bind(
         Ok::<_, io::Error>(Arc::new(tokio::net::UdpSocket::from_std(std_sock)?))
     };
 
-    if bind.bind_v4.is_none() && bind.bind_v6.is_none() {
+    // On macOS, `bind_socket_to_interface` sets `IPV6_BOUND_IF` on AF_INET6 sockets which does
+    // not bind IPv4-mapped packets (`IP_BOUND_IF` is separate); use split v4/v6 sockets when
+    // `bind_interface` is configured on macOS so both address families honor the interface.
+    let allow_dual = bind.bind_v4.is_none()
+        && bind.bind_v6.is_none()
+        && !(cfg!(target_os = "macos") && iface.is_some());
+    if allow_dual {
         let v6_bind = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
         if let Ok(dual_sock) = bind_tokio(v6_bind, DualStackMode::Required) {
             return Ok(ProxyUdpSockets::Dual(dual_sock));

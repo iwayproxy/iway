@@ -108,13 +108,14 @@ const BPF_JSET: u16 = 0x40;
 #[cfg(any(target_os = "linux", test))]
 const SKF_AD_RXHASH: u32 = 0xFFFF_F000u32.wrapping_add(32);
 
-/// In Linux `SO_ATTACH_REUSEPORT_CBPF` on UDP sockets, `skb->data` starts at the 8-byte UDP
-/// header (for both IPv4 and IPv6). QUIC byte 0 (header form) is at offset 8; Short Header
-/// DCID byte 0 is at offset 9.
+/// In Linux `SO_ATTACH_REUSEPORT_CBPF` on UDP sockets, `net/core/sock_reuseport.c::run_bpf_filter`
+/// calls `pskb_pull(skb, sizeof(struct udphdr))` BEFORE running the classic BPF program (and
+/// `__skb_push` afterward). Therefore offset `0` is UDP payload byte 0 (QUIC Header Form byte)
+/// and offset `1` is UDP payload byte 1 (Short Header DCID byte 0 carrying `(gen << 7) | shard`).
 #[cfg(any(target_os = "linux", test))]
-const QUIC_FIRST_BYTE_OFFSET: u32 = 8;
+const QUIC_FIRST_BYTE_OFFSET: u32 = 0;
 #[cfg(any(target_os = "linux", test))]
-const QUIC_DCID_TAG_OFFSET: u32 = 9;
+const QUIC_DCID_TAG_OFFSET: u32 = 1;
 
 #[cfg(any(target_os = "linux", test))]
 #[inline]
@@ -312,7 +313,9 @@ mod tests {
     }
 
     fn make_udp_quic(first_byte: u8, dcid_byte0: u8) -> Vec<u8> {
-        let mut pkt = vec![0u8; 8]; // 8-byte UDP header
+        // Linux `SO_ATTACH_REUSEPORT_CBPF` receives `skb->data` already pulled past `udphdr`,
+        // so offset 0 is QUIC byte 0 and offset 1 is Short Header DCID byte 0.
+        let mut pkt = Vec::with_capacity(18);
         pkt.push(first_byte);
         pkt.push(dcid_byte0);
         pkt.extend_from_slice(&[0xAA; 16]);
@@ -355,8 +358,81 @@ mod tests {
         let long_hdr = make_udp_quic(0xC0, 0x01);
         assert_eq!(eval_cbpf(&prog, &long_hdr, 11), Some(3));
 
-        // Truncated packet returns None (kernel falls back to default hash safely).
-        assert_eq!(eval_cbpf(&prog, &[0u8; 8], 1), None);
+        // Truncated packet (< 2 UDP payload bytes) returns None (kernel falls back to default hash).
+        assert_eq!(eval_cbpf(&prog, &[0x40], 1), None);
+        assert_eq!(eval_cbpf(&prog, &[], 1), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_kernel_reuseport_cbpf_routes_real_udp_payload_at_offset_zero() {
+        use std::net::UdpSocket;
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let bind_reuse = |addr: std::net::SocketAddr| -> UdpSocket {
+            let sock = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )
+            .unwrap();
+            sock.set_reuse_address(true).unwrap();
+            sock.set_reuse_port(true).unwrap();
+            sock.bind(&socket2::SockAddr::from(addr)).unwrap();
+            let std_sock: UdpSocket = sock.into();
+            std_sock
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            std_sock
+        };
+
+        let s0 = bind_reuse("127.0.0.1:0".parse().unwrap());
+        let addr = s0.local_addr().unwrap();
+        let s1 = bind_reuse(addr);
+
+        let prog = build_single_gen_filter(2);
+        if let Err(err) = attach_reuseport_cbpf(s0.as_raw_fd(), &prog) {
+            // Skip gracefully in restricted sandboxes that disallow SO_ATTACH_REUSEPORT_CBPF.
+            eprintln!("Skipping kernel cBPF loopback test: {err}");
+            return;
+        }
+
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut buf = [0u8; 64];
+
+        // Short Header with shard=0 at UDP payload offset 1 must land on s0.
+        let pkt0 = make_udp_quic(0x40, 0x00);
+        sender.send_to(&pkt0, addr).unwrap();
+        let (n0, _) = s0.recv_from(&mut buf).expect("shard 0 packet must hit s0");
+        assert_eq!(&buf[..n0], pkt0.as_slice());
+
+        // Short Header with shard=1 at UDP payload offset 1 must land on s1.
+        let pkt1 = make_udp_quic(0x40, 0x01);
+        sender.send_to(&pkt1, addr).unwrap();
+        let (n1, _) = s1.recv_from(&mut buf).expect("shard 1 packet must hit s1");
+        assert_eq!(&buf[..n1], pkt1.as_slice());
+
+        // Dual-gen filter (shards=1, old_gen=0): old_gen Short Header -> s0, new_gen & Long Header -> s1.
+        let dual = build_dual_gen_filter(1, 0);
+        attach_reuseport_cbpf(s0.as_raw_fd(), &dual).unwrap();
+
+        let old_pkt = make_udp_quic(0x40, 0x00);
+        sender.send_to(&old_pkt, addr).unwrap();
+        let (n_old, _) = s0.recv_from(&mut buf).expect("old_gen packet must hit s0");
+        assert_eq!(&buf[..n_old], old_pkt.as_slice());
+
+        let new_pkt = make_udp_quic(0x40, 0x80);
+        sender.send_to(&new_pkt, addr).unwrap();
+        let (n_new, _) = s1.recv_from(&mut buf).expect("new_gen packet must hit s1");
+        assert_eq!(&buf[..n_new], new_pkt.as_slice());
+
+        let long_pkt = make_udp_quic(0xC0, 0x00);
+        sender.send_to(&long_pkt, addr).unwrap();
+        let (n_long, _) = s1
+            .recv_from(&mut buf)
+            .expect("Long Header packet must hit new worker s1");
+        assert_eq!(&buf[..n_long], long_pkt.as_slice());
     }
 
     #[test]

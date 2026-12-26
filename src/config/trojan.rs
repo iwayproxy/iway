@@ -69,6 +69,19 @@ impl TrojanConfig {
         Ok(passwords)
     }
 
+    /// Canonicalizes a Trojan user identifier so valid UUIDs (with or without hyphens, any case)
+    /// match TUIC's canonical hyphenated lowercase UUID form in `UserRegistry`.
+    pub fn canonicalize_user_id(raw_uuid: &str, idx: usize) -> String {
+        let trimmed = raw_uuid.trim();
+        if trimmed.is_empty() {
+            format!("trojan-user-{idx}")
+        } else if let Ok(parsed) = uuid::Uuid::parse_str(trimmed) {
+            parsed.to_string()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    }
+
     pub fn parse_user_secrets(&self) -> Result<Vec<(String, Zeroizing<String>)>> {
         let mut out = Vec::with_capacity(self.users.len());
         for (idx, user) in self.users.iter().enumerate() {
@@ -76,11 +89,7 @@ impl TrojanConfig {
                 bail!("Trojan user passwords must not be empty");
             }
             user.validate_limits("trojan")?;
-            let id = if user.uuid().trim().is_empty() {
-                format!("trojan-user-{idx}")
-            } else {
-                user.uuid().trim().to_string()
-            };
+            let id = Self::canonicalize_user_id(user.uuid(), idx);
             out.push((id, Zeroizing::new(user.password().to_string())));
         }
         Ok(out)

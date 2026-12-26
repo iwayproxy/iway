@@ -4,13 +4,14 @@
 pub mod supervisor;
 
 use std::cmp::Ordering;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
@@ -184,10 +185,26 @@ struct UpdateInner {
 pub struct UpdateManager {
     current_version: String,
     build_target: String,
+    exe_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
     handoff: Option<UpgradeHandoffFn>,
     in_progress: AtomicBool,
     inner: Mutex<UpdateInner>,
+}
+
+/// Resolves the canonical path to the running executable, preferring the supervisor-provided
+/// `IWAY_EXE_PATH` so workers still know the target path even after a rollback unlinks their
+/// original inode (`/proc/self/exe (deleted)` on Linux).
+pub fn resolve_canonical_exe_path() -> Result<PathBuf> {
+    if let Some(raw) = std::env::var_os(supervisor::EXE_PATH_ENV)
+        && !raw.is_empty()
+    {
+        return Ok(PathBuf::from(raw));
+    }
+    std::env::current_exe()
+        .context("Failed to locate current executable path")?
+        .canonicalize()
+        .context("Failed to canonicalize current executable path")
 }
 
 struct InProgressGuard<'a>(&'a AtomicBool);
@@ -418,24 +435,93 @@ pub fn extract_binary_from_archive(archive_path: &Path, dest_path: &Path) -> Res
     }
 }
 
+const MAX_PREFLIGHT_OUTPUT_BYTES: u64 = 64 * 1024;
+
+/// Runs `bin` with `args`, capturing bounded stdout/stderr and killing the child process
+/// if it exceeds `deadline` so no orphan process or blocking worker thread can leak.
+fn run_bounded_command(
+    bin: &Path,
+    args: &[&OsStr],
+    deadline: Instant,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Failed to spawn {}", bin.display()))?;
+
+    let stdout_handle = child.stdout.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(MAX_PREFLIGHT_OUTPUT_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(MAX_PREFLIGHT_OUTPUT_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    bail!("Staged binary pre-flight command timed out");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(err).context("Failed waiting for staged binary pre-flight command");
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok((status, stdout, stderr))
+}
+
 /// Validates a staged binary before installation by running `--version` and (when available)
-/// `--check <config_path>` with a bounded timeout.
+/// `--check <config_path>` with a bounded deadline that actively kills hung child processes.
 async fn preflight_validate_binary(staged_bin: &Path, config_path: Option<&Path>) -> Result<()> {
     let bin = staged_bin.to_path_buf();
     let cfg = config_path.map(Path::to_path_buf);
 
-    let fut = tokio::task::spawn_blocking(move || -> Result<()> {
-        let ver_out = Command::new(&bin)
-            .arg("--version")
-            .output()
-            .with_context(|| format!("Failed to execute {} --version", bin.display()))?;
-        if !ver_out.status.success() {
-            bail!(
-                "Staged binary --version failed with status {}",
-                ver_out.status
-            );
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let deadline = Instant::now() + PREFLIGHT_TIMEOUT;
+        let (ver_status, ver_stdout, _) =
+            run_bounded_command(&bin, &[OsStr::new("--version")], deadline)
+                .with_context(|| format!("Failed to execute {} --version", bin.display()))?;
+        if !ver_status.success() {
+            bail!("Staged binary --version failed with status {}", ver_status);
         }
-        let stdout = String::from_utf8_lossy(&ver_out.stdout);
+        let stdout = String::from_utf8_lossy(&ver_stdout);
         if !stdout.trim().starts_with("iway ") {
             bail!(
                 "Unexpected --version output from staged binary: {}",
@@ -444,19 +530,20 @@ async fn preflight_validate_binary(staged_bin: &Path, config_path: Option<&Path>
         }
 
         if let Some(cfg_path) = cfg {
-            let chk_out = Command::new(&bin)
-                .arg("--check")
-                .arg(&cfg_path)
-                .output()
-                .with_context(|| {
-                    format!(
-                        "Failed to execute {} --check {}",
-                        bin.display(),
-                        cfg_path.display()
-                    )
-                })?;
-            if !chk_out.status.success() {
-                let stderr = String::from_utf8_lossy(&chk_out.stderr);
+            let (chk_status, _, chk_stderr) = run_bounded_command(
+                &bin,
+                &[OsStr::new("--check"), cfg_path.as_os_str()],
+                deadline,
+            )
+            .with_context(|| {
+                format!(
+                    "Failed to execute {} --check {}",
+                    bin.display(),
+                    cfg_path.display()
+                )
+            })?;
+            if !chk_status.success() {
+                let stderr = String::from_utf8_lossy(&chk_stderr);
                 bail!(
                     "Staged binary failed --check {}: {}",
                     cfg_path.display(),
@@ -465,12 +552,9 @@ async fn preflight_validate_binary(staged_bin: &Path, config_path: Option<&Path>
             }
         }
         Ok(())
-    });
-
-    tokio::time::timeout(PREFLIGHT_TIMEOUT, fut)
-        .await
-        .context("Staged binary pre-flight validation timed out")?
-        .context("Staged binary pre-flight validation task panicked")?
+    })
+    .await
+    .context("Staged binary pre-flight validation task panicked")?
 }
 
 /// Atomically replaces `exe_path` with `staged_path`, saving the previous executable to
@@ -547,7 +631,12 @@ pub fn rollback_executable(exe_path: &Path, backup_path: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        let failed = exe_path.with_extension("failed");
+        let mut failed_name = exe_path
+            .file_name()
+            .map(std::ffi::OsString::from)
+            .unwrap_or_else(|| std::ffi::OsString::from("iway.exe"));
+        failed_name.push(".failed");
+        let failed = exe_path.with_file_name(failed_name);
         let _ = fs::remove_file(&failed);
         if exe_path.exists() {
             let _ = fs::rename(exe_path, &failed);
@@ -564,9 +653,12 @@ pub fn rollback_executable(exe_path: &Path, backup_path: &Path) -> Result<()> {
     }
 }
 
-/// Removes stale staging or backup artifacts left behind in the executable's directory.
+/// Removes stale staging or backup artifacts left behind in the canonical executable's directory.
 pub fn cleanup_stale_update_files() {
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(exe) = resolve_canonical_exe_path()
+        .ok()
+        .or_else(|| std::env::current_exe().ok())
+    else {
         return;
     };
     let Some(dir) = exe.parent() else {
@@ -583,20 +675,17 @@ pub fn cleanup_stale_update_files() {
             || name == ".iway.bak"
             || name == "iway.exe.bak"
             || name == "iway.exe.failed"
+            || name == "iway.failed"
         {
             let _ = fs::remove_file(entry.path());
         }
     }
 }
 
-fn can_write_executable_dir() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let Some(dir) = exe.parent() else {
-        return false;
-    };
-    let probe = dir.join(format!(".iway-update-probe-{}", std::process::id()));
+fn can_write_dir(dir: &Path) -> bool {
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let probe = dir.join(format!(".iway-update-probe-{}-{seq}", std::process::id()));
     match OpenOptions::new().write(true).create_new(true).open(&probe) {
         Ok(_) => {
             let _ = fs::remove_file(&probe);
@@ -660,32 +749,79 @@ async fn download_archive_and_hash(
         bail!("Release archive exceeds size limit ({len} > {MAX_ARCHIVE_BYTES} bytes)");
     }
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest_path)
-        .with_context(|| format!("Failed to create temporary archive {}", dest_path.display()))?;
+    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Option<bytes::Bytes>>(16);
+    let writer_path = dest_path.to_path_buf();
+    let writer_handle = tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&writer_path)
+            .with_context(|| {
+                format!(
+                    "Failed to create temporary archive {}",
+                    writer_path.display()
+                )
+            })?;
+        let mut hasher = Sha256::new();
+        let mut completed = false;
+        while let Some(item) = chunk_rx.blocking_recv() {
+            match item {
+                Some(chunk) => {
+                    hasher.update(&chunk);
+                    if let Err(err) = file.write_all(&chunk) {
+                        drop(file);
+                        let _ = fs::remove_file(&writer_path);
+                        return Err(err).context("Failed to write release archive chunk to disk");
+                    }
+                }
+                None => {
+                    completed = true;
+                    break;
+                }
+            }
+        }
+        if !completed {
+            drop(file);
+            let _ = fs::remove_file(&writer_path);
+            bail!("Release archive download aborted before completion");
+        }
+        if let Err(err) = file.sync_all() {
+            drop(file);
+            let _ = fs::remove_file(&writer_path);
+            return Err(err).context("Failed to flush downloaded release archive");
+        }
+        Ok(hasher.finalize().into())
+    });
 
-    let mut hasher = Sha256::new();
     let mut total: usize = 0;
     let mut stream = resp.bytes_stream();
     use tokio_stream::StreamExt as _;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("Error while streaming release archive")?;
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(err) => {
+                drop(chunk_tx);
+                let _ = writer_handle.await;
+                return Err(err).context("Error while streaming release archive");
+            }
+        };
         total = total.saturating_add(chunk.len());
         if total > MAX_ARCHIVE_BYTES {
-            drop(file);
-            let _ = fs::remove_file(dest_path);
+            drop(chunk_tx);
+            let _ = writer_handle.await;
             bail!("Release archive exceeded size limit ({MAX_ARCHIVE_BYTES} bytes)");
         }
-        hasher.update(&chunk);
-        file.write_all(&chunk)
-            .context("Failed to write release archive chunk to disk")?;
+        if chunk_tx.send(Some(chunk)).await.is_err() {
+            return writer_handle
+                .await
+                .context("Archive writer task panicked")?;
+        }
     }
-    file.sync_all()
-        .context("Failed to flush downloaded release archive")?;
-    let digest: [u8; 32] = hasher.finalize().into();
-    Ok(digest)
+    let _ = chunk_tx.send(None).await;
+    drop(chunk_tx);
+    writer_handle
+        .await
+        .context("Archive writer task panicked")?
 }
 
 impl UpdateManager {
@@ -693,6 +829,7 @@ impl UpdateManager {
         Self {
             current_version: crate::VERSION.to_string(),
             build_target: crate::BUILD_TARGET.to_string(),
+            exe_path: resolve_canonical_exe_path().ok(),
             config_path,
             handoff,
             in_progress: AtomicBool::new(false),
@@ -706,23 +843,46 @@ impl UpdateManager {
         }
     }
 
+    fn resolved_exe_path(&self) -> Result<PathBuf> {
+        if let Some(ref p) = self.exe_path {
+            return Ok(p.clone());
+        }
+        resolve_canonical_exe_path()
+    }
+
     pub fn can_self_update(&self) -> bool {
-        self.handoff.is_some() && can_write_executable_dir()
+        self.handoff.is_some()
+            && self
+                .resolved_exe_path()
+                .ok()
+                .and_then(|p| p.parent().map(can_write_dir))
+                .unwrap_or(false)
     }
 
     pub fn status_snapshot(&self) -> UpdateStatusSnapshot {
-        let guard = self.inner.lock();
+        let (phase, latest_version, update_available, release_url, asset_name, message, checked_at) = {
+            let guard = self.inner.lock();
+            (
+                guard.phase,
+                guard.latest.as_ref().map(|r| r.version.clone()),
+                guard.update_available,
+                guard.latest.as_ref().map(|r| r.html_url.clone()),
+                guard.latest.as_ref().map(|r| r.archive_name.clone()),
+                guard.message.clone(),
+                guard.checked_at_secs,
+            )
+        };
         UpdateStatusSnapshot {
-            phase: guard.phase,
+            phase,
             current_version: self.current_version.clone(),
             build_target: self.build_target.clone(),
-            latest_version: guard.latest.as_ref().map(|r| r.version.clone()),
-            update_available: guard.update_available,
-            release_url: guard.latest.as_ref().map(|r| r.html_url.clone()),
-            asset_name: guard.latest.as_ref().map(|r| r.archive_name.clone()),
+            latest_version,
+            update_available,
+            release_url,
+            asset_name,
             can_self_update: self.can_self_update(),
-            message: guard.message.clone(),
-            checked_at_secs: guard.checked_at_secs,
+            message,
+            checked_at_secs: checked_at,
         }
     }
 
@@ -843,7 +1003,7 @@ impl UpdateManager {
                 "Self-update is unavailable in standalone mode (requires supervised monitor startup)"
             );
         };
-        if !can_write_executable_dir() {
+        if !self.can_self_update() {
             bail!("Executable directory is not writable by the current user");
         }
 
@@ -888,10 +1048,7 @@ impl UpdateManager {
     }
 
     async fn apply_inner(&self, release: CheckedRelease, handoff: UpgradeHandoffFn) -> Result<()> {
-        let exe_path = std::env::current_exe()
-            .context("Failed to locate current executable path")?
-            .canonicalize()
-            .context("Failed to canonicalize current executable path")?;
+        let exe_path = self.resolved_exe_path()?;
         let exe_dir = exe_path
             .parent()
             .ok_or_else(|| anyhow!("Executable path has no parent directory"))?;
@@ -956,7 +1113,14 @@ impl UpdateManager {
             UpdatePhase::Applying,
             format!("Installing v{} atomically…", release.version),
         );
-        replace_executable_atomically(&exe_path, &tmp_binary, &backup_path)?;
+        {
+            let exe = exe_path.clone();
+            let bin = tmp_binary.clone();
+            let bak = backup_path.clone();
+            tokio::task::spawn_blocking(move || replace_executable_atomically(&exe, &bin, &bak))
+                .await
+                .context("Binary replacement task panicked")??;
+        }
 
         self.set_phase(
             UpdatePhase::Restarting,
@@ -971,9 +1135,14 @@ impl UpdateManager {
         );
 
         if let Err(err) = handoff(exe_path.clone(), backup_path.clone()).await {
-            if backup_path.exists() {
-                let _ = rollback_executable(&exe_path, &backup_path);
-            }
+            let exe = exe_path.clone();
+            let bak = backup_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if bak.exists() {
+                    let _ = rollback_executable(&exe, &bak);
+                }
+            })
+            .await;
             return Err(err)
                 .context("New version failed to start (rolled back to previous binary)");
         }
@@ -1133,6 +1302,51 @@ mod tests {
         assert_eq!(
             expected_archive_name("x86_64-pc-windows-msvc", "v4.5.4"),
             "iway-x86_64-pc-windows-msvc-v4.5.4.zip"
+        );
+    }
+
+    #[test]
+    fn can_write_dir_is_safe_under_concurrent_probes() {
+        let dir = std::env::temp_dir().join(format!(
+            "iway-probe-race-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let d = dir.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..16 {
+                        assert!(can_write_dir(&d));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_command_kills_hung_child_on_timeout() {
+        let start = Instant::now();
+        let err = run_bounded_command(
+            Path::new("/bin/sleep"),
+            &[OsStr::new("10")],
+            start + Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err:#}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "hung child was not killed promptly"
         );
     }
 }

@@ -576,7 +576,17 @@ impl UdpRecvBatch {
         F: FnMut(SocketAddr, &[u8]) -> RecvBatchControl,
     {
         let mut batch = Self::acquire();
-        for _ in 0..max_batches {
+        #[cfg(target_os = "linux")]
+        let mut probed_after_short = false;
+        let mut batches_done = 0usize;
+        loop {
+            #[cfg(target_os = "linux")]
+            let continue_loop = batches_done < max_batches || probed_after_short;
+            #[cfg(not(target_os = "linux"))]
+            let continue_loop = batches_done < max_batches;
+            if !continue_loop {
+                break;
+            }
             let mut fetch_next = true;
             match batch.recv_batch(socket, UDP_BATCH_SIZE, |src, payload| {
                 match on_packet(src, payload) {
@@ -591,8 +601,35 @@ impl UdpRecvBatch {
                     }
                 }
             }) {
-                Ok(n) if n < UDP_BATCH_SIZE || !fetch_next => break,
-                Ok(_) => {}
+                Ok(0) => break,
+                Ok(_) if !fetch_next => break,
+                Ok(n) if n < UDP_BATCH_SIZE => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        // On Linux, a short `recvmmsg` returns `Ok(n)` without surfacing
+                        // `WouldBlock` to `socket.try_io`, leaving Tokio's edge-triggered
+                        // `READABLE` bit armed. Issue one bounded follow-up `recvmmsg` while
+                        // still holding `batch` so the empty queue clears `READABLE` in the
+                        // same wakeup instead of spinning `readable().await`.
+                        if probed_after_short {
+                            break;
+                        }
+                        probed_after_short = true;
+                        batches_done += 1;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = n;
+                        break;
+                    }
+                }
+                Ok(_) => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        probed_after_short = false;
+                    }
+                    batches_done += 1;
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(err) => return Err(err),
             }

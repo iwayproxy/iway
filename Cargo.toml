@@ -1,8 +1,8 @@
 [package]
 name = "iway"
-version = "4.7.3"
+version = "4.8.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "MIT"
 
 [features]

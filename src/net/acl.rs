@@ -40,6 +40,15 @@ impl IpCidr {
     }
 
     #[inline]
+    fn contains_canonical(&self, canonical: IpAddr) -> bool {
+        match (*self, canonical) {
+            (IpCidr::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
+            (IpCidr::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
+            _ => false,
+        }
+    }
+
+    #[inline]
     fn contains_with_canonical(&self, raw: IpAddr, canonical: IpAddr) -> bool {
         match (*self, raw) {
             (IpCidr::V4 { network, mask }, _) => match canonical {
@@ -290,11 +299,14 @@ impl OutboundAcl {
         self.blocked_domains.iter().any(|r| r.matches(host))
     }
 
+    /// Allowlist matching strictly uses `canonical` so a broad IPv6 allowlist (e.g., `::/0` or
+    /// `::/95`) can never inadvertently match IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`,
+    /// `::ffff:169.254.169.254`) and bypass `block_private_outbound`.
     #[inline]
-    fn matches_direct_cidr(&self, raw: IpAddr, canonical: IpAddr) -> bool {
+    fn matches_direct_cidr(&self, canonical: IpAddr) -> bool {
         self.direct_cidrs
             .iter()
-            .any(|cidr| cidr.contains_with_canonical(raw, canonical))
+            .any(|cidr| cidr.contains_canonical(canonical))
     }
 
     #[inline]
@@ -313,7 +325,7 @@ impl OutboundAcl {
         if !self.block_private && self.blocked_cidrs.is_empty() {
             return Some((canonical, None));
         }
-        if !self.direct_cidrs.is_empty() && self.matches_direct_cidr(ip, canonical) {
+        if !self.direct_cidrs.is_empty() && self.matches_direct_cidr(canonical) {
             return Some((canonical, None));
         }
         if self.block_private && is_private_or_reserved_canonical(canonical) {
@@ -557,6 +569,13 @@ mod tests {
         let block_all_v6: IpCidr = "::/0".parse().unwrap();
         assert!(block_all_v6.contains("::ffff:1.2.3.4".parse().unwrap()));
         assert!(!block_all_v6.contains("1.2.3.4".parse().unwrap()));
+
+        // A broad IPv6 allowlist (`direct_cidrs = ["::/0"]`) MUST NOT allow IPv4-mapped private
+        // addresses (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`) to bypass `block_private_outbound`.
+        let direct_v6 = OutboundAcl::from_policies(true, &[], &["::/0".into()], &[], &[]).unwrap();
+        assert!(direct_v6.is_blocked("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(direct_v6.is_blocked("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(!direct_v6.is_blocked("2606:4700:4700::1111".parse().unwrap()));
     }
 
     #[test]

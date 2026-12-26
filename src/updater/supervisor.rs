@@ -11,6 +11,7 @@ pub const SUPERVISOR_FD_ENV: &str = "IWAY_SUPERVISOR_FD";
 pub const SUPERVISED_MODE_ENV: &str = "IWAY_SUPERVISED";
 pub const QUIC_GEN_ENV: &str = "IWAY_QUIC_GEN";
 pub const QUIC_UPGRADE_ENV: &str = "IWAY_QUIC_UPGRADE";
+pub const EXE_PATH_ENV: &str = "IWAY_EXE_PATH";
 
 /// Returns `true` when this process is running as a worker spawned by the iWay supervisor.
 pub fn is_supervised_worker() -> bool {
@@ -32,13 +33,15 @@ pub fn worker_quic_generation_from_env() -> (u8, bool) {
 
 #[cfg(unix)]
 mod unix_imp {
-    use super::{QUIC_GEN_ENV, QUIC_UPGRADE_ENV, SUPERVISED_MODE_ENV, SUPERVISOR_FD_ENV};
+    use super::{
+        EXE_PATH_ENV, QUIC_GEN_ENV, QUIC_UPGRADE_ENV, SUPERVISED_MODE_ENV, SUPERVISOR_FD_ENV,
+    };
     use crate::updater::{UpgradeHandoffFn, cleanup_stale_update_files, rollback_executable};
     use anyhow::{Context, Result, anyhow, bail};
     use std::io::{BufRead, BufReader, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::net::UnixStream as StdUnixStream;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::{Child, Command, ExitCode};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -48,7 +51,14 @@ mod unix_imp {
     use tokio::sync::{Mutex, oneshot};
 
     const NEW_WORKER_READY_TIMEOUT: Duration = Duration::from_secs(30);
-    const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+    const MIN_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+    const SHUTDOWN_WAIT_SLACK: Duration = Duration::from_secs(10);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ReadyOutcome {
+        Ready,
+        ShutdownRequested,
+    }
 
     static SIGNAL_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
@@ -183,6 +193,7 @@ mod unix_imp {
         cmd.arg(config_path)
             .env(SUPERVISED_MODE_ENV, "1")
             .env(SUPERVISOR_FD_ENV, child_raw_fd.to_string())
+            .env(EXE_PATH_ENV, exe_path)
             .env(QUIC_GEN_ENV, (quic_gen & 1).to_string());
         if dual_gen_upgrade {
             cmd.env(QUIC_UPGRADE_ENV, "1");
@@ -206,13 +217,15 @@ mod unix_imp {
         })
     }
 
-    /// Waits for a freshly spawned worker to report `READY\n`, aborting early if it exits,
-    /// times out, or the supervisor receives `SIGTERM`/`SIGINT`.
+    /// Waits for a freshly spawned worker to report `READY\n`, returning early if the supervisor
+    /// receives `SIGTERM`/`SIGINT` (preserving `SIGHUP` in `pending_sighup`), or returning an
+    /// error if the worker exits prematurely or times out.
     fn wait_for_worker_ready(
         worker: &mut ManagedWorker,
         sig_read_fd: RawFd,
         timeout: Duration,
-    ) -> Result<()> {
+        pending_sighup: &mut bool,
+    ) -> Result<ReadyOutcome> {
         let deadline = Instant::now() + timeout;
         let ipc_fd = worker.ipc_reader.get_ref().as_raw_fd();
 
@@ -252,11 +265,14 @@ mod unix_imp {
             }
             if pfds[0].revents & libc::POLLIN != 0 {
                 let sigs = drain_signal_pipe(sig_read_fd);
+                if sigs.contains(&libc::SIGHUP) {
+                    *pending_sighup = true;
+                }
                 if sigs
                     .iter()
                     .any(|&s| s == libc::SIGTERM || s == libc::SIGINT)
                 {
-                    bail!("Supervisor received shutdown signal during upgrade");
+                    return Ok(ReadyOutcome::ShutdownRequested);
                 }
             }
             if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
@@ -271,7 +287,7 @@ mod unix_imp {
                 }
                 let trimmed = line.trim();
                 if trimmed == "READY" {
-                    return Ok(());
+                    return Ok(ReadyOutcome::Ready);
                 }
                 bail!("Unexpected startup message from new worker: '{trimmed}'");
             }
@@ -302,7 +318,39 @@ mod unix_imp {
         });
     }
 
-    fn shutdown_all_children(active: &mut ManagedWorker, draining: &mut Vec<Child>) {
+    fn terminate_draining_children(draining: &mut Vec<Child>, wait_timeout: Duration) {
+        if draining.is_empty() {
+            return;
+        }
+        for child in draining.iter() {
+            let pid = child.id() as i32;
+            if pid > 0 {
+                // SAFETY: forwarding SIGTERM to our direct draining child.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+        let deadline = Instant::now() + wait_timeout;
+        while Instant::now() < deadline {
+            reap_draining_children(draining);
+            if draining.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for child in draining.iter_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        draining.clear();
+    }
+
+    fn shutdown_all_children(
+        active: &mut ManagedWorker,
+        draining: &mut Vec<Child>,
+        wait_timeout: Duration,
+    ) {
         active.send_signal(libc::SIGTERM);
         for child in draining.iter() {
             let pid = child.id() as i32;
@@ -313,7 +361,7 @@ mod unix_imp {
                 }
             }
         }
-        let deadline = Instant::now() + SHUTDOWN_WAIT_TIMEOUT;
+        let deadline = Instant::now() + wait_timeout;
         let mut active_done = false;
         while Instant::now() < deadline {
             if !active_done && matches!(active.child.try_wait(), Ok(Some(_)) | Err(_)) {
@@ -337,8 +385,11 @@ mod unix_imp {
     }
 
     /// Runs the lightweight single-threaded Unix supervisor loop.
-    pub fn run_supervisor(config_path: &Path) -> ExitCode {
+    pub fn run_supervisor(config_path: &Path, shutdown_grace_period: Duration) -> ExitCode {
         cleanup_stale_update_files();
+        let shutdown_wait = shutdown_grace_period
+            .saturating_add(SHUTDOWN_WAIT_SLACK)
+            .max(MIN_SHUTDOWN_WAIT_TIMEOUT);
 
         let exe_path = match std::env::current_exe().and_then(|p| p.canonicalize()) {
             Ok(p) => p,
@@ -369,23 +420,39 @@ mod unix_imp {
             }
         };
 
-        if let Err(err) = wait_for_worker_ready(
+        let mut pending_sighup = false;
+        match wait_for_worker_ready(
             &mut active,
             sig_read_fd.as_raw_fd(),
             NEW_WORKER_READY_TIMEOUT,
+            &mut pending_sighup,
         ) {
-            eprintln!("[Supervisor] Initial worker failed to become ready: {err:#}");
-            let code = active
-                .child
-                .try_wait()
-                .ok()
-                .flatten()
-                .and_then(|s| s.code())
-                .unwrap_or(1);
-            let _ = active.child.kill();
-            let _ = active.child.wait();
-            SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
-            return ExitCode::from(code.clamp(1, 255) as u8);
+            Ok(ReadyOutcome::Ready) => {
+                if pending_sighup {
+                    active.send_signal(libc::SIGHUP);
+                    pending_sighup = false;
+                }
+            }
+            Ok(ReadyOutcome::ShutdownRequested) => {
+                let mut empty = Vec::new();
+                shutdown_all_children(&mut active, &mut empty, shutdown_wait);
+                SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("[Supervisor] Initial worker failed to become ready: {err:#}");
+                let code = active
+                    .child
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.code())
+                    .unwrap_or(1);
+                let _ = active.child.kill();
+                let _ = active.child.wait();
+                SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
+                return ExitCode::from(code.clamp(1, 255) as u8);
+            }
         }
 
         let mut draining: Vec<Child> = Vec::new();
@@ -399,9 +466,7 @@ mod unix_imp {
             }
             if let Ok(Some(status)) = active.child.try_wait() {
                 let code = status.code().unwrap_or(1);
-                for child in draining.iter_mut() {
-                    let _ = child.wait();
-                }
+                terminate_draining_children(&mut draining, shutdown_wait);
                 break if status.success() {
                     ExitCode::SUCCESS
                 } else {
@@ -430,7 +495,7 @@ mod unix_imp {
                     continue;
                 }
                 eprintln!("[Supervisor] poll() failed: {err}");
-                shutdown_all_children(&mut active, &mut draining);
+                shutdown_all_children(&mut active, &mut draining, shutdown_wait);
                 break ExitCode::FAILURE;
             }
 
@@ -446,7 +511,7 @@ mod unix_imp {
                     }
                 }
                 if should_stop {
-                    shutdown_all_children(&mut active, &mut draining);
+                    shutdown_all_children(&mut active, &mut draining, shutdown_wait);
                     break ExitCode::SUCCESS;
                 }
             }
@@ -460,8 +525,17 @@ mod unix_imp {
                     }
                     Ok(_) => {
                         let trimmed = line.trim();
-                        if let Some(backup_str) = trimmed.strip_prefix("UPGRADE ") {
-                            let backup_path = PathBuf::from(backup_str.trim());
+                        if trimmed == "UPGRADE" || trimmed.starts_with("UPGRADE ") {
+                            let backup_path = exe_path.with_file_name(".iway.bak");
+                            if !draining.is_empty() {
+                                if backup_path.exists() {
+                                    let _ = rollback_executable(&exe_path, &backup_path);
+                                }
+                                let _ = active.send_line(
+                                    "UPGRADE_ERR Another upgrade is still draining; wait for the previous worker to finish draining",
+                                );
+                                continue;
+                            }
                             let next_gen = active_quic_gen ^ 1;
                             match spawn_worker(&exe_path, config_path, next_gen, true) {
                                 Ok(mut next_worker) => {
@@ -469,27 +543,55 @@ mod unix_imp {
                                         &mut next_worker,
                                         sig_read_fd.as_raw_fd(),
                                         NEW_WORKER_READY_TIMEOUT,
+                                        &mut pending_sighup,
                                     ) {
-                                        Ok(()) => {
+                                        Ok(ReadyOutcome::Ready) => {
                                             let _ = std::fs::remove_file(&backup_path);
                                             let _ = active.send_line("DRAIN");
                                             let old = std::mem::replace(&mut active, next_worker);
                                             active_quic_gen = next_gen;
                                             draining.push(old.child);
                                             pending_solo_notify = true;
+                                            if pending_sighup {
+                                                active.send_signal(libc::SIGHUP);
+                                                pending_sighup = false;
+                                            }
+                                        }
+                                        Ok(ReadyOutcome::ShutdownRequested) => {
+                                            let _ = next_worker.child.kill();
+                                            let _ = next_worker.child.wait();
+                                            if backup_path.exists() {
+                                                let _ =
+                                                    rollback_executable(&exe_path, &backup_path);
+                                            }
+                                            shutdown_all_children(
+                                                &mut active,
+                                                &mut draining,
+                                                shutdown_wait,
+                                            );
+                                            break ExitCode::SUCCESS;
                                         }
                                         Err(err) => {
                                             let _ = next_worker.child.kill();
                                             let _ = next_worker.child.wait();
-                                            let _ = rollback_executable(&exe_path, &backup_path);
+                                            if backup_path.exists() {
+                                                let _ =
+                                                    rollback_executable(&exe_path, &backup_path);
+                                            }
                                             let _ = active.send_line("SOLO");
                                             let msg = err.to_string().replace('\n', " ");
                                             let _ = active.send_line(&format!("UPGRADE_ERR {msg}"));
+                                            if pending_sighup {
+                                                active.send_signal(libc::SIGHUP);
+                                                pending_sighup = false;
+                                            }
                                         }
                                     }
                                 }
                                 Err(err) => {
-                                    let _ = rollback_executable(&exe_path, &backup_path);
+                                    if backup_path.exists() {
+                                        let _ = rollback_executable(&exe_path, &backup_path);
+                                    }
                                     let msg = err.to_string().replace('\n', " ");
                                     let _ = active.send_line(&format!("UPGRADE_ERR {msg}"));
                                 }
@@ -597,7 +699,7 @@ mod unix_imp {
         pub fn handoff_callback(&self) -> UpgradeHandoffFn {
             let writer = Arc::clone(&self.writer);
             let pending = Arc::clone(&self.pending_reply);
-            Arc::new(move |_exe_path, backup_path| {
+            Arc::new(move |_exe_path, _backup_path| {
                 let writer = Arc::clone(&writer);
                 let pending = Arc::clone(&pending);
                 Box::pin(async move {
@@ -609,10 +711,9 @@ mod unix_imp {
                         }
                         *slot = Some(tx);
                     }
-                    let cmd = format!("UPGRADE {}\n", backup_path.display());
                     {
                         let mut w = writer.lock().await;
-                        if let Err(err) = w.write_all(cmd.as_bytes()).await {
+                        if let Err(err) = w.write_all(b"UPGRADE\n").await {
                             let _ = pending.lock().await.take();
                             return Err(err)
                                 .context("Failed to send UPGRADE command to supervisor");
@@ -652,17 +753,17 @@ mod windows_imp {
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
-    /// On Windows, records the newly installed executable path for relaunch right after
-    /// `ServerManager::stop()` releases listening sockets, then triggers graceful shutdown.
+    /// On Windows, records the newly installed executable path and its backup path for relaunch
+    /// (with rollback on spawn failure) after the Tokio runtime shuts down and releases sockets.
     pub fn windows_handoff_callback(
-        pending_relaunch: Arc<Mutex<Option<PathBuf>>>,
+        pending_relaunch: Arc<Mutex<Option<(PathBuf, PathBuf)>>>,
         shutdown: CancellationToken,
     ) -> UpgradeHandoffFn {
-        Arc::new(move |exe_path, _backup_path| {
+        Arc::new(move |exe_path, backup_path| {
             let pending_relaunch = Arc::clone(&pending_relaunch);
             let shutdown = shutdown.clone();
             Box::pin(async move {
-                *pending_relaunch.lock() = Some(exe_path);
+                *pending_relaunch.lock() = Some((exe_path, backup_path));
                 shutdown.cancel();
                 Ok(())
             })

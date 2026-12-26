@@ -249,7 +249,7 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
 
 impl UdpSendContext {
     #[inline]
-    fn record_sent(&self, packets: u64, bytes: usize) {
+    async fn record_and_pace_sent(&self, packets: u64, bytes: usize) {
         let delta = bytes as u64;
         self.state
             .app
@@ -258,6 +258,7 @@ impl UdpSendContext {
             .record_udp_tx(packets, delta, Some(&self.state.outgoing));
         if let Some(u) = &self.state.user {
             u.add_tx(delta);
+            u.pace(delta).await;
         }
     }
 
@@ -292,7 +293,7 @@ impl UdpSendContext {
         let batch_pkts = send_batch.len() as u64;
         let use_io_uring = self.state.app.io_uring_enabled();
         match send_udp_batch_owned_with(dual, send_batch, use_io_uring).await {
-            Ok(sent) => self.record_sent(batch_pkts, sent),
+            Ok(sent) => self.record_and_pace_sent(batch_pkts, sent).await,
             Err(error)
                 if is_udp_unreachable_io_error(&error)
                     && let Some(dst) = last_dst
@@ -312,7 +313,7 @@ impl UdpSendContext {
                     Ok(sent) => {
                         self.state.outgoing.set_resolved_addr(v4_addr);
                         *last_resolved = Some(v4_addr);
-                        self.record_sent(batch_pkts, sent);
+                        self.record_and_pace_sent(batch_pkts, sent).await;
                     }
                     Err(fallback_err) => {
                         tracing::error!(
@@ -335,7 +336,7 @@ impl UdpSendContext {
         last_resolved: &mut Option<SocketAddr>,
     ) {
         match self.sockets.send_to(payload, target).await {
-            Ok(sent) => self.record_sent(1, sent),
+            Ok(sent) => self.record_and_pace_sent(1, sent).await,
             Err(error)
                 if is_udp_unreachable_io_error(&error)
                     && let Some(dst) = last_dst
@@ -349,7 +350,7 @@ impl UdpSendContext {
                     Ok(sent) => {
                         self.state.outgoing.set_resolved_addr(v4_addr);
                         *last_resolved = Some(v4_addr);
-                        self.record_sent(1, sent);
+                        self.record_and_pace_sent(1, sent).await;
                     }
                     Err(fallback_err) => {
                         tracing::error!(
@@ -549,11 +550,21 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
     let (_, buf_reader) = stream_reader.get_mut();
     while out.len() < UDP_BATCH_SIZE {
         let buf = buf_reader.buffer();
-        let Some((consumed, target_opt, payload)) = parse_buffered_trojan_udp_frame(buf, app.dns())
-        else {
+        let Some((consumed, raw_target, payload)) = parse_buffered_trojan_udp_frame(buf) else {
             break;
         };
-        let Some(target) = target_opt else {
+        if let Some(host) = raw_target.domain_host()
+            && app.security().is_domain_blocked(host)
+        {
+            app.record_acl_block(
+                "Trojan",
+                client_addr,
+                format!("Blocked UDP domain {raw_target}"),
+            );
+            std::pin::Pin::new(&mut *buf_reader).consume(consumed);
+            continue;
+        }
+        let Some(target) = raw_target.resolve_cached(app.dns()) else {
             // Uncached domain: stop batching so the normal async path resolves it.
             break;
         };
@@ -582,8 +593,7 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
 /// Returns `None` if the frame is incomplete or malformed (caller falls back to async reader).
 fn parse_buffered_trojan_udp_frame<'a>(
     buf: &'a [u8],
-    dns: &crate::net::dns::DnsResolver,
-) -> Option<(usize, Option<SocketAddr>, &'a [u8])> {
+) -> Option<(usize, OutboundTarget<'a>, &'a [u8])> {
     let atyp = AddressType::from_u8(*buf.first()?).ok()?;
     let (target, body_len) = OutboundTarget::parse_wire_body(atyp.wire_kind(), &buf[1..])?;
     let pos = 1 + body_len;
@@ -594,7 +604,7 @@ fn parse_buffered_trojan_udp_frame<'a>(
     let payload_start = pos + 4;
     let payload_end = payload_start.checked_add(payload_len)?;
     let payload = buf.get(payload_start..payload_end)?;
-    Some((payload_end, target.resolve_cached(dns), payload))
+    Some((payload_end, target, payload))
 }
 
 async fn read_trojan_udp_frame<R: AsyncRead + Unpin>(

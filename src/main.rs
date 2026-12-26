@@ -247,7 +247,36 @@ fn run_server(config: Arc<config::Config>, config_path: PathBuf) -> Result<()> {
         .build()
         .context("Failed to build tokio runtime")?;
 
-    runtime.block_on(async_main(config, config_path, num_threads))
+    let pending_relaunch =
+        runtime.block_on(async_main(config, config_path.clone(), num_threads))?;
+    // Fully drop the Tokio runtime and all worker threads/sockets before spawning a
+    // replacement process on Windows so ports are guaranteed released before bind.
+    drop(runtime);
+
+    #[cfg(all(windows, feature = "monitor"))]
+    if let Some((exe_path, backup_path)) = pending_relaunch {
+        info!("Launching updated binary {}", exe_path.display());
+        if let Err(err) = std::process::Command::new(&exe_path)
+            .arg(&config_path)
+            .spawn()
+        {
+            error!(
+                "Failed to launch updated binary {} ({err}); rolling back from {}",
+                exe_path.display(),
+                backup_path.display()
+            );
+            if let Err(rb_err) = iway::updater::rollback_executable(&exe_path, &backup_path) {
+                error!("Rollback failed: {rb_err:#}");
+            }
+            return Err(err).with_context(|| {
+                format!("Failed to launch updated binary {}", exe_path.display())
+            });
+        }
+    }
+    #[cfg(not(all(windows, feature = "monitor")))]
+    let _ = pending_relaunch;
+
+    Ok(())
 }
 
 fn main() -> std::process::ExitCode {
@@ -294,7 +323,10 @@ fn main() -> std::process::ExitCode {
 
     #[cfg(all(unix, feature = "monitor"))]
     if config.monitor().enabled() && !iway::updater::supervisor::is_supervised_worker() {
-        return iway::updater::supervisor::run_supervisor(&config_path);
+        return iway::updater::supervisor::run_supervisor(
+            &config_path,
+            config.runtime().shutdown_grace_period(),
+        );
     }
 
     let _log_guard = init_logger();
@@ -340,7 +372,7 @@ async fn async_main(
     config: Arc<config::Config>,
     config_path: PathBuf,
     worker_threads: usize,
-) -> Result<()> {
+) -> Result<Option<(PathBuf, PathBuf)>> {
     let start_time = Instant::now();
 
     #[cfg(all(unix, feature = "monitor"))]
@@ -350,7 +382,7 @@ async fn async_main(
     let (windows_relaunch, windows_upgrade_stop) = {
         iway::updater::cleanup_stale_update_files();
         (
-            Arc::new(parking_lot::Mutex::new(None::<PathBuf>)),
+            Arc::new(parking_lot::Mutex::new(None::<(PathBuf, PathBuf)>)),
             CancellationToken::new(),
         )
     };
@@ -409,6 +441,16 @@ async fn async_main(
         start_time.elapsed()
     );
 
+    #[cfg(unix)]
+    let (mut sigterm, mut sigint, mut sighup) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::terminate()).context("Failed to install SIGTERM handler")?,
+            signal(SignalKind::interrupt()).context("Failed to install SIGINT handler")?,
+            signal(SignalKind::hangup()).context("Failed to install SIGHUP handler")?,
+        )
+    };
+
     let cert_watcher_stop = CancellationToken::new();
     let mut cert_watcher = None;
     let run_result = match server_manager.start().await {
@@ -436,6 +478,12 @@ async fn async_main(
                 &server_manager,
                 &config_path,
                 &cert_interval_tx,
+                #[cfg(unix)]
+                &mut sigterm,
+                #[cfg(unix)]
+                &mut sigint,
+                #[cfg(unix)]
+                &mut sighup,
                 #[cfg(all(unix, feature = "monitor"))]
                 drain_rx,
                 #[cfg(all(unix, feature = "monitor"))]
@@ -464,22 +512,16 @@ async fn async_main(
             );
             let hard_shutdown = server_manager.shutdown_token();
             let sig_guard = tokio::spawn(async move {
-                use tokio::signal::unix::{SignalKind, signal};
-                if let (Ok(mut term), Ok(mut int)) = (
-                    signal(SignalKind::terminate()),
-                    signal(SignalKind::interrupt()),
-                ) {
-                    tokio::select! {
-                        _ = term.recv() => {
-                            info!("Received SIGTERM during upgrade drain; accelerating shutdown");
-                            hard_shutdown.cancel();
-                        }
-                        _ = int.recv() => {
-                            info!("Received SIGINT during upgrade drain; accelerating shutdown");
-                            hard_shutdown.cancel();
-                        }
-                        _ = hard_shutdown.cancelled() => {}
+                tokio::select! {
+                    _ = sigterm.recv() => {
+                        info!("Received SIGTERM during upgrade drain; accelerating shutdown");
+                        hard_shutdown.cancel();
                     }
+                    _ = sigint.recv() => {
+                        info!("Received SIGINT during upgrade drain; accelerating shutdown");
+                        hard_shutdown.cancel();
+                    }
+                    _ = hard_shutdown.cancelled() => {}
                 }
             });
             let res = server_manager.drain_for_upgrade(drain_timeout).await;
@@ -510,20 +552,19 @@ async fn async_main(
     }
     stop_result?;
 
-    #[cfg(all(windows, feature = "monitor"))]
-    if let Some(exe_path) = windows_relaunch.lock().take() {
-        info!("Launching updated binary {}", exe_path.display());
-        std::process::Command::new(&exe_path)
-            .arg(&config_path)
-            .spawn()
-            .with_context(|| format!("Failed to launch updated binary {}", exe_path.display()))?;
-    }
-
     info!(
         "ServerManager: Servers stopped in {:?}",
         stop_time.elapsed()
     );
-    Ok(())
+
+    #[cfg(all(windows, feature = "monitor"))]
+    {
+        Ok(windows_relaunch.lock().take())
+    }
+    #[cfg(not(all(windows, feature = "monitor")))]
+    {
+        Ok(None)
+    }
 }
 
 fn load_config(path: &Path) -> Result<config::Config> {
@@ -554,25 +595,21 @@ fn load_config(path: &Path) -> Result<config::Config> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_signal_loop(
     server_manager: &ServerManager,
     config_path: &Path,
     cert_interval_tx: &watch::Sender<std::time::Duration>,
+    #[cfg(unix)] sigterm: &mut tokio::signal::unix::Signal,
+    #[cfg(unix)] sigint: &mut tokio::signal::unix::Signal,
+    #[cfg(unix)] sighup: &mut tokio::signal::unix::Signal,
     #[cfg(all(unix, feature = "monitor"))] mut drain_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     #[cfg(all(unix, feature = "monitor"))] mut solo_rx: Option<tokio::sync::mpsc::Receiver<()>>,
     #[cfg(all(windows, feature = "monitor"))] upgrade_stop: CancellationToken,
 ) -> Result<StopReason> {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
         use tracing::warn;
-
-        let mut sigterm =
-            signal(SignalKind::terminate()).context("Failed to install SIGTERM handler")?;
-        let mut sigint =
-            signal(SignalKind::interrupt()).context("Failed to install SIGINT handler")?;
-        let mut sighup =
-            signal(SignalKind::hangup()).context("Failed to install SIGHUP handler")?;
 
         let mut sighup_active = true;
         loop {
