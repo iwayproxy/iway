@@ -536,7 +536,7 @@ pub fn build_tuic_transport_config_with_cc(
         .interval(Duration::from_secs(600))
         .black_hole_cooldown(Duration::from_secs(60));
 
-    const INITIAL_CONGESTION_WINDOW: u64 = 512 * 1024;
+    const INITIAL_CONGESTION_WINDOW: u64 = 256 * 1024;
     let cc_factory: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> = match cc {
         TuicCongestionControl::Bbr => {
             let mut bbr = TuicBbrConfig::default();
@@ -555,21 +555,17 @@ pub fn build_tuic_transport_config_with_cc(
         }
     };
 
-    let mut ack_freq = quinn::AckFrequencyConfig::default();
-    // Request peers supporting draft-ietf-quic-ack-frequency to ACK every 16 packets instead
-    // of every 2 (8x fewer ACK packets on bulk flows, and fits inside Quinn's 20-datagram
-    // MAX_TRANSMIT_DATAGRAMS burst so every transmit cycle elicits an ACK without stalling),
-    // while keeping `max_ack_delay` at 500 us so tail bursts and interactive streams never stall
-    // waiting on a delayed final ACK, and `reordering_threshold = 4` (`packet_threshold - 1`).
-    ack_freq
-        .ack_eliciting_threshold(VarInt::from_u32(15))
-        .max_ack_delay(Some(Duration::from_micros(500)))
-        .reordering_threshold(VarInt::from_u32(4));
-
     // Keep `initial_mtu` at the RFC 9000 §14.1 safe floor (1200 B UDP payload) so large
     // post-quantum TLS 1.3 handshake flights never black-hole on constrained-MTU paths.
     // Keep `initial_rtt` at 100 ms so >75 ms international WAN links never fire spurious
-    // handshake PTOs or overflow first-hop ISP queues with a 25 MB/s initial pacer burst.
+    // handshake PTOs or overflow first-hop ISP queues with a large initial pacer burst.
+    // Keep RFC 9000 default `ack_frequency_config(None)` (ACK every 2 packets) and
+    // `packet_threshold(3)`: aggressive 16-packet ACK batching forces `<16`-packet interactive
+    // bursts (pings, jitter probes, gaming, DNS) to stall on peer `min_ack_delay` (10–25 ms
+    // bimodal RTT jitter) and creates 23 KiB ACK-compressed micro-bursts.
+    // Keep `datagram_send_buffer_size` bounded at 1 MiB (down from 8 MiB) so unreliable QUIC
+    // DATAGRAM frames drop stale packets promptly under congestion instead of building
+    // multi-hundred-millisecond queueing jitter.
     // Keep `send_fairness(true)` (Quinn default) so a sustained bulk download on one stream
     // never starves sibling TCP streams or QUIC-mode UDP replies sharing the TUIC connection.
     tc.max_concurrent_bidi_streams(1024u32.into())
@@ -577,10 +573,10 @@ pub fn build_tuic_transport_config_with_cc(
         .stream_receive_window(VarInt::from_u32(64 * 1024 * 1024))
         .receive_window(VarInt::from_u32(128 * 1024 * 1024))
         .send_window(128 * 1024 * 1024)
-        .packet_threshold(5)
-        .ack_frequency_config(Some(ack_freq))
-        .datagram_receive_buffer_size(Some(8 * 1024 * 1024))
-        .datagram_send_buffer_size(8 * 1024 * 1024)
+        .packet_threshold(3)
+        .ack_frequency_config(None)
+        .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+        .datagram_send_buffer_size(1024 * 1024)
         .initial_rtt(Duration::from_millis(100))
         .initial_mtu(1200)
         .min_mtu(1200)
@@ -962,8 +958,16 @@ mod tests {
             "initial_rtt should be 100ms so WAN handshakes avoid spurious PTOs and initial queue blowouts: {debug_repr}"
         );
         assert!(
-            debug_repr.contains("ack_frequency_config: Some(AckFrequencyConfig { ack_eliciting_threshold: 15, max_ack_delay: Some(500µs), reordering_threshold: 4 })"),
-            "ack_frequency_config should batch bulk ACKs while keeping max_ack_delay at 500µs: {debug_repr}"
+            debug_repr.contains("ack_frequency_config: None"),
+            "ack_frequency_config should remain RFC 9000 default to prevent bimodal ACK-delay jitter: {debug_repr}"
+        );
+        assert!(
+            debug_repr.contains("packet_threshold: 3"),
+            "packet_threshold should remain RFC 9000 default (3) for fast loss recovery: {debug_repr}"
+        );
+        assert!(
+            debug_repr.contains("datagram_send_buffer_size: 1048576"),
+            "datagram_send_buffer_size should stay bounded at 1 MiB to prevent UDP queueing jitter: {debug_repr}"
         );
         assert!(
             debug_repr.contains("send_fairness: true"),

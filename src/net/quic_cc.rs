@@ -29,24 +29,32 @@ use quinn_proto::RttEstimator;
 
 const BTLBW_FILTER_ROUNDS: u64 = 10;
 const MIN_RTT_FILTER_WINDOW: Duration = Duration::from_secs(20);
-const PROBE_RTT_DURATION: Duration = Duration::from_millis(80);
+const PROBE_RTT_MIN_DURATION: Duration = Duration::from_millis(80);
+const PROBE_RTT_MAX_DURATION: Duration = Duration::from_millis(200);
 const STARTUP_CWND_GAIN: f64 = 2.89;
 const STARTUP_GROWTH_TARGET: f64 = 1.25;
 const STARTUP_ROUNDS_WITHOUT_GROWTH: u32 = 3;
 const STARTUP_EXIT_LOSS_RATE: f64 = 0.08;
 const CONGESTION_LOSS_RATE_THRESHOLD: f64 = 0.05;
 const INFLIGHT_HI_BETA: f64 = 0.85;
-/// BBRv2-style ProbeBw `cwnd_gain` cycle: 2.0x BDP keeps the pipe full across WAN ACK jitter
-/// and Quinn's `1.25 * cwnd / smoothed_rtt` pacer; probes up to 2.50x for 2 RTTs so probed
-/// bytes are actually ACKed and measured, then gently drains at 1.75x.
-const PROBE_BW_CWND_GAINS: [f64; 8] = [2.50, 1.75, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0];
+/// Cruise gain kept tightly at 1.25x BDP so Quinn's `1.25 * cwnd / smoothed_rtt` pacer sustains
+/// 100% link utilization while bounding standing bottleneck queues to <= 0.25 RTT (low jitter).
+const PROBE_BW_CRUISE_GAIN: f64 = 1.25;
+/// BBRv2-inspired ProbeBw `cwnd_gain` cycle adapted for Quinn's `1.25 * cwnd / smoothed_rtt`
+/// pacer: probes up to 1.50x BDP to discover additional bandwidth cleanly without multi-RTT
+/// bufferbloat, drains at 1.00x BDP (with zero ACK-aggregation headroom) so standing queues
+/// flush back to `min_rtt` without under-filling the pipe, then cruises flat at 1.25x BDP.
+const PROBE_BW_CWND_GAINS: [f64; 8] = [1.50, 1.00, 1.25, 1.25, 1.25, 1.25, 1.25, 1.25];
 /// Floor used for BDP math on ultra-low-RTT loopback/LAN links so `cwnd` never collapses to tiny
 /// values when `min_rtt` is tens of microseconds and OS scheduling / ACK batching leaves Quinn's
 /// `1.25 * cwnd / smoothed_rtt` pacer starved, while having zero effect on >= 6 ms WAN links.
 const MIN_EFFECTIVE_RTT: Duration = Duration::from_millis(6);
 /// Floor for bandwidth sampling intervals so batched GSO/`sendmsg_x` bursts are averaged cleanly.
 const MIN_BW_SAMPLE_WINDOW: Duration = Duration::from_millis(2);
-const DEFAULT_INITIAL_WINDOW: u64 = 512 * 1024;
+/// Upper bound on ACK-aggregation cwnd headroom so Wi-Fi / GRO ACK bursts do not stall pacing
+/// while preventing full-RTT queue bloat on high-BDP WAN links.
+const MAX_ACK_AGG_BYTES: u64 = 256 * 1024;
+const DEFAULT_INITIAL_WINDOW: u64 = 256 * 1024;
 const MAX_CWND_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,29 +269,30 @@ impl TuicBbrController {
         if bdp == 0 {
             return self.config.initial_window.max(self.min_cwnd);
         }
-        // Extra 2*MTU + bounded ACK-aggregation headroom prevents bursty Wi-Fi / GRO ACKs from
-        // starving the pipe while keeping standing queues shallow.
-        let agg = self.ack_agg_bytes.get().min(bdp.max(self.min_cwnd));
+        // Only add bounded ACK-aggregation headroom during Startup and non-draining ProbeBw
+        // (`gain >= PROBE_BW_CRUISE_GAIN`); Drain and ProbeRtt must stay strictly anchored to
+        // `min_rtt` with zero extra headroom so standing queues actually flush and RTT stays low.
+        let agg = if self.mode == Mode::Drain
+            || self.mode == Mode::ProbeRtt
+            || gain < PROBE_BW_CRUISE_GAIN
+        {
+            0
+        } else {
+            self.ack_agg_bytes.get().min(bdp / 4).min(MAX_ACK_AGG_BYTES)
+        };
         let mut scaled = (bdp as f64 * gain) as u64;
-        // Quinn's pacer hardcodes `rate = 1.25 * cwnd / smoothed_rtt`. When PQ handshake delay or
-        // Wi-Fi/cellular ACK batching inflates `smoothed_rtt` above `min_rtt`, `1.25 * (gain *
-        // bw * min_rtt) / smoothed_rtt` can fall below link rate and starve both cruising and
-        // upward probing. Floor `cwnd` against a bounded `smoothed_rtt` so Quinn's pacer stays
-        // above `BtlBw` during ProbeBw cruising (`>= 1.25 * bw * min(srtt, 2*eff_rtt)`) and
-        // probes aggressively during Startup / ProbeBw-up (`gain > 2.0`), while leaving Drain
-        // and ProbeRtt anchored to `min_rtt` so standing queues drain cleanly.
-        if gain >= 2.0
+        // Quinn's pacer hardcodes `rate = 1.25 * cwnd / smoothed_rtt`. During `Startup`, a
+        // post-quantum handshake spike can temporarily leave `smoothed_rtt` well above `min_rtt`
+        // and choke initial ramp-up. Compensate ONLY in `Startup` (capped at `2 * eff_rtt`),
+        // and NEVER chase queuing-induced `smoothed_rtt` in `ProbeBw` — chasing `srtt` in steady
+        // state creates a positive-feedback bufferbloat loop that balloons RTT and jitter.
+        if self.mode == Mode::Startup
             && let Some(srtt) = self.smoothed_rtt
             && srtt > eff_rtt
         {
-            let (cap_num, cap_den, pacer_mult) = if gain > 2.0 {
-                (5, 2, gain / 1.5)
-            } else {
-                (2, 1, 1.25)
-            };
-            let capped_srtt = srtt.min(eff_rtt.saturating_mul(cap_num) / cap_den);
+            let capped_srtt = srtt.min(eff_rtt.saturating_mul(2));
             let pacer_bdp = bytes_in_duration(bw, capped_srtt);
-            let pacer_needed = (pacer_bdp as f64 * pacer_mult) as u64;
+            let pacer_needed = (pacer_bdp as f64 * 1.5) as u64;
             scaled = scaled.max(pacer_needed);
         }
         scaled
@@ -383,7 +392,7 @@ impl TuicBbrController {
 
     fn enter_probe_bw(&mut self, now: Instant) {
         self.mode = Mode::ProbeBw;
-        self.cycle_index = 2; // Start cruising smoothly at 2.0x after Drain/ProbeRtt.
+        self.cycle_index = 2; // Start cruising smoothly at 1.25x after Drain/ProbeRtt.
         self.cycle_stamp = now;
         self.probe_up_start_bw = self.btl_bw.get();
         self.probe_up_start_round = self.round_count;
@@ -423,7 +432,7 @@ impl TuicBbrController {
             self.clean_rounds_since_loss = self.clean_rounds_since_loss.saturating_add(1);
             if loss_rate <= CONGESTION_LOSS_RATE_THRESHOLD
                 && self.mode == Mode::ProbeBw
-                && (PROBE_BW_CWND_GAINS[self.cycle_index] > 2.0
+                && (PROBE_BW_CWND_GAINS[self.cycle_index] > PROBE_BW_CRUISE_GAIN
                     || self.clean_rounds_since_loss >= 2)
                 && let Some(hi) = self.inflight_hi
             {
@@ -491,14 +500,14 @@ impl TuicBbrController {
                 if is_round_start {
                     self.drain_rounds = self.drain_rounds.saturating_add(1);
                 }
-                if in_flight <= self.target_cwnd(1.25) || self.drain_rounds >= 1 {
+                if in_flight <= self.target_cwnd(1.0) || self.drain_rounds >= 1 {
                     self.enter_probe_bw(now);
                 }
             }
             Mode::ProbeBw => {
                 let cycle_period = self.effective_rtt().max(Duration::from_millis(20));
                 let is_probing_up = self.cycle_index == 0;
-                // Hold the upward probe phase (`gain = 2.50`) for at least 2 full RTTs so packets
+                // Hold the upward probe phase (`gain = 1.50`) for at least 2 full RTTs so packets
                 // sent at the elevated `cwnd` are actually ACKed and measured before draining.
                 let probe_elapsed = now.saturating_duration_since(self.cycle_stamp);
                 let ready_to_advance = if is_probing_up {
@@ -528,15 +537,18 @@ impl TuicBbrController {
                         self.probe_up_start_round = self.round_count;
                     }
                 }
-                // Enter a brief, shallow ProbeRtt only if min_rtt has aged >20s during active
-                // saturated traffic.
+                // Enter a brief ProbeRtt lasting ~1 RTT (80..=200 ms) if min_rtt has aged >20s
+                // during active saturated traffic so standing queues flush and min_rtt stays fresh.
                 if self.min_rtt.is_some()
                     && !app_limited
                     && round_saturated
                     && now.saturating_duration_since(self.min_rtt_stamp) > MIN_RTT_FILTER_WINDOW
                 {
+                    let probe_dur = self
+                        .effective_rtt()
+                        .clamp(PROBE_RTT_MIN_DURATION, PROBE_RTT_MAX_DURATION);
                     self.mode = Mode::ProbeRtt;
-                    self.probe_rtt_done_at = Some(now + PROBE_RTT_DURATION);
+                    self.probe_rtt_done_at = Some(now + probe_dur);
                     self.min_rtt_stamp = now;
                 }
             }
@@ -560,15 +572,15 @@ impl TuicBbrController {
                     .clamp(self.min_cwnd, MAX_CWND_BYTES);
             }
             Mode::Drain => {
-                self.cwnd = self.target_cwnd(1.25).clamp(self.min_cwnd, MAX_CWND_BYTES);
+                self.cwnd = self.target_cwnd(1.0).clamp(self.min_cwnd, MAX_CWND_BYTES);
             }
             Mode::ProbeBw => {
                 let gain = PROBE_BW_CWND_GAINS[self.cycle_index];
                 let mut target = self.target_cwnd(gain);
                 if let Some(hi) = self.inflight_hi {
-                    // During upward probe (gain > 2.0), allow probing above `inflight_hi` so
+                    // During upward probe (gain > cruise), allow probing above `inflight_hi` so
                     // transient congestion doesn't permanently pin speed down.
-                    let cap = if gain > 2.0 {
+                    let cap = if gain > PROBE_BW_CRUISE_GAIN {
                         hi.saturating_add(hi / 4)
                     } else {
                         hi
@@ -585,10 +597,10 @@ impl TuicBbrController {
                 self.cwnd = self.cwnd.clamp(self.min_cwnd, MAX_CWND_BYTES);
             }
             Mode::ProbeRtt => {
-                // Keep ProbeRtt at 1.0 * BDP (draining 2.0x standing queues cleanly without
-                // starving Quinn's `1.25 * cwnd / smoothed_rtt` pacer or causing speed dips).
-                let shallow = self.bdp_bytes().max(self.min_cwnd);
-                self.cwnd = shallow.min(self.cwnd).max(self.min_cwnd);
+                // Drain briefly to 0.85 * BDP so standing bottleneck queues actually empty and
+                // reveal the true propagation `min_rtt`, without collapsing to 4*MTU.
+                let shallow = ((self.bdp_bytes() as f64) * 0.85) as u64;
+                self.cwnd = shallow.max(self.min_cwnd).min(self.cwnd).max(self.min_cwnd);
             }
         }
     }
@@ -1024,7 +1036,7 @@ mod tests {
 
         let final_cwnd = sim.bbr.window();
         assert!(
-            final_cwnd >= link_cap * 3 / 2,
+            final_cwnd >= link_cap,
             "reordered packet from 2 RTTs ago must not halve BBR cwnd: got {final_cwnd} (BDP={link_cap})"
         );
     }
@@ -1062,21 +1074,85 @@ mod tests {
     fn tuic_bbr_probebw_cruising_does_not_chase_standing_queue_srtt() {
         // 30 ms base RTT at 400 Mbps (BDP = 1.5 MB). Reach ProbeBw cruising, then simulate
         // multi-flow standing queue raising `smoothed_rtt` to 120 ms (4x min_rtt).
-        // Steady-state cruising (`gain == 2.0`) must stay anchored to `min_rtt` (`<= 3.1 * BDP`
-        // including ACK-aggregation allowance) instead of chasing standing-queue RTT into bloat.
+        // Steady-state cruising (`gain == 1.25`) must stay tightly anchored to `min_rtt`
+        // (`1.25 * BDP ..= 1.6 * BDP` including bounded ACK-aggregation headroom) instead of
+        // chasing standing-queue RTT into bufferbloat.
         let mut sim = SimLink::new(30);
         let link_cap = 1_500_000u64;
         for _ in 0..15 {
             sim.step_packets(link_cap, |_| false);
         }
         sim.bbr.smoothed_rtt = Some(Duration::from_millis(120));
-        // Advance to a cruising slot (`gain == 2.0`).
+        // Advance to a cruising slot (`gain == 1.25`).
         sim.bbr.mode = Mode::ProbeBw;
         sim.bbr.cycle_index = 2;
         let cruising_cwnd = sim.bbr.target_cwnd(PROBE_BW_CWND_GAINS[2]);
         assert!(
-            cruising_cwnd >= link_cap * 2 && cruising_cwnd <= link_cap * 32 / 10,
-            "ProbeBw cruising cwnd must stay bounded around 2*BDP..3*BDP without chasing 4x srtt: got {cruising_cwnd}"
+            cruising_cwnd >= link_cap * 5 / 4 && cruising_cwnd <= link_cap * 16 / 10,
+            "ProbeBw cruising cwnd must stay tightly bounded around 1.25*BDP without chasing 4x srtt: got {cruising_cwnd}"
+        );
+    }
+
+    #[test]
+    fn tuic_bbr_keeps_steady_state_queueing_jitter_low_at_line_rate() {
+        // Simulate a 200 Mbps (25 MB/s), 50 ms base RTT bottleneck link (BDP = 1.25 MB) with an
+        // explicit router FIFO queue whose queueing delay feeds back into both `sample_rtt` and
+        // `smoothed_rtt`. Steady-state ProbeBw must sustain >= 95% line rate while keeping both
+        // average standing queue delay and peak RTT jitter tightly bounded.
+        let base_rtt = Duration::from_millis(50);
+        let link_bytes_per_sec: u64 = 25_000_000;
+        let bdp = bytes_in_duration(link_bytes_per_sec, base_rtt);
+        let mut sim = SimLink::new(50);
+        let mut srtt = base_rtt;
+        let mut delivered_steady = Vec::new();
+        let mut queue_delays_ms = Vec::new();
+
+        for round in 0..120u64 {
+            let in_flight = sim.bbr.window();
+            let queue_bytes = in_flight.saturating_sub(bdp);
+            let queue_delay = Duration::from_nanos(
+                ((u128::from(queue_bytes) * 1_000_000_000) / u128::from(link_bytes_per_sec)) as u64,
+            );
+            let sample_rtt = base_rtt + queue_delay;
+            srtt = Duration::from_nanos(((srtt.as_nanos() * 7 + sample_rtt.as_nanos()) / 8) as u64);
+            sim.bbr.smoothed_rtt = Some(srtt);
+
+            let delivered = in_flight.min(bdp);
+            sim.now += sample_rtt;
+            let sent_at = sim.now - sample_rtt;
+            let pkts = (delivered / sim.mtu).max(1);
+            sim.pn += pkts;
+            sim.bbr.on_sent(sent_at, in_flight, sim.pn);
+            sim.bbr
+                .on_ack_with_min_rtt(sim.now, sent_at, delivered, false, sample_rtt);
+            sim.bbr.on_end_acks(
+                sim.now,
+                in_flight.saturating_sub(delivered),
+                false,
+                Some(sim.pn),
+            );
+
+            if round >= 25 {
+                delivered_steady.push(delivered);
+                queue_delays_ms.push(queue_delay.as_secs_f64() * 1000.0);
+            }
+        }
+
+        let avg_delivered = delivered_steady.iter().sum::<u64>() / delivered_steady.len() as u64;
+        let avg_queue_ms = queue_delays_ms.iter().sum::<f64>() / queue_delays_ms.len() as f64;
+        let max_queue_ms = queue_delays_ms.iter().copied().fold(0.0_f64, f64::max);
+
+        assert!(
+            avg_delivered >= (bdp * 95) / 100,
+            "steady-state throughput must remain >= 95% of link capacity: avg={avg_delivered}, bdp={bdp}"
+        );
+        assert!(
+            avg_queue_ms <= 25.0,
+            "average standing queue delay must stay low (<= 25 ms on 50 ms RTT link): got {avg_queue_ms:.1} ms"
+        );
+        assert!(
+            max_queue_ms <= 45.0,
+            "peak ProbeBw queueing jitter must stay bounded (<= 45 ms on 50 ms RTT link): got {max_queue_ms:.1} ms"
         );
     }
 }
