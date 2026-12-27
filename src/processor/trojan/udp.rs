@@ -17,8 +17,7 @@ use crate::net::io_uring_engine::send_udp_batch_owned_with;
 use crate::net::udp_batch::{RecvBatchControl, UDP_BATCH_SIZE, UdpRecvBatch};
 use crate::net::util::{
     ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets_with_bind,
-    is_transient_udp_recv_error, is_udp_unreachable_io_error, map_for_dual_stack,
-    unmap_ipv4_mapped,
+    is_transient_udp_recv_error, is_udp_unreachable_io_error, unmap_ipv4_mapped,
 };
 use crate::processor::outbound::{
     CachedUdpTarget, OutboundTarget, lookup_allowed_v4_fallback, outgoing_client_addr,
@@ -28,6 +27,15 @@ use crate::protocol::trojan::address::{Address, AddressType};
 use crate::runtime::AppContext;
 
 const UDP_FLUSH_BATCH_LIMIT: usize = 128 * 1024;
+const UDP_RESP_CHANNEL_BATCHES: usize = 256;
+
+/// Pre-encoded batch of Trojan UDP wire frames produced by `receive_udp_packets` so each
+/// `recvmmsg` wakeup crosses `mpsc` once and writes directly to TLS with zero extra copy.
+struct EncodedUdpBatch {
+    frames: Bytes,
+    packets: u64,
+    payload_bytes: u64,
+}
 
 pub(super) struct UdpAssociateConfig {
     pub dns_timeout: Duration,
@@ -84,19 +92,21 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let _udp_guard = cfg.app.metrics().trojan.track_udp_session();
-    let client_addr_str = outgoing_client_addr(cfg.incoming.as_ref(), cfg.client_addr);
-    let outgoing = cfg.app.metrics().track_outgoing(
-        "Trojan UDP",
-        client_addr_str,
-        "UDP Association",
-        "Active",
-        cfg.incoming,
-    );
+    let incoming_for_build = cfg.incoming.clone();
+    let client_addr_copy = cfg.client_addr;
+    let outgoing = cfg
+        .app
+        .metrics()
+        .track_outgoing_with("Trojan UDP", cfg.incoming, move || {
+            let client_addr_str =
+                outgoing_client_addr(incoming_for_build.as_ref(), client_addr_copy);
+            (client_addr_str, "UDP Association", "Active")
+        });
 
     let (raw_reader, mut stream_writer) = split(stream);
     let stream_reader =
         Cursor::new(initial_payload).chain(BufReader::with_capacity(128 * 1024, raw_reader));
-    let (udp_resp_tx, udp_resp_rx) = mpsc::channel::<(SocketAddr, Bytes)>(1024);
+    let (udp_resp_tx, udp_resp_rx) = mpsc::channel::<EncodedUdpBatch>(UDP_RESP_CHANNEL_BATCHES);
     let cancel = cfg.shutdown.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
 
@@ -225,11 +235,12 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
             last_resolved = Some(target);
         }
 
-        if let Some(dual) = ctx.sockets.dual_socket()
+        if let Some((batch_sock, destination)) = ctx.sockets.resolve_send_target(target)
             && has_buffered_frames(&stream_reader)
         {
             ctx.send_dual_batch(
-                dual,
+                batch_sock,
+                destination,
                 &mut stream_reader,
                 target,
                 &payload,
@@ -265,7 +276,8 @@ impl UdpSendContext {
     #[allow(clippy::too_many_arguments)]
     async fn send_dual_batch<R: AsyncRead + Unpin>(
         &self,
-        dual: &Arc<UdpSocket>,
+        batch_sock: &Arc<UdpSocket>,
+        destination: SocketAddr,
         stream_reader: &mut tokio::io::Chain<Cursor<Vec<u8>>, BufReader<R>>,
         target: SocketAddr,
         first_payload: &[u8],
@@ -275,7 +287,6 @@ impl UdpSendContext {
         last_resolved: &mut Option<SocketAddr>,
     ) {
         const SEND_SLAB_CAPACITY: usize = 64 * 1024;
-        let destination = map_for_dual_stack(target);
         send_batch.clear();
         if batch_slab.capacity() < first_payload.len() {
             batch_slab.reserve(first_payload.len().max(SEND_SLAB_CAPACITY));
@@ -284,6 +295,7 @@ impl UdpSendContext {
         send_batch.push((destination, batch_slab.split().freeze()));
         drain_buffered_dual_frames(
             stream_reader,
+            &self.sockets,
             destination,
             send_batch,
             batch_slab,
@@ -292,7 +304,7 @@ impl UdpSendContext {
         );
         let batch_pkts = send_batch.len() as u64;
         let use_io_uring = self.state.app.io_uring_enabled();
-        match send_udp_batch_owned_with(dual, send_batch, use_io_uring).await {
+        match send_udp_batch_owned_with(batch_sock, send_batch, use_io_uring).await {
             Ok(sent) => self.record_and_pace_sent(batch_pkts, sent).await,
             Err(error)
                 if is_udp_unreachable_io_error(&error)
@@ -301,15 +313,15 @@ impl UdpSendContext {
                         OutboundTarget::from_trojan(dst),
                         target,
                         Some(&self.state.app),
-                    ) =>
+                    )
+                    && let Some((v4_sock, v4_dest)) = self.sockets.resolve_send_target(v4_addr) =>
             {
-                let v4_dest = map_for_dual_stack(v4_addr);
                 for (dest, _) in send_batch.iter_mut() {
                     if *dest == destination {
                         *dest = v4_dest;
                     }
                 }
-                match send_udp_batch_owned_with(dual, send_batch, use_io_uring).await {
+                match send_udp_batch_owned_with(v4_sock, send_batch, use_io_uring).await {
                     Ok(sent) => {
                         self.state.outgoing.set_resolved_addr(v4_addr);
                         *last_resolved = Some(v4_addr);
@@ -369,55 +381,76 @@ impl UdpSendContext {
 
 async fn run_udp_write_loop<W: AsyncWrite + Unpin>(
     stream_writer: &mut W,
-    mut udp_resp_rx: mpsc::Receiver<(SocketAddr, Bytes)>,
+    mut udp_resp_rx: mpsc::Receiver<EncodedUdpBatch>,
     state: &UdpAssocState,
 ) {
-    let mut frame_buf = BytesMut::with_capacity(8192);
+    let mut coalesce_buf = BytesMut::new();
     let idle_sleep = tokio::time::sleep(state.idle_timeout);
     tokio::pin!(idle_sleep);
+    let write_sleep = tokio::time::sleep(state.idle_timeout);
+    tokio::pin!(write_sleep);
 
     loop {
         tokio::select! {
             biased;
             _ = state.cancel.cancelled() => break,
             msg = udp_resp_rx.recv() => {
-                let Some((src, payload)) = msg else {
+                let Some(first) = msg else {
                     break;
                 };
                 state.activity.touch_coalesced(state.idle_timeout);
-                frame_buf.clear();
-                let mut total_rx = payload.len() as u64;
-                let mut rx_packets = 1u64;
-                if encode_socket_udp_frame(&mut frame_buf, unmap_ipv4_mapped(src), payload.as_ref()).is_err() {
-                    continue;
-                }
-                while frame_buf.len() < UDP_FLUSH_BATCH_LIMIT {
-                    let Ok((next_src, next_payload)) = udp_resp_rx.try_recv() else {
-                        break;
-                    };
-                    if encode_socket_udp_frame(
-                        &mut frame_buf,
-                        unmap_ipv4_mapped(next_src),
-                        next_payload.as_ref(),
-                    )
-                    .is_ok()
-                    {
-                        total_rx += next_payload.len() as u64;
-                        rx_packets += 1;
+                let mut total_rx = first.payload_bytes;
+                let mut rx_packets = first.packets;
+
+                // Zero-copy fast path when only one pre-encoded batch is queued; coalesce
+                // multiple queued batches into a single TLS write to prevent record fragmentation.
+                let write_slice: &[u8] = if first.frames.len() < UDP_FLUSH_BATCH_LIMIT {
+                    if let Ok(second) = udp_resp_rx.try_recv() {
+                        coalesce_buf.clear();
+                        let needed = first.frames.len() + second.frames.len();
+                        if coalesce_buf.capacity() < needed {
+                            coalesce_buf.reserve(needed.max(16 * 1024));
+                        }
+                        coalesce_buf.put_slice(&first.frames);
+                        coalesce_buf.put_slice(&second.frames);
+                        total_rx += second.payload_bytes;
+                        rx_packets += second.packets;
+                        while coalesce_buf.len() < UDP_FLUSH_BATCH_LIMIT {
+                            let Ok(next) = udp_resp_rx.try_recv() else {
+                                break;
+                            };
+                            coalesce_buf.put_slice(&next.frames);
+                            total_rx += next.payload_bytes;
+                            rx_packets += next.packets;
+                        }
+                        &coalesce_buf
+                    } else {
+                        &first.frames
                     }
-                }
-                state.app.metrics().trojan.record_udp_rx(rx_packets, total_rx, Some(&state.outgoing));
+                } else {
+                    &first.frames
+                };
+
+                state
+                    .app
+                    .metrics()
+                    .trojan
+                    .record_udp_rx(rx_packets, total_rx, Some(&state.outgoing));
                 if let Some(u) = &state.user {
                     u.add_rx(total_rx);
                     u.pace(total_rx).await;
                 }
+                write_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + state.idle_timeout);
                 let write_res = tokio::select! {
                     biased;
                     _ = state.cancel.cancelled() => break,
-                    res = tokio::time::timeout(state.idle_timeout, async {
-                        stream_writer.write_all(&frame_buf).await?;
+                    res = async {
+                        stream_writer.write_all(write_slice).await?;
                         stream_writer.flush().await
-                    }) => res,
+                    } => Ok(res),
+                    _ = &mut write_sleep => Err(()),
                 };
                 match write_res {
                     Ok(Ok(())) => {}
@@ -426,7 +459,7 @@ async fn run_udp_write_loop<W: AsyncWrite + Unpin>(
                         state.client_aborted.store(true, Ordering::Release);
                         break;
                     }
-                    Err(_) => {
+                    Err(()) => {
                         tracing::debug!(
                             "Timed out writing Trojan UDP response after {:?}",
                             state.idle_timeout
@@ -447,7 +480,7 @@ async fn run_udp_write_loop<W: AsyncWrite + Unpin>(
 
 async fn receive_udp_packets(
     socket: Arc<UdpSocket>,
-    tx: mpsc::Sender<(SocketAddr, Bytes)>,
+    tx: mpsc::Sender<EncodedUdpBatch>,
     cancel: CancellationToken,
 ) {
     const SLAB_CAPACITY: usize = 256 * 1024;
@@ -469,31 +502,75 @@ async fn receive_udp_packets(
 
         backpressured.clear();
         let mut closed = false;
+        let mut batch_packets = 0u64;
+        let mut batch_payload_bytes = 0u64;
+        let flush_slab = |slab: &mut BytesMut,
+                          packets: &mut u64,
+                          payload_bytes: &mut u64,
+                          backpressured: &mut std::collections::VecDeque<EncodedUdpBatch>,
+                          closed: &mut bool|
+         -> RecvBatchControl {
+            if *packets == 0 {
+                return RecvBatchControl::Continue;
+            }
+            let batch = EncodedUdpBatch {
+                frames: slab.split().freeze(),
+                packets: *packets,
+                payload_bytes: *payload_bytes,
+            };
+            *packets = 0;
+            *payload_bytes = 0;
+            if !backpressured.is_empty() {
+                backpressured.push_back(batch);
+                return RecvBatchControl::FinishBatch;
+            }
+            match tx.try_send(batch) {
+                Ok(()) => RecvBatchControl::Continue,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    *closed = true;
+                    RecvBatchControl::Stop
+                }
+                Err(mpsc::error::TrySendError::Full(item)) => {
+                    backpressured.push_back(item);
+                    RecvBatchControl::FinishBatch
+                }
+            }
+        };
+
         let drain_res =
             UdpRecvBatch::drain_batches(&socket, MAX_BATCHES_PER_WAKE, |src, payload| {
-                if slab.capacity() < payload.len() {
-                    slab.reserve(payload.len().max(SLAB_CAPACITY));
+                // Wire overhead per Trojan UDP frame: <= 23 bytes (IPv6 addr + port + len + CRLF).
+                let need = payload.len() + 24;
+                if slab.capacity() - slab.len() < need {
+                    slab.reserve(need.max(SLAB_CAPACITY));
                 }
-                slab.put_slice(payload);
-                let data = slab.split().freeze();
-                if !backpressured.is_empty() {
-                    // Drain all remaining already-dequeued packets from this `recvmmsg` batch
-                    // so Linux never discards packets 1..received on channel backpressure.
-                    backpressured.push_back((src, data));
-                    return RecvBatchControl::FinishBatch;
+                if encode_socket_udp_frame(&mut slab, unmap_ipv4_mapped(src), payload).is_ok() {
+                    batch_packets += 1;
+                    batch_payload_bytes += payload.len() as u64;
                 }
-                match tx.try_send((src, data)) {
-                    Ok(()) => RecvBatchControl::Continue,
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        closed = true;
-                        RecvBatchControl::Stop
-                    }
-                    Err(mpsc::error::TrySendError::Full(item)) => {
-                        backpressured.push_back(item);
-                        RecvBatchControl::FinishBatch
-                    }
+                if slab.len() >= UDP_FLUSH_BATCH_LIMIT {
+                    flush_slab(
+                        &mut slab,
+                        &mut batch_packets,
+                        &mut batch_payload_bytes,
+                        &mut backpressured,
+                        &mut closed,
+                    )
+                } else if !backpressured.is_empty() {
+                    RecvBatchControl::FinishBatch
+                } else {
+                    RecvBatchControl::Continue
                 }
             });
+        if !closed && batch_packets > 0 {
+            let _ = flush_slab(
+                &mut slab,
+                &mut batch_packets,
+                &mut batch_payload_bytes,
+                &mut backpressured,
+                &mut closed,
+            );
+        }
         if cancel.is_cancelled() {
             return;
         }
@@ -538,6 +615,7 @@ fn has_buffered_frames<R: AsyncRead + Unpin>(
 /// destination preserves exact IPv6->IPv4 fallback and byte accounting.
 fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
     stream_reader: &mut tokio::io::Chain<Cursor<Vec<u8>>, BufReader<R>>,
+    sockets: &ProxyUdpSockets,
     expected_destination: SocketAddr,
     out: &mut Vec<(SocketAddr, Bytes)>,
     slab: &mut BytesMut,
@@ -565,7 +643,7 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
                 break;
             }
         };
-        let mapped = map_for_dual_stack(allowed_target);
+        let mapped = sockets.format_addr_for_socket(allowed_target);
         if mapped != expected_destination {
             // Leave frames for other destinations unconsumed so they go through the normal
             // path with their own target tracking and IPv6->IPv4 fallback.
@@ -709,12 +787,20 @@ mod tests {
             .send_to(&payload, receiver.local_addr().unwrap())
             .await
             .unwrap();
-        let (_, received) = timeout(Duration::from_secs(2), rx.recv())
+        let batch = timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(batch.packets, 1);
+        assert_eq!(batch.payload_bytes, payload.len() as u64);
 
-        assert_eq!(received.as_ref(), payload.as_slice());
+        let mut cursor = Cursor::new(batch.frames);
+        let mut decoded_payload = Vec::new();
+        let decoded_addr = read_trojan_udp_frame(&mut cursor, &mut decoded_payload)
+            .await
+            .unwrap();
+        assert_eq!(decoded_addr, Address::Socket(sender.local_addr().unwrap()));
+        assert_eq!(decoded_payload, payload);
 
         cancel.cancel();
         worker.await.unwrap();

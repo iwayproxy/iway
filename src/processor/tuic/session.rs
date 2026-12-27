@@ -108,17 +108,14 @@ impl UdpSession {
     ) -> Self {
         let session_guard = metrics.as_ref().map(|m| m.tuic.track_udp_session());
         let outgoing = metrics.as_ref().map(|m| {
-            let client_addr: Arc<str> = incoming
-                .as_ref()
-                .map(|i| Arc::clone(&i.peer_addr))
-                .unwrap_or_else(|| Arc::from("unknown"));
-            m.track_outgoing(
-                "TUIC UDP",
-                client_addr,
-                format!("UDP Assoc #{assoc_id}"),
-                "Active",
-                incoming,
-            )
+            let incoming_for_build = incoming.clone();
+            m.track_outgoing_with("TUIC UDP", incoming, move || {
+                let client_addr: Arc<str> = incoming_for_build
+                    .as_ref()
+                    .map(|i| Arc::clone(&i.peer_addr))
+                    .unwrap_or_else(|| Arc::from("unknown"));
+                (client_addr, format!("UDP Assoc #{assoc_id}"), "Active")
+            })
         });
         Self {
             inner: Arc::new(UdpSessionInner {
@@ -259,14 +256,18 @@ impl UdpSession {
         }
     }
 
-    /// Returns the initialized dual-stack UDP socket for batched `sendmmsg`/`io_uring`
-    /// transmission when this association is open and already initialized.
+    /// Returns the initialized outbound UDP socket and formatted destination address for batched
+    /// `sendmmsg`/`io_uring` transmission when this association is open and already initialized
+    /// (supports both dual-stack and split IPv4/IPv6 sockets).
     #[inline]
-    pub(crate) fn dual_socket_if_ready(&self) -> Option<&Arc<UdpSocket>> {
+    pub(crate) fn batch_socket_if_ready(
+        &self,
+        remote_addr: SocketAddr,
+    ) -> Option<(&Arc<UdpSocket>, SocketAddr)> {
         if self.is_closed() {
             return None;
         }
-        self.inner.sockets.get()?.dual_socket()
+        self.inner.sockets.get()?.resolve_send_target(remote_addr)
     }
 
     /// Touches session activity and records a completed batched UDP transmit.
@@ -515,8 +516,15 @@ async fn flush_quic_udp_frames(
     assoc_id: u16,
     idle_timeout: Duration,
 ) -> bool {
+    let conn_closed = connection.closed();
+    let cancel = session.inner.cancel.cancelled();
+    let batch_deadline = tokio::time::sleep(idle_timeout);
+    tokio::pin!(conn_closed);
+    tokio::pin!(cancel);
+    tokio::pin!(batch_deadline);
+
     for encoded in quic_frames.drain(..) {
-        if session.is_closed() || connection.close_reason().is_some() {
+        if session.is_closed() {
             return true;
         }
         let write_fut = async {
@@ -525,26 +533,25 @@ async fn flush_quic_udp_frames(
             stream.finish()?;
             Ok::<_, anyhow::Error>(())
         };
-        let outcome = tokio::select! {
+        tokio::select! {
             biased;
-            _ = session.inner.cancel.cancelled() => return true,
-            _ = connection.closed() => return true,
-            res = tokio::time::timeout(idle_timeout, write_fut) => res,
-        };
-        match outcome {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                debug!("Failed to write TUIC QUIC UDP stream for assoc_id={assoc_id}: {error}");
-                if connection.close_reason().is_some() {
-                    return true;
-                }
-            }
-            Err(_) => {
+            _ = &mut cancel => return true,
+            _ = &mut conn_closed => return true,
+            _ = &mut batch_deadline => {
                 debug!(
                     "Timed out writing TUIC QUIC UDP stream for assoc_id={assoc_id} after {:?}",
                     idle_timeout
                 );
                 return true;
+            }
+            res = write_fut => match res {
+                Ok(()) => {}
+                Err(error) => {
+                    debug!("Failed to write TUIC QUIC UDP stream for assoc_id={assoc_id}: {error}");
+                    if connection.close_reason().is_some() {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -566,13 +573,23 @@ async fn run_udp_recv_loop(
     let mut quic_frames = Vec::new();
     let idle_timeout = session.inner.reassembly_timeout;
     let idle_sleep = tokio::time::sleep(idle_timeout);
+    let cancel = session.inner.cancel.cancelled();
+    let conn_closed = connection.closed();
     tokio::pin!(idle_sleep);
+    tokio::pin!(cancel);
+    tokio::pin!(conn_closed);
+
+    // Cache `max_datagram_size()` once (refreshing every 64 wakeups for PLPMTUD growth) instead
+    // of acquiring `quinn::Connection::state.lock` on every single UDP socket wakeup.
+    let mut cached_max_dgram = (relay_mode == UdpRelayMode::Native)
+        .then(|| connection.max_datagram_size().unwrap_or(1200));
+    let mut wake_count: u64 = 0;
 
     loop {
         tokio::select! {
             biased;
-            _ = session.inner.cancel.cancelled() => break,
-            _ = connection.closed() => break,
+            _ = &mut cancel => break,
+            _ = &mut conn_closed => break,
             result = socket.readable() => {
                 if let Err(error) = result {
                     debug!("TUIC UDP socket readability error for assoc_id={assoc_id}: {error}");
@@ -602,8 +619,11 @@ async fn run_udp_recv_loop(
         } else {
             1
         };
-        let native_max_datagram_size = (relay_mode == UdpRelayMode::Native)
-            .then(|| connection.max_datagram_size().unwrap_or(1200));
+        wake_count = wake_count.wrapping_add(1);
+        if relay_mode == UdpRelayMode::Native && (wake_count & 63) == 0 {
+            cached_max_dgram = Some(connection.max_datagram_size().unwrap_or(1200));
+        }
+        let native_max_datagram_size = cached_max_dgram;
 
         let drain_res = UdpRecvBatch::drain_batches(&socket, max_batches, |src, payload| {
             burst_packets += 1;

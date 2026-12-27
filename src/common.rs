@@ -64,7 +64,7 @@ impl<T> DerefMut for CachePadded<T> {
     }
 }
 
-const COUNTER_SHARDS: usize = 16;
+const COUNTER_SHARDS: usize = 64;
 const SHARED_OVERFLOW_SHARD: usize = COUNTER_SHARDS - 1;
 
 static NEXT_COUNTER_SHARD: AtomicUsize = AtomicUsize::new(0);

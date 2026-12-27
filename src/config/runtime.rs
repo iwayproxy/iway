@@ -82,8 +82,11 @@ pub struct RuntimeConfig {
     /// Maximum seconds an old supervised worker drains active TCP connections during a
     /// zero-downtime upgrade before forcing shutdown.
     upgrade_drain_timeout: u64,
-    /// Enable Linux `io_uring` data-plane acceleration when supported by the kernel
-    /// (automatically falls back to `epoll`/`recvmmsg` if unavailable or blocked by seccomp).
+    /// Enable experimental Linux single-thread `io_uring` UDP batch offload.
+    ///
+    /// Defaults to `false` because direct per-worker `sendmmsg(2)` avoids global queue locking,
+    /// per-batch heap allocations, `eventfd` wakeups, and cross-thread hops, scaling linearly
+    /// across CPU cores with lower latency.
     io_uring: bool,
     /// Enable Linux Kernel TLS 1.3 (`kTLS`) offload for Trojan TCP relays.
     ///
@@ -106,7 +109,7 @@ impl Default for RuntimeConfig {
             auth_timeout: 10,
             shutdown_grace_period: 5,
             upgrade_drain_timeout: 300,
-            io_uring: true,
+            io_uring: false,
             ktls: false,
         }
     }

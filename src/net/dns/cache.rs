@@ -47,6 +47,7 @@ type InFlightOutcome = Option<std::result::Result<Arc<[IpAddr]>, String>>;
 pub(super) struct DnsCache {
     pub(super) generation: AtomicU64,
     pub(super) entries: DashMap<String, CacheEntry, FxBuildHasher>,
+    entry_count: AtomicUsize,
     negative_entries: DashMap<String, NegativeEntry, FxBuildHasher>,
     negative_count: AtomicUsize,
     in_flight: DashMap<String, watch::Receiver<InFlightOutcome>, FxBuildHasher>,
@@ -110,19 +111,37 @@ impl Drop for OwnedInFlightGuard {
 
 fn evict_if_full<V>(
     map: &DashMap<String, V, FxBuildHasher>,
+    count: &AtomicUsize,
     key: &str,
     max_entries: usize,
     now: Instant,
     expires_at: impl Fn(&V) -> Instant,
-) {
-    if map.len() >= max_entries && !map.contains_key(key) {
-        map.retain(|_, entry| now < expires_at(entry));
-        if map.len() >= max_entries {
-            // Amortized O(1) batch eviction: remove the soonest-expiring ~5% (at least 1)
-            // so unique-domain churn doesn't pay O(N) full scans on every insert.
-            evict_batch_by_key(map, max_entries, &expires_at);
+) -> bool {
+    if count.load(Ordering::Acquire) < max_entries || map.contains_key(key) {
+        return false;
+    }
+    let mut removed = 0usize;
+    map.retain(|_, entry| {
+        if now < expires_at(entry) {
+            true
+        } else {
+            removed += 1;
+            false
+        }
+    });
+    if removed > 0 {
+        count.fetch_sub(removed, Ordering::AcqRel);
+    }
+    if count.load(Ordering::Acquire) >= max_entries {
+        // Amortized O(1) batch eviction: remove the soonest-expiring ~5% (at least 1)
+        // so unique-domain churn doesn't pay O(N) full scans on every insert.
+        let batch_evicted = evict_batch_by_key(map, max_entries, &expires_at);
+        if batch_evicted > 0 {
+            count.fetch_sub(batch_evicted, Ordering::AcqRel);
+            removed += batch_evicted;
         }
     }
+    removed > 0
 }
 
 impl DnsCache {
@@ -147,6 +166,7 @@ impl DnsCache {
         Self {
             generation: AtomicU64::new(1),
             entries: DashMap::with_hasher(FxBuildHasher),
+            entry_count: AtomicUsize::new(0),
             negative_entries: DashMap::with_hasher(FxBuildHasher),
             negative_count: AtomicUsize::new(0),
             in_flight: DashMap::with_hasher(FxBuildHasher),
@@ -168,8 +188,26 @@ impl DnsCache {
             stale_hits: self.stale_hits.load(),
             misses: self.misses.load(),
             negative_hits: self.negative_hits.load(),
-            entries: self.entries.len(),
+            entries: self.entry_count.load(Ordering::Acquire),
             negative_entries: self.negative_count.load(Ordering::Acquire),
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove_entry(&self, key: &str) {
+        if self.entries.remove(key).is_some() {
+            self.entry_count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove_entry_if_stale(&self, key: &str, now: Instant) {
+        if self
+            .entries
+            .remove_if(key, |_, e| now >= e.stale_until)
+            .is_some()
+        {
+            self.entry_count.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -202,7 +240,7 @@ impl DnsCache {
             };
         }
         drop(entry);
-        self.entries.remove_if(key, |_, e| now >= e.stale_until);
+        self.remove_entry_if_stale(key, now);
         CacheLookup::Miss
     }
 
@@ -263,26 +301,37 @@ impl DnsCache {
 
     pub(super) fn insert(&self, key: String, ips: Arc<[IpAddr]>, now: Instant) {
         self.remove_negative(&key);
-        let len_before = self.entries.len();
-        evict_if_full(&self.entries, &key, self.max_entries, now, |entry| {
-            entry.stale_until
-        });
-        let evicted = self.entries.len() < len_before;
+        let evicted = evict_if_full(
+            &self.entries,
+            &self.entry_count,
+            &key,
+            self.max_entries,
+            now,
+            |entry| entry.stale_until,
+        );
         let fresh_until = now + self.ttl;
         let stale_until = fresh_until + self.stale_ttl;
-        let replaced = self
-            .entries
-            .insert(
-                key,
-                CacheEntry {
-                    ips,
-                    fresh_until,
-                    stale_until,
-                    next_refresh_at: fresh_until,
-                },
-            )
-            .is_some();
-        if replaced || evicted {
+        let new_entry = CacheEntry {
+            ips,
+            fresh_until,
+            stale_until,
+            next_refresh_at: fresh_until,
+        };
+        let ips_changed = match self.entries.entry(key) {
+            Entry::Occupied(mut slot) => {
+                let changed = slot.get().ips.as_ref() != new_entry.ips.as_ref();
+                slot.insert(new_entry);
+                changed
+            }
+            Entry::Vacant(slot) => {
+                self.entry_count.fetch_add(1, Ordering::AcqRel);
+                slot.insert(new_entry);
+                false
+            }
+        };
+        // Only invalidate worker thread-local L1 caches when an entry was evicted or an existing
+        // host's IP list actually changed; routine identical-IP refreshes keep L1 warm.
+        if ips_changed || evicted {
             self.generation.fetch_add(1, Ordering::Release);
         }
     }
@@ -405,7 +454,6 @@ impl DnsCache {
                     let cached = dedup_ips(raw_ips);
                     if !cached.is_empty() {
                         cache.insert(guard.key.clone(), Arc::clone(&cached), Instant::now());
-                        cache.generation.fetch_add(1, Ordering::Release);
                         guard.complete(Ok(cached));
                     } else {
                         cache.backoff_stale_refresh(&guard.key, Instant::now());

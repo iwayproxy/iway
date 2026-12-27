@@ -74,8 +74,7 @@ pub async fn connect_with_bind(addr: SocketAddr, bind: &OutboundBindConfig) -> R
     };
     if let Some(iface) = bind.bind_interface.as_deref() {
         let sock_ref = socket2::SockRef::from(&socket);
-        let raw_clone = sock_ref.try_clone()?;
-        bind_socket_to_interface(&raw_clone, is_v6, iface)?;
+        bind_socket_to_interface(&sock_ref, is_v6, iface)?;
     }
     match addr {
         SocketAddr::V4(_) => {
@@ -197,15 +196,40 @@ pub async fn connect_any_with_bind(
         return connect_single(ordered[0], deadline, timeout, bind).await;
     }
 
-    let shared_bind = Arc::new(bind.clone());
     let mut remaining = ordered.into_iter();
-    let mut in_flight = JoinSet::new();
+    let first_addr = remaining.next().expect("ordered.len() >= 2");
+    let first_fut = async {
+        connect_with_bind(first_addr, bind)
+            .await
+            .map_err(|e| e.context(format!("Failed to connect to {first_addr}")))
+    };
+    tokio::pin!(first_fut);
+
     let mut last_error = None;
+    let first_stagger = (tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY).min(deadline);
+    let mut first_pending = true;
+
+    // Fast path: poll the leading address inline for `HAPPY_EYEBALLS_DELAY` (150ms) so the
+    // common case avoids `Arc::new(bind.clone())`, `JoinSet`, and `tokio::spawn` entirely.
+    tokio::select! {
+        biased;
+        res = &mut first_fut => {
+            first_pending = false;
+            match res {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_error = Some(err),
+            }
+        }
+        _ = tokio::time::sleep_until(first_stagger) => {}
+    }
+
+    let shared_bind = Arc::new(bind.clone());
+    let mut in_flight = JoinSet::new();
     let mut next_attempt_at =
         spawn_next_attempt(&mut remaining, &mut in_flight, deadline, &shared_bind)
             .unwrap_or(deadline);
 
-    while !in_flight.is_empty() || remaining.len() > 0 {
+    while first_pending || !in_flight.is_empty() || remaining.len() > 0 {
         if tokio::time::Instant::now() >= deadline {
             last_error = Some(anyhow::anyhow!(
                 "TCP connection attempts timed out after {timeout:?}"
@@ -213,7 +237,7 @@ pub async fn connect_any_with_bind(
             break;
         }
 
-        if remaining.len() > 0 && in_flight.is_empty() {
+        if remaining.len() > 0 && !first_pending && in_flight.is_empty() {
             if let Some(next) =
                 spawn_next_attempt(&mut remaining, &mut in_flight, deadline, &shared_bind)
             {
@@ -225,6 +249,20 @@ pub async fn connect_any_with_bind(
         let has_more = remaining.len() > 0;
         tokio::select! {
             biased;
+            res = &mut first_fut, if first_pending => {
+                first_pending = false;
+                match res {
+                    Ok(stream) => return Ok(stream),
+                    Err(err) => {
+                        last_error = Some(err);
+                        if in_flight.is_empty()
+                            && let Some(next) = spawn_next_attempt(&mut remaining, &mut in_flight, deadline, &shared_bind)
+                        {
+                            next_attempt_at = next;
+                        }
+                    }
+                }
+            }
             joined = in_flight.join_next(), if !in_flight.is_empty() => {
                 match joined {
                     Some(Ok(Ok(stream))) => return Ok(stream),

@@ -5,7 +5,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use serde::Serialize;
 
-use crate::common::{FxBuildHasher, coarse_now_ns};
+use crate::common::{CachePadded, FxBuildHasher, coarse_now_ns};
 
 const PROTO_TUIC: u8 = 1 << 0;
 const PROTO_TROJAN: u8 = 1 << 1;
@@ -35,32 +35,36 @@ pub struct UserSnapshot {
 }
 
 /// Per-user runtime telemetry, connection-limit gate, and lock-free GCRA bandwidth limiter.
+///
+/// Read-mostly limits (`max_connections`, `max_bytes_per_sec`) are isolated on separate cache
+/// lines from hot-written traffic counters (`bytes_tx`, `bytes_rx`, `next_allowed_ns`) so
+/// `CountingStream` / UDP limit checks never suffer MESI false-sharing invalidations across cores.
 pub struct UserStats {
     uuid: Arc<str>,
-    protocols: AtomicU8,
-    active_connections: AtomicUsize,
-    total_connections: AtomicU64,
-    bytes_tx: AtomicU64,
-    bytes_rx: AtomicU64,
     max_connections: AtomicUsize,
     max_bytes_per_sec: AtomicU64,
-    next_allowed_ns: AtomicU64,
+    protocols: AtomicU8,
+    active_connections: CachePadded<AtomicUsize>,
+    total_connections: AtomicU64,
     last_seen_secs: AtomicU64,
+    bytes_tx: CachePadded<AtomicU64>,
+    bytes_rx: CachePadded<AtomicU64>,
+    next_allowed_ns: CachePadded<AtomicU64>,
 }
 
 impl UserStats {
     fn new(uuid: Arc<str>, limits: UserLimits) -> Self {
         Self {
             uuid,
-            protocols: AtomicU8::new(0),
-            active_connections: AtomicUsize::new(0),
-            total_connections: AtomicU64::new(0),
-            bytes_tx: AtomicU64::new(0),
-            bytes_rx: AtomicU64::new(0),
             max_connections: AtomicUsize::new(limits.max_connections.unwrap_or(0)),
             max_bytes_per_sec: AtomicU64::new(limits.max_bytes_per_sec.unwrap_or(0)),
-            next_allowed_ns: AtomicU64::new(0),
+            protocols: AtomicU8::new(0),
+            active_connections: CachePadded::new(AtomicUsize::new(0)),
+            total_connections: AtomicU64::new(0),
             last_seen_secs: AtomicU64::new(0),
+            bytes_tx: CachePadded::new(AtomicU64::new(0)),
+            bytes_rx: CachePadded::new(AtomicU64::new(0)),
+            next_allowed_ns: CachePadded::new(AtomicU64::new(0)),
         }
     }
 
@@ -209,7 +213,7 @@ impl UserStats {
             "Trojan" => PROTO_TROJAN,
             _ => 0,
         };
-        if bit != 0 {
+        if bit != 0 && (self.protocols.load(Ordering::Relaxed) & bit) == 0 {
             self.protocols.fetch_or(bit, Ordering::Relaxed);
         }
 

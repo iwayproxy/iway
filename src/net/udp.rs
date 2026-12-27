@@ -231,6 +231,14 @@ impl ProxyUdpSockets {
     }
 
     #[inline]
+    pub fn format_addr_for_socket(&self, addr: SocketAddr) -> SocketAddr {
+        match self {
+            Self::Dual(_) => map_for_dual_stack(addr),
+            Self::Split { .. } => unmap_ipv4_mapped(addr),
+        }
+    }
+
+    #[inline]
     pub fn try_send_to(&self, payload: &[u8], addr: SocketAddr) -> io::Result<usize> {
         let (sock, target) = self.send_target_or_err(addr)?;
         sock.try_send_to(payload, target)

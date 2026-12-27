@@ -393,6 +393,7 @@ impl OutboundAcl {
 pub struct OutboundAclSlot {
     acl: ArcSwap<OutboundAcl>,
     active: AtomicBool,
+    has_domain_rules: AtomicBool,
     install_lock: Mutex<()>,
 }
 
@@ -407,6 +408,7 @@ impl OutboundAclSlot {
         Self {
             acl: ArcSwap::from_pointee(OutboundAcl::default()),
             active: AtomicBool::new(false),
+            has_domain_rules: AtomicBool::new(false),
             install_lock: Mutex::new(()),
         }
     }
@@ -414,7 +416,10 @@ impl OutboundAclSlot {
     pub fn install(&self, acl: OutboundAcl) {
         let _guard = self.install_lock.lock();
         let active = !acl.is_permissive();
+        let has_domain_rules = !acl.blocked_domains.is_empty();
         self.acl.store(Arc::new(acl));
+        self.has_domain_rules
+            .store(has_domain_rules, Ordering::Release);
         self.active.store(active, Ordering::Release);
     }
 
@@ -427,8 +432,7 @@ impl OutboundAclSlot {
         (!acl.is_permissive()).then_some(acl)
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn allow_and_normalize_active(&self, addr: SocketAddr) -> Option<SocketAddr> {
         let acl = self.acl.load();
         if !acl.is_permissive() {
@@ -447,7 +451,7 @@ impl OutboundAclSlot {
 
     #[inline(always)]
     pub fn is_domain_blocked(&self, host: &str) -> bool {
-        if !self.active.load(Ordering::Acquire) {
+        if !self.has_domain_rules.load(Ordering::Acquire) {
             return false;
         }
         self.acl.load().is_domain_blocked(host)

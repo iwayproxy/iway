@@ -17,18 +17,20 @@ pub const UDP_BATCH_SIZE: usize = 64;
 mod imp {
     use super::UDP_BATCH_SIZE;
     use crate::net::util::retry_eintr;
-    use parking_lot::Mutex;
+    use std::cell::RefCell;
     use std::io;
     use std::mem::{MaybeUninit, size_of, zeroed};
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
     use std::os::fd::AsRawFd;
     use std::ptr::NonNull;
-    use std::sync::LazyLock;
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
 
-    const UDP_SLOT_SIZE: usize = u16::MAX as usize;
-    const MAX_POOLED_BATCHES: usize = 4;
+    /// 64 KiB aligned per-datagram slot (exact multiple of 64-byte cache line and 4 KiB page)
+    /// accommodating the largest possible UDP datagram (65,507 B payload) without odd-stride
+    /// misalignment. Thread-local memory upper bound: `UDP_BATCH_SIZE * UDP_SLOT_SIZE` = 4 MiB
+    /// per active Tokio worker thread (zero global mutex contention, zero `mmap`/`munmap` churn).
+    const UDP_SLOT_SIZE: usize = 64 * 1024;
 
     /// Heap-allocated `recvmmsg` buffers stored as `NonNull` raw pointers (not `Box`) so
     /// moving `BatchStorage` between pool and stack never triggers Rust `Box` `noalias`
@@ -123,8 +125,13 @@ mod imp {
         }
     }
 
-    static RECV_BATCH_POOL: LazyLock<Mutex<Vec<BatchStorage>>> =
-        LazyLock::new(|| Mutex::new(Vec::with_capacity(MAX_POOLED_BATCHES)));
+    thread_local! {
+        /// Per-worker-thread `recvmmsg` batch storage (max 1 × 4 MiB per active worker thread).
+        /// Because `UdpRecvBatch::drain_batches` is synchronous and never holds a batch across an
+        /// `.await`, a single thread-local slot handles 100% of wakeups with zero global lock
+        /// contention and zero `mmap`/`munmap` TLB shootdowns regardless of core count.
+        static TLS_RECV_BATCH: RefCell<Option<BatchStorage>> = const { RefCell::new(None) };
+    }
 
     /// Pooled batched UDP receive buffer checked out only while a socket is readable.
     pub struct UdpRecvBatch {
@@ -134,9 +141,10 @@ mod imp {
     impl UdpRecvBatch {
         #[inline]
         pub fn acquire() -> Self {
-            let storage = RECV_BATCH_POOL
-                .lock()
-                .pop()
+            let storage = TLS_RECV_BATCH
+                .try_with(|slot| slot.borrow_mut().take())
+                .ok()
+                .flatten()
                 .unwrap_or_else(BatchStorage::new);
             Self {
                 storage: Some(storage),
@@ -223,10 +231,12 @@ mod imp {
     impl Drop for UdpRecvBatch {
         fn drop(&mut self) {
             if let Some(storage) = self.storage.take() {
-                let mut pool = RECV_BATCH_POOL.lock();
-                if pool.len() < MAX_POOLED_BATCHES {
-                    pool.push(storage);
-                }
+                let _ = TLS_RECV_BATCH.try_with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(storage);
+                    }
+                });
             }
         }
     }

@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const INLINE_V4_CAP: usize = 15;
+const INLINE_V6_CAP: usize = 8;
 const LOCALHOST_V4_U32: u32 = u32::from_be_bytes([127, 0, 0, 1]);
 
 /// Cache-line-compact flat local IP tables; linear scan over 2–8 integers beats SipHash
@@ -144,6 +145,90 @@ fn publish_v4_fast(v4: &[u32]) {
     LOCAL_V4_FAST.publish(v4);
 }
 
+/// Seqlock-protected read-mostly non-loopback IPv6 interface table mirroring `LocalV4FastTable`
+/// so IPv6 UDP/TCP hot paths avoid `ArcSwap::load()` completely.
+#[repr(align(64))]
+struct LocalV6FastTable {
+    meta: AtomicU32,
+    addrs: [(AtomicU64, AtomicU64); INLINE_V6_CAP],
+}
+
+static LOCAL_V6_FAST: LocalV6FastTable = LocalV6FastTable::new();
+static LOCAL_V6_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+
+impl LocalV6FastTable {
+    const fn new() -> Self {
+        Self {
+            meta: AtomicU32::new(0),
+            addrs: [const { (AtomicU64::new(0), AtomicU64::new(1)) }; INLINE_V6_CAP],
+        }
+    }
+
+    fn publish(&self, v6: &[u128]) {
+        let mut non_loopback = [(0u64, 1u64); INLINE_V6_CAP];
+        let mut count = 0usize;
+        let mut overflow = false;
+        for &raw in v6 {
+            if Ipv6Addr::from(raw).is_loopback() {
+                continue;
+            }
+            if count >= INLINE_V6_CAP {
+                overflow = true;
+                break;
+            }
+            non_loopback[count] = ((raw >> 64) as u64, raw as u64);
+            count += 1;
+        }
+
+        let _guard = LOCAL_V6_PUBLISH_LOCK.lock();
+        let prev = self.meta.fetch_add(1 << 8, Ordering::AcqRel);
+        let odd_seq = (prev >> 8).wrapping_add(1);
+        if !overflow {
+            for (idx, (hi, lo)) in self.addrs.iter().enumerate() {
+                hi.store(non_loopback[idx].0, Ordering::Relaxed);
+                lo.store(non_loopback[idx].1, Ordering::Relaxed);
+            }
+        }
+        let next_state = if overflow {
+            u8::MAX as u32
+        } else {
+            (count as u32) + 1
+        };
+        let even_seq = odd_seq.wrapping_add(1) & 0x00FF_FFFF;
+        self.meta
+            .store((even_seq << 8) | next_state, Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn contains_fast(&self, ip: Ipv6Addr) -> Option<bool> {
+        let meta1 = self.meta.load(Ordering::Acquire);
+        let state = (meta1 & 0xFF) as u8;
+        if state == 0 || state == u8::MAX || ((meta1 >> 8) & 1) != 0 {
+            return None;
+        }
+        let count = (state - 1) as usize;
+        let raw = u128::from(ip);
+        let needle_hi = (raw >> 64) as u64;
+        let needle_lo = raw as u64;
+        let mut found = false;
+        for (hi, lo) in &self.addrs[..count.min(INLINE_V6_CAP)] {
+            if hi.load(Ordering::Relaxed) == needle_hi && lo.load(Ordering::Relaxed) == needle_lo {
+                found = true;
+                break;
+            }
+        }
+        fence(Ordering::Acquire);
+        if self.meta.load(Ordering::Relaxed) != meta1 {
+            return None;
+        }
+        Some(found)
+    }
+}
+
+fn publish_v6_fast(v6: &[u128]) {
+    LOCAL_V6_FAST.publish(v6);
+}
+
 struct LocalIpCache {
     ips: ArcSwap<LocalIpSet>,
     epoch: Instant,
@@ -154,6 +239,7 @@ impl LocalIpCache {
     fn new() -> Self {
         let initial = build_local_ips();
         publish_v4_fast(&initial.v4);
+        publish_v6_fast(&initial.v6);
         Self {
             ips: ArcSwap::from_pointee(initial),
             epoch: Instant::now(),
@@ -175,6 +261,7 @@ impl LocalIpCache {
             && let Some(fresh) = try_build_local_ips()
         {
             publish_v4_fast(&fresh.v4);
+            publish_v6_fast(&fresh.v6);
             self.ips.store(Arc::new(fresh));
         }
     }
@@ -207,9 +294,19 @@ fn is_local_v4_fast(ip: Ipv4Addr) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn is_local_v6_slow(ip: Ipv6Addr) -> bool {
+    let cache = &*LOCAL_IPS;
+    cache.ips.load().contains_v6(ip)
+}
+
 #[inline(always)]
 fn is_local_v6_fast(ip: Ipv6Addr) -> bool {
-    LOCAL_IPS.ips.load().contains_v6(ip)
+    match LOCAL_V6_FAST.contains_fast(ip) {
+        Some(found) => found,
+        None => is_local_v6_slow(ip),
+    }
 }
 
 fn push_unique<T: PartialEq>(vec: &mut Vec<T>, val: T) {
@@ -362,6 +459,43 @@ mod tests {
                 while !done_flag.load(Ordering::Relaxed) {
                     if let Some(hit) = tbl.contains_fast(ip_b) {
                         assert!(hit, "seqlock observed torn read missing persistent ip_b");
+                    }
+                }
+            }));
+        }
+
+        for i in 0..5_000 {
+            if i % 2 == 0 {
+                table.publish(&set_2);
+            } else {
+                table.publish(&set_1);
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        for handle in readers {
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn seqlock_v6_refresh_never_returns_false_negative_for_persistent_ip() {
+        let table = Arc::new(LocalV6FastTable::new());
+        let ip_a: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let ip_b: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let ip_c: Ipv6Addr = "2001:db8::3".parse().unwrap();
+        let set_1 = [u128::from(ip_a), u128::from(ip_b)];
+        let set_2 = [u128::from(ip_b), u128::from(ip_c)];
+        table.publish(&set_1);
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let tbl = Arc::clone(&table);
+            let done_flag = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                while !done_flag.load(Ordering::Relaxed) {
+                    if let Some(hit) = tbl.contains_fast(ip_b) {
+                        assert!(hit, "v6 seqlock observed torn read missing persistent ip_b");
                     }
                 }
             }));

@@ -489,7 +489,7 @@ async fn accept_loop(listener: TcpListener, ctx: Arc<TrojanAcceptContext>) -> Re
 
         debug!("[Trojan] Accepted connection from {}", peer_addr);
         let conn_ctx = Arc::clone(&ctx);
-        let conn_shutdown = ctx.shutdown.child_token();
+        let conn_shutdown = ctx.shutdown.clone();
         connections.spawn(async move {
             let _permit = permit;
             handle_connection(tcp_stream, peer_addr, conn_ctx, conn_shutdown).await;

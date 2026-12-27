@@ -482,17 +482,45 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
         }
     };
 
-    let ((), (), (), uni_result, bidi_result, datagram_result) = tokio::join!(
+    // Run `process_bidirectional` and `process_datagram` on independent child tasks so high-PPS
+    // UDP bursts never cross-poll `AcceptBi`/`AcceptUni` (`quinn::Connection::state.lock`) or
+    // serialize against TCP stream accepts. Abort both automatically if the parent task cancels.
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut bidi_task = AbortOnDrop(tokio::spawn({
+        let processor = Arc::clone(&ctx.processor);
+        let context = Arc::clone(&context);
+        let connection = Arc::clone(&connection);
+        async move { processor.process_bidirectional(context, connection).await }
+    }));
+    let mut datagram_task = AbortOnDrop(tokio::spawn({
+        let processor = Arc::clone(&ctx.processor);
+        let context = Arc::clone(&context);
+        let connection = Arc::clone(&connection);
+        async move { processor.process_datagram(context, connection).await }
+    }));
+
+    let ((), (), (), uni_result, bidi_join, datagram_join) = tokio::join!(
         shutdown_watcher,
         pre_auth_rx_guard,
         handshake_monitor,
         ctx.processor
             .process_uni(Arc::clone(&context), Arc::clone(&connection)),
-        ctx.processor
-            .process_bidirectional(Arc::clone(&context), Arc::clone(&connection)),
-        ctx.processor
-            .process_datagram(Arc::clone(&context), Arc::clone(&connection)),
+        &mut bidi_task.0,
+        &mut datagram_task.0,
     );
+    let bidi_result = match bidi_join {
+        Ok(res) => res,
+        Err(err) => Err(anyhow::anyhow!("TUIC bidirectional task failed: {err}")),
+    };
+    let datagram_result = match datagram_join {
+        Ok(res) => res,
+        Err(err) => Err(anyhow::anyhow!("TUIC datagram task failed: {err}")),
+    };
     context.close_all_sessions_async().await;
     for result in [uni_result, bidi_result, datagram_result] {
         if let Err(error) = result {

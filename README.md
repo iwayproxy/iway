@@ -38,9 +38,9 @@ Note:
   - Prefers hybrid `X25519MLKEM768` and `SECP256R1MLKEM768` key exchange ahead of classical ECDHE (`X25519`, `secp256r1`, `secp384r1`), and prioritizes `TLS13_AES_128_GCM_SHA256` ahead of `AES_256_GCM` and `ChaCha20-Poly1305` for maximum hardware AES-NI/VAES/ARMv8-Crypto throughput
   - Stateless rotating RFC 5077 session tickets (`Ticketer`) for Trojan TCP, stateful 4096-entry session cache for TUIC 0-RTT (RFC 8446 §8.1), and TLS 1.2 strictly disabled
 - **Linux High-Performance I/O (with automatic non-Linux fallbacks)**:
-  - Runtime-probed Linux `io_uring` data-plane engine (`[runtime].io_uring`, default `true`, `1024`-entry ring) using an `eventfd`-woken 0%-idle-CPU driver thread for batched `IORING_OP_SENDMSG` submissions across both Trojan UDP and TUIC native UDP bursts; automatically falls back if disabled, blocked by Docker/seccomp, or running on older kernels / non-Linux OSes
-  - Batched UDP `recvmmsg(2)` / `sendmmsg(2)` (up to 64 datagrams per syscall on Linux glibc & musl), `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` (16 MiB target with graceful fallback ladder), and pooled on-demand 64 KiB UDP receive buffers (`socket.readable().await`) cutting idle UDP association RAM by ~95%
-  - Zero-copy kernel-to-kernel Linux `splice(2)` forwarding (auto-negotiated up to `1 MiB` pooled pipes with `SPLICE_F_MOVE | SPLICE_F_NONBLOCK`, non-blocking `POLLOUT` pipe-slot probing for stall-free WAN backpressure, kTLS `SOL_TLS` control-record probing, and compiled-out telemetry counters in headless `--no-default-features` builds) for Trojan plaintext fallback and opt-in kTLS
+  - Opt-in runtime-probed Linux `io_uring` UDP engine (`[runtime].io_uring`, default `false`, `1024`-entry ring) using an `eventfd`-woken driver thread; by default direct per-worker `sendmmsg(2)` is used across both `Dual` and `Split` UDP sockets to avoid cross-thread hop overhead
+  - Batched UDP `recvmmsg(2)` / `sendmmsg(2)` (up to 64 datagrams per syscall on Linux glibc & musl), `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` (16 MiB target with graceful fallback ladder), and thread-local pooled 64 KiB UDP receive buffers (`socket.readable().await`) cutting idle UDP association RAM by ~95%
+  - Zero-copy kernel-to-kernel Linux `splice(2)` forwarding (lazily acquired `256 KiB` pooled pipes with cached `EPERM` ceiling, `SPLICE_F_MOVE | SPLICE_F_NONBLOCK`, 2-syscall steady-state draining + non-blocking `POLLOUT` pipe-slot probing on backpressure, kTLS `SOL_TLS` control-record probing, and compiled-out sharded telemetry counters in headless `--no-default-features` builds) for Trojan plaintext fallback and opt-in kTLS
   - Best-effort Linux kernel TCP BBR (`TCP_CONGESTION = "bbr"`), `TCP_QUICKACK`, `TCP_FASTOPEN`, and `TCP_USER_TIMEOUT = 60s` on TCP sockets while preserving kernel TCP buffer auto-tuning
 - **High-throughput, low-allocation data plane**:
   - `mimalloc` global allocator, tuned Tokio multi-thread runtime (`event_interval = 31`), static `ManagedServer` / `StagedReload` enum dispatch (zero `async-trait` boxing), compiled-out release `trace!` (`tracing/release_max_level_debug`, with unused `quinn`/`rustls` `log` bridges disabled), and fat-LTO release builds
@@ -119,7 +119,7 @@ src/
 │   ├── relay/                   # Bidirectional stream relays
 │   │   ├── mod.rs               # Half-close drain helpers & zero-copy TCP relay entry point
 │   │   ├── adaptive.rs          # Pooled AdaptiveCopyBuf & HalfCloseDrainTimer
-│   │   └── splice.rs            # Linux zero-copy splice(2) (1 MiB pooled pipes + kTLS control probing)
+│   │   └── splice.rs            # Linux zero-copy splice(2) (lazy 256 KiB pooled pipes + kTLS control probing)
 │   ├── tcp.rs                   # Dual-stack/SO_REUSEPORT listeners, TCP BBR/QUICKACK, & Happy Eyeballs
 │   ├── udp.rs                   # Tuned UDP socket binding & dual-stack proxy UDP sockets
 │   ├── udp_batch.rs             # Linux recvmmsg/sendmmsg UDP batching with cross-platform fallback
@@ -206,7 +206,7 @@ benches/
    auth_timeout = 10
    shutdown_grace_period = 5
    # upgrade_drain_timeout = 300 # Max seconds (1..=86400) an old supervised worker drains active TCP connections during a Monitor self-update
-   # io_uring = true # Auto-enabled on Linux 5.10+ for batched UDP sends (Trojan UDP + TUIC native UDP bursts; bounded queue with automatic fallback)
+   # io_uring = false # Opt-in Linux 5.10+ io_uring UDP send engine (default false; direct per-worker sendmmsg(2) is faster under multi-core load)
    # ktls = false # Opt-in Linux kTLS 1.3 offload (bare-metal hardware kTLS NICs only; userspace FastTlsStream direct aws-lc-rs engine is faster than software kTLS and supports in-place KeyUpdate)
 
    [monitor]

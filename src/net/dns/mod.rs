@@ -110,9 +110,19 @@ impl DnsResolver {
             return;
         }
         let key = normalize_host_key(host);
-        self.cache.entries.remove(key.as_ref());
+        self.cache.remove_entry(key.as_ref());
         self.cache.remove_negative(key.as_ref());
         self.bump_gen();
+    }
+
+    /// Seeds a positive cache entry directly (for deterministic offline tests/benchmarks).
+    #[doc(hidden)]
+    pub fn seed_cached_ips(&self, host: &str, ips: &[IpAddr]) {
+        if ips.is_empty() || parse_ip_literal_fast(host).is_some() {
+            return;
+        }
+        let key = normalize_host_key(host).into_owned();
+        self.cache.insert(key, Arc::from(ips), Instant::now());
     }
 
     /// Promotes `winning_ip` and its address family to the front for the remainder of the entry's TTL.
@@ -288,9 +298,7 @@ impl DnsResolver {
                 (lookup, None)
             } else {
                 drop(entry);
-                self.cache
-                    .entries
-                    .remove_if(key.as_ref(), |_, e| now >= e.stale_until);
+                self.cache.remove_entry_if_stale(key.as_ref(), now);
                 return None;
             }
         };
@@ -338,14 +346,14 @@ impl DnsResolver {
     }
 }
 
-const TLS_DNS_SLOTS: usize = 16;
+const TLS_DNS_SLOTS: usize = 32;
 const TLS_DNS_INLINE_KEY_LEN: usize = 64;
-const TLS_DNS_INLINE_IPS: usize = 4;
+const TLS_DNS_INLINE_IPS: usize = 8;
 const EMPTY_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
 /// Pure-`Copy` (no `Drop`) thread-local L1 DNS slot so Rust emits direct zero-overhead
 /// `const` TLS access without `LocalKey` destructor-guard overhead. Domains > 64 bytes or
-/// with > 4 resolved IPs transparently fall back to the owning `DnsResolver`.
+/// with > 8 resolved IPs transparently fall back to the owning `DnsResolver`.
 #[derive(Clone, Copy)]
 struct TlsDnsSlot {
     instance_id: u64,
@@ -920,5 +928,40 @@ mod tests {
             cache.lookup("stale-fail.example", stale_now + Duration::from_millis(50)),
             CacheLookup::Fresh(_)
         ));
+    }
+
+    #[test]
+    fn identical_ip_refresh_preserves_l1_generation_and_tracks_entry_count() {
+        let cache = DnsCache::new(Duration::from_secs(60), 16);
+        let t0 = Instant::now();
+        let ips_1: Arc<[IpAddr]> = Arc::from([
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 6)),
+        ]);
+        cache.insert("cdn.example".into(), Arc::clone(&ips_1), t0);
+        assert_eq!(cache.stats().entries, 1);
+        let gen_before = cache.generation.load(Ordering::Acquire);
+
+        // Re-inserting identical IPs (routine SWR refresh) must NOT bump generation.
+        cache.insert(
+            "cdn.example".into(),
+            Arc::clone(&ips_1),
+            t0 + Duration::from_secs(10),
+        );
+        assert_eq!(cache.generation.load(Ordering::Acquire), gen_before);
+        assert_eq!(cache.stats().entries, 1);
+
+        // Inserting changed IPs MUST bump generation so workers refresh L1 slots.
+        let ips_2: Arc<[IpAddr]> = Arc::from([IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99))]);
+        cache.insert("cdn.example".into(), ips_2, t0 + Duration::from_secs(20));
+        assert!(cache.generation.load(Ordering::Acquire) > gen_before);
+        assert_eq!(cache.stats().entries, 1);
+
+        cache.remove_entry("cdn.example");
+        assert_eq!(cache.stats().entries, 0);
     }
 }

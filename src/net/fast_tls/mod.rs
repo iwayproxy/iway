@@ -28,7 +28,7 @@ pub(crate) use handshake::{HandshakeBufs, encode_handshake_tls_data};
 pub use relay::relay_fast_tls;
 pub use stream::FastTlsStream;
 
-pub(super) const HANDSHAKE_RX_CAP: usize = 16 * 1024;
+pub(super) const HANDSHAKE_RX_CAP: usize = 20 * 1024;
 pub(super) const HANDSHAKE_TX_CAP: usize = 16 * 1024;
 pub(crate) const MAX_HANDSHAKE_BUF: usize = 64 * 1024;
 

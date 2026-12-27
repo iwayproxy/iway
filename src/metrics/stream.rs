@@ -131,6 +131,18 @@ impl BatchedByteCounter {
     }
 
     #[inline(always)]
+    pub(crate) fn has_user_rate_limit(&self) -> bool {
+        self.user.as_ref().is_some_and(|u| u.has_rate_limit())
+    }
+
+    #[inline(always)]
+    pub(crate) fn user_max_paced_chunk(&self, default_max: usize) -> usize {
+        self.user
+            .as_ref()
+            .map_or(default_max, |u| u.max_paced_chunk(default_max))
+    }
+
+    #[inline(always)]
     pub(crate) fn flush(&mut self) {
         if self.pending != 0 {
             self.flush_slow();

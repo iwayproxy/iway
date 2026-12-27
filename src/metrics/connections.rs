@@ -194,6 +194,7 @@ pub struct ClosedConnectionSnapshot {
     pub closed_uptime_secs: u64,
 }
 
+#[derive(Clone)]
 pub(super) struct ClosedConnectionRecord {
     id: u64,
     incoming_id: Option<u64>,
@@ -427,7 +428,7 @@ impl OutgoingConnEntry {
 }
 
 pub struct OutgoingConnGuard {
-    pub(super) metrics: Arc<ServerMetrics>,
+    pub(super) metrics: Option<Arc<ServerMetrics>>,
     pub(super) entry: Option<Arc<OutgoingConnEntry>>,
     pub(super) parent: Option<Arc<IncomingConnEntry>>,
 }
@@ -593,11 +594,11 @@ impl OutgoingConnGuard {
 
 impl Drop for OutgoingConnGuard {
     fn drop(&mut self) {
-        let Some(entry) = self.entry.take() else {
+        let (Some(entry), Some(metrics)) = (self.entry.take(), self.metrics.as_ref()) else {
             return;
         };
         let id = entry.id;
-        self.metrics.outgoing_connections.remove(&id);
+        metrics.outgoing_connections.remove(&id);
         if let Some(parent) = &self.parent {
             parent.active_streams.fetch_sub(1, Ordering::Relaxed);
         }
@@ -633,7 +634,7 @@ impl Drop for OutgoingConnGuard {
                     bytes_tx: owned.bytes_tx.into_inner(),
                     bytes_rx: owned.bytes_rx.into_inner(),
                     duration_ms: coarse_elapsed_ms(owned.started_coarse_ns, now_ns),
-                    closed_uptime_secs: coarse_elapsed_secs(self.metrics.started_coarse_ns, now_ns),
+                    closed_uptime_secs: coarse_elapsed_secs(metrics.started_coarse_ns, now_ns),
                 }
             }
             Err(shared) => {
@@ -665,11 +666,11 @@ impl Drop for OutgoingConnGuard {
                     bytes_tx: shared.bytes_tx.load(Ordering::Relaxed),
                     bytes_rx: shared.bytes_rx.load(Ordering::Relaxed),
                     duration_ms: coarse_elapsed_ms(shared.started_coarse_ns, now_ns),
-                    closed_uptime_secs: coarse_elapsed_secs(self.metrics.started_coarse_ns, now_ns),
+                    closed_uptime_secs: coarse_elapsed_secs(metrics.started_coarse_ns, now_ns),
                 }
             }
         };
-        self.metrics.push_closed_connection(record);
+        metrics.push_closed_connection(record);
     }
 }
 
@@ -794,6 +795,33 @@ impl ServerMetrics {
         }
     }
 
+    /// Lazy variant of [`Self::track_outgoing`] that skips formatting/allocating `client_addr`
+    /// and `target` strings (and skips `Arc<ServerMetrics>` cloning) when `detailed_tracking`
+    /// is disabled (e.g. headless / `--no-default-features` / `[monitor].enabled = false`).
+    #[inline]
+    pub fn track_outgoing_with<F, C, T, S>(
+        self: &Arc<Self>,
+        protocol: &'static str,
+        parent: Option<Arc<IncomingConnEntry>>,
+        build: F,
+    ) -> OutgoingConnGuard
+    where
+        F: FnOnce() -> (C, T, S),
+        C: Into<Arc<str>>,
+        T: Into<Cow<'static, str>>,
+        S: Into<Cow<'static, str>>,
+    {
+        if !self.detailed_tracking_enabled() {
+            return OutgoingConnGuard {
+                metrics: None,
+                entry: None,
+                parent: None,
+            };
+        }
+        let (client_addr, target, initial_state) = build();
+        self.track_outgoing(protocol, client_addr, target, initial_state, parent)
+    }
+
     #[inline]
     pub fn track_outgoing(
         self: &Arc<Self>,
@@ -805,7 +833,7 @@ impl ServerMetrics {
     ) -> OutgoingConnGuard {
         if !self.detailed_tracking_enabled() {
             return OutgoingConnGuard {
-                metrics: Arc::clone(self),
+                metrics: None,
                 entry: None,
                 parent: None,
             };
@@ -846,7 +874,7 @@ impl ServerMetrics {
         });
         self.outgoing_connections.insert(id, Arc::clone(&entry));
         OutgoingConnGuard {
-            metrics: Arc::clone(self),
+            metrics: Some(Arc::clone(self)),
             entry: Some(entry),
             parent,
         }
@@ -887,11 +915,14 @@ impl ServerMetrics {
         let incoming = finish_top_heap(incoming_heap, |e| e.snapshot(now_ns));
         let outgoing = snapshot_top_by_id(&self.outgoing_connections, |e| e.snapshot(now_ns));
 
+        // Copy closed records under the short lock, then format strings outside the lock so
+        // closing proxy workers never block behind snapshot formatting.
         let recent_closed = if self.recent_closed_count.load(Ordering::Acquire) == 0 {
             Vec::new()
         } else {
-            self.recent_closed
-                .lock()
+            let records: Vec<ClosedConnectionRecord> =
+                self.recent_closed.lock().iter().cloned().collect();
+            records
                 .iter()
                 .map(ClosedConnectionRecord::to_snapshot)
                 .collect()

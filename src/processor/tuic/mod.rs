@@ -18,7 +18,7 @@ use crate::authenticate::tuic::TuicAuthenticationManager;
 use crate::metrics::ClientEventKind;
 use crate::net::io_uring_engine::send_udp_batch_owned_with;
 use crate::net::udp_batch::UDP_BATCH_SIZE;
-use crate::net::util::{is_udp_unreachable_io_error, map_for_dual_stack};
+use crate::net::util::is_udp_unreachable_io_error;
 use crate::processor::outbound::{
     CachedUdpTarget, OutboundTarget, lookup_allowed_v4_fallback, resolve_cached_udp_target,
 };
@@ -96,11 +96,13 @@ impl TuicConnectionProcessor {
         });
         let auth_probe_slots = Arc::new(tokio::sync::Semaphore::new(4));
         let mut command_tasks = TaskGroup::new("TUIC unidirectional command");
+        let conn_closed = connection.closed();
+        tokio::pin!(conn_closed);
         loop {
             command_tasks.reap_ready();
             tokio::select! {
                 biased;
-                _ = connection.closed() => break,
+                _ = &mut conn_closed => break,
                 Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
                     command_tasks.log_result(result);
                 }
@@ -188,13 +190,15 @@ impl TuicConnectionProcessor {
         let mut burst: Vec<Bytes> = Vec::with_capacity(UDP_BATCH_SIZE);
         let mut send_batch: Vec<(SocketAddr, Bytes)> = Vec::with_capacity(UDP_BATCH_SIZE);
         let mut send_meta: Vec<TuicUdpBatchMeta> = Vec::with_capacity(UDP_BATCH_SIZE);
+        let conn_closed = connection.closed();
+        tokio::pin!(conn_closed);
 
         loop {
             command_tasks.reap_ready();
             burst.clear();
             let first = tokio::select! {
                 biased;
-                _ = connection.closed() => break,
+                _ = &mut conn_closed => break,
                 Some(result) = command_tasks.join_next(), if !command_tasks.is_empty() => {
                     command_tasks.log_result(result);
                     continue;
@@ -289,7 +293,7 @@ impl TuicConnectionProcessor {
                             continue;
                         }
                         let session = &cached_session.as_ref().expect("populated above").1;
-                        if session.dual_socket_if_ready().is_some() {
+                        if let Some((_, send_addr)) = session.batch_socket_if_ready(remote_addr) {
                             if let Some((cur_id, _, cur_remote)) = &batch_session
                                 && (*cur_id != fast.assoc_id
                                     || cur_remote.is_ipv6() != remote_addr.is_ipv6())
@@ -317,10 +321,7 @@ impl TuicConnectionProcessor {
                             } else if let Some((_, _, last_remote)) = &mut batch_session {
                                 *last_remote = remote_addr;
                             }
-                            send_batch.push((
-                                map_for_dual_stack(remote_addr),
-                                bytes.slice_ref(fast.payload),
-                            ));
+                            send_batch.push((send_addr, bytes.slice_ref(fast.payload)));
                             send_meta.push(TuicUdpBatchMeta {
                                 orig_remote: remote_addr,
                                 burst_idx,
@@ -680,13 +681,13 @@ async fn flush_tuic_udp_batch(
         send_meta.clear();
         return;
     }
-    let Some(dual) = session.dual_socket_if_ready() else {
+    let Some((sock, _)) = session.batch_socket_if_ready(last_remote) else {
         send_batch.clear();
         send_meta.clear();
         return;
     };
     let batch_pkts = send_batch.len() as u64;
-    match send_udp_batch_owned_with(dual, send_batch, use_io_uring).await {
+    match send_udp_batch_owned_with(sock, send_batch, use_io_uring).await {
         Ok(sent) => {
             let sent_u64 = sent as u64;
             session.record_tx_batch(last_remote, batch_pkts, sent_u64);
@@ -807,12 +808,22 @@ async fn handle_uni_stream(
         &uni_ctx.context,
         &uni_ctx.connection,
         &uni_ctx.app,
-        Command::read_body_from(header, recv_stream),
+        Command::read_body_from(header, &mut recv_stream),
     )
     .await
     else {
         return Ok(());
     };
+    // Perform a single non-blocking poll to consume an already-buffered stream FIN so
+    // `quinn::RecvStream::drop` sees `all_data_read == true` and does not queue a spurious
+    // `STOP_SENDING(0)` wire frame on every TUIC QUIC-mode UDP packet / Authenticate stream.
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut eof_buf = [0u8; 1];
+        let mut rb = tokio::io::ReadBuf::new(&mut eof_buf);
+        let _ =
+            tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut recv_stream), &mut cx, &mut rb);
+    }
     uni_ctx
         .command_processor
         .process(

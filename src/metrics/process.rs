@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -21,6 +22,7 @@ pub(super) struct ProcessHealthCache {
     rss_bytes: AtomicU64,
     open_fds: AtomicU64,
     fd_limit: AtomicU64,
+    refresh_in_flight: AtomicBool,
     refresh_lock: Mutex<()>,
 }
 
@@ -34,6 +36,7 @@ impl ProcessHealthCache {
             rss_bytes: AtomicU64::new(NONE_SENTINEL),
             open_fds: AtomicU64::new(NONE_SENTINEL),
             fd_limit: AtomicU64::new(NONE_SENTINEL),
+            refresh_in_flight: AtomicBool::new(false),
             refresh_lock: Mutex::new(()),
         }
     }
@@ -54,10 +57,32 @@ impl ProcessHealthCache {
     }
 
     #[inline(always)]
-    pub(super) fn snapshot_coarse(&self, now_ns: u64) -> ProcessHealthSnapshot {
+    pub(super) fn snapshot_coarse(self: &Arc<Self>, now_ns: u64) -> ProcessHealthSnapshot {
         let now_ms = coarse_elapsed_ms(self.epoch_ns, now_ns);
         let valid_until = self.valid_until_ms.load(Ordering::Acquire);
         if valid_until != 0 && now_ms < valid_until {
+            return self.read_cached();
+        }
+        // When invoked inside a Tokio runtime, offload blocking `/proc/self/fd` scanning to a
+        // blocking worker thread so high-FD servers never stall async proxy workers.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if self
+                .refresh_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let cache = Arc::clone(self);
+                handle.spawn_blocking(move || {
+                    struct ResetFlag<'a>(&'a AtomicBool);
+                    impl Drop for ResetFlag<'_> {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _reset = ResetFlag(&cache.refresh_in_flight);
+                    let _ = cache.refresh_slow(now_ms);
+                });
+            }
             return self.read_cached();
         }
         self.refresh_slow(now_ms)

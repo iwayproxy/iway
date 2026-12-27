@@ -176,6 +176,8 @@ impl ConnectProcessor {
         let incoming = context.incoming();
         let user_stats = context.user_stats();
         let mut relay_tasks = TaskGroup::new("TUIC TCP relay");
+        let conn_closed = connection.closed();
+        tokio::pin!(conn_closed);
         loop {
             relay_tasks.reap_ready();
             // Reap finished relays first and accept incoming streams WITHOUT hoarding permits
@@ -183,7 +185,7 @@ impl ConnectProcessor {
             // global `connection_tasks` pool.
             let (mut send, mut recv) = tokio::select! {
                 biased;
-                _ = connection.closed() => break,
+                _ = &mut conn_closed => break,
                 Some(result) = relay_tasks.join_next(), if !relay_tasks.is_empty() => {
                     relay_tasks.log_result(result);
                     continue;
@@ -278,14 +280,13 @@ where
         }
     };
 
-    let client_addr = outgoing_client_addr(cfg.incoming.as_ref(), remote);
-    let outgoing = cfg.app.metrics().track_outgoing(
-        "TUIC TCP",
-        client_addr,
-        connect.address().to_string(),
-        "Connecting",
-        cfg.incoming.clone(),
-    );
+    let outgoing = cfg
+        .app
+        .metrics()
+        .track_outgoing_with("TUIC TCP", cfg.incoming.clone(), || {
+            let client_addr = outgoing_client_addr(cfg.incoming.as_ref(), remote);
+            (client_addr, connect.address().to_string(), "Connecting")
+        });
 
     let Some(target) = OutboundTarget::from_tuic(connect.address()) else {
         cfg.app
@@ -572,12 +573,18 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
 ) -> Result<u64> {
     const COALESCE_MAX_BYTES: usize = 256 * 1024;
     const COALESCE_AVG_CHUNK_LIMIT: usize = 8 * 1024;
+    const RATE_LIMITED_CHUNK_BATCH: usize = 8;
     let mut chunks = [const { Bytes::new() }; QUIC_READ_CHUNK_BATCH];
     let mut coalesce = PooledCoalesceBuf(Vec::new());
     let mut total = 0u64;
 
     loop {
-        let Some(n) = quic_recv.read_chunks(&mut chunks).await? else {
+        let max_chunks = if counters.has_user_rate_limit() {
+            RATE_LIMITED_CHUNK_BATCH
+        } else {
+            QUIC_READ_CHUNK_BATCH
+        };
+        let Some(n) = quic_recv.read_chunks(&mut chunks[..max_chunks]).await? else {
             break;
         };
         if n == 0 {
@@ -593,15 +600,15 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
                 // slab so upstream TCP receives one contiguous `write(2)` instead of a 64-128
                 // descriptor `writev(2)` scatter-gather, while releasing Quinn's `Bytes` refs
                 // immediately so QUIC flow control advances even if TCP partially blocks.
+                coalesce.0.clear();
                 if coalesce.0.capacity() < batch_bytes {
                     if coalesce.0.capacity() == 0 {
                         coalesce.0 =
                             crate::net::relay::acquire_relay_buf(batch_bytes.max(64 * 1024));
                     } else {
-                        coalesce.0.reserve(batch_bytes - coalesce.0.len());
+                        coalesce.0.reserve(batch_bytes);
                     }
                 }
-                coalesce.0.clear();
                 for chunk in &mut chunks[..n] {
                     coalesce.0.extend_from_slice(chunk);
                     *chunk = Bytes::new();
@@ -680,11 +687,13 @@ async fn copy_tcp_to_quic_counted(
     mut counters: BatchedByteCounter,
     progress: &AtomicBool,
 ) -> Result<u64> {
+    use bytes::BufMut;
+
     const START_SLAB_CAPACITY: usize = 64 * 1024;
     const BULK_SLAB_CAPACITY: usize = 256 * 1024;
-    const MAX_SLAB_CAPACITY: usize = 1024 * 1024;
-    const MIN_READ_CAPACITY: usize = 64 * 1024;
-    const MAX_READ_CAPACITY: usize = 256 * 1024;
+    const MAX_SLAB_CAPACITY: usize = 512 * 1024;
+    const MIN_READ_CAP: usize = 64 * 1024;
+    const MAX_READ_CAP: usize = 128 * 1024;
 
     let mut pooled = PooledBytesMut::acquire(START_SLAB_CAPACITY);
     let buf = &mut pooled.0;
@@ -693,64 +702,33 @@ async fn copy_tcp_to_quic_counted(
     } else {
         START_SLAB_CAPACITY
     };
-    let mut min_read_capacity = if slab_capacity >= BULK_SLAB_CAPACITY {
-        MIN_READ_CAPACITY
+    let mut read_cap = if slab_capacity >= BULK_SLAB_CAPACITY {
+        MAX_READ_CAP
     } else {
-        START_SLAB_CAPACITY
+        MIN_READ_CAP
     };
     let mut total = 0u64;
-    let mut eof = false;
 
     loop {
-        if buf.capacity() < min_read_capacity {
-            buf.reserve(slab_capacity);
+        let capped_read = counters.user_max_paced_chunk(read_cap);
+        if buf.capacity() < capped_read {
+            buf.reserve(slab_capacity.max(capped_read));
         }
-        let space_before = buf.capacity() - buf.len();
-        let n = tcp_read.read_buf(buf).await?;
+        let n = tcp_read.read_buf(&mut buf.limit(capped_read)).await?;
         if n == 0 {
             break;
         }
-        // Only run speculative `try_read_buf` coalescing when the kernel filled our spare space
-        // or returned a small <= 16 KiB burst; when `read_buf` already returned a medium/large
-        // short read (`16 KiB < n < space_before`), the kernel recv buffer is already drained and
-        // an extra `try_read_buf` would only incur a guaranteed `EAGAIN` syscall and clear Tokio's
-        // READABLE readiness bit.
-        let mut pending_err = None;
-        if n >= space_before || n <= 16 * 1024 {
-            while buf.len() < min_read_capacity && buf.capacity() - buf.len() >= 16 * 1024 {
-                match tcp_read.as_ref().try_read_buf(buf) {
-                    Ok(0) => {
-                        eof = true;
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(err) => {
-                        pending_err = Some(err);
-                        break;
-                    }
-                }
-            }
-        }
-        let chunk_len = buf.len();
-        if chunk_len >= min_read_capacity {
+        if n >= read_cap {
             slab_capacity = (slab_capacity * 2).clamp(BULK_SLAB_CAPACITY, MAX_SLAB_CAPACITY);
-            min_read_capacity = (min_read_capacity * 2).clamp(MIN_READ_CAPACITY, MAX_READ_CAPACITY);
+            read_cap = MAX_READ_CAP;
         }
         let chunk = buf.split().freeze();
         quic_send.write_chunk(chunk).await?;
         progress.store(true, Ordering::Relaxed);
-        let delta = chunk_len as u64;
+        let delta = n as u64;
         counters.record_bulk(delta);
         counters.pace_user(delta).await;
         total += delta;
-        if let Some(err) = pending_err {
-            counters.flush();
-            return Err(err.into());
-        }
-        if eof {
-            break;
-        }
     }
 
     counters.flush();

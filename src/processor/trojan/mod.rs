@@ -471,14 +471,14 @@ impl TrojanConnectionProcessor {
         context: &RuntimeContext,
         shutdown: &CancellationToken,
     ) -> Result<Option<(TcpStream, OutgoingConnGuard, ActiveGuard)>> {
-        let client_addr = outgoing_client_addr(context.incoming.as_ref(), context.client_addr);
-        let outgoing = self.app.metrics().track_outgoing(
-            "Trojan TCP",
-            client_addr,
-            request.address.to_string(),
-            "Connecting",
-            context.incoming.clone(),
-        );
+        let outgoing =
+            self.app
+                .metrics()
+                .track_outgoing_with("Trojan TCP", context.incoming.clone(), || {
+                    let client_addr =
+                        outgoing_client_addr(context.incoming.as_ref(), context.client_addr);
+                    (client_addr, request.address.to_string(), "Connecting")
+                });
 
         let dial_ctx = TcpDialContext {
             protocol_label: "Trojan",

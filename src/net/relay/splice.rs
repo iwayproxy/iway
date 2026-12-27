@@ -1,19 +1,19 @@
 #[cfg(target_os = "linux")]
 mod splice_imp {
     use super::super::adaptive::{PooledRelayBuf, copy_one_way};
+    #[cfg(feature = "monitor")]
+    use crate::common::ShardedCounter;
     use crate::net::util::retry_eintr;
     use std::io;
     use std::mem::MaybeUninit;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    #[cfg(feature = "monitor")]
-    use std::sync::atomic::AtomicU64;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::{AsyncWriteExt, Interest};
 
     const SPLICE_COUNTER_FLUSH_BYTES: u64 = 256 * 1024;
-    const PIPE_MIN_FREE_BYTES: usize = 64 * 1024;
+    const PIPE_MIN_FREE_BYTES: usize = 32 * 1024;
     const PIPE_DEFAULT_CAP_BYTES: usize = 64 * 1024;
-    const PIPE_TARGET_SIZES: [libc::c_int; 4] = [1024 * 1024, 512 * 1024, 256 * 1024, 128 * 1024];
+    const PIPE_TARGET_SIZES: [libc::c_int; 2] = [256 * 1024, 128 * 1024];
     const PIPE_POOL_MAX_PER_THREAD: usize = 8;
     const SPLICE_COOP_BUDGET: u8 = 32;
     const SOL_TLS: libc::c_int = 282;
@@ -26,7 +26,11 @@ mod splice_imp {
     const TLS_ALERT_USER_CANCELED: u8 = 90;
 
     #[cfg(feature = "monitor")]
-    static SPLICE_BYTES: AtomicU64 = AtomicU64::new(0);
+    static SPLICE_BYTES: ShardedCounter = ShardedCounter::new();
+
+    /// Cached upper bound for `F_SETPIPE_SZ` learned on `EPERM` so restricted containers do
+    /// not repeat failed `fcntl` syscalls on every pipe allocation.
+    static MAX_ALLOWED_PIPE_SZ: AtomicUsize = AtomicUsize::new(256 * 1024);
 
     thread_local! {
         static SPLICE_PIPE_POOL: std::cell::RefCell<Vec<KernelPipe>> =
@@ -124,7 +128,7 @@ mod splice_imp {
     #[cfg(feature = "monitor")]
     #[inline]
     pub(in crate::net::relay) fn total_bytes() -> u64 {
-        SPLICE_BYTES.load(Ordering::Relaxed)
+        SPLICE_BYTES.load()
     }
 
     struct KernelPipe {
@@ -141,11 +145,15 @@ mod splice_imp {
             if ret < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // Negotiate the largest unprivileged pipe ring allowed by `/proc/sys/fs/pipe-max-size`
-            // (1 MiB on standard Linux kernels; gracefully steps down on restricted containers
-            // instead of failing `EPERM` and remaining stuck at 64 KiB).
+            // Target 256 KiB (64 pages = 16 full 16 KiB TLS records): keeps per-user Linux
+            // `fs.pipe-user-pages-soft` headroom 4x higher than 1 MiB pipes while caching any
+            // lower container ceiling on `EPERM` to avoid repeated failed `fcntl` syscalls.
+            let max_allowed = MAX_ALLOWED_PIPE_SZ.load(Ordering::Relaxed);
             let mut cap = 0usize;
             for target in PIPE_TARGET_SIZES {
+                if (target as usize) > max_allowed {
+                    continue;
+                }
                 // SAFETY: `fds[1]` is a valid pipe fd; `F_SETPIPE_SZ` returns new byte capacity.
                 let res = unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, target) };
                 if res > 0 {
@@ -161,6 +169,9 @@ mod splice_imp {
                 } else {
                     PIPE_DEFAULT_CAP_BYTES
                 };
+            }
+            if cap < max_allowed {
+                MAX_ALLOWED_PIPE_SZ.fetch_min(cap, Ordering::Relaxed);
             }
             Ok(Self {
                 // SAFETY: Both fds were freshly created by `pipe2`.
@@ -337,6 +348,9 @@ mod splice_imp {
     where
         F: Fn(u64),
     {
+        // Lazily acquire the kernel pipe only once `reader` becomes readable so idle upload
+        // halves on asymmetric downloads hold zero pipe FDs and zero kernel pipe pages.
+        reader.as_ref().readable().await?;
         let mut pipe = PooledPipe::acquire()?;
         let pipe_cap = pipe.cap();
         let mut buffered: usize = 0;
@@ -353,16 +367,17 @@ mod splice_imp {
                 let delta = *pending;
                 *pending = 0;
                 #[cfg(feature = "monitor")]
-                SPLICE_BYTES.fetch_add(delta, Ordering::Relaxed);
+                SPLICE_BYTES.add(delta);
                 on_bytes(delta);
             }
         };
 
         loop {
-            // 1. Continuously fill the 1 MiB kernel pipe from `reader` whenever free space is
-            //    available — even while `writer` is temporarily backpressured on WAN ACKs — so
-            //    Linux `tcp_rcv_space_adjust` grows upstream `rwnd` to full BDP and kTLS TX
-            //    receives multi-page batches that pack into full 16 KiB TLS 1.3 records.
+            // 1. Pull available bytes from `reader` into the kernel pipe.
+            //    - When `writer` is NOT backpressured, break after the first successful splice
+            //      and drain immediately to `writer` (2 syscalls/burst instead of 5).
+            //    - When `writer` IS backpressured on WAN ACKs, keep filling the 256 KiB pipe
+            //      so upstream `rwnd` stays open and kTLS TX packs full 16 KiB TLS records.
             if !eof && !defer_probe && !read_blocked && !pipe_read_stalled {
                 let r_sock = reader.as_ref();
                 while buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= pipe_cap {
@@ -370,7 +385,7 @@ mod splice_imp {
                     let max_pull = user_pace.map_or(base_pull, |u| u.max_paced_chunk(base_pull));
                     // Only call `r_sock.try_io(Interest::READABLE, ...)` when the pipe is empty
                     // (`buffered == 0`). When `buffered > 0`, Linux pipe page slots can be full
-                    // from many small TCP packets while `buffered < pipe_cap - 64 KiB`; passing
+                    // from many small TCP packets while `buffered < pipe_cap - 32 KiB`; passing
                     // that `EAGAIN` through `try_io` would falsely clear `r_sock`'s `EPOLLET`
                     // READABLE readiness bit and deadlock after the pipe drains.
                     let splice_res = if buffered == 0 {
@@ -399,6 +414,9 @@ mod splice_imp {
                             buffered += n;
                             pipe.is_empty = false;
                             progress.store(true, Ordering::Relaxed);
+                            if !write_blocked {
+                                break;
+                            }
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                             if buffered == 0 {
