@@ -1,10 +1,17 @@
 .git
 .github
+.cargo
 .DS_Store
+.vscode
+.idea
 target/
 logs/
+deploy/
+docs/
 *.log
 *.prof
 *.bak
+*.md
+config.toml
 server.crt
 server.key

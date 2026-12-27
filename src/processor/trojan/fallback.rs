@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::metrics::{CountingStream, OutgoingConnGuard};
 use crate::net::relay::drain_with_idle_timeout;
@@ -17,6 +17,11 @@ const FALLBACK_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum idle duration (no bytes transferred in either direction) for an active fallback
 /// relay so keep-alive probes from unauthenticated peers cannot hold slots indefinitely.
 const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard upper bound on total wall-clock duration for an unauthenticated fallback connection
+/// so trickle probes cannot hold slots indefinitely by sending 1 byte every 59s.
+const FALLBACK_MAX_DURATION: Duration = Duration::from_secs(120);
+/// Relay buffer size for unauthenticated fallback connections (64 KiB vs 512 KiB for proxy).
+const FALLBACK_RELAY_BUFFER_SIZE: usize = 64 * 1024;
 
 struct ProgressTrackedStream<'a, S> {
     inner: S,
@@ -73,28 +78,31 @@ pub(crate) async fn handle_plaintext_fallback_tracked(
     let mut fallback_stream =
         connect_fallback(&mut client_stream, fallback_addr, connect_timeout, outgoing).await?;
     let progress = AtomicBool::new(false);
-    let relay_res = drain_with_idle_timeout(
-        crate::net::relay::relay_tcp_zero_copy(
-            &mut client_stream,
-            &mut fallback_stream,
-            |n| {
-                progress.store(true, Ordering::Relaxed);
-                if let Some(guard) = outgoing {
-                    guard.add_tx(n);
-                }
-            },
-            |n| {
-                progress.store(true, Ordering::Relaxed);
-                if let Some(guard) = outgoing {
-                    guard.add_rx(n);
-                }
-            },
+    if let Ok(Some(res)) = tokio::time::timeout(
+        FALLBACK_MAX_DURATION,
+        drain_with_idle_timeout(
+            crate::net::relay::relay_tcp_zero_copy(
+                &mut client_stream,
+                &mut fallback_stream,
+                |n| {
+                    progress.store(true, Ordering::Relaxed);
+                    if let Some(guard) = outgoing {
+                        guard.add_tx(n);
+                    }
+                },
+                |n| {
+                    progress.store(true, Ordering::Relaxed);
+                    if let Some(guard) = outgoing {
+                        guard.add_rx(n);
+                    }
+                },
+            ),
+            &progress,
+            FALLBACK_IDLE_TIMEOUT,
         ),
-        &progress,
-        FALLBACK_IDLE_TIMEOUT,
     )
-    .await;
-    if let Some(res) = relay_res {
+    .await
+    {
         res?;
     }
     debug!("[Trojan] Plaintext fallback connection closed");
@@ -125,10 +133,17 @@ where
             inner: CountingStream::for_outgoing(fallback_stream, guard),
             progress: &progress,
         };
-        drain_with_idle_timeout(
-            crate::net::relay::relay_tcp(&mut client_stream, &mut tracked, 512 * 1024),
-            &progress,
-            FALLBACK_IDLE_TIMEOUT,
+        tokio::time::timeout(
+            FALLBACK_MAX_DURATION,
+            drain_with_idle_timeout(
+                crate::net::relay::relay_tcp(
+                    &mut client_stream,
+                    &mut tracked,
+                    FALLBACK_RELAY_BUFFER_SIZE,
+                ),
+                &progress,
+                FALLBACK_IDLE_TIMEOUT,
+            ),
         )
         .await
     } else {
@@ -136,14 +151,21 @@ where
             inner: fallback_stream,
             progress: &progress,
         };
-        drain_with_idle_timeout(
-            crate::net::relay::relay_tcp(&mut client_stream, &mut tracked, 512 * 1024),
-            &progress,
-            FALLBACK_IDLE_TIMEOUT,
+        tokio::time::timeout(
+            FALLBACK_MAX_DURATION,
+            drain_with_idle_timeout(
+                crate::net::relay::relay_tcp(
+                    &mut client_stream,
+                    &mut tracked,
+                    FALLBACK_RELAY_BUFFER_SIZE,
+                ),
+                &progress,
+                FALLBACK_IDLE_TIMEOUT,
+            ),
         )
         .await
     };
-    if let Some(res) = relay_res {
+    if let Ok(Some(res)) = relay_res {
         res?;
     }
     debug!("[Trojan] Fallback connection closed");
@@ -186,7 +208,7 @@ async fn connect_fallback<S: AsyncRead + AsyncWrite + Unpin>(
             if let Some(guard) = outgoing {
                 guard.mark_failed(format!("{error:#}"));
             }
-            warn!(
+            debug!(
                 "[Trojan] Failed to connect to fallback server {}: {:#}",
                 fallback_addr, error
             );

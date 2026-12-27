@@ -64,6 +64,7 @@ struct UdpSessionInner {
     user: Option<Arc<UserStats>>,
     outbound_bind: Option<Arc<OutboundBindConfig>>,
     _session_guard: Option<ActiveGuard>,
+    global_semaphore: Option<Arc<tokio::sync::Semaphore>>,
     global_permit: Mutex<Option<OwnedSemaphorePermit>>,
     recv_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -137,6 +138,7 @@ impl UdpSession {
                 user: None,
                 outbound_bind: None,
                 _session_guard: session_guard,
+                global_semaphore: None,
                 global_permit: Mutex::new(None),
                 recv_tasks: Mutex::new(Vec::new()),
             }),
@@ -161,11 +163,6 @@ impl UdpSession {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.registry = Some(registry);
         }
-        self
-    }
-
-    pub(crate) fn with_global_permit(self, permit: OwnedSemaphorePermit) -> Self {
-        *self.inner.global_permit.lock() = Some(permit);
         self
     }
 
@@ -329,6 +326,36 @@ impl UdpSession {
         }
     }
 
+    pub fn with_global_semaphore(mut self, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.global_semaphore = Some(semaphore);
+        }
+        self
+    }
+
+    #[inline]
+    pub fn has_sockets(&self) -> bool {
+        self.inner.sockets.initialized()
+    }
+
+    /// Acquires the global UDP session permit lazily when this session binds OS sockets.
+    pub(crate) fn try_acquire_global_permit(&self) -> anyhow::Result<()> {
+        if let Some(slots) = &self.inner.global_semaphore {
+            let mut guard = self.inner.global_permit.lock();
+            if guard.is_none() {
+                let permit = Arc::clone(slots).try_acquire_owned().map_err(|_| {
+                    debug!(
+                        associate_id = self.inner.assoc_id,
+                        "Global TUIC UDP association session limit reached"
+                    );
+                    anyhow::anyhow!("Global TUIC UDP association session limit reached")
+                })?;
+                *guard = Some(permit);
+            }
+        }
+        Ok(())
+    }
+
     pub fn touch_if_active(&self, now: Instant, timeout: Duration) -> bool {
         !self.is_closed() && self.inner.activity.touch_if_active_with_slack(now, timeout)
     }
@@ -451,13 +478,22 @@ async fn init_persistent_sockets(
     relay_mode: UdpRelayMode,
     connection: Arc<Connection>,
 ) -> anyhow::Result<ProxyUdpSockets> {
+    // Acquire the global UDP session slot lazily only when the session actually binds OS
+    // sockets so uninitialized fragment-only sessions cannot exhaust global UDP capacity.
+    session.try_acquire_global_permit()?;
     let default_bind = OutboundBindConfig::default();
     let bind = session
         .inner
         .outbound_bind
         .as_deref()
         .unwrap_or(&default_bind);
-    let sockets = bind_proxy_udp_sockets_with_bind(UDP_PROXY_SOCKET_BUF_BYTES, bind)?;
+    let sockets = match bind_proxy_udp_sockets_with_bind(UDP_PROXY_SOCKET_BUF_BYTES, bind) {
+        Ok(s) => s,
+        Err(err) => {
+            session.inner.global_permit.lock().take();
+            return Err(err.into());
+        }
+    };
     let mut handles = Vec::new();
     sockets.for_each_socket(|socket| {
         handles.push(tokio::spawn(run_udp_recv_loop(
@@ -681,6 +717,13 @@ async fn run_udp_recv_loop(
         if let Err(error) = drain_res {
             if is_transient_udp_recv_error(&error) {
                 debug!("Ignoring transient TUIC UDP recv error for assoc_id={assoc_id}: {error}");
+                if crate::net::util::is_non_draining_udp_recv_error(&error) {
+                    tokio::select! {
+                        biased;
+                        _ = session.inner.cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
             } else {
                 debug!("TUIC UDP socket recv error for assoc_id={assoc_id}: {error}");
                 fatal = true;

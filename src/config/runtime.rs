@@ -12,7 +12,7 @@ pub(crate) const DEFAULT_MAX_CONCURRENT_DATAGRAMS_PER_CONNECTION: usize = 512;
 pub(crate) const DEFAULT_MAX_TUIC_CONNECTIONS: usize = 1024;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct UdpSessionConfig {
     session_timeout: u64,
     socket_timeout: u64,
@@ -78,7 +78,7 @@ impl UdpSessionConfig {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
     pub(super) worker_threads: Option<usize>,
     max_connection_tasks: usize,

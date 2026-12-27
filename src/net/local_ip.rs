@@ -76,9 +76,11 @@ impl LocalV4FastTable {
         }
 
         let _guard = LOCAL_V4_PUBLISH_LOCK.lock();
-        // Advance upper 24-bit sequence counter to odd (write in progress). `AcqRel` prevents
-        // subsequent `addrs` stores from reordering before the odd sequence publication.
+        // Advance upper 24-bit sequence counter to odd (write in progress), followed by a
+        // release fence so subsequent `Relaxed` stores to `self.addrs` cannot be reordered
+        // ahead of the odd-sequence store on weakly ordered architectures (ARMv8).
         let prev = self.meta.fetch_add(1 << 8, Ordering::AcqRel);
+        fence(Ordering::Release);
         let odd_seq = (prev >> 8).wrapping_add(1);
         if !overflow {
             for (idx, slot) in self.addrs.iter().enumerate() {
@@ -182,6 +184,7 @@ impl LocalV6FastTable {
 
         let _guard = LOCAL_V6_PUBLISH_LOCK.lock();
         let prev = self.meta.fetch_add(1 << 8, Ordering::AcqRel);
+        fence(Ordering::Release);
         let odd_seq = (prev >> 8).wrapping_add(1);
         if !overflow {
             for (idx, (hi, lo)) in self.addrs.iter().enumerate() {

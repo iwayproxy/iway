@@ -48,7 +48,10 @@ impl Address {
         match self {
             Address::Socket(SocketAddr::V4(_)) => 1 + 4 + 2,
             Address::Socket(SocketAddr::V6(_)) => 1 + 16 + 2,
-            Address::Domain(domain, _) => 1 + 1 + truncated_domain_len(domain) + 2,
+            Address::Domain(domain, _) => {
+                let len = truncated_domain_len(domain);
+                if len == 0 { 1 } else { 1 + 1 + len + 2 }
+            }
             Address::None => 1,
         }
     }

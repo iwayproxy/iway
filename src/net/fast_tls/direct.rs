@@ -30,6 +30,12 @@ const ALERT_CLOSE_NOTIFY: [u8; 2] = [1, 0];
 /// Maximum peer-requested `KeyUpdate` replies queued without draining `tx_cipher`,
 /// preventing unthrottled OOM / HKDF-CPU exhaustion from a stalled-reader peer.
 const MAX_UNFLUSHED_KEY_UPDATES: u8 = 8;
+/// Maximum consecutive peer `KeyUpdate` messages (including `update_not_requested`) without
+/// receiving any non-empty application data, preventing pre-auth HKDF CPU starvation.
+const MAX_CONSECUTIVE_KEY_UPDATES: u16 = 32;
+/// Maximum consecutive non-data records (control records or 0-length application-data records)
+/// without receiving any non-empty application data.
+const MAX_CONSECUTIVE_NON_DATA_RECORDS: u16 = 64;
 /// Hard ceiling on pending `tx_cipher` bytes (matches `TLS_SLAB_POOL_MAX_CAP`).
 const MAX_TX_CIPHER_BYTES: usize = 1024 * 1024;
 
@@ -101,6 +107,8 @@ pub(super) struct DirectTlsEngine {
     negotiated_cipher: Option<CipherSuite>,
     pending_hs: Vec<u8>,
     unflushed_key_updates: u8,
+    consecutive_key_updates: u16,
+    consecutive_non_data_records: u16,
 }
 
 impl DirectTlsEngine {
@@ -148,6 +156,8 @@ impl DirectTlsEngine {
             negotiated_cipher,
             pending_hs: Vec::new(),
             unflushed_key_updates: 0,
+            consecutive_key_updates: 0,
+            consecutive_non_data_records: 0,
         }))
     }
 
@@ -375,6 +385,36 @@ impl DirectTlsEngine {
 
     #[cold]
     #[inline(never)]
+    fn note_non_data_record(&mut self) -> io::Result<()> {
+        self.consecutive_non_data_records = self.consecutive_non_data_records.saturating_add(1);
+        if self.consecutive_non_data_records > MAX_CONSECUTIVE_NON_DATA_RECORDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Too many consecutive non-data TLS 1.3 records",
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn check_app_data_record(&mut self, plain_len: usize) -> io::Result<()> {
+        if !self.pending_hs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS 1.3 application data interleaved with fragmented handshake message",
+            ));
+        }
+        if plain_len > 0 {
+            self.consecutive_key_updates = 0;
+            self.consecutive_non_data_records = 0;
+            Ok(())
+        } else {
+            self.note_non_data_record()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     fn handle_control_record(
         &mut self,
         inner_type: u8,
@@ -386,6 +426,12 @@ impl DirectTlsEngine {
     ) -> io::Result<()> {
         match inner_type {
             CONTENT_TYPE_ALERT => {
+                if !self.pending_hs.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TLS 1.3 alert interleaved with fragmented handshake message",
+                    ));
+                }
                 if payload.len() != 2 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -398,7 +444,7 @@ impl DirectTlsEngine {
                     Ok(())
                 } else if level == TLS_ALERT_LEVEL_WARNING && desc == TLS_ALERT_USER_CANCELED {
                     // RFC 8446 §6.1: `user_canceled` warning alert MUST be ignored.
-                    Ok(())
+                    self.note_non_data_record()
                 } else {
                     Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -407,9 +453,17 @@ impl DirectTlsEngine {
                 }
             }
             CONTENT_TYPE_HANDSHAKE => {
+                self.note_non_data_record()?;
                 let (rotate_rx, reply_key_update) =
                     parse_post_handshake_control(&mut self.pending_hs, payload)?;
                 if rotate_rx {
+                    self.consecutive_key_updates = self.consecutive_key_updates.saturating_add(1);
+                    if self.consecutive_key_updates > MAX_CONSECUTIVE_KEY_UPDATES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Too many consecutive TLS 1.3 KeyUpdate messages",
+                        ));
+                    }
                     self.rotate_rx_keys()?;
                 }
                 if reply_key_update {
@@ -568,6 +622,7 @@ impl DirectTlsEngine {
 
                 let (inner_type, plain_len) = Self::strip_inner_plaintext(out_slot)?;
                 if inner_type == CONTENT_TYPE_APPLICATION_DATA {
+                    self.check_app_data_record(plain_len)?;
                     written += plain_len;
                 } else {
                     self.handle_control_record(
@@ -605,6 +660,7 @@ impl DirectTlsEngine {
                 let (inner_type, plain_len) = Self::strip_inner_plaintext(decrypted)?;
                 *rx_pos += TLS_HEADER_LEN + rec_len;
                 if inner_type == CONTENT_TYPE_APPLICATION_DATA {
+                    self.check_app_data_record(plain_len)?;
                     let payload = &rx_cipher[body_start..body_start + plain_len];
                     let take = payload.len().min(dst.len());
                     dst[..take].copy_from_slice(&payload[..take]);
@@ -680,6 +736,7 @@ impl DirectTlsEngine {
             *rx_pos += TLS_HEADER_LEN + rec_len;
 
             if inner_type == CONTENT_TYPE_APPLICATION_DATA {
+                self.check_app_data_record(plain_len)?;
                 let payload = &rx_cipher[body_start..body_start + plain_len];
                 let take = payload.len().min(buf.remaining());
                 if take > 0 {
@@ -712,13 +769,21 @@ impl DirectTlsEngine {
 }
 
 /// Parses a post-handshake TLS 1.3 handshake record (such as `KeyUpdate`), enforcing RFC 8446
-/// §5.1 key-boundary alignment: a `KeyUpdate` must end cleanly at the record boundary with no
-/// trailing handshake bytes from the same record.
+/// §5.1 framing and key-boundary alignment: empty handshake fragments are rejected, invalid
+/// message headers are rejected eagerly without buffering, and a `KeyUpdate` must end cleanly at
+/// the record boundary with no trailing handshake bytes from the same record.
 fn parse_post_handshake_control(
     pending_hs: &mut Vec<u8>,
     payload: &[u8],
 ) -> io::Result<(bool, bool)> {
-    if pending_hs.len() + payload.len() > 4096 {
+    // RFC 8446 §5.1: Implementations MUST NOT send zero-length fragments of Handshake types.
+    if payload.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Empty TLS 1.3 handshake record",
+        ));
+    }
+    if pending_hs.len() + payload.len() > 5 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Post-handshake TLS 1.3 control message too large",
@@ -730,6 +795,25 @@ fn parse_post_handshake_control(
         pending_hs.extend_from_slice(payload);
         pending_hs
     };
+    if slice[0] != HANDSHAKE_KEY_UPDATE {
+        let msg_type = slice[0];
+        pending_hs.clear();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Unexpected post-handshake TLS 1.3 message type {msg_type}"),
+        ));
+    }
+    if slice.len() >= 4 {
+        let msg_len =
+            ((slice[1] as usize) << 16) | ((slice[2] as usize) << 8) | (slice[3] as usize);
+        if msg_len != 1 {
+            pending_hs.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid TLS 1.3 KeyUpdate length {msg_len}"),
+            ));
+        }
+    }
     let mut pos = 0usize;
     let mut rotate_rx = false;
     let mut reply_key_update = false;
@@ -744,12 +828,14 @@ fn parse_post_handshake_control(
         let body = &slice[pos + 4..pos + 4 + msg_len];
         pos += 4 + msg_len;
         if msg_type != HANDSHAKE_KEY_UPDATE || body.len() != 1 || body[0] > 1 {
+            pending_hs.clear();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unexpected post-handshake TLS 1.3 message type {msg_type}"),
             ));
         }
         if rotate_rx {
+            pending_hs.clear();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Multiple TLS 1.3 KeyUpdate messages coalesced in one record",
@@ -802,6 +888,48 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn post_handshake_control_enforces_rfc8446_framing() {
+        let mut pending = Vec::new();
+        // RFC 8446 §5.1: empty handshake fragments MUST be rejected.
+        assert_eq!(
+            parse_post_handshake_control(&mut pending, &[])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Unexpected message type must be rejected immediately on first byte without buffering.
+        assert_eq!(
+            parse_post_handshake_control(&mut pending, &[4])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(pending.is_empty());
+
+        // Invalid KeyUpdate length header must be rejected eagerly before body arrives.
+        assert_eq!(
+            parse_post_handshake_control(&mut pending, &[HANDSHAKE_KEY_UPDATE, 0, 0, 2])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(pending.is_empty());
+
+        // Split valid 5-byte KeyUpdate across two records succeeds when not interleaved.
+        assert_eq!(
+            parse_post_handshake_control(&mut pending, &[HANDSHAKE_KEY_UPDATE, 0, 0]).unwrap(),
+            (false, false)
+        );
+        assert_eq!(pending.len(), 3);
+        assert_eq!(
+            parse_post_handshake_control(&mut pending, &[1, 0]).unwrap(),
+            (true, false)
+        );
         assert!(pending.is_empty());
     }
 }

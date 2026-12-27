@@ -1,8 +1,8 @@
 [package]
 name = "iway"
-version = "4.8.4"
+version = "4.9.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.97"
 license = "MIT"
 
 [features]
@@ -41,7 +41,7 @@ quinn = { version = "0.11.12", default-features = false, features = [
 quinn-proto = { version = "0.11.12", default-features = false }
 # Must stay on the same semver major version as `quinn`'s `quinn-udp` dependency so trait types
 # match and `fast-apple-datapath` feature unification applies to `quinn`.
-quinn-udp = { version = "0.5.16", features = ["fast-apple-datapath"] }
+quinn-udp = { version = "0.5.16", default-features = false, features = ["fast-apple-datapath"] }
 socket2 = "0.6.7"
 rustls = { version = "0.23.40", default-features = false, features = [
     "aws_lc_rs",
@@ -52,17 +52,20 @@ aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sy
 uuid = "1.27.0"
 serde = { version = "1.0.228", features = ["derive"] }
 toml = "1.1.2"
-sha2 = "0.11.3"
+sha2 = { version = "0.11.3", default-features = false }
 
 arc-swap = "1.5"
 
-tracing = { version = "0.1.45", features = ["release_max_level_debug"] }
+tracing = { version = "0.1.45", default-features = false, features = [
+    "std",
+    "release_max_level_debug",
+] }
 tracing-subscriber = "0.3.24"
 tracing-appender = "0.2.6"
 
 zeroize = { version = "1.6", features = ["derive"] }
 subtle = "2.5"
-parking_lot = "0.13.0"
+parking_lot = "0.12"
 if-addrs = "0.16.0"
 
 time = { version = "0.3", features = ["local-offset"] }
@@ -77,8 +80,6 @@ tokio-stream = { version = "0.1", optional = true, default-features = false, fea
 ] }
 reqwest = { version = "0.12", optional = true, default-features = false, features = [
     "rustls-tls-webpki-roots-no-provider",
-    "json",
-    "stream",
 ] }
 mimalloc = "0.1"
 

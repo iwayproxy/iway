@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, watch};
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::common::FxBuildHasher;
 use crate::config::UdpSessionConfig;
@@ -243,20 +243,31 @@ impl RuntimeContext {
 
         // Reap expired sessions (including uninitialized fragment-only sessions that never
         // spawned a recv loop) whenever the table grows beyond a small floor or hits its cap.
+        const MAX_UNINITIALIZED_UDP_SESSIONS: usize = 32;
         let session_count = self.udp_sessions.len();
-        if session_count >= self.udp.max_sessions || session_count >= 16 {
+        let uninitialized_count = || {
+            self.udp_sessions
+                .iter()
+                .filter(|entry| !entry.value().has_sockets())
+                .count()
+        };
+        if session_count >= self.udp.max_sessions
+            || session_count >= 16
+            || uninitialized_count() >= MAX_UNINITIALIZED_UDP_SESSIONS
+        {
             self.udp_sessions.retain(|_, session| {
                 if session.is_expired(now, self.udp.session_timeout) {
                     session.close();
                     false
                 } else {
+                    session.expire_fragments(now);
                     true
                 }
             });
         }
 
         if self.udp_sessions.len() >= self.udp.max_sessions {
-            warn!(
+            debug!(
                 associate_id,
                 max_sessions = self.udp.max_sessions,
                 "TUIC UDP association session limit reached"
@@ -264,19 +275,14 @@ impl RuntimeContext {
             anyhow::bail!("TUIC UDP association session limit reached");
         }
 
-        let global_permit = match &self.global_udp_sessions {
-            Some(slots) => match Arc::clone(slots).try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => {
-                    warn!(
-                        associate_id,
-                        "Global TUIC UDP association session limit reached"
-                    );
-                    anyhow::bail!("Global TUIC UDP association session limit reached");
-                }
-            },
-            None => None,
-        };
+        if uninitialized_count() >= MAX_UNINITIALIZED_UDP_SESSIONS {
+            debug!(
+                associate_id,
+                max_uninitialized = MAX_UNINITIALIZED_UDP_SESSIONS,
+                "TUIC uninitialized fragment-only UDP session limit reached"
+            );
+            anyhow::bail!("TUIC uninitialized UDP session limit reached");
+        }
 
         let mut session = UdpSession::with_metrics(
             self.udp.max_reassembly_bytes,
@@ -289,11 +295,30 @@ impl RuntimeContext {
         .with_user(self.user_stats())
         .with_outbound_bind(self.app.as_ref().map(|a| a.outbound_bind()))
         .with_registry(Arc::downgrade(&self.udp_sessions));
-        if let Some(permit) = global_permit {
-            session = session.with_global_permit(permit);
+        if let Some(slots) = &self.global_udp_sessions {
+            session = session.with_global_semaphore(Arc::clone(slots));
         }
         self.udp_sessions.insert(associate_id, session.clone());
         Ok(session)
+    }
+
+    /// Reaps expired UDP sessions (including uninitialized fragment-only sessions that never
+    /// spawned a recv loop) and expires stale reassembly fragments on active sessions.
+    pub fn reap_expired_sessions(&self) {
+        if self.udp_sessions.is_empty() {
+            return;
+        }
+        let _gate = self.session_gate.lock();
+        let now = Instant::now();
+        self.udp_sessions.retain(|_, session| {
+            if session.is_expired(now, self.udp.session_timeout) {
+                session.close();
+                false
+            } else {
+                session.expire_fragments(now);
+                true
+            }
+        });
     }
 
     pub fn remove_session(&self, associate_id: u16) {
@@ -522,15 +547,29 @@ mod tests {
     fn enforces_global_udp_session_limit_and_releases_on_close() {
         let global = Arc::new(Semaphore::new(2));
         let ctx_a =
-            context(Duration::from_secs(30), 8).with_global_udp_sessions(Arc::clone(&global));
+            context(Duration::from_secs(30), 64).with_global_udp_sessions(Arc::clone(&global));
         let ctx_b =
-            context(Duration::from_secs(30), 8).with_global_udp_sessions(Arc::clone(&global));
+            context(Duration::from_secs(30), 64).with_global_udp_sessions(Arc::clone(&global));
 
-        assert!(ctx_a.get_session(1).is_ok());
-        assert!(ctx_b.get_session(1).is_ok());
-        assert!(ctx_b.get_session(2).is_err());
+        // Uninitialized fragment-only sessions do NOT consume global UDP socket slots,
+        // and are strictly capped per connection at 32.
+        for id in 0..32u16 {
+            assert!(ctx_a.get_session(id).is_ok());
+        }
+        assert!(ctx_a.get_session(32).is_err());
+        assert_eq!(global.available_permits(), 2);
+        ctx_a.close_all_sessions();
+
+        // Once sessions actually bind sockets (`try_acquire_global_permit`), the global limit
+        // of 2 is enforced across connections and released immediately on close.
+        let s_a1 = ctx_a.get_session(1).unwrap();
+        let s_b1 = ctx_b.get_session(1).unwrap();
+        let s_b2 = ctx_b.get_session(2).unwrap();
+        assert!(s_a1.try_acquire_global_permit().is_ok());
+        assert!(s_b1.try_acquire_global_permit().is_ok());
+        assert!(s_b2.try_acquire_global_permit().is_err());
 
         ctx_a.close_all_sessions();
-        assert!(ctx_b.get_session(2).is_ok());
+        assert!(s_b2.try_acquire_global_permit().is_ok());
     }
 }

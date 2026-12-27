@@ -168,6 +168,9 @@ key_path = "{key_path}"
 [[tuic.users]]
 uuid = "{user_uuid}"
 password = "{password}"
+
+[security]
+block_private_outbound = false
 "#
     );
     let config: Config = toml::from_str(&toml_cfg).unwrap();
@@ -371,6 +374,9 @@ fallback_addr = "{fb_addr}"
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "{password}"
+
+[security]
+block_private_outbound = false
 "#
     );
     let config: Config = toml::from_str(&toml_cfg).unwrap();
@@ -666,6 +672,9 @@ key_path = "{key_path}"
 [[tuic.users]]
 uuid = "{user_uuid}"
 password = "{password}"
+
+[security]
+block_private_outbound = false
 "#
     );
     let config: Config = toml::from_str(&toml_cfg).unwrap();
@@ -811,6 +820,9 @@ password = "{password}"
 max_connection_tasks = 1
 max_tasks_per_connection = 1
 auth_timeout = 2
+
+[security]
+block_private_outbound = false
 "#
     );
     let config: Config = toml::from_str(&toml_cfg).unwrap();
@@ -942,6 +954,9 @@ password = "{password}"
 
 [runtime]
 auth_timeout = 3
+
+[security]
+block_private_outbound = false
 "#
     );
     let config: Config = toml::from_str(&toml_cfg).unwrap();
@@ -1163,6 +1178,9 @@ key_path = "{key_path}"
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "{password}"
+
+[security]
+block_private_outbound = false
 "#
         );
         toml::from_str(&toml_cfg).unwrap()

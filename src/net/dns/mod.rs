@@ -161,9 +161,15 @@ impl DnsResolver {
         }
     }
 
-    /// Returns the first cached IPv4 address for `host` (if any), promoting IPv4 ahead of IPv6.
+    /// Returns the first cached address of the requested address family (`want_v4`), promoting
+    /// that family ahead of the other when dual-stack entries exist.
     #[inline]
-    pub fn lookup_cached_v4(&self, host: &str, port: u16) -> Option<SocketAddr> {
+    pub fn lookup_cached_alternate_family(
+        &self,
+        host: &str,
+        port: u16,
+        want_v4: bool,
+    ) -> Option<SocketAddr> {
         let key = normalize_host_key(host);
         let now = Instant::now();
         let needs_promote = {
@@ -171,21 +177,38 @@ impl DnsResolver {
             if now >= entry.stale_until {
                 return None;
             }
-            let v4_ip = entry.ips.iter().copied().find(IpAddr::is_ipv4)?;
-            if !entry.ips.first().is_some_and(IpAddr::is_ipv6) {
-                return Some(SocketAddr::new(v4_ip, port));
+            let matching_ip = entry
+                .ips
+                .iter()
+                .copied()
+                .find(|ip| ip.is_ipv4() == want_v4)?;
+            if entry
+                .ips
+                .first()
+                .is_some_and(|first| first.is_ipv4() == want_v4)
+            {
+                return Some(SocketAddr::new(matching_ip, port));
             }
-            v4_ip
+            matching_ip
         };
         if let Some(mut entry) = self.cache.entries.get_mut(key.as_ref())
             && now < entry.stale_until
-            && entry.ips.first().is_some_and(IpAddr::is_ipv6)
+            && entry
+                .ips
+                .first()
+                .is_some_and(|first| first.is_ipv4() != want_v4)
         {
-            let reordered = reorder_ips_by_family(&entry.ips, None, true);
+            let reordered = reorder_ips_by_family(&entry.ips, None, want_v4);
             entry.ips = Arc::from(reordered.as_slice());
             self.bump_gen();
         }
         Some(SocketAddr::new(needs_promote, port))
+    }
+
+    /// Returns the first cached IPv4 address for `host` (if any), promoting IPv4 ahead of IPv6.
+    #[inline]
+    pub fn lookup_cached_v4(&self, host: &str, port: u16) -> Option<SocketAddr> {
+        self.lookup_cached_alternate_family(host, port, true)
     }
 
     /// Zero-allocation synchronous lookup for IP literals and cached hostnames.
@@ -325,10 +348,11 @@ impl DnsResolver {
     #[cold]
     async fn resolve_host_slow(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         crate::net::local_ip::refresh_if_due();
+        let host_owned = host.to_owned();
         let ips = self
             .cache
-            .resolve_with(host, port, || async move {
-                let resolved = tokio::net::lookup_host((host, port)).await?;
+            .resolve_blocking_dedup(host, port, move || async move {
+                let resolved = tokio::net::lookup_host((host_owned.as_str(), port)).await?;
                 Ok(resolved.map(|addr| addr.ip()).collect())
             })
             .await?;
@@ -899,13 +923,13 @@ mod tests {
 
     #[tokio::test]
     async fn empty_dns_resolution_returns_error_and_failed_swr_backs_off() {
-        let cache = DnsCache::with_options(
+        let cache = Arc::new(DnsCache::with_options(
             Duration::from_millis(20),
             Duration::from_secs(5),
             Duration::from_secs(2),
             16,
             16,
-        );
+        ));
         let err = cache
             .resolve_with("empty.example", 443, || async { Ok(vec![]) })
             .await;

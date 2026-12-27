@@ -508,10 +508,26 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
         async move { processor.process_datagram(context, connection).await }
     }));
 
-    let ((), (), (), uni_result, bidi_join, datagram_join) = tokio::join!(
+    let udp_reap_loop = async {
+        let mut ticker = crate::common::make_skip_interval(Duration::from_secs(15));
+        let closed = connection.closed();
+        tokio::pin!(closed);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut closed => break,
+                _ = ticker.tick() => {
+                    context.reap_expired_sessions();
+                }
+            }
+        }
+    };
+
+    let ((), (), (), (), uni_result, bidi_join, datagram_join) = tokio::join!(
         shutdown_watcher,
         pre_auth_rx_guard,
         handshake_monitor,
+        udp_reap_loop,
         ctx.processor
             .process_uni(Arc::clone(&context), Arc::clone(&connection)),
         &mut bidi_task.0,

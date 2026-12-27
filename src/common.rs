@@ -384,8 +384,10 @@ pub(crate) mod buf_pool {
     /// Acquires a cleared buffer with `capacity() >= min_cap` without zero-filling memory.
     #[inline]
     pub(crate) fn acquire_cap(pool: &'static LocalBufPool, min_cap: usize) -> Vec<u8> {
-        pool.with(|p| {
-            let mut p = p.borrow_mut();
+        pool.try_with(|p| {
+            let Ok(mut p) = p.try_borrow_mut() else {
+                return Vec::with_capacity(min_cap);
+            };
             if let Some(idx) = p.iter().position(|b| b.capacity() >= min_cap) {
                 let mut buf = p.swap_remove(idx);
                 buf.clear();
@@ -398,13 +400,16 @@ pub(crate) mod buf_pool {
             }
             Vec::with_capacity(min_cap)
         })
+        .unwrap_or_else(|_| Vec::with_capacity(min_cap))
     }
 
     /// Acquires an initialized buffer with `len() >= min_len`, avoiding `memset(0)` on pool hits.
     #[inline]
     pub(crate) fn acquire_len(pool: &'static LocalBufPool, min_len: usize) -> Vec<u8> {
-        pool.with(|p| {
-            let mut p = p.borrow_mut();
+        pool.try_with(|p| {
+            let Ok(mut p) = p.try_borrow_mut() else {
+                return vec![0u8; min_len];
+            };
             if let Some(idx) = p.iter().position(|b| b.len() >= min_len) {
                 return p.swap_remove(idx);
             }
@@ -416,6 +421,7 @@ pub(crate) mod buf_pool {
             }
             vec![0u8; min_len]
         })
+        .unwrap_or_else(|_| vec![0u8; min_len])
     }
 
     /// Returns a capacity-mode buffer to `pool` if its capacity is within `[min_cap, max_cap]`.
@@ -476,7 +482,8 @@ where
     O: Ord,
     F: FnMut(&V) -> O,
 {
-    let evict_count = (max_entries / 20).max(1);
+    let excess = map.len().saturating_sub(max_entries);
+    let evict_count = ((max_entries / 20).max(1)).saturating_add(excess);
     let mut entries: Vec<(K, O)> = map
         .iter()
         .map(|entry| (entry.key().clone(), score(entry.value())))

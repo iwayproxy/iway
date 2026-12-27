@@ -342,7 +342,37 @@ pub fn is_transient_udp_recv_error(err: &io::Error) -> bool {
             | io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
-    )
+    ) || is_non_draining_udp_recv_error(err)
+}
+
+/// Returns `true` for kernel-level resource/interface transient errors (`ENETDOWN`, `ENOMEM`,
+/// `ENOBUFS`) that do NOT drain a datagram from the receive queue; callers should back off
+/// briefly before retrying to avoid 100% CPU busy-spinning.
+#[inline]
+pub fn is_non_draining_udp_recv_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NetworkDown | io::ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENETDOWN | libc::ENOMEM | libc::ENOBUFS)
+        ) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        // WSAENETDOWN (10050), WSAENOBUFS (10055)
+        if matches!(err.raw_os_error(), Some(10050 | 10055)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns `true` if `err` indicates that a UDP send could not reach the destination's

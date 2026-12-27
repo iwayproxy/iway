@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use super::trimmed_nonempty;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct OutboundConfig {
     bind_v4: Option<String>,
     bind_v6: Option<String>,

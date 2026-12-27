@@ -9,7 +9,7 @@ use super::{
 };
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TrojanConfig {
     pub(super) enabled: bool,
     pub(super) server_addr: String,

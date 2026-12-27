@@ -20,7 +20,7 @@ use crate::net::io_uring_engine::send_udp_batch_owned_with;
 use crate::net::udp_batch::UDP_BATCH_SIZE;
 use crate::net::util::is_udp_unreachable_io_error;
 use crate::processor::outbound::{
-    CachedUdpTarget, OutboundTarget, lookup_allowed_v4_fallback, resolve_cached_udp_target,
+    CachedUdpTarget, OutboundTarget, lookup_allowed_family_fallback, resolve_cached_udp_target,
 };
 use crate::processor::tuic::command::CommandUniprocessor;
 use crate::processor::tuic::context::{RuntimeContext, TaskGroup};
@@ -496,16 +496,16 @@ impl TuicConnectionProcessor {
             Ok(false) => false,
             Err(error) => {
                 if crate::net::util::is_udp_unreachable_error(&error)
-                    && let Some(v4_addr) =
-                        lookup_allowed_v4_fallback(fast.target, remote_addr, Some(&self.app))
+                    && let Some(alt_addr) =
+                        lookup_allowed_family_fallback(fast.target, remote_addr, Some(&self.app))
                 {
-                    session_ref.set_last_target_if_changed(v4_addr, || fast.target.to_string());
-                    match session_ref.try_send_packet_fast(v4_addr, fast.payload) {
+                    session_ref.set_last_target_if_changed(alt_addr, || fast.target.to_string());
+                    match session_ref.try_send_packet_fast(alt_addr, fast.payload) {
                         Ok(true) => return true,
                         Ok(false) => return false,
                         Err(fallback_err) => {
                             debug!(
-                                "TUIC fast-path UDP IPv4 fallback send failed: {}",
+                                "TUIC fast-path UDP alternate-family fallback send failed: {}",
                                 fallback_err
                             );
                             return true;
@@ -580,7 +580,7 @@ fn resolve_lazy_v4_fallback(
     }
     let raw_frame = burst.get(meta.burst_idx)?;
     let fast = parse_fast_datagram_packet(raw_frame)?;
-    lookup_allowed_v4_fallback(fast.target, meta.orig_remote, Some(app))
+    lookup_allowed_family_fallback(fast.target, meta.orig_remote, Some(app))
 }
 
 async fn send_single_tuic_udp_with_fallback(

@@ -5,6 +5,10 @@ on:
     branches:
       - "**"
   pull_request:
+  schedule:
+    # Weekly security advisory & dependency check (Mondays 03:00 UTC)
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,6 +24,7 @@ jobs:
   checks:
     name: Build & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -27,56 +32,110 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Run Clippy (headless / no-default-features)
-        run: cargo clippy --all-targets --no-default-features -- -D warnings
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
       - name: Run tests (default features)
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
       - name: Run tests (headless / no-default-features)
-        run: cargo test --no-default-features
+        run: cargo test --locked --no-default-features --all-targets
 
       - name: Run doc-tests and verify rustdoc
         if: runner.os == 'Linux'
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
-          cargo test --doc
-          cargo doc --no-deps
+          cargo test --locked --doc
+          cargo doc --locked --no-deps
+          cargo doc --locked --no-deps --no-default-features
+
+      - name: Run release unit tests
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release --lib
 
       - name: Pre-flight CLI config check
-        run: cargo run -- --check config.toml
+        run: cargo run --locked -- --check config.toml
+
+  msrv:
+    name: MSRV Check (1.97)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install MSRV Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.97"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: msrv-1.97
+
+      - name: Check MSRV (all features)
+        run: cargo check --locked --all-targets --all-features
+
+      - name: Check MSRV (headless / no-default-features)
+        run: cargo check --locked --all-targets --no-default-features
+
+  docker:
+    name: Docker Image Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Build Docker image
+        run: docker build --build-arg IWAY_GIT_COMMIT=${{ github.sha }} -t iway:ci .
+
+      - name: Smoke-test container binary
+        run: docker run --rm iway:ci --version
 
   audit:
     name: Security & License Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install cargo-audit and cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-audit,cargo-deny
 

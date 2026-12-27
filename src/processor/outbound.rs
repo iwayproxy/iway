@@ -111,17 +111,15 @@ pub(crate) fn outgoing_client_addr(
         .unwrap_or_else(|| Arc::from(peer.to_string()))
 }
 
-/// Looks up an ACL-allowed cached IPv4 fallback address when sending a UDP datagram to
-/// a domain's IPv6 address failed with an unreachable error.
+/// Looks up an ACL-allowed cached alternate-family fallback address (IPv6->IPv4 on IPv4-only
+/// hosts, or IPv4->IPv6 on IPv6-only hosts) when sending a UDP datagram failed with an
+/// address-family unreachable error.
 #[inline]
-pub(crate) fn lookup_allowed_v4_fallback(
+pub(crate) fn lookup_allowed_family_fallback(
     target: OutboundTarget<'_>,
     failed_target: SocketAddr,
     app: Option<&AppContext>,
 ) -> Option<SocketAddr> {
-    if !failed_target.is_ipv6() {
-        return None;
-    }
     let OutboundTarget::Domain(host, port) = target else {
         return None;
     };
@@ -129,7 +127,8 @@ pub(crate) fn lookup_allowed_v4_fallback(
         Some(ctx) => ctx.dns().as_ref(),
         None => DnsResolver::global(),
     };
-    let candidate = dns.lookup_cached_v4(host, port)?;
+    let want_v4 = failed_target.is_ipv6();
+    let candidate = dns.lookup_cached_alternate_family(host, port, want_v4)?;
     match app {
         Some(ctx) => ctx.security().allow_and_normalize(candidate),
         None => Some(crate::net::util::normalize_local_addr(candidate)),

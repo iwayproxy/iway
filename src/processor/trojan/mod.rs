@@ -52,6 +52,7 @@ impl RuntimeContext {
 pub(crate) struct TrojanConnectionProcessor {
     auth: Arc<TrojanAuthenticationManager>,
     fallback_addr: Arc<ArcSwap<Option<SocketAddr>>>,
+    fallback_slots: Option<Arc<tokio::sync::Semaphore>>,
     connect_timeout: Duration,
     request_timeout: Duration,
     udp_idle_timeout: Duration,
@@ -64,6 +65,7 @@ impl TrojanConnectionProcessor {
         Self {
             auth,
             fallback_addr: Arc::new(ArcSwap::from_pointee(None)),
+            fallback_slots: None,
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(10),
             udp_idle_timeout: Duration::from_secs(30),
@@ -77,6 +79,11 @@ impl TrojanConnectionProcessor {
         fallback_addr: Arc<ArcSwap<Option<SocketAddr>>>,
     ) -> Self {
         self.fallback_addr = fallback_addr;
+        self
+    }
+
+    pub(crate) fn with_fallback_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
+        self.fallback_slots = Some(slots);
         self
     }
 
@@ -422,6 +429,20 @@ impl TrojanConnectionProcessor {
         if let Some(incoming) = &context.incoming {
             incoming.set_state("Fallback (TLS)");
         }
+        let _fallback_permit = if let Some(slots) = &self.fallback_slots {
+            match Arc::clone(slots).try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    tracing::debug!(
+                        "[Trojan] Fallback concurrency limit reached; dropping probe from {}",
+                        context.client_addr
+                    );
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
         let Some(fallback_addr) = **self.fallback_addr.load() else {
             tracing::debug!(
                 "[Trojan] Serving default fallback response to {} (no fallback_addr configured)",

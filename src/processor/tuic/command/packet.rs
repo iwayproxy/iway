@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use quinn::Connection;
-use tracing::{debug, error};
+use tracing::debug;
 
-use crate::processor::outbound::{OutboundTarget, lookup_allowed_v4_fallback, resolve_udp_target};
+use crate::processor::outbound::{
+    OutboundTarget, lookup_allowed_family_fallback, resolve_udp_target,
+};
 use crate::processor::tuic::context::RuntimeContext;
 use crate::processor::tuic::session::UdpRelayMode;
 use crate::protocol::tuic::command::packet::Packet;
@@ -41,7 +43,7 @@ impl PacketProcessor {
             let session = context.get_session(assoc_id)?;
             if let Some((assembled_payload, address)) = session.accept_and_take(packet)? {
                 let Some(address) = address else {
-                    error!(
+                    debug!(
                         "No address stored for fragmented packet: associate_id={}, packet_id={}",
                         assoc_id, pkt_id
                     );
@@ -94,15 +96,18 @@ impl PacketProcessor {
             Err(err) => Err(err),
         };
         if let Err(err) = send_res {
-            // On IPv4-only hosts where DNS returned IPv6 first, fall back to a cached IPv4
-            // address for the same domain when the kernel reports IPv6 unreachable.
+            // Fall back to the alternate cached address family (IPv6->IPv4 or IPv4->IPv6)
+            // when the kernel reports the primary address family unreachable.
             if crate::net::util::is_udp_unreachable_error(&err)
-                && let Some(v4_addr) =
-                    lookup_allowed_v4_fallback(target, remote_addr, context.app().map(Arc::as_ref))
+                && let Some(alt_addr) = lookup_allowed_family_fallback(
+                    target,
+                    remote_addr,
+                    context.app().map(Arc::as_ref),
+                )
             {
-                session.set_last_target_resolved(&address, v4_addr);
+                session.set_last_target_resolved(&address, alt_addr);
                 session
-                    .send_packet(assoc_id, v4_addr, &payload, relay_mode, connection)
+                    .send_packet(assoc_id, alt_addr, &payload, relay_mode, connection)
                     .await?;
             } else {
                 return Err(err);

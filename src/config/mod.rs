@@ -126,6 +126,7 @@ pub(super) fn validate_tls_endpoint(
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct UserConfig {
     uuid: String,
     password: SecretString,
@@ -174,7 +175,7 @@ impl UserConfig {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     trojan: TrojanConfig,
     tuic: TuicConfig,
@@ -205,25 +206,56 @@ impl Config {
     }
 
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let dest = path.as_ref();
         let content =
             Zeroizing::new(toml::to_string_pretty(self).context("Failed to serialize config")?);
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".iway-config-tmp-{}-{seq}", std::process::id()));
+
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
         let mut file = opts
-            .open(path.as_ref())
-            .context("Failed to write config file")?;
+            .open(&tmp_path)
+            .with_context(|| format!("Failed to create temp config file {}", tmp_path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err).context("Failed to set 0600 permissions on config file");
+            }
         }
-        file.write_all(content.as_bytes())
-            .context("Failed to write config file")?;
+        if let Err(err) = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).context("Failed to write config file");
+        }
+        drop(file);
+        if let Err(err) = fs::rename(&tmp_path, dest) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to atomically replace config file {}",
+                    dest.display()
+                )
+            });
+        }
         Ok(())
     }
 
@@ -501,7 +533,7 @@ mod tests {
         hot_only.monitor.theme = "daylight".to_string();
         hot_only.monitor.refresh_interval_ms = 2000;
         hot_only.security.max_failures = 5;
-        hot_only.security.block_private_outbound = true;
+        hot_only.security.block_private_outbound = false;
         assert!(base.restart_required_changes(&hot_only).is_empty());
 
         let mut static_changed = base.clone();
@@ -543,6 +575,27 @@ mod tests {
         );
 
         assert!(toml::from_str::<Config>("[tuic]\ncongestion_control = \"invalid\"\n").is_err());
+    }
+
+    #[test]
+    fn defaults_block_private_outbound_and_rejects_unknown_fields() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert!(default_cfg.security().block_private_outbound());
+
+        // Misspelled top-level and section keys must be rejected instead of silently ignored.
+        assert!(toml::from_str::<Config>("[secrity]\nauto_ban_enabled = true\n").is_err());
+        assert!(toml::from_str::<Config>("[security]\nblock_private_outbounds = true\n").is_err());
+        assert!(toml::from_str::<Config>("[monitor]\nauth_tokens = \"secret\"\n").is_err());
+        assert!(toml::from_str::<Config>("[outbound]\ndirect_cidr = []\n").is_err());
+        assert!(toml::from_str::<Config>("[runtime]\nworker_thread = 4\n").is_err());
+        assert!(toml::from_str::<Config>("[udp_session]\nmax_session = 64\n").is_err());
+        assert!(toml::from_str::<Config>("[trojan]\nfallback = \"127.0.0.1:80\"\n").is_err());
+        assert!(
+            toml::from_str::<Config>(
+                "[[tuic.users]]\nuuid = \"a\"\npassword = \"b\"\nmax_conn = 5\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

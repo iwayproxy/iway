@@ -7,8 +7,8 @@ pub use crate::net::local_ip::{
 pub use crate::net::udp::{
     ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets,
     bind_proxy_udp_sockets_with_bind, bind_tuned_udp_socket, bind_tuned_udp_socket_with_reuse_port,
-    is_transient_udp_recv_error, is_udp_unreachable_error, is_udp_unreachable_io_error,
-    tune_udp_socket_buffers,
+    is_non_draining_udp_recv_error, is_transient_udp_recv_error, is_udp_unreachable_error,
+    is_udp_unreachable_io_error, tune_udp_socket_buffers,
 };
 
 /// Optional source-IP and network-interface binding applied to outbound TCP and UDP sockets.

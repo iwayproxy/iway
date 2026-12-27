@@ -1,5 +1,5 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -34,6 +34,8 @@ pub struct UserSnapshot {
     pub last_seen_secs: u64,
 }
 
+type UserMap = DashMap<Arc<str>, Arc<UserStats>, FxBuildHasher>;
+
 /// Per-user runtime telemetry, connection-limit gate, and lock-free GCRA bandwidth limiter.
 ///
 /// Read-mostly limits (`max_connections`, `max_bytes_per_sec`) are isolated on separate cache
@@ -43,6 +45,7 @@ pub struct UserStats {
     uuid: Arc<str>,
     max_connections: AtomicUsize,
     max_bytes_per_sec: AtomicU64,
+    deconfigured: AtomicBool,
     protocols: AtomicU8,
     active_connections: CachePadded<AtomicUsize>,
     total_connections: AtomicU64,
@@ -50,14 +53,16 @@ pub struct UserStats {
     bytes_tx: CachePadded<AtomicU64>,
     bytes_rx: CachePadded<AtomicU64>,
     next_allowed_ns: CachePadded<AtomicU64>,
+    registry: Option<Weak<UserMap>>,
 }
 
 impl UserStats {
-    fn new(uuid: Arc<str>, limits: UserLimits) -> Self {
+    fn new(uuid: Arc<str>, limits: UserLimits, registry: Option<Weak<UserMap>>) -> Self {
         Self {
             uuid,
             max_connections: AtomicUsize::new(limits.max_connections.unwrap_or(0)),
             max_bytes_per_sec: AtomicU64::new(limits.max_bytes_per_sec.unwrap_or(0)),
+            deconfigured: AtomicBool::new(false),
             protocols: AtomicU8::new(0),
             active_connections: CachePadded::new(AtomicUsize::new(0)),
             total_connections: AtomicU64::new(0),
@@ -65,6 +70,7 @@ impl UserStats {
             bytes_tx: CachePadded::new(AtomicU64::new(0)),
             bytes_rx: CachePadded::new(AtomicU64::new(0)),
             next_allowed_ns: CachePadded::new(AtomicU64::new(0)),
+            registry,
         }
     }
 
@@ -261,12 +267,23 @@ impl UserConnGuard {
 
 impl Drop for UserConnGuard {
     fn drop(&mut self) {
-        self.stats.active_connections.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.stats.active_connections.fetch_sub(1, Ordering::AcqRel);
+        // If this user was removed via SIGHUP hot-reload and this was their final active
+        // session, prune them from the registry to prevent unbounded Prometheus cardinality.
+        if prev == 1
+            && self.stats.deconfigured.load(Ordering::Acquire)
+            && let Some(reg) = self.stats.registry.as_ref().and_then(Weak::upgrade)
+        {
+            reg.remove_if(self.stats.uuid.as_ref(), |_, stats| {
+                stats.deconfigured.load(Ordering::Acquire)
+                    && stats.active_connections.load(Ordering::Acquire) == 0
+            });
+        }
     }
 }
 
 pub struct UserRegistry {
-    users: DashMap<Arc<str>, Arc<UserStats>, FxBuildHasher>,
+    users: Arc<UserMap>,
 }
 
 impl Default for UserRegistry {
@@ -278,11 +295,12 @@ impl Default for UserRegistry {
 impl UserRegistry {
     pub fn new() -> Self {
         Self {
-            users: DashMap::with_hasher(FxBuildHasher),
+            users: Arc::new(DashMap::with_hasher(FxBuildHasher)),
         }
     }
 
-    /// Configures or hot-reloads per-user limits while preserving accumulated counters.
+    /// Configures or hot-reloads per-user limits while preserving accumulated counters for
+    /// still-configured users and pruning removed users once their active sessions drain.
     pub fn configure_limits(&self, entries: impl IntoIterator<Item = (String, UserLimits)>) {
         let mut configured = std::collections::HashMap::new();
         for (uuid, limits) in entries {
@@ -298,16 +316,15 @@ impl UserRegistry {
             };
         }
 
-        // For users removed from the reloaded config: prune idle 0-traffic entries so stale
-        // UUIDs do not linger in `/metrics`, while preserving existing bandwidth caps on any
-        // user that has active sessions or recorded traffic.
+        // For users removed from the reloaded config: mark as deconfigured and prune immediately
+        // if idle (`active_connections == 0`), while preserving bandwidth caps on active sessions
+        // until their last `UserConnGuard` drops and prunes the entry.
         let mut to_remove = Vec::new();
         for item in self.users.iter() {
             if !configured.contains_key(item.key().as_ref()) {
                 let stats = item.value();
-                if stats.active_connections.load(Ordering::Acquire) == 0
-                    && stats.total_connections.load(Ordering::Acquire) == 0
-                {
+                stats.deconfigured.store(true, Ordering::Release);
+                if stats.active_connections.load(Ordering::Acquire) == 0 {
                     to_remove.push(Arc::clone(item.key()));
                 } else {
                     let prev_rate = stats.max_bytes_per_sec.load(Ordering::Acquire);
@@ -320,18 +337,25 @@ impl UserRegistry {
         }
         for key in to_remove {
             self.users.remove_if(key.as_ref(), |_, stats| {
-                stats.active_connections.load(Ordering::Acquire) == 0
-                    && stats.total_connections.load(Ordering::Acquire) == 0
+                stats.deconfigured.load(Ordering::Acquire)
+                    && stats.active_connections.load(Ordering::Acquire) == 0
             });
         }
 
         for (uuid, limits) in configured {
             if let Some(existing) = self.users.get(uuid.as_str()) {
+                existing.deconfigured.store(false, Ordering::Release);
                 existing.apply_limits(limits);
             } else {
                 let key: Arc<str> = Arc::from(uuid);
-                self.users
-                    .insert(Arc::clone(&key), Arc::new(UserStats::new(key, limits)));
+                self.users.insert(
+                    Arc::clone(&key),
+                    Arc::new(UserStats::new(
+                        key,
+                        limits,
+                        Some(Arc::downgrade(&self.users)),
+                    )),
+                );
             }
         }
     }
@@ -351,7 +375,13 @@ impl UserRegistry {
             Arc::clone(
                 self.users
                     .entry(Arc::clone(&key))
-                    .or_insert_with(|| Arc::new(UserStats::new(key, UserLimits::default())))
+                    .or_insert_with(|| {
+                        Arc::new(UserStats::new(
+                            key,
+                            UserLimits::default(),
+                            Some(Arc::downgrade(&self.users)),
+                        ))
+                    })
                     .value(),
             )
         };
@@ -420,7 +450,7 @@ mod tests {
 
     #[test]
     fn user_token_bucket_is_zero_cost_when_unlimited_and_paces_when_capped() {
-        let unlimited = UserStats::new(Arc::from("u0"), UserLimits::default());
+        let unlimited = UserStats::new(Arc::from("u0"), UserLimits::default(), None);
         assert!(!unlimited.has_rate_limit());
         assert_eq!(unlimited.consume_delay(10 * 1024 * 1024), Duration::ZERO);
 
@@ -430,6 +460,7 @@ mod tests {
                 max_connections: None,
                 max_bytes_per_sec: Some(100_000), // 100 KB/s
             },
+            None,
         );
         assert!(capped.has_rate_limit());
         // Consuming 200 KB against 100 KB/s with 1s burst requires ~1s delay.
@@ -469,6 +500,12 @@ mod tests {
         assert!(
             guard.stats().has_rate_limit(),
             "hot-reload user removal must not lift max_bytes_per_sec on active sessions"
+        );
+        assert_eq!(reg.snapshots().len(), 1);
+        drop(guard);
+        assert!(
+            reg.snapshots().is_empty(),
+            "deconfigured user must be pruned once their final active session closes"
         );
     }
 }

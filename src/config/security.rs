@@ -11,7 +11,7 @@ pub(crate) const DEFAULT_SECURITY_BAN_DURATION_SECS: u64 = 900;
 pub(crate) const DEFAULT_CERT_CHECK_INTERVAL_SECS: u64 = 60;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SecurityConfig {
     auto_ban_enabled: bool,
     pub(super) max_failures: u64,
@@ -32,7 +32,7 @@ impl Default for SecurityConfig {
             ban_duration_secs: DEFAULT_SECURITY_BAN_DURATION_SECS,
             whitelist: Vec::new(),
             cert_check_interval_secs: DEFAULT_CERT_CHECK_INTERVAL_SECS,
-            block_private_outbound: false,
+            block_private_outbound: true,
             blocked_outbound_cidrs: Vec::new(),
         }
     }

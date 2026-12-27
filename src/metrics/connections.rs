@@ -545,19 +545,15 @@ impl OutgoingConnGuard {
             return;
         }
         entry.with_detail_mut(|d| {
-            if packed != 0 {
-                entry.resolved_v4.store(packed, Ordering::Release);
-            } else {
+            if packed == 0 {
                 d.resolved_v6 = Some(addr);
-                entry.resolved_v4.store(0, Ordering::Release);
             }
-            if code != STATE_CUSTOM {
-                entry.state_code.store(code, Ordering::Release);
-            } else {
+            if code == STATE_CUSTOM {
                 d.custom_state = state;
-                entry.state_code.store(STATE_CUSTOM, Ordering::Release);
             }
         });
+        entry.resolved_v4.store(packed, Ordering::Release);
+        entry.state_code.store(code, Ordering::Release);
     }
 
     pub fn mark_failed(&self, reason: impl Into<String>) {

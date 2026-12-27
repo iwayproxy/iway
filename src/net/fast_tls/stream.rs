@@ -865,12 +865,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
                     &mut this.tx_filled,
                 ) {
                     Ok(n) => n,
-                    Err(err) => {
-                        if total_encrypted > 0 {
-                            break;
-                        }
-                        return Poll::Ready(Err(err));
-                    }
+                    Err(err) => return Poll::Ready(Err(err)),
                 };
                 total_encrypted += n;
                 if n < slice.len() {

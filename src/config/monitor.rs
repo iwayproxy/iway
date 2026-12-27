@@ -14,7 +14,7 @@ pub(crate) const VALID_MONITOR_THEMES: &[&str] = &[
 ];
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MonitorConfig {
     pub(super) enabled: bool,
     listen_addr: String,

@@ -14,7 +14,7 @@ mod splice_imp {
     const PIPE_MIN_FREE_BYTES: usize = 32 * 1024;
     const PIPE_DEFAULT_CAP_BYTES: usize = 64 * 1024;
     const PIPE_TARGET_SIZES: [libc::c_int; 2] = [256 * 1024, 128 * 1024];
-    const PIPE_POOL_MAX_PER_THREAD: usize = 8;
+    const PIPE_POOL_MAX_PER_THREAD: usize = 4;
     const SPLICE_COOP_BUDGET: u8 = 32;
     const SOL_TLS: libc::c_int = 282;
     const TLS_GET_RECORD_TYPE: libc::c_int = 1;
@@ -256,7 +256,10 @@ mod splice_imp {
 
     impl PooledPipe {
         fn acquire() -> io::Result<Self> {
-            let cached = SPLICE_PIPE_POOL.with(|pool| pool.borrow_mut().pop());
+            let cached = SPLICE_PIPE_POOL
+                .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+                .ok()
+                .flatten();
             let pipe = match cached {
                 Some(p) => p,
                 None => KernelPipe::new()?,
@@ -408,8 +411,23 @@ mod splice_imp {
     {
         // Lazily acquire the kernel pipe only once `reader` becomes readable so idle upload
         // halves on asymmetric downloads hold zero pipe FDs and zero kernel pipe pages.
+        // If `pipe2(2)` fails (e.g. `EMFILE`/`ENFILE`/`ENOMEM`), fall back transparently to
+        // zero-FD userspace kTLS-aware relay instead of tearing down the connection.
         reader.as_ref().readable().await?;
-        let mut pipe = PooledPipe::acquire()?;
+        let mut pipe = match PooledPipe::acquire() {
+            Ok(p) => p,
+            Err(_) => {
+                return copy_one_way_ktls_fallback(
+                    reader,
+                    writer,
+                    progress,
+                    send_ktls_close_notify,
+                    user_pace,
+                    on_bytes,
+                )
+                .await;
+            }
+        };
         let pipe_cap = pipe.cap();
         let mut buffered: usize = 0;
         let mut eof = false;

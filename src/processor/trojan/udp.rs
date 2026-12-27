@@ -20,8 +20,8 @@ use crate::net::util::{
     is_transient_udp_recv_error, is_udp_unreachable_io_error, unmap_ipv4_mapped,
 };
 use crate::processor::outbound::{
-    CachedUdpTarget, OutboundTarget, lookup_allowed_v4_fallback, outgoing_client_addr,
-    resolve_cached_udp_target, resolve_udp_target,
+    CachedUdpTarget, OutboundTarget, outgoing_client_addr, resolve_cached_udp_target,
+    resolve_udp_target,
 };
 use crate::protocol::trojan::address::{Address, AddressType};
 use crate::runtime::AppContext;
@@ -315,34 +315,36 @@ impl UdpSendContext {
             Err(error)
                 if is_udp_unreachable_io_error(&error)
                     && let Some(dst) = last_dst
-                    && let Some(v4_addr) = lookup_allowed_v4_fallback(
-                        OutboundTarget::from_trojan(dst),
-                        target,
-                        Some(&self.state.app),
-                    )
-                    && let Some((v4_sock, v4_dest)) = self.sockets.resolve_send_target(v4_addr) =>
+                    && let Some(alt_addr) =
+                        crate::processor::outbound::lookup_allowed_family_fallback(
+                            OutboundTarget::from_trojan(dst),
+                            target,
+                            Some(&self.state.app),
+                        )
+                    && let Some((alt_sock, alt_dest)) =
+                        self.sockets.resolve_send_target(alt_addr) =>
             {
                 for (dest, _) in send_batch.iter_mut() {
                     if *dest == destination {
-                        *dest = v4_dest;
+                        *dest = alt_dest;
                     }
                 }
-                match send_udp_batch_owned_with(v4_sock, send_batch, use_io_uring).await {
+                match send_udp_batch_owned_with(alt_sock, send_batch, use_io_uring).await {
                     Ok(sent) => {
-                        self.state.outgoing.set_resolved_addr(v4_addr);
-                        *last_resolved = Some(v4_addr);
+                        self.state.outgoing.set_resolved_addr(alt_addr);
+                        *last_resolved = Some(alt_addr);
                         self.record_and_pace_sent(batch_pkts, sent).await;
                     }
                     Err(fallback_err) => {
-                        tracing::error!(
-                            "Failed to send UDP batch (IPv4 fallback {}): {}",
-                            v4_dest,
+                        tracing::debug!(
+                            "Failed to send UDP batch (alternate-family fallback {}): {}",
+                            alt_dest,
                             fallback_err
                         );
                     }
                 }
             }
-            Err(error) => tracing::error!("Failed to send UDP batch: {}", error),
+            Err(error) => tracing::debug!("Failed to send UDP batch: {}", error),
         }
     }
 
@@ -358,29 +360,30 @@ impl UdpSendContext {
             Err(error)
                 if is_udp_unreachable_io_error(&error)
                     && let Some(dst) = last_dst
-                    && let Some(v4_addr) = lookup_allowed_v4_fallback(
-                        OutboundTarget::from_trojan(dst),
-                        target,
-                        Some(&self.state.app),
-                    ) =>
+                    && let Some(alt_addr) =
+                        crate::processor::outbound::lookup_allowed_family_fallback(
+                            OutboundTarget::from_trojan(dst),
+                            target,
+                            Some(&self.state.app),
+                        ) =>
             {
-                match self.sockets.send_to(payload, v4_addr).await {
+                match self.sockets.send_to(payload, alt_addr).await {
                     Ok(sent) => {
-                        self.state.outgoing.set_resolved_addr(v4_addr);
-                        *last_resolved = Some(v4_addr);
+                        self.state.outgoing.set_resolved_addr(alt_addr);
+                        *last_resolved = Some(alt_addr);
                         self.record_and_pace_sent(1, sent).await;
                     }
                     Err(fallback_err) => {
-                        tracing::error!(
-                            "Failed to send UDP to {} (IPv4 fallback {}): {}",
+                        tracing::debug!(
+                            "Failed to send UDP to {} (alternate-family fallback {}): {}",
                             target,
-                            v4_addr,
+                            alt_addr,
                             fallback_err
                         );
                     }
                 }
             }
-            Err(error) => tracing::error!("Failed to send UDP to {}: {}", target, error),
+            Err(error) => tracing::debug!("Failed to send UDP to {}: {}", target, error),
         }
     }
 }
@@ -589,8 +592,15 @@ async fn receive_udp_packets(
         if let Err(error) = drain_res {
             if is_transient_udp_recv_error(&error) {
                 tracing::debug!("Ignoring transient Trojan UDP recv error: {}", error);
+                if crate::net::util::is_non_draining_udp_recv_error(&error) {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
             } else {
-                tracing::error!("Failed to receive UDP response: {}", error);
+                tracing::debug!("Failed to receive UDP response: {}", error);
                 return;
             }
         }

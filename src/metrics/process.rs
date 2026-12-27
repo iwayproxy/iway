@@ -183,7 +183,6 @@ fn collect_process_health() -> ProcessHealthSnapshot {
         const MACH_TASK_BASIC_INFO: i32 = 20;
 
         unsafe extern "C" {
-            static mach_task_self_: u32;
             fn task_info(
                 target_task: u32,
                 flavor: i32,
@@ -197,10 +196,11 @@ fn collect_process_health() -> ProcessHealthSnapshot {
             let mut count =
                 (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
             // SAFETY: `info` matches XNU `mach_task_basic_info` (48 bytes = 12 `natural_t` words)
-            // and `mach_task_self_` is the current process's Mach task port.
+            // and `libc::mach_task_self()` returns the current process's Mach task port.
+            #[allow(deprecated)]
             let kr = unsafe {
                 task_info(
-                    mach_task_self_,
+                    libc::mach_task_self(),
                     MACH_TASK_BASIC_INFO,
                     info.as_mut_ptr().cast::<i32>(),
                     &mut count,

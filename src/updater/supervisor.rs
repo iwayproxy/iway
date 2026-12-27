@@ -44,7 +44,7 @@ mod unix_imp {
     use std::path::Path;
     use std::process::{Child, Command, ExitCode};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     use tokio::net::UnixStream as TokioUnixStream;
@@ -61,14 +61,43 @@ mod unix_imp {
     }
 
     static SIGNAL_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+    static SUPERVISOR_FD_ADOPTED: AtomicBool = AtomicBool::new(false);
+
+    #[inline]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        #[cfg(target_os = "linux")]
+        {
+            unsafe { libc::__errno_location() }
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            unsafe { libc::__error() }
+        }
+        #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+        {
+            unsafe { libc::__errno() }
+        }
+    }
 
     extern "C" fn handle_unix_signal(sig: libc::c_int) {
         let fd = SIGNAL_PIPE_WRITE_FD.load(Ordering::Relaxed);
         if fd >= 0 {
+            // SAFETY: Saving and restoring thread-local `errno` prevents a full-pipe `EAGAIN`
+            // from clobbering `errno` observed by interrupted syscalls (`poll`/`waitpid`).
+            let saved_errno = unsafe { *errno_ptr() };
             let byte = (sig & 0xFF) as u8;
             // SAFETY: `write(2)` is async-signal-safe per POSIX.1-2008; best-effort non-blocking
             // 1-byte wake into the supervisor's self-pipe.
             let _ = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+            // SAFETY: Restoring previously captured `errno` before returning from signal handler.
+            unsafe {
+                *errno_ptr() = saved_errno;
+            }
         }
     }
 
@@ -99,6 +128,47 @@ mod unix_imp {
         // SAFETY: setting O_NONBLOCK on a valid file descriptor.
         if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             return Err(std::io::Error::last_os_error()).context("fcntl(F_SETFL) failed");
+        }
+        Ok(())
+    }
+
+    fn validate_unix_stream_fd(fd: RawFd) -> Result<()> {
+        let mut sock_type: libc::c_int = 0;
+        let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `getsockopt` writes at most `opt_len` bytes into `sock_type`.
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut sock_type as *mut libc::c_int).cast(),
+                &mut opt_len,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("{SUPERVISOR_FD_ENV}={fd} is not a valid socket"));
+        }
+        if sock_type != libc::SOCK_STREAM {
+            bail!("{SUPERVISOR_FD_ENV}={fd} is not a SOCK_STREAM socket");
+        }
+        // SAFETY: `sockaddr_storage` is POD and zero-initialized before passing to `getsockname`.
+        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: `getsockname` populates up to `addr_len` bytes of `addr`.
+        if unsafe {
+            libc::getsockname(
+                fd,
+                (&mut addr as *mut libc::sockaddr_storage).cast::<libc::sockaddr>(),
+                &mut addr_len,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("getsockname failed for {SUPERVISOR_FD_ENV}={fd}"));
+        }
+        if addr.ss_family as libc::c_int != libc::AF_UNIX {
+            bail!("{SUPERVISOR_FD_ENV}={fd} is not an AF_UNIX socket");
         }
         Ok(())
     }
@@ -200,6 +270,29 @@ mod unix_imp {
             cmd.env(QUIC_UPGRADE_ENV, "1");
         } else {
             cmd.env_remove(QUIC_UPGRADE_ENV);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `getpid(2)` is always safe.
+            let parent_pid = unsafe { libc::getpid() };
+            // SAFETY: `pre_exec` runs between `fork` and `exec` and only invokes async-signal-safe
+            // syscalls (`prctl`, `getppid`) to ensure the worker receives `SIGTERM` if the
+            // supervisor crashes or is killed with `SIGKILL` (preventing SO_REUSEPORT split-brain).
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "supervisor exited before worker exec",
+                        ));
+                    }
+                    Ok(())
+                });
+            }
         }
         let child = cmd
             .spawn()
@@ -630,12 +723,22 @@ mod unix_imp {
                 .trim()
                 .parse()
                 .with_context(|| format!("Invalid {SUPERVISOR_FD_ENV}='{raw}'"))?;
-            if fd < 0 {
-                bail!("Negative {SUPERVISOR_FD_ENV}");
+            if fd <= 2 {
+                bail!("Invalid {SUPERVISOR_FD_ENV} ({fd}): must not be negative or stdio fd");
             }
+            if SUPERVISOR_FD_ADOPTED
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                bail!("{SUPERVISOR_FD_ENV} has already been adopted in this process");
+            }
+            // Validate that `fd` is an open AF_UNIX SOCK_STREAM descriptor before taking
+            // ownership so a tampered env var cannot adopt an arbitrary file descriptor.
+            validate_unix_stream_fd(fd)?;
             // Prevent pre-flight child processes (`--version` / `--check`) from inheriting the IPC fd.
             set_cloexec(fd, true)?;
-            // SAFETY: `fd` was created by our parent supervisor exclusively for this worker.
+            // SAFETY: `fd` is validated as an open AF_UNIX SOCK_STREAM descriptor inherited from
+            // our parent supervisor and adopted at most once via `SUPERVISOR_FD_ADOPTED`.
             let owned = unsafe { OwnedFd::from_raw_fd(fd) };
             let std_stream = StdUnixStream::from(owned);
             Self::from_std_stream(std_stream).map(Some)

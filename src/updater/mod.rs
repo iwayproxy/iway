@@ -6,7 +6,7 @@ pub mod supervisor;
 use std::cmp::Ordering;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -33,6 +33,9 @@ const MAX_API_JSON_BYTES: usize = 256 * 1024;
 const MAX_CHECKSUM_BYTES: usize = 4 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 100 * 1024 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 150 * 1024 * 1024;
+#[cfg(unix)]
+const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 1024;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -298,11 +301,13 @@ pub fn expected_archive_name(target: &str, tag: &str) -> String {
 /// `Get-FileHash`) and returns the 32-byte digest after validating the expected filename.
 pub fn parse_sha256sum(content: &str, expected_filename: &str) -> Result<[u8; 32]> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    let lines: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let single_line = lines.len() == 1;
+    for line in lines {
         let mut parts = line.split_whitespace();
         let Some(hex_str) = parts.next() else {
             continue;
@@ -316,8 +321,10 @@ pub fn parse_sha256sum(content: &str, expected_filename: &str) -> Result<[u8; 32
             if base != expected_filename {
                 continue;
             }
+            return decode_sha256_hex(hex_str);
+        } else if single_line {
+            return decode_sha256_hex(hex_str);
         }
-        return decode_sha256_hex(hex_str);
     }
     bail!("No matching SHA-256 entry for '{expected_filename}'")
 }
@@ -362,19 +369,30 @@ fn is_safe_archive_binary_path(path: &Path, expected_name: &str) -> bool {
 }
 
 /// Extracts only the `iway` (Unix) or `iway.exe` (Windows) regular binary file from a verified
-/// release archive into `dest_path`, enforcing strict path-traversal and size caps.
+/// release archive into `dest_path`, enforcing strict path-traversal, entry-count, and size caps.
 pub fn extract_binary_from_archive(archive_path: &Path, dest_path: &Path) -> Result<()> {
+    let file = File::open(archive_path)
+        .with_context(|| format!("Failed to open archive {}", archive_path.display()))?;
+    extract_binary_from_file(file, dest_path)
+}
+
+fn extract_binary_from_file(file: File, dest_path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use flate2::read::GzDecoder;
         use std::os::unix::fs::OpenOptionsExt;
 
-        let file = File::open(archive_path)
-            .with_context(|| format!("Failed to open archive {}", archive_path.display()))?;
-        let decoder = GzDecoder::new(file);
+        let decoder = GzDecoder::new(file).take(MAX_DECOMPRESSED_ARCHIVE_BYTES);
         let mut archive = tar::Archive::new(decoder);
 
-        for entry_res in archive.entries().context("Failed to read tar entries")? {
+        for (entry_idx, entry_res) in archive
+            .entries()
+            .context("Failed to read tar entries")?
+            .enumerate()
+        {
+            if entry_idx >= MAX_ARCHIVE_ENTRIES {
+                bail!("Release archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})");
+            }
             let entry = entry_res.context("Failed to read tar entry")?;
             if !entry.header().entry_type().is_file() {
                 continue;
@@ -412,15 +430,16 @@ pub fn extract_binary_from_archive(archive_path: &Path, dest_path: &Path) -> Res
 
     #[cfg(windows)]
     {
-        extract_binary_from_zip(archive_path, dest_path)
+        extract_binary_from_zip_file(file, dest_path)
     }
 }
 
 #[cfg(windows)]
-fn extract_binary_from_zip(archive_path: &Path, dest_path: &Path) -> Result<()> {
-    let file = File::open(archive_path)
-        .with_context(|| format!("Failed to open zip archive {}", archive_path.display()))?;
+fn extract_binary_from_zip_file(file: File, dest_path: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(file).context("Failed to parse zip release archive")?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        bail!("Release zip archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})");
+    }
 
     for i in 0..archive.len() {
         let entry = archive.by_index(i).context("Failed to read zip entry")?;
@@ -596,15 +615,52 @@ pub fn replace_executable_atomically(
 
     #[cfg(unix)]
     {
-        fs::copy(exe_path, backup_path).with_context(|| {
-            format!(
-                "Failed to back up current binary {} to {}",
-                exe_path.display(),
-                backup_path.display()
-            )
-        })?;
-        if let Ok(meta) = fs::metadata(exe_path) {
-            let _ = fs::set_permissions(backup_path, meta.permissions());
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // Write backup to a freshly created exclusive temp file (never following any pre-existing
+        // symlink at `backup_path`), then atomically rename into `backup_path`.
+        static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = BACKUP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let tmp_bak =
+            backup_path.with_file_name(format!(".iway-update-bak-{}-{seq}", std::process::id()));
+        let mut src = File::open(exe_path)
+            .with_context(|| format!("Failed to open current binary {}", exe_path.display()))?;
+        let src_perms = src.metadata().ok().map(|m| m.permissions());
+        let mut dst = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&tmp_bak)
+            .with_context(|| {
+                format!(
+                    "Failed to create temporary backup file {}",
+                    tmp_bak.display()
+                )
+            })?;
+        if let Err(err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+            drop(dst);
+            let _ = fs::remove_file(&tmp_bak);
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to back up current binary {} to {}",
+                    exe_path.display(),
+                    backup_path.display()
+                )
+            });
+        }
+        if let Some(perms) = src_perms {
+            let _ = dst.set_permissions(perms);
+        }
+        drop(dst);
+        if let Err(err) = fs::rename(&tmp_bak, backup_path) {
+            let _ = fs::remove_file(&tmp_bak);
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to finalize backup {} from {}",
+                    backup_path.display(),
+                    tmp_bak.display()
+                )
+            });
         }
         if let Err(err) = fs::rename(staged_path, exe_path) {
             let _ = fs::remove_file(backup_path);
@@ -729,7 +785,7 @@ async fn download_bounded_bytes(
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
     let validated = validate_download_url(url)?;
-    let resp = client
+    let mut resp = client
         .get(validated)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
@@ -745,10 +801,11 @@ async fn download_bounded_bytes(
     }
 
     let mut out = Vec::new();
-    let mut stream = resp.bytes_stream();
-    use tokio_stream::StreamExt as _;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("Error reading HTTPS response body")?;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .context("Error reading HTTPS response body")?
+    {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             bail!("Response from {url} exceeded size limit ({max_bytes} bytes)");
         }
@@ -761,9 +818,9 @@ async fn download_archive_and_hash(
     client: &reqwest::Client,
     url: &str,
     dest_path: &Path,
-) -> Result<[u8; 32]> {
+) -> Result<(File, [u8; 32])> {
     let validated = validate_download_url(url)?;
-    let resp = client
+    let mut resp = client
         .get(validated)
         .send()
         .await
@@ -779,17 +836,20 @@ async fn download_archive_and_hash(
 
     let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Option<bytes::Bytes>>(16);
     let writer_path = dest_path.to_path_buf();
-    let writer_handle = tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&writer_path)
-            .with_context(|| {
-                format!(
-                    "Failed to create temporary archive {}",
-                    writer_path.display()
-                )
-            })?;
+    let writer_handle = tokio::task::spawn_blocking(move || -> Result<(File, [u8; 32])> {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&writer_path).with_context(|| {
+            format!(
+                "Failed to create temporary archive {}",
+                writer_path.display()
+            )
+        })?;
         let mut hasher = Sha256::new();
         let mut completed = false;
         while let Some(item) = chunk_rx.blocking_recv() {
@@ -818,13 +878,16 @@ async fn download_archive_and_hash(
             let _ = fs::remove_file(&writer_path);
             return Err(err).context("Failed to flush downloaded release archive");
         }
-        Ok(hasher.finalize().into())
+        if let Err(err) = file.seek(SeekFrom::Start(0)) {
+            drop(file);
+            let _ = fs::remove_file(&writer_path);
+            return Err(err).context("Failed to rewind downloaded release archive");
+        }
+        Ok((file, hasher.finalize().into()))
     });
 
     let mut total: usize = 0;
-    let mut stream = resp.bytes_stream();
-    use tokio_stream::StreamExt as _;
-    while let Some(chunk_res) = stream.next().await {
+    while let Some(chunk_res) = resp.chunk().await.transpose() {
         let chunk = match chunk_res {
             Ok(c) => c,
             Err(err) => {
@@ -885,13 +948,19 @@ impl UpdateManager {
         resolve_canonical_exe_path()
     }
 
-    fn refresh_writable_blocking(&self) -> bool {
-        let ok = self.handoff.is_some()
-            && self
-                .resolved_exe_path()
-                .ok()
+    async fn refresh_writable(&self) -> bool {
+        if self.handoff.is_none() {
+            self.writable_cached.store(false, AtomicOrdering::Release);
+            return false;
+        }
+        let exe = self.exe_path.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            exe.or_else(|| resolve_canonical_exe_path().ok())
                 .and_then(|p| p.parent().map(can_write_dir))
-                .unwrap_or(false);
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
         self.writable_cached.store(ok, AtomicOrdering::Release);
         ok
     }
@@ -1055,13 +1124,13 @@ impl UpdateManager {
 
     /// Starts applying the previously checked update in a background task.
     /// Returns immediately once accepted; progress is observable via `status_snapshot()`.
-    pub fn start_apply(self: &Arc<Self>) -> Result<UpdateStatusSnapshot> {
+    pub async fn start_apply(self: &Arc<Self>) -> Result<UpdateStatusSnapshot> {
         let Some(handoff) = self.handoff.clone() else {
             bail!(
                 "Self-update is unavailable in standalone mode (requires supervised monitor startup)"
             );
         };
-        if !self.refresh_writable_blocking() {
+        if !self.refresh_writable().await {
             bail!("Executable directory is not writable by the current user");
         }
 
@@ -1144,11 +1213,12 @@ impl UpdateManager {
             String::from_utf8(checksum_bytes).context(".sha256sum file is not valid UTF-8")?;
         let expected_sha256 = parse_sha256sum(&checksum_text, &release.archive_name)?;
 
-        let actual_sha256 =
+        let (archive_file, actual_sha256) =
             download_archive_and_hash(&client, &release.archive_url, &tmp_archive).await?;
 
         self.set_phase(UpdatePhase::Verifying, "Verifying SHA-256 checksum…");
         if !bool::from(actual_sha256.ct_eq(&expected_sha256)) {
+            drop(archive_file);
             bail!(
                 "SHA-256 checksum mismatch for {} (archive rejected)",
                 release.archive_name
@@ -1159,9 +1229,8 @@ impl UpdateManager {
             UpdatePhase::Verifying,
             "Extracting and running pre-flight checks…",
         );
-        let arch_path = tmp_archive.clone();
         let bin_path = tmp_binary.clone();
-        tokio::task::spawn_blocking(move || extract_binary_from_archive(&arch_path, &bin_path))
+        tokio::task::spawn_blocking(move || extract_binary_from_file(archive_file, &bin_path))
             .await
             .context("Archive extraction task panicked")??;
 

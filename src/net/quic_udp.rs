@@ -198,6 +198,8 @@ struct FastQuicUdpSocket {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     ecn_cache: EcnSockCache,
     send_blocked: AtomicBool,
+    recv_backoff_active: AtomicBool,
+    recv_backoff: parking_lot::Mutex<Option<Pin<Box<tokio::time::Sleep>>>>,
     // IMPORTANT: Must remain declared AFTER `io` so `io` drops and closes the OS UDP FD
     // BEFORE `_drop_signal` notifies waiters (used by Linux reverse-order cBPF drain).
     _drop_signal: Option<SocketDropSignal>,
@@ -855,6 +857,16 @@ impl AsyncUdpSocket for FastQuicUdpSocket {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [quinn_udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        if self.recv_backoff_active.load(Ordering::Acquire) {
+            let mut guard = self.recv_backoff.lock();
+            if let Some(sleep) = guard.as_mut() {
+                if sleep.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                *guard = None;
+            }
+            self.recv_backoff_active.store(false, Ordering::Release);
+        }
         loop {
             std::task::ready!(self.io.poll_recv_ready(cx))?;
             match self.io.try_io(tokio::io::Interest::READABLE, || {
@@ -867,6 +879,15 @@ impl AsyncUdpSocket for FastQuicUdpSocket {
                     // errors (such as `WSAEMSGSIZE` on Windows from an oversized UDP packet or
                     // ICMP unreachable/ENOBUFS) must NOT bubble up and kill `EndpointDriver`.
                     tracing::debug!("Ignoring transient QUIC UDP recv error: {err}");
+                    if crate::net::udp::is_non_draining_udp_recv_error(&err) {
+                        let mut sleep =
+                            Box::pin(tokio::time::sleep(std::time::Duration::from_millis(10)));
+                        if sleep.as_mut().poll(cx).is_pending() {
+                            *self.recv_backoff.lock() = Some(sleep);
+                            self.recv_backoff_active.store(true, Ordering::Release);
+                            return Poll::Pending;
+                        }
+                    }
                 }
                 Err(err) => return Poll::Ready(Err(err)),
             }
@@ -962,6 +983,8 @@ fn wrap_fast_quic_udp_socket_inner(
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         ecn_cache: EcnSockCache::new(),
         send_blocked: AtomicBool::new(false),
+        recv_backoff_active: AtomicBool::new(false),
+        recv_backoff: parking_lot::Mutex::new(None),
         _drop_signal: drop_signal,
     }))
 }

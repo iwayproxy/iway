@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tracing::warn;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::common::FxBuildHasher;
 
@@ -189,22 +189,48 @@ pub(super) async fn auth_and_headers(
     response
 }
 
-fn host_name_without_port(raw: &str) -> &str {
+/// Strictly parses an HTTP `Host` header value (`host` or `host:port` or `[ipv6]` or `[ipv6]:port`),
+/// rejecting userinfo (`@`), paths/queries, whitespace, control characters, and malformed ports.
+fn parse_host_header(raw: &str) -> Option<(&str, Option<u16>)> {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else if let Some((host, _)) = trimmed.rsplit_once(':') {
-        host
-    } else {
-        trimmed
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#')
+        })
+    {
+        return None;
     }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (ip_str, suffix) = rest.split_once(']')?;
+        if ip_str.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        if suffix.is_empty() {
+            return Some((ip_str, None));
+        }
+        let port_str = suffix.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((ip_str, Some(port)));
+    }
+    if let Some((host, port_str)) = trimmed.split_once(':') {
+        if host.is_empty() || port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    Some((trimmed, None))
 }
 
 fn is_allowed_host_header(host_header: Option<&str>, allowed_hosts: &[String]) -> bool {
-    let Some(raw) = host_header.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some((hostname, port)) = host_header.and_then(parse_host_header) else {
         return false;
     };
-    let hostname = host_name_without_port(raw);
     if hostname.eq_ignore_ascii_case("localhost")
         || hostname
             .parse::<IpAddr>()
@@ -213,8 +239,14 @@ fn is_allowed_host_header(host_header: Option<&str>, allowed_hosts: &[String]) -
         return true;
     }
     allowed_hosts.iter().any(|allowed| {
-        let a = allowed.trim();
-        raw.eq_ignore_ascii_case(a) || hostname.eq_ignore_ascii_case(host_name_without_port(a))
+        let Some((allowed_host, allowed_port)) = parse_host_header(allowed) else {
+            return false;
+        };
+        hostname.eq_ignore_ascii_case(allowed_host)
+            && match allowed_port {
+                Some(p) => port == Some(p),
+                None => true,
+            }
     })
 }
 
@@ -322,13 +354,19 @@ fn apply_security_headers(headers: &mut axum::http::HeaderMap) {
 }
 
 fn passes_same_origin_check(headers: &axum::http::HeaderMap) -> bool {
-    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+    if let Some(raw_site) = headers.get("sec-fetch-site") {
+        let Ok(site) = raw_site.to_str() else {
+            return false;
+        };
         let site = site.trim();
         // When the browser sends `Sec-Fetch-Site`, accept ONLY `same-origin` or `none`;
         // reject both `cross-site` and `same-site` (cross-scheme/subdomain/port) CSRF attempts.
         return site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none");
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    if let Some(raw_origin) = headers.get(header::ORIGIN) {
+        let Ok(origin) = raw_origin.to_str() else {
+            return false;
+        };
         let (origin_scheme, rest) = if let Some(r) = origin.strip_prefix("https://") {
             ("https", r)
         } else if let Some(r) = origin.strip_prefix("http://") {
@@ -337,7 +375,7 @@ fn passes_same_origin_check(headers: &axum::http::HeaderMap) -> bool {
             return false;
         };
         let origin_host = rest.split('/').next().unwrap_or("").trim();
-        if origin_host.is_empty() {
+        if origin_host.is_empty() || parse_host_header(origin_host).is_none() {
             return false;
         }
         let forwarded_proto = headers
@@ -390,7 +428,7 @@ fn verify_authorization_header(header_value: &str, expected: &MonitorAuthToken) 
     false
 }
 
-fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+fn decode_base64(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if input.is_empty() {
         return None;
     }
@@ -400,7 +438,7 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut out = Vec::with_capacity(chunks.len() * 3);
+    let mut out = Zeroizing::new(Vec::with_capacity(chunks.len() * 3));
     let last_idx = chunks.len() - 1;
     for (chunk_idx, chunk) in chunks.iter().enumerate() {
         let mut vals = [0u8; 4];
@@ -528,5 +566,50 @@ mod tests {
         limiter.clear(fresh_ip);
         assert_eq!(limiter.entries.len(), 0);
         assert_eq!(limiter.entry_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn host_header_and_csrf_checks_reject_malformed_and_non_utf8_headers() {
+        let allowed = vec![
+            "monitor.example.com".to_string(),
+            "ops.example.com:8443".to_string(),
+        ];
+        // Loopback & allowed hosts pass.
+        assert!(is_allowed_host_header(Some("127.0.0.1:9090"), &allowed));
+        assert!(is_allowed_host_header(Some("[::1]:9090"), &allowed));
+        assert!(is_allowed_host_header(Some("localhost:9090"), &allowed));
+        assert!(is_allowed_host_header(
+            Some("monitor.example.com:9090"),
+            &allowed
+        ));
+        assert!(is_allowed_host_header(
+            Some("ops.example.com:8443"),
+            &allowed
+        ));
+
+        // Port-pinned allowed host rejects other ports.
+        assert!(!is_allowed_host_header(
+            Some("ops.example.com:9090"),
+            &allowed
+        ));
+        assert!(!is_allowed_host_header(Some("ops.example.com"), &allowed));
+
+        // Malformed Host bypass attempts must be rejected.
+        assert!(!is_allowed_host_header(Some("[::1]evil.example"), &allowed));
+        assert!(!is_allowed_host_header(Some("[::1]:notaport"), &allowed));
+        assert!(!is_allowed_host_header(
+            Some("localhost:evil@attacker.com"),
+            &allowed
+        ));
+        assert!(!is_allowed_host_header(Some("evil.example"), &allowed));
+
+        // Non-UTF-8 Sec-Fetch-Site or Origin must fail closed.
+        let mut hdrs = axum::http::HeaderMap::new();
+        hdrs.insert("sec-fetch-site", HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(!passes_same_origin_check(&hdrs));
+
+        let mut hdrs2 = axum::http::HeaderMap::new();
+        hdrs2.insert(header::ORIGIN, HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(!passes_same_origin_check(&hdrs2));
     }
 }

@@ -508,6 +508,38 @@ impl ServerManager {
             config.security().blocked_outbound_cidrs().len()
         ));
 
+        if config.monitor().enabled()
+            && config.monitor().auth_token().is_none()
+            && !config.security().block_private_outbound()
+        {
+            summary.push(
+                "WARNING: [monitor] is enabled without auth_token while [security].block_private_outbound = false; authenticated proxy users can reach loopback Monitor endpoints (set auth_token or block_private_outbound = true)".to_string(),
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut check_perm = |label: &str, p: &Path| {
+                if let Ok(meta) = std::fs::metadata(p) {
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode & 0o077 != 0 {
+                        summary.push(format!(
+                            "WARNING: {label} ({}) has overly permissive mode {mode:04o}; recommend chmod 600",
+                            p.display()
+                        ));
+                    }
+                }
+            };
+            check_perm("config file", path);
+            if config.tuic().enabled() {
+                check_perm("[tuic].key_path", Path::new(config.tuic().key_path()));
+            }
+            if config.trojan().enabled() {
+                check_perm("[trojan].key_path", Path::new(config.trojan().key_path()));
+            }
+        }
+
         Ok(summary)
     }
 
@@ -526,6 +558,14 @@ impl ServerManager {
         config.validate().context("Invalid configuration")?;
         if !config.any_server_enabled() {
             bail!("No servers are enabled");
+        }
+        if config.monitor().enabled()
+            && config.monitor().auth_token().is_none()
+            && !config.security().block_private_outbound()
+        {
+            warn!(
+                "[Security] [monitor] is enabled without auth_token while [security].block_private_outbound = false; authenticated proxy users can reach loopback Monitor endpoints"
+            );
         }
 
         let acl = crate::net::acl::OutboundAcl::from_policies(

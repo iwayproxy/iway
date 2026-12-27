@@ -427,7 +427,10 @@ mod imp {
     impl PooledUdpBuf {
         #[inline]
         pub(super) fn acquire() -> Self {
-            let local = TLS_UDP_BUF_POOL.with(|pool| pool.borrow_mut().pop());
+            let local = TLS_UDP_BUF_POOL
+                .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+                .ok()
+                .flatten();
             let buf = local.unwrap_or_else(|| {
                 GLOBAL_UDP_BUF_POOL
                     .lock()

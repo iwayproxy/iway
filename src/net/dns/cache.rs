@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::common::{FxBuildHasher, ShardedCounter, evict_batch_by_key};
 
@@ -19,6 +19,11 @@ pub(super) const DEFAULT_DNS_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 const BACKGROUND_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const MAX_DNS_CACHE_ENTRIES: usize = 2048;
 pub(super) const MAX_DNS_NEGATIVE_ENTRIES: usize = 512;
+/// Caps concurrent blocking OS `getaddrinfo` threads from foreground DNS misses so a DNS
+/// outage cannot exhaust Tokio's 512-thread blocking pool (freezing SIGHUP/cert-reload/shutdown).
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 64;
+/// Caps concurrent background stale-while-revalidate refreshes (shed cleanly when saturated).
+const MAX_CONCURRENT_SWR_REFRESHES: usize = 16;
 
 #[derive(Clone)]
 pub(super) struct CacheEntry {
@@ -51,6 +56,8 @@ pub(super) struct DnsCache {
     negative_entries: DashMap<String, NegativeEntry, FxBuildHasher>,
     negative_count: AtomicUsize,
     in_flight: DashMap<String, watch::Receiver<InFlightOutcome>, FxBuildHasher>,
+    fg_lookup_slots: Arc<Semaphore>,
+    swr_refresh_slots: Arc<Semaphore>,
     ttl: Duration,
     stale_ttl: Duration,
     negative_ttl: Duration,
@@ -62,6 +69,7 @@ pub(super) struct DnsCache {
     negative_hits: ShardedCounter,
 }
 
+#[cfg(test)]
 struct InFlightGuard<'a> {
     cache: &'a DnsCache,
     key: String,
@@ -69,6 +77,7 @@ struct InFlightGuard<'a> {
     completed: bool,
 }
 
+#[cfg(test)]
 impl InFlightGuard<'_> {
     fn complete(mut self, outcome: std::result::Result<Arc<[IpAddr]>, String>) {
         self.completed = true;
@@ -77,6 +86,7 @@ impl InFlightGuard<'_> {
     }
 }
 
+#[cfg(test)]
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
@@ -170,6 +180,8 @@ impl DnsCache {
             negative_entries: DashMap::with_hasher(FxBuildHasher),
             negative_count: AtomicUsize::new(0),
             in_flight: DashMap::with_hasher(FxBuildHasher),
+            fg_lookup_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)),
+            swr_refresh_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SWR_REFRESHES)),
             ttl,
             stale_ttl,
             negative_ttl,
@@ -389,6 +401,7 @@ impl DnsCache {
         }
     }
 
+    #[cfg(test)]
     fn claim_in_flight(
         &self,
         key: &str,
@@ -444,11 +457,15 @@ impl DnsCache {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return false;
         };
+        let Ok(swr_permit) = Arc::clone(&self.swr_refresh_slots).try_acquire_owned() else {
+            return false;
+        };
         let Ok(guard) = self.claim_in_flight_owned(&key) else {
             return false;
         };
         let cache = Arc::clone(self);
         handle.spawn(async move {
+            let _swr_permit = swr_permit;
             match tokio::time::timeout(BACKGROUND_REFRESH_TIMEOUT, lookup()).await {
                 Ok(Ok(raw_ips)) => {
                     let cached = dedup_ips(raw_ips);
@@ -473,8 +490,109 @@ impl DnsCache {
         true
     }
 
+    /// Resolves `host` via a non-cancellable OS blocking lookup (`getaddrinfo`), detaching the
+    /// leader task so it retains `in_flight` and its `fg_lookup_slots` permit until the OS call
+    /// actually returns. This prevents timed-out callers from spawning duplicate stuck blocking
+    /// threads for the same domain and bounds total blocking-pool usage under DNS outages.
+    pub(super) async fn resolve_blocking_dedup<F, Fut>(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+        lookup: F,
+    ) -> Result<Arc<[IpAddr]>>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Vec<IpAddr>>> + Send + 'static,
+    {
+        let key = normalize_host_key(host);
+        let mut lookup = Some(lookup);
+
+        loop {
+            let now = Instant::now();
+            match self.lookup(key.as_ref(), now) {
+                CacheLookup::Fresh(ips) | CacheLookup::Stale(ips) => return Ok(ips),
+                CacheLookup::Miss => {}
+            }
+            if let Some(neg_err) = self.get_negative(key.as_ref(), now) {
+                return Err(anyhow!("Failed to resolve {host}:{port}: {neg_err}"));
+            }
+
+            match self.claim_in_flight_owned(key.as_ref()) {
+                Ok(guard) => {
+                    let Some(lookup_fn) = lookup.take() else {
+                        return Err(anyhow!(
+                            "DNS singleflight lookup already consumed for {host}:{port}"
+                        ));
+                    };
+                    let fg_permit = Arc::clone(&self.fg_lookup_slots)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| anyhow!("DNS resolver concurrency limiter closed"))?;
+                    self.misses.inc();
+                    let mut rx = guard.tx.subscribe();
+                    let cache = Arc::clone(self);
+                    let host_owned = host.to_owned();
+                    tokio::spawn(async move {
+                        let _fg_permit = fg_permit;
+                        match lookup_fn().await {
+                            Ok(raw_ips) => {
+                                let cached = dedup_ips(raw_ips);
+                                if cached.is_empty() {
+                                    let msg = format!(
+                                        "DNS lookup returned no addresses for {host_owned}:{port}"
+                                    );
+                                    cache.insert_negative(
+                                        guard.key.clone(),
+                                        msg.clone(),
+                                        Instant::now(),
+                                    );
+                                    guard.complete(Err(msg));
+                                } else {
+                                    cache.insert(
+                                        guard.key.clone(),
+                                        Arc::clone(&cached),
+                                        Instant::now(),
+                                    );
+                                    guard.complete(Ok(cached));
+                                }
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                cache.insert_negative(
+                                    guard.key.clone(),
+                                    msg.clone(),
+                                    Instant::now(),
+                                );
+                                guard.complete(Err(msg));
+                            }
+                        }
+                    });
+                    let _ = rx.wait_for(|v| v.is_some()).await;
+                    let outcome = rx.borrow().clone();
+                    return match outcome {
+                        Some(Ok(ips)) => Ok(ips),
+                        Some(Err(msg)) => Err(anyhow!("Failed to resolve {host}:{port}: {msg}")),
+                        None => Err(anyhow!("DNS lookup task aborted for {host}:{port}")),
+                    };
+                }
+                Err(mut rx) => {
+                    let _ = rx.wait_for(|v| v.is_some()).await;
+                    let outcome = rx.borrow().clone();
+                    match outcome {
+                        Some(Ok(ips)) => return Ok(ips),
+                        Some(Err(msg)) => {
+                            return Err(anyhow!("Failed to resolve {host}:{port}: {msg}"));
+                        }
+                        None => continue,
+                    }
+                }
+            }
+        }
+    }
+
     /// Resolves `host` through the cache with stale-while-revalidate, bounded negative caching,
     /// and cancellation-safe singleflight deduplication.
+    #[cfg(test)]
     pub(super) async fn resolve_with<F, Fut>(
         &self,
         host: &str,
@@ -499,6 +617,10 @@ impl DnsCache {
 
             match self.claim_in_flight(key.as_ref()) {
                 Ok(guard) => {
+                    let _fg_permit = Arc::clone(&self.fg_lookup_slots)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| anyhow!("DNS resolver concurrency limiter closed"))?;
                     self.misses.inc();
                     match lookup().await {
                         Ok(raw_ips) => {

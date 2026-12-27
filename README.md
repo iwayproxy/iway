@@ -229,7 +229,7 @@ benches/
    ban_duration_secs = 900 # 1..=31536000 (365d)
    # whitelist = ["127.0.0.1", "::1"] # Loopback is also implicitly exempt from auto-ban
    cert_check_interval_secs = 60 # 1..=2592000 (30d)
-   # block_private_outbound = false # Set true on cloud VPSes to block SSRF to private/loopback/IMDS IPs
+   block_private_outbound = true # Blocks SSRF to loopback/private/link-local/IMDS IPs by default; allow specific LAN ranges via [outbound].direct_cidrs
    # blocked_outbound_cidrs = ["169.254.169.254/32"]
 
    [outbound]
@@ -258,7 +258,10 @@ benches/
    - `-V`, `--version`: print version and git commit
    - `-h`, `--help`: print usage help
    - `RUST_LOG`: override log verbosity with bare levels (`info`, `debug`) or full per-target `Targets` directives (e.g. `RUST_LOG="info,iway::server::tuic=debug"`; default: `info` in release, `debug` in debug builds)
-   - `IWAY_LOG_DIR`: override daily rolling log directory (default: `logs/` next to executable)
+   - `IWAY_LOG_DIR`: override daily rolling log directory (default: `logs/` next to executable, capped at 256 MiB/day; set `IWAY_LOG_DIR=none` to disable file logging in containers or systemd-journald)
+   - `IWAY_NO_SUPERVISOR=1`: disable the Unix rolling-upgrade supervisor (default in Docker containers so `iway` runs directly as PID 1)
+
+   Configuration parsing enforces strict schema validation (`deny_unknown_fields`), so misspelled keys fail fast on startup, `--check`, and `SIGHUP`.
 
    On Unix, send `SIGHUP` to atomically hot-reload users, TLS certificates, Trojan `fallback_addr`, outbound ACL rules, security settings, and monitor auth/theme/refresh interval from `config.toml` without restarting:
 
@@ -280,9 +283,9 @@ For maximum TUIC (QUIC/UDP) and Trojan (TLS/TCP) throughput on Linux servers:
 2. **Scale across CPU cores with `SO_REUSEPORT`**: on multi-core Linux servers serving many concurrent connections, set `[tuic].udp_endpoints = 4` (or up to your core count) and `[trojan].tcp_listeners = 4` to shard QUIC `EndpointDriver` tasks and TCP acceptors across cores (`2.5×+` aggregate QUIC throughput on 4 cores vs 1 endpoint).
 3. **Congestion control A/B testing**: `[tuic].congestion_control` defaults to `"bbr"` (tuned for lossy WANs), and can be switched to `"cubic"` or `"new_reno"` per deployment if your ISP path behaves better with loss-based control.
 4. **Deployment templates (`systemd` & Docker)**:
-   - See [deploy/iway.service](deploy/iway.service) for a hardened `systemd` unit (`CAP_NET_BIND_SERVICE` + `CAP_NET_ADMIN`, `LimitNOFILE=1048576`, `SIGHUP` hot-reload, and self-update writable `/opt/iway`).
-   - Build a multi-stage container image via `docker build -t iway .` (or headless: `docker build --build-arg CARGO_ARGS="--no-default-features" -t iway:headless .`).
-   - Prebuilt GitHub Release binaries cover Linux (`x86_64` & `aarch64`, both `gnu` and `musl`), macOS (`aarch64` & `x86_64`), and Windows (`x86_64`).
+   - See [deploy/iway.service](deploy/iway.service) for a hardened `systemd` unit (`CAP_NET_BIND_SERVICE` by default with optional `CAP_NET_ADMIN` for `bind_interface`, `UMask=0077`, `LimitNOFILE=1048576`, `SIGHUP` hot-reload, and self-update writable `/opt/iway`).
+   - Build a multi-stage container image via `docker build -t iway .` (or headless: `docker build --build-arg CARGO_ARGS="--no-default-features" -t iway:headless .`). The runtime image runs as an unprivileged user with a read-only root-owned `/opt/iway/iway`, `IWAY_NO_SUPERVISOR=1`, and `IWAY_LOG_DIR=none` — mount your real `config.toml` read-only at `/etc/iway/config.toml`.
+   - Prebuilt GitHub Release binaries cover Linux (`x86_64` & `aarch64`, both `gnu` and `musl`), macOS (`aarch64` & `x86_64`), and Windows (`x86_64`), accompanied by `.sha256sum` files and SLSA build provenance attestations.
 
 ## Monitor & Prometheus Endpoints
 

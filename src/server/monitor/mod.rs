@@ -531,6 +531,15 @@ impl axum::serve::Listener for BoundedMonitorListener {
                 }
                 Err(err) => {
                     drop(permit);
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted
+                    ) {
+                        debug!("[Monitor] Ignored benign accept error: {err}");
+                        continue;
+                    }
                     debug!("[Monitor] Accept error: {err}");
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }

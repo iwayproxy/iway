@@ -80,7 +80,7 @@ window_secs = 300 # 1..=2592000 (30d)
 ban_duration_secs = 900 # 1..=31536000 (365d)
 # whitelist = ["127.0.0.1", "::1"] # Loopback is also implicitly exempt from auto-ban
 cert_check_interval_secs = 60 # 1..=2592000 (30d)
-# block_private_outbound = false # Set true on cloud VPSes to block SSRF to private/loopback/IMDS IPs
+block_private_outbound = true # Blocks SSRF to loopback/private/link-local/IMDS IPs by default; allow specific LAN ranges via [outbound].direct_cidrs
 # blocked_outbound_cidrs = ["169.254.169.254/32"]
 
 [outbound]

@@ -2,7 +2,8 @@
 #
 # Quick install:
 #   sudo useradd --system --no-create-home --shell /usr/sbin/nologin iway
-#   sudo install -d -o iway -g iway -m 0755 /opt/iway /etc/iway /var/log/iway
+#   sudo install -d -o iway -g iway -m 0755 /opt/iway
+#   sudo install -d -o iway -g iway -m 0700 /etc/iway /var/log/iway
 #   sudo install -o iway -g iway -m 0755 iway /opt/iway/iway
 #   sudo install -o iway -g iway -m 0600 config.toml /etc/iway/config.toml
 #   sudo cp deploy/iway.service /etc/systemd/system/iway.service
@@ -22,6 +23,7 @@ Type=simple
 User=iway
 Group=iway
 WorkingDirectory=/etc/iway
+# Set IWAY_LOG_DIR=none to log exclusively to systemd-journald.
 Environment=IWAY_LOG_DIR=/var/log/iway
 Environment=RUST_LOG=info
 
@@ -34,20 +36,34 @@ RestartSec=3s
 TimeoutStopSec=330s
 LimitNOFILE=1048576
 
-# CAP_NET_BIND_SERVICE: bind port 443 without root
-# CAP_NET_ADMIN: allow SO_RCVBUFFORCE / SO_SNDBUFFORCE (16 MiB UDP buffers) and SO_BINDTODEVICE
-AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+# CAP_NET_BIND_SERVICE: bind port 443 without root.
+# Add CAP_NET_ADMIN only if you configure [outbound].bind_interface (SO_BINDTODEVICE) or
+# need SO_RCVBUFFORCE / SO_SNDBUFFORCE above net.core.rmem_max / wmem_max.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 
 # Hardening (ReadWritePaths includes /opt/iway so Monitor one-click self-update works;
-# remove /opt/iway from ReadWritePaths if you prefer immutable external package upgrades)
+# remove /opt/iway from ReadWritePaths and chown /opt/iway root:root if you prefer immutable
+# external package upgrades)
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
 ProtectControlGroups=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 ReadOnlyPaths=/etc/iway
 ReadWritePaths=/opt/iway /var/log/iway
 

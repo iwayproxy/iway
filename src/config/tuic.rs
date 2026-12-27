@@ -29,7 +29,7 @@ impl std::fmt::Display for TuicCongestionControl {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TuicConfig {
     pub(super) enabled: bool,
     server_addr: String,

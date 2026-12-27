@@ -215,7 +215,7 @@ async fn api_update_check(State(state): State<MonitorState>) -> impl IntoRespons
 }
 
 async fn api_update_apply(State(state): State<MonitorState>) -> impl IntoResponse {
-    match state.updater.start_apply() {
+    match state.updater.start_apply().await {
         Ok(status) => {
             info!("[Monitor] Self-update triggered from dashboard");
             (

@@ -29,6 +29,11 @@ fn err_wire_addr(msg: &'static str) -> anyhow::Error {
     anyhow::anyhow!("{msg}")
 }
 
+#[inline(always)]
+fn has_ascii_control(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+}
+
 /// Parses the body of a wire-encoded address (immediately after the 1-byte address type tag)
 /// from `body`, returning `(address, bytes_consumed)`.
 #[inline(always)]
@@ -72,6 +77,9 @@ pub(crate) fn parse_wire_addr_body(
                 return Err(err_wire_addr("Unexpected EOF reading domain address"));
             }
             let raw = &body[1..1 + len];
+            if has_ascii_control(raw) {
+                return Err(err_wire_addr("Domain name contains control characters"));
+            }
             let domain = match std::str::from_utf8(raw) {
                 Ok(s) => s,
                 Err(_) => return Err(err_wire_addr("Invalid domain name encoding")),
@@ -125,6 +133,9 @@ pub(crate) async fn read_wire_addr_body<R: AsyncRead + Unpin>(
                 .read_exact(slice)
                 .await
                 .context("Failed to read domain name and port")?;
+            if has_ascii_control(&slice[..len]) {
+                bail!("Domain name contains control characters");
+            }
             let domain = std::str::from_utf8(&slice[..len])
                 .context("Invalid domain name encoding")?
                 .to_owned();

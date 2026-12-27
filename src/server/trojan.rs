@@ -56,6 +56,7 @@ pub struct TrojanServer {
     status: ServerStatus,
     processor: Arc<TrojanConnectionProcessor>,
     fallback_addr: Arc<ArcSwap<Option<SocketAddr>>>,
+    fallback_slots: Arc<tokio::sync::Semaphore>,
     max_connection_tasks: usize,
     tcp_connect_timeout: Duration,
     tls_handshake_timeout: Duration,
@@ -89,6 +90,9 @@ impl TrojanServer {
         let fallback_addr = Arc::new(ArcSwap::from_pointee(parsed_fallback));
 
         let max_connection_tasks = config.runtime().max_connection_tasks();
+        let fallback_slots = Arc::new(tokio::sync::Semaphore::new(
+            (max_connection_tasks / 4).clamp(32, 512),
+        ));
         app.metrics()
             .trojan
             .max_connections
@@ -99,6 +103,7 @@ impl TrojanServer {
         let processor = Arc::new(
             TrojanConnectionProcessor::new(Arc::clone(&auth), Arc::clone(&app))
                 .with_shared_fallback_addr(Arc::clone(&fallback_addr))
+                .with_fallback_slots(Arc::clone(&fallback_slots))
                 .with_timeouts(
                     config.runtime().tcp_connect_timeout(),
                     config.runtime().auth_timeout(),
@@ -126,6 +131,7 @@ impl TrojanServer {
             status: ServerStatus::Initializing(Instant::now()),
             processor,
             fallback_addr,
+            fallback_slots,
             max_connection_tasks,
             tcp_connect_timeout: config.runtime().tcp_connect_timeout(),
             tls_handshake_timeout: config.runtime().tls_handshake_timeout(),
@@ -227,6 +233,7 @@ impl TrojanServer {
             tls_config,
             processor: Arc::clone(&self.processor),
             connection_slots: Arc::new(tokio::sync::Semaphore::new(self.max_connection_tasks)),
+            fallback_slots: Arc::clone(&self.fallback_slots),
             fallback_addr: Arc::clone(&self.fallback_addr),
             tcp_connect_timeout: self.tcp_connect_timeout,
             tls_handshake_timeout: self.tls_handshake_timeout,
@@ -374,6 +381,7 @@ struct TrojanAcceptContext {
     tls_config: TrojanTlsConfig,
     processor: Arc<TrojanConnectionProcessor>,
     connection_slots: Arc<tokio::sync::Semaphore>,
+    fallback_slots: Arc<tokio::sync::Semaphore>,
     fallback_addr: Arc<ArcSwap<Option<SocketAddr>>>,
     tcp_connect_timeout: Duration,
     tls_handshake_timeout: Duration,
@@ -405,6 +413,7 @@ fn record_tls_handshake_failure(
 
 async fn accept_loop(listener: TcpListener, ctx: Arc<TrojanAcceptContext>) -> Result<(), Error> {
     let mut connections = JoinSet::new();
+    let mut last_accept_err_log: Option<Instant> = None;
     loop {
         if !wait_for_connection_slot(
             &ctx.connection_slots,
@@ -435,7 +444,22 @@ async fn accept_loop(listener: TcpListener, ctx: Arc<TrojanAcceptContext>) -> Re
         let (tcp_stream, peer_addr) = match accepted {
             Ok(connection) => connection,
             Err(e) => {
-                error!("[Trojan] Failed to accept connection: {}", e);
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) {
+                    debug!("[Trojan] Ignored benign accept error: {}", e);
+                    continue;
+                }
+                let now = Instant::now();
+                if last_accept_err_log
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
+                {
+                    last_accept_err_log = Some(now);
+                    error!("[Trojan] Failed to accept connection: {}", e);
+                }
                 tokio::select! {
                     biased;
                     _ = ctx.accept_stop.cancelled() => break,
@@ -463,8 +487,7 @@ async fn accept_loop(listener: TcpListener, ctx: Arc<TrojanAcceptContext>) -> Re
         let conn_ctx = Arc::clone(&ctx);
         let conn_shutdown = ctx.shutdown.clone();
         connections.spawn(async move {
-            let _permit = permit;
-            handle_connection(tcp_stream, peer_addr, conn_ctx, conn_shutdown).await;
+            handle_connection(tcp_stream, peer_addr, conn_ctx, conn_shutdown, permit).await;
         });
     }
 
@@ -584,6 +607,7 @@ async fn handle_connection(
     peer_addr: SocketAddr,
     ctx: Arc<TrojanAcceptContext>,
     shutdown: CancellationToken,
+    conn_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _conn_guard = ctx.app.metrics().trojan.track_connection();
     ctx.app
@@ -628,6 +652,16 @@ async fn handle_connection(
         return;
     }
     if first_byte[0] != 0x16 {
+        // Release the main proxy connection slot and switch to the dedicated fallback semaphore
+        // so unauthenticated plaintext probes can never starve authenticated Trojan users.
+        drop(conn_permit);
+        let Ok(_fallback_permit) = Arc::clone(&ctx.fallback_slots).try_acquire_owned() else {
+            debug!(
+                "[Trojan] Fallback concurrency limit reached; dropping plaintext probe from {}",
+                peer_addr
+            );
+            return;
+        };
         handle_plaintext_fallback(
             tcp_stream,
             peer_addr,
@@ -639,6 +673,7 @@ async fn handle_connection(
         .await;
         return;
     }
+    let _conn_permit = conn_permit;
 
     let tls_timeout_msgs = |timeout: Duration| {
         (
@@ -797,6 +832,7 @@ mod tests {
                     Arc::clone(&app),
                 )),
                 connection_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+                fallback_slots: Arc::new(tokio::sync::Semaphore::new(4)),
                 fallback_addr: Arc::new(ArcSwap::from_pointee(Some(fallback_addr))),
                 tcp_connect_timeout: Duration::from_secs(1),
                 tls_handshake_timeout: Duration::from_secs(1),
@@ -985,6 +1021,7 @@ password = "updated-password"
                     Arc::clone(&app),
                 )),
                 connection_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+                fallback_slots: Arc::new(tokio::sync::Semaphore::new(4)),
                 fallback_addr: Arc::new(ArcSwap::from_pointee(None)),
                 tcp_connect_timeout: Duration::from_secs(1),
                 tls_handshake_timeout: Duration::from_secs(1),

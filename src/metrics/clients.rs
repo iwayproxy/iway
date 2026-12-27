@@ -472,6 +472,11 @@ impl ServerMetrics {
             return;
         }
         self.ensure_client_capacity(ip);
+        // Under a multi-core unique-IP flood while another thread is actively evicting, shed
+        // new untracked IP inserts above the hard burst ceiling so `clients` stays bounded.
+        if self.clients.len() >= MAX_TRACKED_CLIENTS + 128 && !self.clients.contains_key(&ip) {
+            return;
+        }
         let gen_after = self.clients_gen.load(Ordering::Acquire);
         let profile = {
             let entry = self.clients.entry(ip).or_insert_with(|| {

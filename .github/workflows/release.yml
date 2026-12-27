@@ -16,6 +16,7 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
 
     strategy:
       fail-fast: false
@@ -44,10 +45,12 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -60,7 +63,7 @@ jobs:
           fi
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
 
@@ -109,13 +112,12 @@ jobs:
           TARGET: ${{ matrix.target }}
           EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
         run: |
-          mkdir -p release
-          cp "target/${TARGET}/release/${EXE_NAME}" release/
-          cp README.md config.toml release/
-          cd release
+          rm -rf staging release && mkdir -p staging release
+          cp "target/${TARGET}/release/${EXE_NAME}" staging/
+          cp README.md config.toml staging/
           TAR="${EXE_NAME}-${TARGET}-${TAG}.tar.gz"
-          tar -czvf "$TAR" "$EXE_NAME" README.md config.toml
-          sha256sum "$TAR" > "${TAR}.sha256sum"
+          GZIP=-n tar --sort=name --owner=0 --group=0 --numeric-owner -czvf "release/${TAR}" -C staging "$EXE_NAME" README.md config.toml
+          (cd release && sha256sum "$TAR" > "${TAR}.sha256sum")
 
       - name: Package binary (Windows)
         if: runner.os == 'Windows' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
@@ -142,18 +144,17 @@ jobs:
           TARGET: ${{ matrix.target }}
           EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
         run: |
-          mkdir -p release
-          cp "target/${TARGET}/release/${EXE_NAME}" release/
-          xattr -c "release/${EXE_NAME}"
-          cp README.md config.toml release/
-          cd release
+          rm -rf staging release && mkdir -p staging release
+          cp "target/${TARGET}/release/${EXE_NAME}" staging/
+          xattr -c "staging/${EXE_NAME}"
+          cp README.md config.toml staging/
           TAR="${EXE_NAME}-${TARGET}-${TAG}.tar.gz"
-          tar -czvf "$TAR" "$EXE_NAME" README.md config.toml
-          shasum -a 256 "$TAR" > "${TAR}.sha256sum"
+          COPYFILE_DISABLE=1 GZIP=-n tar -czvf "release/${TAR}" -C staging "$EXE_NAME" README.md config.toml
+          (cd release && shasum -a 256 "$TAR" > "${TAR}.sha256sum")
 
       - name: Upload artifacts
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}-${{ matrix.target }}
           path: release/
@@ -161,6 +162,7 @@ jobs:
   cross:
     name: Cross-compile (${{ matrix.target }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -169,20 +171,22 @@ jobs:
           - aarch64-unknown-linux-musl
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
 
       - name: Install cross
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cross
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
           cache-all-crates: true
@@ -191,7 +195,15 @@ jobs:
         id: get-executable-name
         run: |
           PROJECT_NAME=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].name')
+          PKG_VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           echo "EXECUTABLE_NAME=$PROJECT_NAME" >> $GITHUB_OUTPUT
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/* ]]; then
+            EXPECTED="v${PKG_VERSION}"
+            if [[ "${GITHUB_REF_NAME}" != "${EXPECTED}" ]]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${EXPECTED}" >&2
+              exit 1
+            fi
+          fi
 
       - name: Build (musl)
         env:
@@ -215,17 +227,16 @@ jobs:
           TARGET: ${{ matrix.target }}
           EXE_NAME: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}
         run: |
-          mkdir -p release
-          cp "target/${TARGET}/release/${EXE_NAME}" release/
-          cp README.md config.toml release/
-          cd release
+          rm -rf staging release && mkdir -p staging release
+          cp "target/${TARGET}/release/${EXE_NAME}" staging/
+          cp README.md config.toml staging/
           TAR="${EXE_NAME}-${TARGET}-${TAG}.tar.gz"
-          tar -czvf "$TAR" "$EXE_NAME" README.md config.toml
-          sha256sum "$TAR" > "${TAR}.sha256sum"
+          GZIP=-n tar --sort=name --owner=0 --group=0 --numeric-owner -czvf "release/${TAR}" -C staging "$EXE_NAME" README.md config.toml
+          (cd release && sha256sum "$TAR" > "${TAR}.sha256sum")
 
       - name: Upload musl artifacts
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ steps.get-executable-name.outputs.EXECUTABLE_NAME }}-${{ matrix.target }}
           path: release/
@@ -233,14 +244,19 @@ jobs:
   release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [build, cross]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Get executable name
         id: get-executable-name
@@ -249,12 +265,19 @@ jobs:
           echo "EXECUTABLE_NAME=$PROJECT_NAME" >> $GITHUB_OUTPUT
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            artifacts/**/*.tar.gz
+            artifacts/**/*.zip
+
       - name: Upload GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

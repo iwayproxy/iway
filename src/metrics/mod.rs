@@ -151,7 +151,8 @@ pub struct ServerMetrics {
     detailed_tracking: AtomicBool,
     started_at: Instant,
     pub(super) started_coarse_ns: u64,
-    started_unix_secs: u64,
+    wall_clock_anchor_unix_secs: AtomicU64,
+    wall_clock_anchor_coarse_ns: AtomicU64,
     worker_threads: AtomicUsize,
     next_conn_id: crate::common::CachePadded<AtomicU64>,
     next_event_id: AtomicU64,
@@ -191,12 +192,15 @@ impl ServerMetrics {
         let default_workers = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1);
+        let started_coarse_ns = coarse_now_ns();
+        let started_unix_secs = unix_now_secs();
         Self {
             instance_id: NEXT_METRICS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             detailed_tracking: AtomicBool::new(true),
             started_at: now,
-            started_coarse_ns: coarse_now_ns(),
-            started_unix_secs: unix_now_secs(),
+            started_coarse_ns,
+            wall_clock_anchor_unix_secs: AtomicU64::new(started_unix_secs),
+            wall_clock_anchor_coarse_ns: AtomicU64::new(started_coarse_ns),
             worker_threads: AtomicUsize::new(default_workers),
             next_conn_id: crate::common::CachePadded::new(AtomicU64::new(1)),
             next_event_id: AtomicU64::new(1),
@@ -249,8 +253,19 @@ impl ServerMetrics {
 
     #[inline(always)]
     pub(super) fn fast_unix_secs(&self) -> u64 {
-        self.started_unix_secs
-            .saturating_add(coarse_elapsed_secs(self.started_coarse_ns, coarse_now_ns()))
+        let anchor_ns = self.wall_clock_anchor_coarse_ns.load(Ordering::Acquire);
+        let anchor_unix = self.wall_clock_anchor_unix_secs.load(Ordering::Relaxed);
+        anchor_unix.saturating_add(coarse_elapsed_secs(anchor_ns, coarse_now_ns()))
+    }
+
+    #[inline]
+    fn recalibrate_wall_clock(&self, now_ns: u64) -> u64 {
+        let now_secs = unix_now_secs();
+        self.wall_clock_anchor_unix_secs
+            .store(now_secs, Ordering::Relaxed);
+        self.wall_clock_anchor_coarse_ns
+            .store(now_ns, Ordering::Release);
+        now_secs
     }
 
     pub fn set_worker_threads(&self, threads: usize) {
@@ -380,7 +395,7 @@ impl ServerMetrics {
     ) -> PrometheusSnapshot {
         let now_ns = coarse_now_ns();
         let uptime_secs = coarse_elapsed_secs(self.started_coarse_ns, now_ns);
-        let now_secs = self.started_unix_secs.saturating_add(uptime_secs);
+        let now_secs = self.recalibrate_wall_clock(now_ns);
         let (active_bans, banned_rejections, acl_blocks) = match security {
             Some(sec) => {
                 if sec.has_active_bans() {
@@ -426,7 +441,7 @@ impl ServerMetrics {
         let now = Instant::now();
         let now_ns = coarse_now_ns();
         let uptime_secs = coarse_elapsed_secs(self.started_coarse_ns, now_ns);
-        let now_secs = self.started_unix_secs.saturating_add(uptime_secs);
+        let now_secs = self.recalibrate_wall_clock(now_ns);
         let trojan = self.trojan.snapshot();
         let tuic = self.tuic.snapshot();
         let tx_bps = self.last_tx_bps.load(Ordering::Relaxed);

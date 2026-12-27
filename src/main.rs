@@ -63,7 +63,82 @@ fn format_offset_datetime(dt: OffsetDateTime, w: &mut impl std::fmt::Write) -> s
     )
 }
 
+/// Hard per-day cap on local file log writes (256 MiB) so remote-triggerable or resource
+/// exhaustion log storms cannot fill the host disk (`ENOSPC`).
+const MAX_DAILY_LOG_BYTES: u64 = 256 * 1024 * 1024;
+
+struct CappedDailyWriter<W> {
+    inner: W,
+    day: i64,
+    written: u64,
+    dropped_notice_written: bool,
+}
+
+impl<W> CappedDailyWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            day: OffsetDateTime::now_utc()
+                .unix_timestamp()
+                .div_euclid(86_400),
+            written: 0,
+            dropped_notice_written: false,
+        }
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for CappedDailyWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let today = OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .div_euclid(86_400);
+        if today != self.day {
+            self.day = today;
+            self.written = 0;
+            self.dropped_notice_written = false;
+        }
+        if self.written >= MAX_DAILY_LOG_BYTES {
+            if !self.dropped_notice_written {
+                self.dropped_notice_written = true;
+                let _ = self.inner.write_all(
+                    b"[iWay] Daily file log size limit (256 MiB) reached; suppressing further file logs until next day\n",
+                );
+            }
+            return Ok(buf.len());
+        }
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn create_log_dir_private(log_dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let existed = log_dir.exists();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(log_dir)?;
+        if !existed {
+            let _ = std::fs::set_permissions(log_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(log_dir)
+    }
+}
+
 fn init_logger() -> Option<WorkerGuard> {
+    use std::io::IsTerminal;
+
     #[derive(Clone, Copy)]
     struct LocalTime {
         offset: UtcOffset,
@@ -90,62 +165,79 @@ fn init_logger() -> Option<WorkerGuard> {
     let console_filter = parse_log_filter(rust_log.as_deref(), default_console_level);
     let file_filter = parse_log_filter(rust_log.as_deref(), LevelFilter::INFO);
 
-    // Ensure log directory exists. Allow overriding with IWAY_LOG_DIR, otherwise prefer
-    // a `logs` folder next to the executable, falling back cleanly if read-only.
-    let log_dir = env::var_os("IWAY_LOG_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::current_exe().ok().map_or_else(
-                || std::path::PathBuf::from("logs"),
-                |mut p| {
-                    p.pop();
-                    p.push("logs");
-                    p
-                },
-            )
-        });
+    // Ensure log directory exists. Set `IWAY_LOG_DIR=none` (or empty) to disable file logging
+    // (recommended in containers and systemd journald deployments).
+    let raw_log_dir = env::var_os("IWAY_LOG_DIR");
+    let disable_file_logging = raw_log_dir.as_deref().is_some_and(|v| {
+        v.is_empty() || v.to_str().is_some_and(|s| s.eq_ignore_ascii_case("none"))
+    });
+    let (file_layer, guard) = if disable_file_logging {
+        (None, None)
+    } else {
+        let log_dir = raw_log_dir
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_exe().ok().map_or_else(
+                    || std::path::PathBuf::from("logs"),
+                    |mut p| {
+                        p.pop();
+                        p.push("logs");
+                        p
+                    },
+                )
+            });
 
-    let (file_layer, guard) = match std::fs::create_dir_all(&log_dir).and_then(|()| {
-        rolling::Builder::new()
-            .rotation(Rotation::DAILY)
-            .filename_prefix("iway.log")
-            .max_log_files(14)
-            .build(&log_dir)
-            .map_err(std::io::Error::other)
-    }) {
-        Ok(file_appender) => {
-            let (non_blocking_writer, guard) = tracing_appender::non_blocking(file_appender);
-            let layer = fmt::layer()
-                .with_writer(non_blocking_writer)
-                .with_ansi(false)
-                .with_target(false)
-                .with_level(true)
-                .with_line_number(true)
-                .with_thread_names(true)
-                .with_timer(local_time)
-                .with_filter(file_filter);
-            (Some(layer), Some(guard))
-        }
-        Err(e) => {
-            eprintln!(
-                "Warning: file logging disabled (could not open log directory {}): {e}",
-                log_dir.display()
-            );
-            (None, None)
+        match create_log_dir_private(&log_dir).and_then(|()| {
+            rolling::Builder::new()
+                .rotation(Rotation::DAILY)
+                .filename_prefix("iway.log")
+                .max_log_files(14)
+                .build(&log_dir)
+                .map_err(std::io::Error::other)
+        }) {
+            Ok(file_appender) => {
+                let capped_writer = CappedDailyWriter::new(file_appender);
+                let (non_blocking_writer, guard) = tracing_appender::non_blocking(capped_writer);
+                let layer = fmt::layer()
+                    .with_writer(non_blocking_writer)
+                    .with_ansi(false)
+                    .with_target(false)
+                    .with_level(true)
+                    .with_line_number(true)
+                    .with_thread_names(true)
+                    .with_timer(local_time)
+                    .with_filter(file_filter);
+                (Some(layer), Some(guard))
+            }
+            Err(e) => {
+                eprintln!(
+                    "Warning: file logging disabled (could not open log directory {}): {e}",
+                    log_dir.display()
+                );
+                (None, None)
+            }
         }
     };
 
-    let console_layer = fmt::layer()
-        .with_target(false)
-        .with_line_number(true)
-        .pretty()
-        .with_timer(local_time)
-        .with_filter(console_filter);
-
-    tracing_subscriber::registry()
-        .with(console_layer)
-        .with(file_layer)
-        .init();
+    let registry = tracing_subscriber::registry().with(file_layer);
+    if std::io::stdout().is_terminal() {
+        let console_layer = fmt::layer()
+            .with_target(false)
+            .with_line_number(true)
+            .pretty()
+            .with_timer(local_time)
+            .with_filter(console_filter);
+        registry.with(console_layer).init();
+    } else {
+        let console_layer = fmt::layer()
+            .with_target(false)
+            .with_ansi(false)
+            .with_line_number(true)
+            .compact()
+            .with_timer(local_time)
+            .with_filter(console_filter);
+        registry.with(console_layer).init();
+    }
 
     guard
 }
@@ -227,6 +319,29 @@ fn print_help() {
            -h, --help       Print this help message",
         iway::VERSION_WITH_COMMIT
     );
+}
+
+#[cfg(unix)]
+fn warn_loose_secret_permissions(config_path: &Path, config: &config::Config) {
+    use std::os::unix::fs::PermissionsExt;
+    let check = |label: &str, p: &Path| {
+        if let Ok(meta) = std::fs::metadata(p) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                tracing::warn!(
+                    "[Security] {label} ({}) has overly permissive mode {mode:04o}; recommend chmod 600",
+                    p.display()
+                );
+            }
+        }
+    };
+    check("config file", config_path);
+    if config.tuic().enabled() {
+        check("[tuic].key_path", Path::new(config.tuic().key_path()));
+    }
+    if config.trojan().enabled() {
+        check("[trojan].key_path", Path::new(config.trojan().key_path()));
+    }
 }
 
 fn check_config_and_certs(path: &Path) -> Result<Vec<String>> {
@@ -361,7 +476,14 @@ fn main() -> std::process::ExitCode {
     };
 
     #[cfg(all(unix, feature = "monitor"))]
-    if config.monitor().enabled() && !iway::updater::supervisor::is_supervised_worker() {
+    let supervisor_disabled = env::var("IWAY_NO_SUPERVISOR")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    #[cfg(all(unix, feature = "monitor"))]
+    if config.monitor().enabled()
+        && !supervisor_disabled
+        && !iway::updater::supervisor::is_supervised_worker()
+    {
         return iway::updater::supervisor::run_supervisor(
             &config_path,
             config.runtime().shutdown_grace_period(),
@@ -374,6 +496,8 @@ fn main() -> std::process::ExitCode {
         iway::VERSION,
         iway::GIT_COMMIT
     );
+    #[cfg(unix)]
+    warn_loose_secret_permissions(&config_path, &config);
 
     if let Err(e) = run_server(config, config_path) {
         error!("Application error: {e:#}");
@@ -537,8 +661,12 @@ async fn async_main(
 
     let stop_time = Instant::now();
     cert_watcher_stop.cancel();
-    if let Some(watcher) = cert_watcher {
-        let _ = watcher.await;
+    if let Some(mut watcher) = cert_watcher
+        && tokio::time::timeout(Duration::from_secs(2), &mut watcher)
+            .await
+            .is_err()
+    {
+        watcher.abort();
     }
 
     let stop_result = match &run_result {
@@ -684,10 +812,13 @@ async fn run_signal_loop(
                 should_drain = drain_fut => {
                     #[cfg(feature = "monitor")]
                     {
-                        drain_rx = None;
                         if should_drain {
                             return Ok(StopReason::UpgradeDrain);
                         }
+                        warn!(
+                            "Supervisor IPC channel closed unexpectedly without DRAIN; shutting down worker to prevent split-brain"
+                        );
+                        return Ok(StopReason::Shutdown);
                     }
                     #[cfg(not(feature = "monitor"))]
                     {

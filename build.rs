@@ -53,7 +53,12 @@ fn emit_git_rerun_hints() {
 fn non_empty_env(name: &str) -> Option<String> {
     env::var(name)
         .ok()
-        .map(|s| s.trim().to_string())
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n'))
+                .collect::<String>()
+        })
         .filter(|s| !s.is_empty())
 }
 
