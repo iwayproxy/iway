@@ -63,9 +63,12 @@ impl ProcessHealthCache {
         if valid_until != 0 && now_ms < valid_until {
             return self.read_cached();
         }
-        // When invoked inside a Tokio runtime, offload blocking `/proc/self/fd` scanning to a
-        // blocking worker thread so high-FD servers never stall async proxy workers.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        // Populate the initial sample synchronously once (`valid_until == 0`) so the very first
+        // `/metrics` scrape is never empty; subsequent TTL refreshes inside a Tokio runtime run
+        // on `spawn_blocking` so high-FD `/proc/self/fd` scans never stall async proxy workers.
+        if valid_until != 0
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
             if self
                 .refresh_in_flight
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

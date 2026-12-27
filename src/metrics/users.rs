@@ -298,16 +298,31 @@ impl UserRegistry {
             };
         }
 
-        // For users removed from the reloaded config, preserve their existing bandwidth cap on
-        // any still-active sessions rather than lifting `max_bytes_per_sec` to unlimited.
+        // For users removed from the reloaded config: prune idle 0-traffic entries so stale
+        // UUIDs do not linger in `/metrics`, while preserving existing bandwidth caps on any
+        // user that has active sessions or recorded traffic.
+        let mut to_remove = Vec::new();
         for item in self.users.iter() {
             if !configured.contains_key(item.key().as_ref()) {
-                let prev_rate = item.value().max_bytes_per_sec.load(Ordering::Acquire);
-                item.value().apply_limits(UserLimits {
-                    max_connections: None,
-                    max_bytes_per_sec: (prev_rate > 0).then_some(prev_rate),
-                });
+                let stats = item.value();
+                if stats.active_connections.load(Ordering::Acquire) == 0
+                    && stats.total_connections.load(Ordering::Acquire) == 0
+                {
+                    to_remove.push(Arc::clone(item.key()));
+                } else {
+                    let prev_rate = stats.max_bytes_per_sec.load(Ordering::Acquire);
+                    stats.apply_limits(UserLimits {
+                        max_connections: None,
+                        max_bytes_per_sec: (prev_rate > 0).then_some(prev_rate),
+                    });
+                }
             }
+        }
+        for key in to_remove {
+            self.users.remove_if(key.as_ref(), |_, stats| {
+                stats.active_connections.load(Ordering::Acquire) == 0
+                    && stats.total_connections.load(Ordering::Acquire) == 0
+            });
         }
 
         for (uuid, limits) in configured {

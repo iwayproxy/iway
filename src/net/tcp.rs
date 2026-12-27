@@ -223,6 +223,14 @@ pub async fn connect_any_with_bind(
         _ = tokio::time::sleep_until(first_stagger) => {}
     }
 
+    if tokio::time::Instant::now() >= deadline {
+        return Err(last_error
+            .unwrap_or_else(|| {
+                anyhow::anyhow!("TCP connection attempts timed out after {timeout:?}")
+            })
+            .context("Failed to connect to any resolved address"));
+    }
+
     let shared_bind = Arc::new(bind.clone());
     let mut in_flight = JoinSet::new();
     let mut next_attempt_at =

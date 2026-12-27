@@ -1,9 +1,12 @@
 use std::io;
 use std::pin::Pin;
+#[cfg(not(target_os = "linux"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+#[cfg(not(target_os = "linux"))]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::DEFAULT_HALF_CLOSE_DRAIN_TIMEOUT;
 
@@ -444,19 +447,27 @@ pub(super) async fn relay_tcp_with_half_close_timeout(
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(super) async fn copy_one_way<F>(
     reader: &mut tokio::net::tcp::ReadHalf<'_>,
     writer: &mut tokio::net::tcp::WriteHalf<'_>,
     progress: &AtomicBool,
+    user_pace: Option<&std::sync::Arc<crate::metrics::UserStats>>,
     on_bytes: F,
 ) -> io::Result<()>
 where
     F: Fn(u64),
 {
+    use bytes::BufMut;
+
     let mut pooled = PooledRelayBuf::acquire(256 * 1024);
     loop {
         pooled.0.clear();
-        let n = reader.read_buf(&mut pooled.0).await?;
+        let cap = pooled.0.capacity();
+        let read_limit = user_pace.map_or(cap, |u| u.max_paced_chunk(cap));
+        let n = reader
+            .read_buf(&mut (&mut pooled.0).limit(read_limit))
+            .await?;
         if n == 0 {
             let _ = writer.shutdown().await;
             return Ok(());
@@ -464,6 +475,10 @@ where
         progress.store(true, Ordering::Relaxed);
         writer.write_all(&pooled.0[..n]).await?;
         progress.store(true, Ordering::Relaxed);
-        on_bytes(n as u64);
+        let delta = n as u64;
+        on_bytes(delta);
+        if let Some(u) = user_pace {
+            u.pace(delta).await;
+        }
     }
 }

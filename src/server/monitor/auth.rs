@@ -189,7 +189,52 @@ pub(super) async fn auth_and_headers(
     response
 }
 
+fn host_name_without_port(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if let Some((host, _)) = trimmed.rsplit_once(':') {
+        host
+    } else {
+        trimmed
+    }
+}
+
+fn is_allowed_host_header(host_header: Option<&str>, allowed_hosts: &[String]) -> bool {
+    let Some(raw) = host_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let hostname = host_name_without_port(raw);
+    if hostname.eq_ignore_ascii_case("localhost")
+        || hostname
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+    {
+        return true;
+    }
+    allowed_hosts.iter().any(|allowed| {
+        let a = allowed.trim();
+        raw.eq_ignore_ascii_case(a) || hostname.eq_ignore_ascii_case(host_name_without_port(a))
+    })
+}
+
 fn check_auth_and_origin(state: &MonitorState, request: &Request) -> Result<(), Response> {
+    let allowed_hosts = state.allowed_hosts.load();
+    if !allowed_hosts.is_empty() {
+        let host_hdr = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok());
+        if !is_allowed_host_header(host_hdr, &allowed_hosts) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                [(header::CONNECTION, "close")],
+                "Host header not permitted by [monitor].allowed_hosts",
+            )
+                .into_response());
+        }
+    }
+
     if matches!(
         *request.method(),
         Method::POST | Method::PUT | Method::DELETE | Method::PATCH
@@ -271,7 +316,7 @@ fn apply_security_headers(headers: &mut axum::http::HeaderMap) {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:",
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         ),
     );
 }
@@ -279,12 +324,9 @@ fn apply_security_headers(headers: &mut axum::http::HeaderMap) {
 fn passes_same_origin_check(headers: &axum::http::HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         let site = site.trim();
-        if site.eq_ignore_ascii_case("cross-site") {
-            return false;
-        }
-        if site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none") {
-            return true;
-        }
+        // When the browser sends `Sec-Fetch-Site`, accept ONLY `same-origin` or `none`;
+        // reject both `cross-site` and `same-site` (cross-scheme/subdomain/port) CSRF attempts.
+        return site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none");
     }
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         let (origin_scheme, rest) = if let Some(r) = origin.strip_prefix("https://") {

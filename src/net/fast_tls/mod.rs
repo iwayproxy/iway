@@ -632,4 +632,62 @@ mod tests {
         drop(client);
         assert_eq!(server_err.kind(), std::io::ErrorKind::InvalidData);
     }
+
+    #[tokio::test]
+    async fn fast_tls_accept_rejects_mid_handshake_close_notify() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let certs = load_certs(&dir.join("server.crt")).unwrap();
+        let key = load_key(&dir.join("server.key")).unwrap();
+        let resolver = Arc::new(PeerAwareCertResolver::new(
+            build_certified_key(certs, key).unwrap(),
+        ));
+        let server_cfg = Arc::new(build_tls_server_config(resolver).unwrap());
+        let acceptor = FastTlsAcceptor::new(server_cfg);
+
+        let prov = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&prov))
+                .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(prov)))
+                .with_no_client_auth(),
+        );
+        let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+
+        let server_task = tokio::spawn(async move { acceptor.accept(server_io).await });
+
+        // Send ClientHello, read ServerHello, then send a genuine TLS close_notify before
+        // ClientFinished so rustls observes `close_notify` while `conn.is_handshaking()`.
+        let mut client_conn =
+            rustls::ClientConnection::new(client_cfg, ServerName::try_from("localhost").unwrap())
+                .unwrap();
+        let mut out = Vec::new();
+        client_conn.write_tls(&mut out).unwrap();
+        client_io.write_all(&out).await.unwrap();
+        let mut srv_buf = [0u8; 4096];
+        let n = client_io.read(&mut srv_buf).await.unwrap();
+        assert!(n > 0);
+        client_conn.send_close_notify();
+        out.clear();
+        client_conn.write_tls(&mut out).unwrap();
+        client_io.write_all(&out).await.unwrap();
+        client_io.shutdown().await.unwrap();
+
+        let err = match tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server_task timed out")
+            .unwrap()
+        {
+            Ok(_) => panic!("mid-handshake close_notify must fail accept()"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+            ),
+            "expected UnexpectedEof or InvalidData, got {err:?}"
+        );
+    }
 }

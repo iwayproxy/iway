@@ -29,6 +29,7 @@ struct MonitorState {
     updater: Arc<UpdateManager>,
     tx: broadcast::Sender<Arc<str>>,
     auth_token: Arc<ArcSwapOption<MonitorAuthToken>>,
+    allowed_hosts: Arc<ArcSwap<Vec<String>>>,
     auth_rate: Arc<AuthRateLimiter>,
     sse_slots: Arc<Semaphore>,
     sse_revocation: Arc<ArcSwap<CancellationToken>>,
@@ -41,6 +42,7 @@ pub struct MonitorServer {
     allow_reuse_port: bool,
     updater: Arc<UpdateManager>,
     auth_token: Arc<ArcSwapOption<MonitorAuthToken>>,
+    allowed_hosts: Arc<ArcSwap<Vec<String>>>,
     default_theme: Arc<ArcSwap<String>>,
     refresh_interval: Duration,
     refresh_interval_tx: watch::Sender<Duration>,
@@ -88,6 +90,7 @@ impl MonitorServer {
             allow_reuse_port,
             updater,
             auth_token,
+            allowed_hosts: Arc::new(ArcSwap::from_pointee(monitor.allowed_hosts().to_vec())),
             default_theme: Arc::new(ArcSwap::from_pointee(monitor.theme().to_string())),
             refresh_interval,
             refresh_interval_tx,
@@ -178,6 +181,7 @@ impl MonitorServer {
             updater: Arc::clone(&self.updater),
             tx: tx.clone(),
             auth_token: Arc::clone(&self.auth_token),
+            allowed_hosts: Arc::clone(&self.allowed_hosts),
             auth_rate: Arc::new(AuthRateLimiter::new()),
             sse_slots: Arc::new(Semaphore::new(self.max_clients.max(1))),
             sse_revocation: Arc::clone(&self.sse_revocation),
@@ -268,6 +272,7 @@ impl MonitorServer {
             auth_token: monitor
                 .auth_token()
                 .map(|token| Arc::new(MonitorAuthToken::from_bytes(token.as_bytes()))),
+            allowed_hosts: monitor.allowed_hosts().to_vec(),
             theme: monitor.theme().to_string(),
             refresh_interval: monitor.refresh_interval(),
         })
@@ -288,6 +293,7 @@ impl MonitorServer {
                 .swap(Arc::new(self.shutdown.child_token()));
             old_revocation.cancel();
         }
+        self.allowed_hosts.store(Arc::new(staged.allowed_hosts));
         self.default_theme.store(Arc::new(staged.theme.clone()));
         if staged.refresh_interval != self.refresh_interval {
             self.refresh_interval = staged.refresh_interval;
@@ -306,6 +312,7 @@ impl MonitorServer {
 /// keep-alives remain open) so unauthenticated keep-alive sockets cannot exhaust permits.
 const MONITOR_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MONITOR_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MONITOR_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MonitorPeerAddr(pub(super) SocketAddr);
@@ -327,6 +334,11 @@ struct BoundedMonitorStream {
     inner: tokio::net::TcpStream,
     _permit: tokio::sync::OwnedSemaphorePermit,
     deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    write_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    write_stalled: bool,
+    header_timeout: Duration,
+    idle_timeout: Duration,
+    write_timeout: Duration,
     awaiting_first_headers: bool,
     header_tail: [u8; 3],
     header_tail_len: usize,
@@ -334,10 +346,31 @@ struct BoundedMonitorStream {
 
 impl BoundedMonitorStream {
     fn new(inner: tokio::net::TcpStream, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self::with_timeouts(
+            inner,
+            permit,
+            MONITOR_HEADER_READ_TIMEOUT,
+            MONITOR_KEEPALIVE_IDLE_TIMEOUT,
+            MONITOR_WRITE_STALL_TIMEOUT,
+        )
+    }
+
+    fn with_timeouts(
+        inner: tokio::net::TcpStream,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        header_timeout: Duration,
+        idle_timeout: Duration,
+        write_timeout: Duration,
+    ) -> Self {
         Self {
             inner,
             _permit: permit,
-            deadline: Box::pin(tokio::time::sleep(MONITOR_HEADER_READ_TIMEOUT)),
+            deadline: Box::pin(tokio::time::sleep(header_timeout)),
+            write_deadline: Box::pin(tokio::time::sleep(write_timeout)),
+            write_stalled: false,
+            header_timeout,
+            idle_timeout,
+            write_timeout,
             awaiting_first_headers: true,
             header_tail: [0u8; 3],
             header_tail_len: 0,
@@ -348,11 +381,31 @@ impl BoundedMonitorStream {
         if !self.awaiting_first_headers {
             self.deadline
                 .as_mut()
-                .reset(tokio::time::Instant::now() + MONITOR_KEEPALIVE_IDLE_TIMEOUT);
+                .reset(tokio::time::Instant::now() + self.idle_timeout);
         }
     }
 
+    fn poll_write_stall(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.write_stalled {
+            self.write_stalled = true;
+            self.write_deadline
+                .as_mut()
+                .reset(tokio::time::Instant::now() + self.write_timeout);
+        }
+        if self.write_deadline.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "monitor HTTP response write stalled",
+            )));
+        }
+        std::task::Poll::Pending
+    }
+
     fn scan_header_end(&mut self, chunk: &[u8]) {
+        let _ = self.header_timeout;
         if !self.awaiting_first_headers || chunk.is_empty() {
             return;
         }
@@ -391,9 +444,11 @@ impl tokio::io::AsyncRead for BoundedMonitorStream {
                 let newly_read = &buf.filled()[before..];
                 if self.awaiting_first_headers {
                     self.scan_header_end(newly_read);
-                } else if !newly_read.is_empty() {
-                    self.reset_idle_deadline();
                 }
+                // Deliberately do NOT reset `self.deadline` on arbitrary post-header read bytes:
+                // legitimate responses (and 15s SSE keep-alives) reset `self.deadline` via
+                // `poll_write`, so a slow-body POST or 1-byte keep-alive drip cannot hold a
+                // monitor connection permit indefinitely.
                 std::task::Poll::Ready(Ok(()))
             }
             std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
@@ -421,18 +476,34 @@ impl tokio::io::AsyncWrite for BoundedMonitorStream {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
-        if matches!(res, std::task::Poll::Ready(Ok(n)) if n > 0) {
-            self.reset_idle_deadline();
+        match std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    self.write_stalled = false;
+                    self.reset_idle_deadline();
+                }
+                std::task::Poll::Ready(Ok(n))
+            }
+            std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Pending => match self.poll_write_stall(cx) {
+                std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+                _ => std::task::Poll::Pending,
+            },
         }
-        res
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        match std::pin::Pin::new(&mut self.inner).poll_flush(cx) {
+            std::task::Poll::Ready(Ok(())) => {
+                self.write_stalled = false;
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Pending => self.poll_write_stall(cx),
+        }
     }
 
     fn poll_shutdown(
@@ -474,6 +545,7 @@ impl axum::serve::Listener for BoundedMonitorListener {
 
 pub(super) struct StagedMonitorReload {
     auth_token: Option<Arc<MonitorAuthToken>>,
+    allowed_hosts: Vec<String>,
     theme: String,
     refresh_interval: Duration,
 }
@@ -506,6 +578,7 @@ mod tests {
                 auth_token: Arc::new(ArcSwapOption::new(
                     auth_token.map(|t| Arc::new(MonitorAuthToken::from_bytes(t))),
                 )),
+                allowed_hosts: Arc::new(ArcSwap::from_pointee(Vec::new())),
                 auth_rate: Arc::new(AuthRateLimiter::new()),
                 sse_slots: Arc::new(Semaphore::new(4)),
                 sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
@@ -840,6 +913,7 @@ theme = "nord"
             updater: Arc::new(UpdateManager::new(None, None)),
             tx: tx.clone(),
             auth_token: Arc::new(ArcSwapOption::new(None)),
+            allowed_hosts: Arc::new(ArcSwap::from_pointee(Vec::new())),
             auth_rate: Arc::new(AuthRateLimiter::new()),
             sse_slots: Arc::new(Semaphore::new(1)),
             sse_revocation: Arc::clone(&sse_revocation),
@@ -934,5 +1008,136 @@ theme = "nord"
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounded_monitor_stream_enforces_header_slowloris_and_write_stall_timeouts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slots = Arc::new(Semaphore::new(4));
+
+        // 1. Slowloris partial header must time out within `header_timeout`.
+        let (client_res, accept_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = client_res.unwrap();
+        let (srv_raw, _) = accept_res.unwrap();
+        let permit = Arc::clone(&slots).acquire_owned().await.unwrap();
+        let mut bounded = BoundedMonitorStream::with_timeouts(
+            srv_raw,
+            permit,
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        );
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let _ = bounded.read(&mut buf).await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), bounded.read(&mut buf))
+            .await
+            .expect("header timeout did not fire")
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        drop(bounded);
+        drop(client);
+
+        // 2. Write stall against a silent peer that never reads must time out within `write_timeout`.
+        let (client_res, accept_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let _silent_peer = client_res.unwrap();
+        let (srv_raw, _) = accept_res.unwrap();
+        let permit = Arc::clone(&slots).acquire_owned().await.unwrap();
+        let mut bounded = BoundedMonitorStream::with_timeouts(
+            srv_raw,
+            permit,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_millis(80),
+        );
+        let big = vec![0x42u8; 256 * 1024];
+        let write_err = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                bounded.write_all(&big).await?;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .expect("write stall timeout did not fire")
+        .unwrap_err();
+        assert_eq!(write_err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn monitor_enforces_allowed_hosts_and_rejects_same_site_csrf() {
+        let app = Arc::new(AppContext::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let (tx, _rx) = broadcast::channel::<Arc<str>>(8);
+        let state = MonitorState {
+            app,
+            updater: Arc::new(UpdateManager::new(None, None)),
+            tx,
+            auth_token: Arc::new(ArcSwapOption::new(None)),
+            allowed_hosts: Arc::new(ArcSwap::from_pointee(vec![
+                "monitor.example.com".to_string(),
+            ])),
+            auth_rate: Arc::new(AuthRateLimiter::new()),
+            sse_slots: Arc::new(Semaphore::new(4)),
+            sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
+            default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
+        };
+        let server_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                server_shutdown.cancelled().await;
+            })
+            .await
+            .unwrap();
+        });
+
+        let send = |req: String| async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            tokio::time::timeout(Duration::from_secs(2), s.read_to_string(&mut resp))
+                .await
+                .unwrap()
+                .unwrap();
+            resp
+        };
+
+        // Allowed configured reverse-proxy host succeeds.
+        let ok = send(
+            "GET /api/status HTTP/1.1\r\nHost: monitor.example.com\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        )
+        .await;
+        assert!(ok.starts_with("HTTP/1.1 200"), "got: {ok}");
+        assert!(ok.contains("frame-ancestors 'none'"));
+
+        // Unlisted DNS-rebound Host is rejected with 403.
+        let rebound = send(
+            "GET /api/status HTTP/1.1\r\nHost: evil.rebind.example\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        )
+        .await;
+        assert!(rebound.starts_with("HTTP/1.1 403"), "got: {rebound}");
+
+        // `Sec-Fetch-Site: same-site` on mutating POST is rejected (403) even with matching Host.
+        let same_site = send(
+            "POST /api/security/ban HTTP/1.1\r\nHost: monitor.example.com\r\nSec-Fetch-Site: same-site\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"ip\":\"198.51.100.1\"}"
+                .to_string(),
+        )
+        .await;
+        assert!(same_site.starts_with("HTTP/1.1 403"), "got: {same_site}");
+
+        shutdown.cancel();
+        task.await.unwrap();
     }
 }

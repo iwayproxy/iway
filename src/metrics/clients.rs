@@ -616,6 +616,7 @@ impl ServerMetrics {
             },
         );
 
+        let canonical_addr = SocketAddr::new(ip, peer_addr.port());
         self.push_client_event(ClientEventSnapshot {
             id: self.next_event_id.fetch_add(1, Ordering::Relaxed),
             timestamp_secs: now_secs,
@@ -623,7 +624,7 @@ impl ServerMetrics {
             protocol,
             event_type,
             client_ip: ip.to_string(),
-            client_addr: peer_addr.to_string(),
+            client_addr: canonical_addr.to_string(),
             detail,
         });
     }

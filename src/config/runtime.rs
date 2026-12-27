@@ -40,6 +40,7 @@ impl UdpSessionConfig {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        const MAX_TIMEOUT_SECS: u64 = 86_400;
         ensure_all_nonzero(&[
             ("[udp_session].session_timeout", self.session_timeout),
             ("[udp_session].socket_timeout", self.socket_timeout),
@@ -48,7 +49,16 @@ impl UdpSessionConfig {
                 "[udp_session].max_reassembly_bytes_per_session",
                 self.max_reassembly_bytes_per_session as u64,
             ),
-        ])
+        ])?;
+        for (name, val) in [
+            ("[udp_session].session_timeout", self.session_timeout),
+            ("[udp_session].socket_timeout", self.socket_timeout),
+        ] {
+            if val > MAX_TIMEOUT_SECS {
+                anyhow::bail!("{name} must be <= {MAX_TIMEOUT_SECS}");
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn diff_restart_required(&self, next: &Self, out: &mut Vec<&'static str>) {
@@ -164,11 +174,26 @@ impl RuntimeConfig {
                 self.upgrade_drain_timeout,
             ),
         ])?;
-        const MAX_UPGRADE_DRAIN_TIMEOUT_SECS: u64 = 86_400;
-        if self.upgrade_drain_timeout > MAX_UPGRADE_DRAIN_TIMEOUT_SECS {
-            anyhow::bail!(
-                "[runtime].upgrade_drain_timeout must be <= {MAX_UPGRADE_DRAIN_TIMEOUT_SECS}"
-            );
+        const MAX_TIMEOUT_SECS: u64 = 86_400;
+        for (name, val) in [
+            ("[runtime].tcp_connect_timeout", self.tcp_connect_timeout),
+            (
+                "[runtime].tls_handshake_timeout",
+                self.tls_handshake_timeout,
+            ),
+            ("[runtime].auth_timeout", self.auth_timeout),
+            (
+                "[runtime].shutdown_grace_period",
+                self.shutdown_grace_period,
+            ),
+            (
+                "[runtime].upgrade_drain_timeout",
+                self.upgrade_drain_timeout,
+            ),
+        ] {
+            if val > MAX_TIMEOUT_SECS {
+                anyhow::bail!("{name} must be <= {MAX_TIMEOUT_SECS}");
+            }
         }
         if let Some(worker_threads) = self.worker_threads {
             ensure_nonzero("[runtime].worker_threads", worker_threads as u64)?;

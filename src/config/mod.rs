@@ -40,6 +40,7 @@ pub use outbound::OutboundConfig;
 pub use runtime::{RuntimeConfig, UdpSessionConfig};
 pub use security::SecurityConfig;
 pub use trojan::TrojanConfig;
+pub(crate) use trojan::validate_fallback_not_self;
 pub use tuic::{TuicConfig, TuicCongestionControl};
 
 #[cfg(feature = "monitor")]
@@ -621,5 +622,57 @@ blocked_domains = ["bad.*.example"]
         )
         .unwrap();
         assert!(bad_domain.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_trojan_passwords_self_fallback_excessive_timeouts_and_bad_allowed_hosts() {
+        let dup_pw: Config = toml::from_str(
+            r#"
+[trojan]
+enabled = true
+server_addr = "127.0.0.1:443"
+[[trojan.users]]
+uuid = "u1"
+password = "same"
+[[trojan.users]]
+uuid = "u2"
+password = "same"
+"#,
+        )
+        .unwrap();
+        assert!(dup_pw.validate().is_err());
+
+        let self_fb: Config = toml::from_str(
+            r#"
+[trojan]
+enabled = true
+server_addr = "[::]:8443"
+fallback_addr = "127.0.0.1:8443"
+[[trojan.users]]
+uuid = "u3"
+password = "ok"
+"#,
+        )
+        .unwrap();
+        assert!(self_fb.validate().is_err());
+
+        let huge_timeout: Config = toml::from_str(
+            r#"
+[runtime]
+tcp_connect_timeout = 999999999
+"#,
+        )
+        .unwrap();
+        assert!(huge_timeout.validate().is_err());
+
+        let bad_host: Config = toml::from_str(
+            r#"
+[monitor]
+enabled = true
+allowed_hosts = ["bad/host"]
+"#,
+        )
+        .unwrap();
+        assert!(bad_host.validate().is_err());
     }
 }

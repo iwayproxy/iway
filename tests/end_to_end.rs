@@ -1281,3 +1281,215 @@ password = "{password}"
     new_mgr.stop().await.unwrap();
     tcp_echo_task.abort();
 }
+
+#[tokio::test]
+async fn per_user_limits_tuic_duplicate_auth_and_domain_routing_e2e() {
+    let (cert_path, key_path) = repo_cert_paths();
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
+    let user_uuid = Uuid::parse_str("f4a1c2b4a5d6478e9f0b1c2d3e4f5a6c").unwrap();
+    let tuic_password = "tuic-limit-password";
+    let trojan_password = "trojan-limit-password";
+
+    let toml_cfg = format!(
+        r#"
+[trojan]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[trojan.users]]
+uuid = "trojan-capped"
+password = "{trojan_password}"
+max_connections = 1
+
+[tuic]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[tuic.users]]
+uuid = "{user_uuid}"
+password = "{tuic_password}"
+max_connections = 1
+
+[outbound]
+blocked_domains = ["*.blocked.example", "blocked.example"]
+direct_domains = ["allowed.blocked.example"]
+direct_cidrs = ["127.0.0.1/32"]
+
+[security]
+block_private_outbound = true
+"#
+    );
+    let config: Config = toml::from_str(&toml_cfg).unwrap();
+    let (_tx, rx) = watch::channel(());
+    let manager = ServerManager::new_with_config(Arc::new(config), Some(rx)).unwrap();
+    manager.init().await.unwrap();
+    manager.start().await.unwrap();
+
+    // Seed offline DNS entries for domain-routing checks.
+    manager
+        .dns()
+        .seed_cached_ips("sub.blocked.example", &[tcp_echo_addr.ip()]);
+    manager
+        .dns()
+        .seed_cached_ips("allowed.blocked.example", &[tcp_echo_addr.ip()]);
+
+    let trojan_addr = bound_addr_for(&manager, "Trojan");
+    let tuic_addr = bound_addr_for(&manager, "TUIC v5");
+
+    let client_tls = build_pq_tls_client_config(vec![b"http/1.1".to_vec()]);
+    let connector = tokio_rustls::TlsConnector::from(client_tls);
+
+    // 1. Trojan domain routing: `sub.blocked.example` is blocked even though IP is in direct_cidrs.
+    let build_trojan_domain_req = |host: &str, payload: &[u8]| {
+        let mut req = BytesMut::new();
+        req.put_slice(sha224_hex(trojan_password).as_bytes());
+        req.put_slice(b"\r\n");
+        req.put_u8(TrojanCommandType::Connect as u8);
+        req.put_u8(TrojanAddressType::DomainName as u8);
+        req.put_u8(host.len() as u8);
+        req.put_slice(host.as_bytes());
+        req.put_u16(tcp_echo_addr.port());
+        req.put_slice(b"\r\n");
+        req.put_slice(payload);
+        req
+    };
+
+    {
+        let tcp = TcpStream::connect(trojan_addr).await.unwrap();
+        let mut tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(&build_trojan_domain_req("sub.blocked.example", b"nope"))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(3), tls.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(n, 0, "blocked domain must not echo data");
+    }
+
+    // 2. Trojan `direct_domains` overrides `blocked_domains` + `direct_cidrs` overrides
+    //    `block_private_outbound`, AND `initial_payload` is accounted in `UserStats::bytes_tx`.
+    let tcp1 = TcpStream::connect(trojan_addr).await.unwrap();
+    let mut tls1 = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp1)
+        .await
+        .unwrap();
+    tls1.write_all(&build_trojan_domain_req(
+        "allowed.blocked.example",
+        b"direct-ok",
+    ))
+    .await
+    .unwrap();
+    let mut echoed = [0u8; 9];
+    tokio::time::timeout(Duration::from_secs(3), tls1.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echoed, b"direct-ok");
+
+    // 3. While `tls1` holds Trojan's sole `max_connections = 1` slot, a 2nd connection is rejected.
+    {
+        let tcp2 = TcpStream::connect(trojan_addr).await.unwrap();
+        let mut tls2 = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp2)
+            .await
+            .unwrap();
+        tls2.write_all(&build_trojan_domain_req(
+            "allowed.blocked.example",
+            b"second",
+        ))
+        .await
+        .unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(3), tls2.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(
+            n, 0,
+            "2nd concurrent connection must be rejected by max_connections=1"
+        );
+    }
+
+    tls1.shutdown().await.unwrap();
+    drop(tls1);
+
+    // Verify `initial_payload` bytes were recorded on the Trojan user's `bytes_tx`.
+    let trojan_user = manager
+        .metrics()
+        .users()
+        .snapshots()
+        .into_iter()
+        .find(|u| u.uuid == "trojan-capped")
+        .expect("trojan-capped user stats missing");
+    assert!(
+        trojan_user.bytes_tx >= 9,
+        "initial_payload must be accounted on UserStats::bytes_tx (got {})",
+        trojan_user.bytes_tx
+    );
+
+    // 4. TUIC duplicate `Authenticate` on a `max_connections = 1` user must NOT evict the live
+    //    session or inflate `total_connections`.
+    let quic_tls = build_pq_tls_client_config(vec![b"h3".to_vec()]);
+    let quic_client =
+        quinn::crypto::rustls::QuicClientConfig::try_from((*quic_tls).clone()).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
+
+    let conn = endpoint
+        .connect(tuic_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let mut token = [0u8; 32];
+    conn.export_keying_material(&mut token, user_uuid.as_bytes(), tuic_password.as_bytes())
+        .unwrap();
+    let mut auth = BytesMut::with_capacity(50);
+    TuicHeader::new(TuicCommandType::Authenticate).write_to(&mut auth);
+    auth.put_slice(user_uuid.as_bytes());
+    auth.put_slice(&token);
+    for _ in 0..2 {
+        let mut uni = conn.open_uni().await.unwrap();
+        uni.write_all(&auth).await.unwrap();
+        uni.finish().unwrap();
+    }
+
+    // Stream must still succeed (proving duplicate Authenticate did NOT self-evict max_connections=1).
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut connect = BytesMut::new();
+    TuicHeader::new(TuicCommandType::Connect).write_to(&mut connect);
+    TuicAddress::Socket(tcp_echo_addr).write_to_buf(&mut connect);
+    connect.put_slice(b"dup-auth-ok");
+    send.write_all(&connect).await.unwrap();
+    send.finish().unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(1024))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"dup-auth-ok");
+
+    let tuic_user = manager
+        .metrics()
+        .users()
+        .snapshots()
+        .into_iter()
+        .find(|u| u.uuid == user_uuid.to_string())
+        .expect("tuic user stats missing");
+    assert_eq!(
+        tuic_user.total_connections, 1,
+        "duplicate Authenticate must not inflate total_connections"
+    );
+
+    conn.close(0u32.into(), b"done");
+    endpoint.wait_idle().await;
+    manager.stop().await.unwrap();
+    tcp_echo_task.abort();
+}

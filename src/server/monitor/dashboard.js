@@ -587,7 +587,7 @@ if (updateBtn) {
       }
       const ok = window.confirm(
         `Update iWay from v${updateInfo.current_version} to v${updateInfo.latest_version}?\n\n` +
-        `Active Trojan TCP connections will drain cleanly without dropping; TUIC QUIC clients will reconnect automatically.`
+        `Active Trojan TCP connections (and established Linux cBPF TUIC QUIC sessions) will drain cleanly without dropping; non-cBPF TUIC clients will reconnect automatically.`
       );
       if (!ok) return;
       updateBtn.disabled = true;

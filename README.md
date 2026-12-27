@@ -6,7 +6,7 @@ High-performance TUIC v5 (QUIC / UDP / TCP) and Trojan (TLS 1.3 / TCP / UDP) mul
 
 ## Project Overview
 
-iWay is a high-performance network proxy server written in Rust. It supports **TUIC v5** over QUIC (with 0-RTT early data, a custom WAN-resilient BBRv2-style congestion controller with selectable `bbr` / `cubic` / `new_reno`, Internet-safe 1452 B path MTU discovery, low-delay ACK-frequency batching, zero-`bzero` `FastQuicUdpSocket` send/recv paths, batched native UDP datagram bursts, zero-copy UDP fragment reassembly, and opt-in `SO_REUSEPORT` sharding), **Trojan** over TLS 1.3 (with a zero-copy `FastTlsStream` powered by a direct `aws-lc-rs` scatter/gather TLS 1.3 record engine handed off from `rustls::server::UnbufferedServerConnection` + `KernelConnection`, transparent HTTP/HTTPS fallback, zero-copy Linux `splice(2)` plaintext fallback, opt-in Linux kTLS 1.3 offload, and opt-in `SO_REUSEPORT` TCP sharding), Linux `io_uring` + `recvmmsg`/`sendmmsg` acceleration (with automatic cross-platform fallbacks), isolated per-instance runtime services (`AppContext`, `SecurityManager`, `DnsResolver`), atomic two-phase `SIGHUP` hot-reloading, and an optional Cargo-feature-gated (`monitor`) real-time web monitoring dashboard with Prometheus `/metrics`.
+iWay is a high-performance network proxy server written in Rust. It supports **TUIC v5** over QUIC (with 0-RTT early data, a custom WAN-resilient BBRv2-style congestion controller with selectable `bbr` / `cubic` / `new_reno`, Internet-safe 1452 B path MTU discovery, RFC 9000 standard ACK cadence, zero-`bzero` `FastQuicUdpSocket` send/recv paths, batched native UDP datagram bursts, zero-copy UDP fragment reassembly, and opt-in `SO_REUSEPORT` sharding), **Trojan** over TLS 1.3 (with a zero-copy `FastTlsStream` powered by a direct `aws-lc-rs` scatter/gather TLS 1.3 record engine handed off from `rustls::server::UnbufferedServerConnection` + `KernelConnection`, transparent HTTP/HTTPS fallback, zero-copy Linux `splice(2)` plaintext fallback, opt-in Linux kTLS 1.3 offload, and opt-in `SO_REUSEPORT` TCP sharding), Linux `io_uring` + `recvmmsg`/`sendmmsg` acceleration (with automatic cross-platform fallbacks), isolated per-instance runtime services (`AppContext`, `SecurityManager`, `DnsResolver`), atomic two-phase `SIGHUP` hot-reloading, and an optional Cargo-feature-gated (`monitor`) real-time web monitoring dashboard with Prometheus `/metrics`.
 
 GitHub Actions are used to test across Linux, macOS, and Windows and build release binaries.
 
@@ -158,7 +158,7 @@ benches/
    # Full build (includes optional web monitor dashboard & Prometheus /metrics):
    cargo build --release
 
-   # Lean headless proxy build (omits axum, serde_json, tokio-stream):
+   # Lean headless proxy build (omits axum, serde_json, tokio-stream, reqwest, flate2, tar, zip):
    cargo build --release --no-default-features
    ```
 
@@ -214,6 +214,7 @@ benches/
    enabled = false
    listen_addr = "127.0.0.1:9090"
    # auth_token = "replace-with-strong-token" # Hot-reloadable; supports Bearer and Basic auth
+   # allowed_hosts = ["monitor.example.com"] # Optional hot-reloadable Host allowlist (loopback always allowed) for reverse proxies without auth_token
    refresh_interval_ms = 1000 # Hot-reloadable (100..=3600000 ms)
    max_clients = 16 # 1..=4096
    # Default dashboard theme (hot-reloadable; also switchable live in the browser UI):

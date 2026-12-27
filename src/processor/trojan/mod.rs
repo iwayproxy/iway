@@ -111,7 +111,7 @@ impl TrojanConnectionProcessor {
         context: Arc<RuntimeContext>,
         shutdown: CancellationToken,
     ) -> Result<()> {
-        let mut prefixed = PrefixedStream::new(initial_plaintext, tcp_stream);
+        let mut prefixed = PrefixedStream::new(initial_plaintext, tcp_stream, peer_closed);
         let Some((trojan_request, mut initial_payload, _user_guard)) = self
             .read_request_or_fallback(&mut prefixed, &context, &shutdown)
             .await?
@@ -130,10 +130,12 @@ impl TrojanConnectionProcessor {
                 let rx_global = Arc::clone(&self.app.metrics().trojan.bytes_rx);
                 let user_tx = user_stats.clone();
                 let user_rx = user_stats.clone();
+                let user_init = user_stats.clone();
                 self.run_connect_relay(
                     &trojan_request,
                     &initial_payload,
                     &context,
+                    user_init.as_deref(),
                     &shutdown,
                     |mut server_stream, outgoing| async move {
                         crate::net::relay::relay_tcp_zero_copy_ktls(
@@ -192,10 +194,12 @@ impl TrojanConnectionProcessor {
             CommandType::Connect => {
                 let bytes_rx = Arc::clone(&self.app.metrics().trojan.bytes_rx);
                 let bytes_tx = Arc::clone(&self.app.metrics().trojan.bytes_tx);
+                let user_init = user_stats.clone();
                 self.run_connect_relay(
                     &trojan_request,
                     &initial_payload,
                     &context,
+                    user_init.as_deref(),
                     &shutdown,
                     |server_stream, outgoing| async move {
                         let counted_upstream =
@@ -237,10 +241,12 @@ impl TrojanConnectionProcessor {
             CommandType::Connect => {
                 let bytes_rx = Arc::clone(&self.app.metrics().trojan.bytes_rx);
                 let bytes_tx = Arc::clone(&self.app.metrics().trojan.bytes_tx);
+                let user_init = user_stats.clone();
                 self.run_connect_relay(
                     &trojan_request,
                     &initial_payload,
                     &context,
+                    user_init.as_deref(),
                     &shutdown,
                     |server_stream, outgoing| async move {
                         let counted_upstream =
@@ -469,6 +475,7 @@ impl TrojanConnectionProcessor {
         request: &TrojanRequest,
         initial_payload: &[u8],
         context: &RuntimeContext,
+        user: Option<&crate::metrics::UserStats>,
         shutdown: &CancellationToken,
     ) -> Result<Option<(TcpStream, OutgoingConnGuard, ActiveGuard)>> {
         let outgoing =
@@ -514,6 +521,16 @@ impl TrojanConnectionProcessor {
             let initial_len = initial_payload.len() as u64;
             self.app.metrics().trojan.bytes_tx.add(initial_len);
             outgoing.add_tx(initial_len);
+            if let Some(u) = user {
+                u.add_tx(initial_len);
+                if u.has_rate_limit()
+                    && run_cancellable(Some(shutdown), u.pace(initial_len))
+                        .await
+                        .is_none()
+                {
+                    return Ok(None);
+                }
+            }
         }
         Ok(Some((server_stream, outgoing, relay_guard)))
     }
@@ -523,6 +540,7 @@ impl TrojanConnectionProcessor {
         request: &TrojanRequest,
         initial_payload: &[u8],
         context: &RuntimeContext,
+        user: Option<&crate::metrics::UserStats>,
         shutdown: &CancellationToken,
         relay: F,
     ) -> Result<()>
@@ -531,7 +549,7 @@ impl TrojanConnectionProcessor {
         Fut: std::future::Future<Output = Result<()>>,
     {
         let Some((server_stream, outgoing, _relay_guard)) = self
-            .prepare_connect_relay(request, initial_payload, context, shutdown)
+            .prepare_connect_relay(request, initial_payload, context, user, shutdown)
             .await?
         else {
             return Ok(());
@@ -563,15 +581,17 @@ impl TrojanConnectionProcessor {
 struct PrefixedStream<S> {
     prefix: Vec<u8>,
     pos: usize,
+    peer_closed: bool,
     inner: S,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl<S> PrefixedStream<S> {
-    fn new(prefix: Vec<u8>, inner: S) -> Self {
+    fn new(prefix: Vec<u8>, inner: S, peer_closed: bool) -> Self {
         Self {
             prefix,
             pos: 0,
+            peer_closed,
             inner,
         }
     }
@@ -598,6 +618,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
             let n = avail.len().min(buf.remaining());
             buf.put_slice(&avail[..n]);
             self.pos += n;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if self.peer_closed {
             return std::task::Poll::Ready(Ok(()));
         }
         std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)

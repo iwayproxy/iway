@@ -108,10 +108,19 @@ impl TrojanConfig {
             "tcp_listeners",
             self.tcp_listeners,
         )?;
-        self.parse_fallback_addr()?;
+        let listen_addr: SocketAddr = self
+            .server_addr
+            .parse()
+            .context("Invalid [trojan].server_addr")?;
+        let fallback_addr = self.parse_fallback_addr()?;
+        validate_fallback_not_self(listen_addr, fallback_addr)?;
+        let mut seen_passwords = std::collections::HashSet::with_capacity(self.users.len());
         for user in &self.users {
             if user.password().is_empty() {
                 bail!("Trojan user passwords must not be empty");
+            }
+            if !seen_passwords.insert(user.password()) {
+                bail!("Duplicate password in [trojan.users]");
             }
             user.validate_limits("trojan")?;
         }
@@ -129,4 +138,37 @@ impl TrojanConfig {
             out.push("trojan.tcp_listeners");
         }
     }
+}
+
+/// Rejects `fallback_addr` pointing back to Trojan's own listener (including wildcard binds
+/// `0.0.0.0:P`/`[::]:P` paired with loopback/local interface addresses on the same port `P`)
+/// so a single probe cannot trigger an infinite self-dial loop exhausting connection slots.
+pub(crate) fn validate_fallback_not_self(
+    listen: SocketAddr,
+    fallback: Option<SocketAddr>,
+) -> Result<()> {
+    let Some(fb) = fallback else {
+        return Ok(());
+    };
+    if listen.port() == 0 || listen.port() != fb.port() {
+        return Ok(());
+    }
+    let listen_ip = listen.ip().to_canonical();
+    let fb_ip = fb.ip().to_canonical();
+    let same_family = listen_ip.is_ipv4() == fb_ip.is_ipv4();
+    let points_to_self = listen_ip == fb_ip
+        || (listen_ip.is_unspecified()
+            && (same_family || listen_ip.is_ipv6())
+            && (fb_ip.is_unspecified()
+                || fb_ip.is_loopback()
+                || crate::net::local_ip::is_local_canonical_ip(fb_ip)))
+        || (fb_ip.is_unspecified()
+            && same_family
+            && (listen_ip.is_loopback() || crate::net::local_ip::is_local_canonical_ip(listen_ip)));
+    if points_to_self {
+        bail!(
+            "Invalid [trojan].fallback_addr ({fb}): must not point to Trojan's own listener ({listen})"
+        );
+    }
+    Ok(())
 }

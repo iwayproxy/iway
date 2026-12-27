@@ -285,9 +285,16 @@ impl UdpSession {
     }
 
     #[inline]
-    pub(crate) async fn pace_tx(&self, bytes: u64) {
-        if let Some(user) = &self.inner.user {
-            user.pace(bytes).await;
+    pub(crate) async fn pace_tx_or_closed(&self, bytes: u64, connection: &Connection) {
+        if let Some(user) = &self.inner.user
+            && user.has_rate_limit()
+        {
+            tokio::select! {
+                biased;
+                _ = self.inner.cancel.cancelled() => {}
+                _ = connection.closed() => {}
+                _ = user.pace(bytes) => {}
+            }
         }
     }
 
@@ -352,7 +359,8 @@ impl UdpSession {
             .inner
             .sockets
             .get_or_try_init(|| async {
-                init_persistent_sockets(self.clone(), assoc_id, relay_mode, connection).await
+                init_persistent_sockets(self.clone(), assoc_id, relay_mode, Arc::clone(&connection))
+                    .await
             })
             .await?;
 
@@ -360,7 +368,7 @@ impl UdpSession {
         let sent = sockets.send_to(data, remote_addr).await?;
         let sent_u64 = sent as u64;
         self.record_tx(remote_addr, sent_u64);
-        self.pace_tx(sent_u64).await;
+        self.pace_tx_or_closed(sent_u64, &connection).await;
         Ok(())
     }
 
@@ -460,12 +468,14 @@ async fn init_persistent_sockets(
             Arc::clone(&connection),
         )));
     });
+    let mut recv_tasks = session.inner.recv_tasks.lock();
     if session.is_closed() {
+        drop(recv_tasks);
         for handle in handles {
             handle.abort();
         }
     } else {
-        session.inner.recv_tasks.lock().extend(handles);
+        recv_tasks.extend(handles);
     }
     Ok(sockets)
 }
@@ -704,7 +714,14 @@ async fn run_udp_recv_loop(
             }
             if let Some(user) = &session.inner.user {
                 user.add_rx(burst_bytes);
-                user.pace(burst_bytes).await;
+                if user.has_rate_limit() {
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancel => break,
+                        _ = &mut conn_closed => break,
+                        _ = user.pace(burst_bytes) => {}
+                    }
+                }
             }
         }
 

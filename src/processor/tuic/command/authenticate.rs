@@ -86,7 +86,16 @@ impl AuthenticateProcessor {
         let verified = authenticate.verify_token(&buff);
         buff.zeroize();
 
+        // Ignore duplicate/retransmitted `Authenticate` streams once this connection is already
+        // authenticated so they cannot self-evict `max_connections = 1` users or close a live session.
+        if context.is_authenticated() {
+            return Ok(());
+        }
+
         if password_opt.is_some() && matches!(verified, Ok(true)) {
+            if !context.claim_auth_success() {
+                return Ok(());
+            }
             let uuid_str = authenticate.uuid().to_string();
             let Some(user_guard) = self
                 .app

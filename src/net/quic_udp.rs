@@ -187,8 +187,8 @@ impl Drop for SocketDropSignal {
 ///    `writable()` notification only when the OS actually returns `WouldBlock`.
 /// 2. Caches socket-level `IP_TOS` / `IPV6_TCLASS` (`EcnSockCache`) for homogeneous single-ECN
 ///    workloads and safely latches to per-packet inline `cmsg` if mixed ECN codepoints appear.
-/// 3. Tracks `readable_armed` so `poll_recv` clears Tokio's cached readiness bit on the first
-///    `WouldBlock` after wakeup and falls back to direct `recv` + `poll_recv_ready` while unarmed.
+/// 3. Uses `poll_recv_ready` + `try_io(READABLE, ...)` so each readiness wakeup drains queued
+///    packets and clears Tokio's readiness bit in a single `WouldBlock` syscall.
 #[derive(Debug)]
 struct FastQuicUdpSocket {
     io: tokio::net::UdpSocket,
@@ -198,7 +198,6 @@ struct FastQuicUdpSocket {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     ecn_cache: EcnSockCache,
     send_blocked: AtomicBool,
-    readable_armed: AtomicBool,
     // IMPORTANT: Must remain declared AFTER `io` so `io` drops and closes the OS UDP FD
     // BEFORE `_drop_signal` notifies waiters (used by Linux reverse-order cBPF drain).
     _drop_signal: Option<SocketDropSignal>,
@@ -356,10 +355,15 @@ mod fast_send {
         } else {
             None
         };
+        // Compare canonically against `bound_ip` without stripping IPv4-mapped IPv6 addresses:
+        // on dual-stack `AF_INET6` sockets (`[::]`), `IPV6_PKTINFO` expects the V6 form.
         let needed_src_ip = transmit
             .src_ip
-            .map(|ip| ip.to_canonical())
-            .filter(|src| bound_ip != Some(*src));
+            .filter(|src| bound_ip != Some(src.to_canonical()))
+            .map(|src| match src {
+                IpAddr::V4(v4) if transmit.destination.is_ipv6() => IpAddr::V6(v4.to_ipv6_mapped()),
+                other => other,
+            });
 
         let mut addr_storage = MaybeUninit::<libc::sockaddr_storage>::uninit();
         let addr_len = write_sockaddr(transmit.destination, &mut addr_storage);
@@ -605,8 +609,7 @@ mod fast_send {
         };
         let needed_src_ip = transmit
             .src_ip
-            .map(|ip| ip.to_canonical())
-            .filter(|src| bound_ip != Some(*src));
+            .filter(|src| bound_ip != Some(src.to_canonical()));
 
         let mut addr_storage = MaybeUninit::<libc::sockaddr_storage>::uninit();
         let addr_len = crate::net::udp_batch::socket_addr_to_sockaddr_uninit(
@@ -852,36 +855,13 @@ impl AsyncUdpSocket for FastQuicUdpSocket {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [quinn_udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        // When `readable_armed` is true (right after `poll_recv_ready` woke us), execute `recv`
-        // directly inside `try_io(READABLE)` so a `WouldBlock` clears Tokio's readiness bit in
-        // ONE syscall instead of two. When `readable_armed` is false, attempt a direct non-blocking
-        // `recv` first before parking on `poll_recv_ready` so packets that arrived before the
-        // reactor ran are consumed immediately without a kevent/epoll round-trip.
         loop {
-            let res = if self.readable_armed.load(Ordering::Acquire) {
-                match self.io.try_io(tokio::io::Interest::READABLE, || {
-                    self.inner.recv((&self.io).into(), bufs, meta)
-                }) {
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        self.readable_armed.store(false, Ordering::Release);
-                        std::task::ready!(self.io.poll_recv_ready(cx))?;
-                        self.readable_armed.store(true, Ordering::Release);
-                        continue;
-                    }
-                    other => other,
-                }
-            } else {
-                match self.inner.recv((&self.io).into(), bufs, meta) {
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        std::task::ready!(self.io.poll_recv_ready(cx))?;
-                        self.readable_armed.store(true, Ordering::Release);
-                        continue;
-                    }
-                    other => other,
-                }
-            };
-            match res {
+            std::task::ready!(self.io.poll_recv_ready(cx))?;
+            match self.io.try_io(tokio::io::Interest::READABLE, || {
+                self.inner.recv((&self.io).into(), bufs, meta)
+            }) {
                 Ok(n) => return Poll::Ready(Ok(n)),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(err) if is_transient_quic_recv_error(&err) => {
                     // Mirror Quinn's built-in `TokioRuntime::poll_recv`: per-datagram / transient
                     // errors (such as `WSAEMSGSIZE` on Windows from an oversized UDP packet or
@@ -982,7 +962,6 @@ fn wrap_fast_quic_udp_socket_inner(
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         ecn_cache: EcnSockCache::new(),
         send_blocked: AtomicBool::new(false),
-        readable_armed: AtomicBool::new(false),
         _drop_signal: drop_signal,
     }))
 }
@@ -1127,6 +1106,32 @@ mod tests {
                 received += m;
             }
             assert_eq!(received, batch_payload.len());
+        }
+
+        // Dual-stack `[::]:0` socket sending to IPv4-mapped destination with explicit V6/V4 src_ip + ECN.
+        if let Ok(dual_sock) =
+            crate::net::udp::bind_tuned_udp_socket("[::]:0".parse().unwrap(), 256 * 1024)
+        {
+            let fast = wrap_fast_quic_udp_socket(dual_sock).unwrap();
+            let mapped_dst =
+                SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), dst.port());
+            for src_ip in [
+                Some(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped())),
+                Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ] {
+                let payload = b"dual-stack-src-ip-ecn";
+                let transmit = quinn_udp::Transmit {
+                    destination: mapped_dst,
+                    ecn: Some(quinn_udp::EcnCodepoint::Ect0),
+                    contents: payload,
+                    segment_size: None,
+                    src_ip,
+                };
+                fast.try_send(&transmit).unwrap();
+                let mut buf = [0u8; 64];
+                let (n, _) = receiver.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], payload);
+            }
         }
     }
 }

@@ -691,7 +691,7 @@ async fn flush_tuic_udp_batch(
         Ok(sent) => {
             let sent_u64 = sent as u64;
             session.record_tx_batch(last_remote, batch_pkts, sent_u64);
-            session.pace_tx(sent_u64).await;
+            session.pace_tx_or_closed(sent_u64, connection).await;
         }
         Err(err) if is_udp_unreachable_io_error(&err) => {
             // Replay individually with lazy IPv4 fallback (promoting IPv4 in DNS on failure).

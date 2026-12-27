@@ -144,9 +144,23 @@ impl FastTlsAcceptor {
                 ConnectionState::WriteTraffic(_) => {
                     handshake_done = true;
                 }
-                ConnectionState::PeerClosed | ConnectionState::Closed => {
+                ConnectionState::PeerClosed => {
+                    if conn.is_handshaking() {
+                        let _ = flush_slice(&mut io, &bufs.tx[tx_pos..tx_filled]).await;
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "TLS peer closed during handshake",
+                        ));
+                    }
                     peer_closed = true;
                     handshake_done = true;
+                }
+                ConnectionState::Closed => {
+                    let _ = flush_slice(&mut io, &bufs.tx[tx_pos..tx_filled]).await;
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "TLS connection closed during handshake",
+                    ));
                 }
                 _ => {
                     return Err(io::Error::new(
@@ -174,33 +188,31 @@ impl FastTlsAcceptor {
                 // Drain any post-handshake server messages (such as TLS 1.3 NewSessionTicket)
                 // before flushing and handing off to `DirectTlsEngine` so `sendable_tls` is
                 // guaranteed empty for `dangerous_into_kernel_connection()`.
-                if !peer_closed {
-                    loop {
-                        let UnbufferedStatus {
-                            discard: d,
-                            state: post,
-                        } = conn.process_tls_records(&mut []);
-                        debug_assert_eq!(d, 0);
-                        match post.map_err(tls_err)? {
-                            ConnectionState::EncodeTlsData(encoder) => {
-                                encode_handshake_tls_data(&mut bufs.tx, &mut tx_filled, encoder);
-                            }
-                            ConnectionState::TransmitTlsData(tx) => {
-                                tx.done();
-                            }
-                            ConnectionState::ReadTraffic(mut reader) => {
-                                while let Some(res) = reader.next_record() {
-                                    let rec = res.map_err(tls_err)?;
-                                    rx_plain.extend_from_slice(rec.payload);
-                                }
-                            }
-                            ConnectionState::PeerClosed | ConnectionState::Closed => {
-                                peer_closed = true;
-                                break;
-                            }
-                            ConnectionState::WriteTraffic(_) => break,
-                            _ => break,
+                loop {
+                    let UnbufferedStatus {
+                        discard: d,
+                        state: post,
+                    } = conn.process_tls_records(&mut []);
+                    debug_assert_eq!(d, 0);
+                    match post.map_err(tls_err)? {
+                        ConnectionState::EncodeTlsData(encoder) => {
+                            encode_handshake_tls_data(&mut bufs.tx, &mut tx_filled, encoder);
                         }
+                        ConnectionState::TransmitTlsData(tx) => {
+                            tx.done();
+                        }
+                        ConnectionState::ReadTraffic(mut reader) => {
+                            while let Some(res) = reader.next_record() {
+                                let rec = res.map_err(tls_err)?;
+                                rx_plain.extend_from_slice(rec.payload);
+                            }
+                        }
+                        ConnectionState::PeerClosed | ConnectionState::Closed => {
+                            peer_closed = true;
+                            break;
+                        }
+                        ConnectionState::WriteTraffic(_) => break,
+                        _ => break,
                     }
                 }
                 if tx_pos < tx_filled {

@@ -67,35 +67,7 @@ pub struct TrojanServer {
     accept_tasks: Vec<JoinHandle<Result<(), Error>>>,
 }
 
-/// Rejects `fallback_addr` pointing back to Trojan's own listener (including wildcard binds
-/// `0.0.0.0:P`/`[::]:P` paired with loopback/local interface addresses on the same port `P`)
-/// so a single probe cannot trigger an infinite self-dial loop exhausting connection slots.
-fn validate_fallback_not_self(listen: SocketAddr, fallback: Option<SocketAddr>) -> Result<()> {
-    let Some(fb) = fallback else {
-        return Ok(());
-    };
-    if listen.port() == 0 || listen.port() != fb.port() {
-        return Ok(());
-    }
-    let listen_ip = listen.ip().to_canonical();
-    let fb_ip = fb.ip().to_canonical();
-    let same_family = listen_ip.is_ipv4() == fb_ip.is_ipv4();
-    let points_to_self = listen_ip == fb_ip
-        || (listen_ip.is_unspecified()
-            && (same_family || listen_ip.is_ipv6())
-            && (fb_ip.is_unspecified()
-                || fb_ip.is_loopback()
-                || crate::net::local_ip::is_local_canonical_ip(fb_ip)))
-        || (fb_ip.is_unspecified()
-            && same_family
-            && (listen_ip.is_loopback() || crate::net::local_ip::is_local_canonical_ip(listen_ip)));
-    if points_to_self {
-        bail!(
-            "Invalid [trojan].fallback_addr ({fb}): must not point to Trojan's own listener ({listen})"
-        );
-    }
-    Ok(())
-}
+use crate::config::validate_fallback_not_self;
 
 impl TrojanServer {
     pub fn new_with_config(

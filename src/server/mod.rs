@@ -382,6 +382,9 @@ impl ManagedServer {
 pub struct ServerManager {
     servers: Vec<Arc<Mutex<ManagedServer>>>,
     app: Arc<AppContext>,
+    /// Immutable config snapshot from startup used for restart-required diff warnings and
+    /// determining which protocol servers are actually running.
+    startup_config: Arc<crate::config::Config>,
     active_config: parking_lot::RwLock<Arc<crate::config::Config>>,
     control_lock: Mutex<()>,
     stopped: AtomicBool,
@@ -400,9 +403,13 @@ fn format_cert_expiry_status(expires: Option<u64>) -> String {
     }
 }
 
-fn configure_user_limits(metrics: &ServerMetrics, config: &crate::config::Config) {
+fn configure_user_limits(
+    metrics: &ServerMetrics,
+    running: &crate::config::Config,
+    config: &crate::config::Config,
+) {
     let mut entries = Vec::new();
-    if config.tuic().enabled() {
+    if running.tuic().enabled() {
         for user in config.tuic().users() {
             if let Ok(id) = uuid::Uuid::parse_str(user.uuid()) {
                 entries.push((
@@ -415,7 +422,7 @@ fn configure_user_limits(metrics: &ServerMetrics, config: &crate::config::Config
             }
         }
     }
-    if config.trojan().enabled() {
+    if running.trojan().enabled() {
         for (idx, user) in config.trojan().users().iter().enumerate() {
             let id = crate::config::TrojanConfig::canonicalize_user_id(user.uuid(), idx);
             entries.push((
@@ -593,11 +600,12 @@ impl ServerManager {
         app.configure_security(config.security());
         app.install_outbound_acl(acl);
         app.install_outbound_bind(outbound_bind);
-        configure_user_limits(app.metrics(), &config);
+        configure_user_limits(app.metrics(), &config, &config);
 
         Ok(Self {
             servers,
             app,
+            startup_config: Arc::clone(&config),
             active_config: parking_lot::RwLock::new(config),
             control_lock: Mutex::new(()),
             stopped: AtomicBool::new(false),
@@ -660,7 +668,7 @@ impl ServerManager {
             staged_updates.push(staged);
         }
 
-        let restart_diffs = self.active_config.read().restart_required_changes(config);
+        let restart_diffs = self.startup_config.restart_required_changes(config);
         if !restart_diffs.is_empty() {
             warn!(
                 "Hot-reload ignored restart-only config change(s): {} (restart iWay to apply)",
@@ -673,7 +681,7 @@ impl ServerManager {
         self.app.install_outbound_acl(acl);
         self.app.install_outbound_bind(outbound_bind);
         self.app.configure_security(config.security());
-        configure_user_limits(self.app.metrics(), config);
+        configure_user_limits(self.app.metrics(), &self.startup_config, config);
         for (server, staged) in self.servers.iter().zip(staged_updates) {
             let mut server = server.lock().await;
             server.commit_reload(staged);
@@ -795,8 +803,9 @@ impl ServerManager {
     /// Enters graceful upgrade-draining mode once a replacement worker is already serving:
     /// - Trojan stops accepting new TCP connections immediately while keeping all active TCP
     ///   streams alive until they close naturally (bounded by `drain_timeout` or `SIGTERM`).
-    /// - TUIC v5 sends a graceful `CONNECTION_CLOSE` and drops UDP sockets immediately so QUIC
-    ///   clients reconnect to the new worker without waiting for idle timeouts.
+    /// - TUIC v5 drains established 1-RTT QUIC connections without dropping on Linux with cBPF
+    ///   (`SO_ATTACH_REUSEPORT_CBPF`); on other platforms it sends a graceful `CONNECTION_CLOSE`
+    ///   so clients reconnect to the new worker immediately.
     /// - Monitor stops accepting and disconnects SSE so browser clients reconnect to the new
     ///   worker automatically.
     pub async fn drain_for_upgrade(&self, drain_timeout: Duration) -> Result<Instant, Error> {
@@ -868,10 +877,12 @@ mod tests {
     use super::*;
 
     fn manager_with_servers(servers: Vec<Arc<Mutex<ManagedServer>>>) -> ServerManager {
+        let default_cfg = Arc::new(crate::config::Config::default());
         ServerManager {
             servers,
             app: Arc::new(AppContext::new()),
-            active_config: parking_lot::RwLock::new(Arc::new(crate::config::Config::default())),
+            startup_config: Arc::clone(&default_cfg),
+            active_config: parking_lot::RwLock::new(default_cfg),
             control_lock: Mutex::new(()),
             stopped: AtomicBool::new(false),
             shutdown: CancellationToken::new(),

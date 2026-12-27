@@ -198,17 +198,16 @@ pub(crate) async fn resolve_udp_target(
     client_addr: SocketAddr,
     app: Option<&AppContext>,
 ) -> Result<SocketAddr> {
-    if let (Some(host), Some(ctx)) = (target.domain_host(), app)
-        && ctx.security().is_domain_blocked(host)
-    {
-        ctx.record_acl_block(
-            protocol_label,
-            client_addr,
-            format!("Blocked UDP domain {target}"),
-        );
-        return Err(anyhow!(
-            "Blocked {protocol_label} UDP destination {target} by outbound domain policy"
-        ));
+    if let Some(ctx) = app {
+        match resolve_cached_udp_target(target, protocol_label, client_addr, ctx) {
+            CachedUdpTarget::Allowed(addr) => return Ok(addr),
+            CachedUdpTarget::Blocked => {
+                return Err(anyhow!(
+                    "Blocked {protocol_label} UDP destination {target} by security ACL policy"
+                ));
+            }
+            CachedUdpTarget::Uncached => {}
+        }
     }
     let dns: &DnsResolver = match app {
         Some(ctx) => ctx.dns().as_ref(),
@@ -221,32 +220,12 @@ pub(crate) async fn resolve_udp_target(
         }
     };
 
-    // Fast path: check cached primary address first (zero allocation).
-    if let Some(cached) = target.resolve_cached(dns) {
-        if let Some(allowed) = check_candidate(cached) {
-            return Ok(allowed);
-        }
-        // If one address family (e.g. IPv6) is ACL-blocked on a dual-stack domain, scan remaining
-        // cached addresses so IPv4 failover works identically to TCP `dial_outbound_tcp`.
-        if let Some(all_cached) = target.resolve_cached_all(dns) {
-            for candidate in all_cached {
-                if candidate != cached
-                    && let Some(allowed) = check_candidate(candidate)
-                {
-                    return Ok(allowed);
-                }
-            }
-        }
-        if let Some(ctx) = app {
-            ctx.record_acl_block(
-                protocol_label,
-                client_addr,
-                format!("Blocked UDP target {cached}"),
-            );
-        }
-        return Err(anyhow!(
-            "Blocked {protocol_label} UDP destination {cached} by security ACL policy"
-        ));
+    // Standalone (`app == None`) cached fast path.
+    if app.is_none()
+        && let Some(cached) = target.resolve_cached(dns)
+        && let Some(allowed) = check_candidate(cached)
+    {
+        return Ok(allowed);
     }
 
     let resolved = tokio::time::timeout(resolve_timeout, target.resolve_all(dns))

@@ -255,6 +255,8 @@ Run applicable checks for this project's feature matrix, including:
 - `cargo test --all-targets`
 - `cargo test --no-default-features`
 - `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`
+- `cargo run -- --check config.toml`
+- `cargo deny check licenses sources bans` (when `cargo-deny` is installed)
 
 Any new platform-specific data plane (e.g. `#[cfg(target_os = "linux")]`) or `unsafe` abstraction MUST include targeted unit or regression tests covering both normal and boundary/error paths.
 

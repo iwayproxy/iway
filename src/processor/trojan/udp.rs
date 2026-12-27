@@ -269,7 +269,13 @@ impl UdpSendContext {
             .record_udp_tx(packets, delta, Some(&self.state.outgoing));
         if let Some(u) = &self.state.user {
             u.add_tx(delta);
-            u.pace(delta).await;
+            if u.has_rate_limit() {
+                tokio::select! {
+                    biased;
+                    _ = self.state.cancel.cancelled() => {}
+                    _ = u.pace(delta) => {}
+                }
+            }
         }
     }
 
@@ -438,7 +444,13 @@ async fn run_udp_write_loop<W: AsyncWrite + Unpin>(
                     .record_udp_rx(rx_packets, total_rx, Some(&state.outgoing));
                 if let Some(u) = &state.user {
                     u.add_rx(total_rx);
-                    u.pace(total_rx).await;
+                    if u.has_rate_limit() {
+                        tokio::select! {
+                            biased;
+                            _ = state.cancel.cancelled() => break,
+                            _ = u.pace(total_rx) => {}
+                        }
+                    }
                 }
                 write_sleep
                     .as_mut()

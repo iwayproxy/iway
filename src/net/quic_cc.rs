@@ -326,20 +326,38 @@ impl TuicBbrController {
             .unwrap_or(MIN_BW_SAMPLE_WINDOW)
             .clamp(MIN_BW_SAMPLE_WINDOW, Duration::from_millis(200));
 
-        // Reset the sampling window across idle gaps (> 1.5x sample_min) so quiescent pauses,
-        // web-browsing think times, or upstream TCP stalls never dilute the measured bottleneck
-        // bandwidth. On a paced ACK train, anchor the fresh window at `now`; on a large coalesced
-        // batch (GRO / single-RTT burst), anchor at `batch_first_sent` so the burst itself is
-        // measured cleanly over at least one RTT.
+        // Reset the sampling window across genuine idle gaps (> 2x max(srtt, min_rtt, 25ms)) so
+        // quiescent pauses never dilute bottleneck bandwidth, while normal QUIC `max_ack_delay`
+        // (25ms) or RTT increases on low-RTT links never discard paced ACK trains. Before resetting
+        // across an idle gap, flush any accumulated window spanning `>= sample_min` up to `prev_ack`.
+        let idle_base = self
+            .smoothed_rtt
+            .unwrap_or(sample_min)
+            .max(sample_min)
+            .max(Duration::from_millis(25));
+        let idle_threshold = idle_base.saturating_mul(2);
         let idle_gap = match self.last_ack_time {
-            Some(prev_ack) => {
-                now.saturating_duration_since(prev_ack) > sample_min.saturating_mul(3) / 2
-            }
-            None => {
-                now.saturating_duration_since(self.bw_window_start) > sample_min.saturating_mul(2)
-            }
+            Some(prev_ack) => now.saturating_duration_since(prev_ack) > idle_threshold,
+            None => now.saturating_duration_since(self.bw_window_start) > idle_threshold,
         };
         if idle_gap {
+            if let Some(prev_ack) = self.last_ack_time
+                && self.bw_window_acked > 0
+            {
+                let prior_elapsed = prev_ack.saturating_duration_since(self.bw_window_start);
+                if prior_elapsed >= sample_min {
+                    let prior_ns = prior_elapsed.as_nanos().max(1);
+                    let prior_rate =
+                        ((u128::from(self.bw_window_acked) * 1_000_000_000) / prior_ns) as u64;
+                    let prior_underfilled = self.bw_window_max_in_flight < self.cwnd / 2;
+                    let prior_app_limited = self.bw_window_app_limited
+                        || prior_underfilled
+                        || self.mode == Mode::ProbeRtt;
+                    if !prior_app_limited || prior_rate > self.btl_bw.get() {
+                        self.btl_bw.update(self.round_count, prior_rate);
+                    }
+                }
+            }
             self.bw_window_start = if bytes >= self.min_cwnd / 2 {
                 batch_first_sent
             } else {
@@ -369,13 +387,11 @@ impl TuicBbrController {
 
         // `quinn-proto` clears `app_limited = false` on every non-empty transmit, so small or
         // medium browsing responses look non-app-limited even when `in_flight << cwnd`. Check the
-        // true peak in-flight bytes during this window against `cwnd / 2`:
-        // - Underfilled pipe (`max_in_flight < cwnd / 2`) is app-limited and cannot overwrite a
-        //   higher `btl_bw`.
-        // - Genuine link bandwidth drops keep `max_in_flight >= cwnd / 2` (pipe saturated) and
-        //   update `btl_bw` accurately.
+        // true peak in-flight bytes during this window against `cwnd / 2`, and treat `Mode::ProbeRtt`
+        // (which intentionally caps cwnd to 0.5*BDP) as app-limited so it cannot halve `btl_bw`.
         let underfilled_pipe = self.bw_window_max_in_flight < self.cwnd / 2;
-        let effectively_app_limited = self.bw_window_app_limited || underfilled_pipe;
+        let effectively_app_limited =
+            self.bw_window_app_limited || underfilled_pipe || self.mode == Mode::ProbeRtt;
         if !effectively_app_limited || rate > self.btl_bw.get() {
             self.btl_bw.update(self.round_count, rate);
         }
@@ -808,15 +824,21 @@ impl Controller for TuicBbrController {
         self.batch_lost = self.batch_lost.saturating_add(lost_bytes);
         self.round_lost = self.round_lost.saturating_add(lost_bytes);
         if is_persistent_congestion {
-            // Complete path stall / blackout: reset cleanly to min_cwnd and re-probe.
+            // Complete path stall / blackout: reset cleanly to min_cwnd and re-probe without
+            // stale pre-blackout `btl_bw` or ACK aggregation inflating Startup cwnd.
             self.cwnd = self.min_cwnd;
             self.inflight_hi = None;
             self.mode = Mode::Startup;
             self.startup_best_bw = 0;
             self.startup_rounds_wo_growth = 0;
+            self.btl_bw = WindowedMax::new(BTLBW_FILTER_ROUNDS);
+            self.ack_agg_bytes = WindowedMax::new(BTLBW_FILTER_ROUNDS);
+            self.ack_agg_epoch_acked = 0;
+            self.ack_agg_epoch_start = now;
             self.bw_window_start = now;
             self.bw_window_acked = 0;
             self.bw_window_max_in_flight = 0;
+            self.bw_window_app_limited = false;
             self.round_acked = 0;
             self.round_lost = 0;
             self.round_saturated = false;
@@ -1417,5 +1439,35 @@ mod tests {
             "cwnd must recover to >= new cellular BDP ({cell_bdp}), got {}",
             sim.bbr.window()
         );
+    }
+
+    #[test]
+    fn tuic_bbr_samples_btl_bw_on_low_rtt_paced_ack_trains_and_resets_on_persistent_congestion() {
+        // 5 ms link with 20 ms paced ACK spacing (4x min_rtt, still < 25 ms QUIC max_ack_delay):
+        // previously `idle_gap (> 1.5 * min_rtt = 7.5 ms)` cleared `bw_window_acked` on every
+        // small (<64 KiB) ACK batch and starved `btl_bw` at 0.
+        let mut sim = SimLink::new(5);
+        let chunk = 30 * 1452u64; // 43.5 KiB < min_cwnd / 2
+        for _ in 0..10 {
+            let sent_at = sim.now;
+            sim.pn += 1;
+            sim.bbr.on_sent(sent_at, chunk, sim.pn);
+            sim.now += Duration::from_millis(20);
+            sim.bbr
+                .on_ack_with_min_rtt(sim.now, sent_at, chunk, false, sim.rtt);
+            sim.bbr.on_end_acks(sim.now, chunk, false, Some(sim.pn));
+        }
+        assert!(
+            sim.bbr.btl_bw.get() > 0,
+            "btl_bw must update on low-RTT links with normal 20 ms ACK spacing"
+        );
+
+        // Persistent congestion must clear stale btl_bw & ack_agg_bytes so Startup re-probes cleanly.
+        sim.bbr
+            .on_congestion_event(sim.now, sim.now, true, 3 * 1452);
+        assert_eq!(sim.bbr.mode, Mode::Startup);
+        assert_eq!(sim.bbr.btl_bw.get(), 0);
+        assert_eq!(sim.bbr.ack_agg_bytes.get(), 0);
+        assert_eq!(sim.bbr.window(), sim.bbr.min_cwnd);
     }
 }

@@ -256,21 +256,60 @@ fn run_server(config: Arc<config::Config>, config_path: PathBuf) -> Result<()> {
     #[cfg(all(windows, feature = "monitor"))]
     if let Some((exe_path, backup_path)) = pending_relaunch {
         info!("Launching updated binary {}", exe_path.display());
-        if let Err(err) = std::process::Command::new(&exe_path)
+        match std::process::Command::new(&exe_path)
+            .arg("--")
             .arg(&config_path)
             .spawn()
         {
-            error!(
-                "Failed to launch updated binary {} ({err}); rolling back from {}",
-                exe_path.display(),
-                backup_path.display()
-            );
-            if let Err(rb_err) = iway::updater::rollback_executable(&exe_path, &backup_path) {
-                error!("Rollback failed: {rb_err:#}");
+            Ok(mut child) => {
+                // Watch briefly for immediate startup crashes (e.g. bind/runtime error after
+                // `--check`) so we can automatically roll back to the previous working binary.
+                let mut crashed = None;
+                for _ in 0..15 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            if !status.success() {
+                                crashed = Some(status);
+                            }
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+                if let Some(status) = crashed {
+                    error!(
+                        "Updated binary {} exited immediately with {status}; rolling back from {}",
+                        exe_path.display(),
+                        backup_path.display()
+                    );
+                    if let Err(rb_err) = iway::updater::rollback_executable(&exe_path, &backup_path)
+                    {
+                        error!("Rollback failed: {rb_err:#}");
+                    } else if let Err(spawn_err) = std::process::Command::new(&exe_path)
+                        .arg("--")
+                        .arg(&config_path)
+                        .spawn()
+                    {
+                        error!("Failed to relaunch rolled-back binary: {spawn_err}");
+                    }
+                    anyhow::bail!("Updated binary exited prematurely with {status}");
+                }
             }
-            return Err(err).with_context(|| {
-                format!("Failed to launch updated binary {}", exe_path.display())
-            });
+            Err(err) => {
+                error!(
+                    "Failed to launch updated binary {} ({err}); rolling back from {}",
+                    exe_path.display(),
+                    backup_path.display()
+                );
+                if let Err(rb_err) = iway::updater::rollback_executable(&exe_path, &backup_path) {
+                    error!("Rollback failed: {rb_err:#}");
+                }
+                return Err(err).with_context(|| {
+                    format!("Failed to launch updated binary {}", exe_path.display())
+                });
+            }
         }
     }
     #[cfg(not(all(windows, feature = "monitor")))]

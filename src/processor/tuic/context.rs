@@ -46,6 +46,7 @@ pub(crate) struct RuntimeContext {
     user: OnceLock<UserConnGuard>,
     handshake_done: Option<watch::Receiver<Option<bool>>>,
     handshake_meta: Option<Arc<str>>,
+    auth_claimed: AtomicBool,
     auth_recorded: AtomicBool,
     session_gate: Mutex<()>,
 }
@@ -71,6 +72,7 @@ impl RuntimeContext {
             user: OnceLock::new(),
             handshake_done: None,
             handshake_meta: None,
+            auth_claimed: AtomicBool::new(false),
             auth_recorded: AtomicBool::new(false),
             session_gate: Mutex::new(()),
         }
@@ -101,6 +103,13 @@ impl RuntimeContext {
 
     pub fn set_user_guard(&self, guard: UserConnGuard) {
         let _ = self.user.set(guard);
+    }
+
+    /// Claims the one-shot right to complete successful authentication for this connection,
+    /// preventing duplicate/concurrent valid `Authenticate` streams from double-acquiring
+    /// `UserConnGuard` (which would self-evict `max_connections = 1` users) or inflating stats.
+    pub fn claim_auth_success(&self) -> bool {
+        !self.auth_claimed.swap(true, Ordering::AcqRel)
     }
 
     pub fn user_stats(&self) -> Option<Arc<UserStats>> {
@@ -321,7 +330,7 @@ impl RuntimeContext {
     /// Closes all UDP sessions and awaits their tracked `run_udp_recv_loop` tasks (with a
     /// bounded abort fallback) before the connection task releases its permit.
     pub(crate) async fn close_all_sessions_async(&self) {
-        let handles = {
+        let mut handles = {
             let _gate = self.session_gate.lock();
             let mut all_handles = Vec::new();
             for entry in self.udp_sessions.iter() {
@@ -335,12 +344,23 @@ impl RuntimeContext {
         if handles.is_empty() {
             return;
         }
-        let drain = async {
+        let drain_ok = tokio::time::timeout(Duration::from_secs(2), async {
+            for handle in &mut handles {
+                let _ = handle.await;
+            }
+        })
+        .await
+        .is_ok();
+        if !drain_ok {
+            // Explicitly abort any recv loop still blocked (e.g. inside sleep/IO) so no
+            // detached task leaks `UdpSocket`, `Connection`, or metrics guards past timeout.
+            for handle in &handles {
+                handle.abort();
+            }
             for handle in handles {
                 let _ = handle.await;
             }
-        };
-        let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+        }
     }
 }
 

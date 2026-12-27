@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
 mod splice_imp {
-    use super::super::adaptive::{PooledRelayBuf, copy_one_way};
+    use super::super::adaptive::PooledRelayBuf;
     #[cfg(feature = "monitor")]
     use crate::common::ShardedCounter;
     use crate::net::util::retry_eintr;
@@ -147,9 +147,11 @@ mod splice_imp {
             }
             // Target 256 KiB (64 pages = 16 full 16 KiB TLS records): keeps per-user Linux
             // `fs.pipe-user-pages-soft` headroom 4x higher than 1 MiB pipes while caching any
-            // lower container ceiling on `EPERM` to avoid repeated failed `fcntl` syscalls.
+            // lower container ceiling strictly on `EPERM` (never latching transient `ENOMEM`
+            // or soft-limit dips permanently).
             let max_allowed = MAX_ALLOWED_PIPE_SZ.load(Ordering::Relaxed);
             let mut cap = 0usize;
+            let mut saw_eperm = false;
             for target in PIPE_TARGET_SIZES {
                 if (target as usize) > max_allowed {
                     continue;
@@ -159,6 +161,9 @@ mod splice_imp {
                 if res > 0 {
                     cap = res as usize;
                     break;
+                }
+                if io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+                    saw_eperm = true;
                 }
             }
             if cap == 0 {
@@ -170,8 +175,8 @@ mod splice_imp {
                     PIPE_DEFAULT_CAP_BYTES
                 };
             }
-            if cap < max_allowed {
-                MAX_ALLOWED_PIPE_SZ.fetch_min(cap, Ordering::Relaxed);
+            if saw_eperm && cap < max_allowed {
+                MAX_ALLOWED_PIPE_SZ.fetch_min(cap.max(PIPE_DEFAULT_CAP_BYTES), Ordering::Relaxed);
             }
             Ok(Self {
                 // SAFETY: Both fds were freshly created by `pipe2`.
@@ -337,6 +342,59 @@ mod splice_imp {
         let _ = writer.shutdown().await;
     }
 
+    /// Linux userspace fallback when `splice(2)` returns `EINVAL`/`EOPNOTSUPP`/`ENOSYS`,
+    /// preserving kTLS `close_notify` shutdown, kTLS RX control-record probing (`recvmsg`),
+    /// and per-user bandwidth pacing.
+    async fn copy_one_way_ktls_fallback<F>(
+        reader: &mut tokio::net::tcp::ReadHalf<'_>,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        progress: &AtomicBool,
+        send_ktls_close_notify: bool,
+        user_pace: Option<&std::sync::Arc<crate::metrics::UserStats>>,
+        on_bytes: F,
+    ) -> io::Result<()>
+    where
+        F: Fn(u64),
+    {
+        let mut pooled = PooledRelayBuf::acquire(256 * 1024);
+        let r_sock = reader.as_ref();
+        loop {
+            pooled.0.clear();
+            let cap = pooled.0.capacity();
+            let want = user_pace.map_or(cap, |u| u.max_paced_chunk(cap));
+            let outcome = loop {
+                r_sock.readable().await?;
+                match r_sock.try_io(Interest::READABLE, || {
+                    let spare = &mut pooled.0.spare_capacity_mut()[..want];
+                    recv_ktls_or_plain(r_sock.as_raw_fd(), spare)
+                }) {
+                    Ok(out) => break out,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            match outcome {
+                KtlsReadOutcome::Eof => {
+                    shutdown_writer(writer, send_ktls_close_notify).await;
+                    return Ok(());
+                }
+                KtlsReadOutcome::Data(0) => continue,
+                KtlsReadOutcome::Data(n) | KtlsReadOutcome::NonKtls(n) => {
+                    // SAFETY: `recv_ktls_or_plain` initialized the first `n` bytes.
+                    unsafe { pooled.0.set_len(n) };
+                    progress.store(true, Ordering::Relaxed);
+                    writer.write_all(&pooled.0[..n]).await?;
+                    progress.store(true, Ordering::Relaxed);
+                    let delta = n as u64;
+                    on_bytes(delta);
+                    if let Some(u) = user_pace {
+                        u.pace(delta).await;
+                    }
+                }
+            }
+        }
+    }
+
     pub(in crate::net::relay) async fn relay_one_way<F>(
         reader: &mut tokio::net::tcp::ReadHalf<'_>,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
@@ -485,9 +543,15 @@ mod splice_imp {
                                 Ok(KtlsReadOutcome::Data(n)) => {
                                     // SAFETY: `recvmsg` initialized the first `n` bytes.
                                     unsafe { probe_buf.0.set_len(n) };
-                                    writer.write_all(&probe_buf.0[..n]).await?;
-                                    progress.store(true, Ordering::Relaxed);
-                                    on_bytes(n as u64);
+                                    if n > 0 {
+                                        writer.write_all(&probe_buf.0[..n]).await?;
+                                        progress.store(true, Ordering::Relaxed);
+                                        let delta = n as u64;
+                                        on_bytes(delta);
+                                        if let Some(u) = user_pace {
+                                            u.pace(delta).await;
+                                        }
+                                    }
                                 }
                                 Ok(KtlsReadOutcome::NonKtls(n)) => {
                                     // SAFETY: `recvmsg` initialized the first `n` bytes.
@@ -496,8 +560,20 @@ mod splice_imp {
                                     writer.write_all(&probe_buf.0[..n]).await?;
                                     drop(probe_buf);
                                     progress.store(true, Ordering::Relaxed);
-                                    on_bytes(n as u64);
-                                    return copy_one_way(reader, writer, progress, on_bytes).await;
+                                    let delta = n as u64;
+                                    on_bytes(delta);
+                                    if let Some(u) = user_pace {
+                                        u.pace(delta).await;
+                                    }
+                                    return copy_one_way_ktls_fallback(
+                                        reader,
+                                        writer,
+                                        progress,
+                                        send_ktls_close_notify,
+                                        user_pace,
+                                        on_bytes,
+                                    )
+                                    .await;
                                 }
                                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                                     read_blocked = true;
@@ -574,7 +650,15 @@ mod splice_imp {
                                 shutdown_writer(writer, send_ktls_close_notify).await;
                                 return Ok(());
                             }
-                            return copy_one_way(reader, writer, progress, on_bytes).await;
+                            return copy_one_way_ktls_fallback(
+                                reader,
+                                writer,
+                                progress,
+                                send_ktls_close_notify,
+                                user_pace,
+                                on_bytes,
+                            )
+                            .await;
                         }
                         Err(err) => {
                             flush_splice_bytes(&mut pending_splice_bytes);
@@ -659,13 +743,13 @@ mod splice_imp {
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
         progress: &AtomicBool,
         _send_ktls_close_notify: bool,
-        _user_pace: Option<&std::sync::Arc<crate::metrics::UserStats>>,
+        user_pace: Option<&std::sync::Arc<crate::metrics::UserStats>>,
         on_bytes: F,
     ) -> io::Result<()>
     where
         F: Fn(u64),
     {
-        copy_one_way(reader, writer, progress, on_bytes).await
+        copy_one_way(reader, writer, progress, user_pace, on_bytes).await
     }
 }
 

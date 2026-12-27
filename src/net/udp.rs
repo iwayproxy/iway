@@ -300,21 +300,30 @@ pub fn bind_proxy_udp_sockets_with_bind(
     let v4_bind = SocketAddr::new(IpAddr::V4(v4_ip), 0);
     let v6_bind = SocketAddr::new(IpAddr::V6(v6_ip), 0);
 
-    let v4 = if bind.bind_v4.is_some() || bind.bind_v6.is_none() {
-        bind_tokio(v4_bind, DualStackMode::Disabled).ok()
-    } else {
-        None
+    // Propagate explicit `bind_v4` / `bind_v6` errors directly instead of discarding them,
+    // while still permitting best-effort wildcard binding on the unconfigured address family
+    // so UDP outbound routing matches `net::tcp::connect_with_bind`.
+    let mut last_err: Option<io::Error> = None;
+    let v4 = match bind_tokio(v4_bind, DualStackMode::Disabled) {
+        Ok(sock) => Some(sock),
+        Err(err) if bind.bind_v4.is_some() => return Err(err),
+        Err(err) => {
+            last_err = Some(err);
+            None
+        }
     };
-    let v6 = if bind.bind_v6.is_some() || bind.bind_v4.is_none() {
-        bind_tokio(v6_bind, DualStackMode::Disabled).ok()
-    } else {
-        None
+    let v6 = match bind_tokio(v6_bind, DualStackMode::Disabled) {
+        Ok(sock) => Some(sock),
+        Err(err) if bind.bind_v6.is_some() => return Err(err),
+        Err(err) => {
+            last_err = Some(err);
+            None
+        }
     };
 
     if v4.is_none() && v6.is_none() {
-        return Err(io::Error::other(
-            "Failed to bind any IPv4 or IPv6 UDP socket",
-        ));
+        return Err(last_err
+            .unwrap_or_else(|| io::Error::other("Failed to bind any IPv4 or IPv6 UDP socket")));
     }
 
     Ok(ProxyUdpSockets::Split { v4, v6 })

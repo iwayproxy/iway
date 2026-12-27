@@ -440,11 +440,15 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
     let pre_auth_rx_guard = async {
         let mut interval = tokio::time::interval(PRE_AUTH_RX_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let conn_closed = connection.closed();
+        let wait_auth = context.wait_for_auth();
+        tokio::pin!(conn_closed);
+        tokio::pin!(wait_auth);
         loop {
             tokio::select! {
                 biased;
-                _ = connection.closed() => break,
-                _ = context.wait_for_auth() => break,
+                _ = &mut conn_closed => break,
+                _ = &mut wait_auth => break,
                 _ = interval.tick() => {
                     let rx_bytes = connection.stats().udp_rx.bytes;
                     if rx_bytes > PRE_AUTH_MAX_RX_BYTES {
@@ -994,11 +998,14 @@ impl TuicServer {
                     .is_ok();
                 #[cfg(target_os = "linux")]
                 if !closed && !self.eps.is_empty() {
-                    // Close remaining endpoints (sending CONNECTION_CLOSE) without dropping their
-                    // handles prematurely so OS teardown preserves strict reverse shard order.
+                    // Close remaining endpoints (sending CONNECTION_CLOSE) and intentionally leak
+                    // their handles until process exit so `Vec<Endpoint>`'s forward-index drop on
+                    // `ServerManager` teardown never closes shard 0 ahead of a lingering high
+                    // shard (`exit_files()` closes FDs in ascending numerical = reverse shard order).
                     for rem in &self.eps {
                         rem.close(0u32.into(), b"Server upgrading");
                     }
+                    std::mem::forget(std::mem::take(&mut self.eps));
                     break;
                 }
                 #[cfg(not(target_os = "linux"))]

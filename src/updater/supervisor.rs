@@ -190,7 +190,8 @@ mod unix_imp {
         let child_raw_fd = child_fd.as_raw_fd();
 
         let mut cmd = Command::new(exe_path);
-        cmd.arg(config_path)
+        cmd.arg("--")
+            .arg(config_path)
             .env(SUPERVISED_MODE_ENV, "1")
             .env(SUPERVISOR_FD_ENV, child_raw_fd.to_string())
             .env(EXE_PATH_ENV, exe_path)
@@ -634,10 +635,14 @@ mod unix_imp {
             }
             // Prevent pre-flight child processes (`--version` / `--check`) from inheriting the IPC fd.
             set_cloexec(fd, true)?;
-            set_nonblocking(fd)?;
             // SAFETY: `fd` was created by our parent supervisor exclusively for this worker.
             let owned = unsafe { OwnedFd::from_raw_fd(fd) };
             let std_stream = StdUnixStream::from(owned);
+            Self::from_std_stream(std_stream).map(Some)
+        }
+
+        fn from_std_stream(std_stream: StdUnixStream) -> Result<Self> {
+            set_nonblocking(std_stream.as_raw_fd())?;
             let tokio_stream = TokioUnixStream::from_std(std_stream)
                 .context("Failed to register supervisor IPC socket with Tokio")?;
             let (read_half, write_half) = tokio_stream.into_split();
@@ -678,12 +683,12 @@ mod unix_imp {
                 }
             });
 
-            Ok(Some(Self {
+            Ok(Self {
                 writer: Arc::new(Mutex::new(write_half)),
                 pending_reply,
                 drain_rx,
                 solo_rx,
-            }))
+            })
         }
 
         /// Signals to the supervisor that this worker has bound all listeners and started serving.
@@ -743,6 +748,89 @@ mod unix_imp {
         /// Takes the `DRAIN` and `SOLO` receivers driven by the supervisor IPC reader task.
         pub fn into_receivers(self) -> (oneshot::Receiver<()>, tokio::sync::mpsc::Receiver<()>) {
             (self.drain_rx, self.solo_rx)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        #[tokio::test]
+        async fn worker_supervisor_ipc_handles_ready_solo_upgrade_err_and_drain() {
+            let (parent_stream, child_fd) = create_ipc_socketpair().unwrap();
+            set_nonblocking(parent_stream.as_raw_fd()).unwrap();
+            let parent_tokio = TokioUnixStream::from_std(parent_stream).unwrap();
+            let (parent_read_half, mut parent_writer) = parent_tokio.into_split();
+            let mut parent_reader = tokio::io::BufReader::new(parent_read_half);
+
+            let child_stream = StdUnixStream::from(child_fd);
+            let bridge = WorkerSupervisorBridge::from_std_stream(child_stream).unwrap();
+            let handoff = bridge.handoff_callback();
+
+            // 1. Worker sends READY\n.
+            bridge.notify_ready().await.unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), parent_reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(line.trim(), "READY");
+
+            let (drain_rx, mut solo_rx) = bridge.into_receivers();
+
+            // 2. Supervisor sends SOLO\n -> worker receives solo notification.
+            parent_writer.write_all(b"SOLO\n").await.unwrap();
+            parent_writer.flush().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), solo_rx.recv())
+                .await
+                .expect("timed out waiting for SOLO")
+                .expect("SOLO channel closed unexpectedly");
+
+            // 3. First upgrade attempt receives UPGRADE_ERR -> handoff returns Err and recovers.
+            let h1 = Arc::clone(&handoff);
+            let err_task = tokio::spawn(async move {
+                h1(PathBuf::from("/tmp/iway"), PathBuf::from("/tmp/.iway.bak")).await
+            });
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(2), parent_reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(line.trim().starts_with("UPGRADE "));
+            parent_writer
+                .write_all(b"UPGRADE_ERR new worker failed readiness\n")
+                .await
+                .unwrap();
+            parent_writer.flush().await.unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(2), err_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(err.to_string().contains("new worker failed readiness"));
+
+            // 4. Retry upgrade attempt receives DRAIN -> both handoff and drain_rx complete Ok.
+            let ok_task = tokio::spawn(async move {
+                handoff(PathBuf::from("/tmp/iway"), PathBuf::from("/tmp/.iway.bak")).await
+            });
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(2), parent_reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(line.trim().starts_with("UPGRADE "));
+            parent_writer.write_all(b"DRAIN\n").await.unwrap();
+            parent_writer.flush().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), ok_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), drain_rx)
+                .await
+                .unwrap()
+                .unwrap();
         }
     }
 }

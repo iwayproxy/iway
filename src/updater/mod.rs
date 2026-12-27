@@ -189,6 +189,7 @@ pub struct UpdateManager {
     exe_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
     handoff: Option<UpgradeHandoffFn>,
+    writable_cached: AtomicBool,
     in_progress: AtomicBool,
     inner: Mutex<UpdateInner>,
 }
@@ -411,47 +412,51 @@ pub fn extract_binary_from_archive(archive_path: &Path, dest_path: &Path) -> Res
 
     #[cfg(windows)]
     {
-        let file = File::open(archive_path)
-            .with_context(|| format!("Failed to open zip archive {}", archive_path.display()))?;
-        let mut archive =
-            zip::ZipArchive::new(file).context("Failed to parse zip release archive")?;
-
-        for i in 0..archive.len() {
-            let entry = archive.by_index(i).context("Failed to read zip entry")?;
-            if !entry.is_file() {
-                continue;
-            }
-            let Some(enclosed) = entry.enclosed_name() else {
-                continue;
-            };
-            if !is_safe_archive_binary_path(&enclosed, "iway.exe") {
-                continue;
-            }
-            if entry.size() > MAX_EXTRACTED_BINARY_BYTES {
-                bail!("Extracted binary exceeds size cap ({MAX_EXTRACTED_BINARY_BYTES} bytes)");
-            }
-
-            let mut out = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dest_path)
-                .with_context(|| {
-                    format!("Failed to create staged binary at {}", dest_path.display())
-                })?;
-
-            let mut limited = entry.take(MAX_EXTRACTED_BINARY_BYTES + 1);
-            let copied = std::io::copy(&mut limited, &mut out)
-                .context("Failed to extract binary from zip archive")?;
-            if copied == 0 || copied > MAX_EXTRACTED_BINARY_BYTES {
-                let _ = fs::remove_file(dest_path);
-                bail!("Invalid extracted binary size ({copied} bytes)");
-            }
-            out.sync_all()
-                .context("Failed to flush staged binary to disk")?;
-            return Ok(());
-        }
-        bail!("Release zip archive did not contain an 'iway.exe' executable entry")
+        extract_binary_from_zip(archive_path, dest_path)
     }
+}
+
+#[cfg(windows)]
+fn extract_binary_from_zip(archive_path: &Path, dest_path: &Path) -> Result<()> {
+    let file = File::open(archive_path)
+        .with_context(|| format!("Failed to open zip archive {}", archive_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file).context("Failed to parse zip release archive")?;
+
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).context("Failed to read zip entry")?;
+        if !entry.is_file() {
+            continue;
+        }
+        let Some(enclosed) = entry.enclosed_name() else {
+            continue;
+        };
+        if !is_safe_archive_binary_path(&enclosed, "iway.exe") {
+            continue;
+        }
+        if entry.size() > MAX_EXTRACTED_BINARY_BYTES {
+            bail!("Extracted binary exceeds size cap ({MAX_EXTRACTED_BINARY_BYTES} bytes)");
+        }
+
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest_path)
+            .with_context(|| {
+                format!("Failed to create staged binary at {}", dest_path.display())
+            })?;
+
+        let mut limited = entry.take(MAX_EXTRACTED_BINARY_BYTES + 1);
+        let copied = std::io::copy(&mut limited, &mut out)
+            .context("Failed to extract binary from zip archive")?;
+        if copied == 0 || copied > MAX_EXTRACTED_BINARY_BYTES {
+            let _ = fs::remove_file(dest_path);
+            bail!("Invalid extracted binary size ({copied} bytes)");
+        }
+        out.sync_all()
+            .context("Failed to flush staged binary to disk")?;
+        return Ok(());
+    }
+    bail!("Release zip archive did not contain an 'iway.exe' executable entry")
 }
 
 const MAX_PREFLIGHT_OUTPUT_BYTES: u64 = 64 * 1024;
@@ -551,7 +556,11 @@ async fn preflight_validate_binary(staged_bin: &Path, config_path: Option<&Path>
         if let Some(cfg_path) = cfg {
             let (chk_status, _, chk_stderr) = run_bounded_command(
                 &bin,
-                &[OsStr::new("--check"), cfg_path.as_os_str()],
+                &[
+                    OsStr::new("--check"),
+                    OsStr::new("--"),
+                    cfg_path.as_os_str(),
+                ],
                 deadline,
             )
             .with_context(|| {
@@ -845,12 +854,19 @@ async fn download_archive_and_hash(
 
 impl UpdateManager {
     pub fn new(config_path: Option<PathBuf>, handoff: Option<UpgradeHandoffFn>) -> Self {
+        let exe_path = resolve_canonical_exe_path().ok();
+        let initial_writable = handoff.is_some()
+            && exe_path
+                .as_deref()
+                .and_then(|p| p.parent().map(can_write_dir))
+                .unwrap_or(false);
         Self {
             current_version: crate::VERSION.to_string(),
             build_target: crate::BUILD_TARGET.to_string(),
-            exe_path: resolve_canonical_exe_path().ok(),
+            exe_path,
             config_path,
             handoff,
+            writable_cached: AtomicBool::new(initial_writable),
             in_progress: AtomicBool::new(false),
             inner: Mutex::new(UpdateInner {
                 phase: UpdatePhase::Idle,
@@ -869,13 +885,21 @@ impl UpdateManager {
         resolve_canonical_exe_path()
     }
 
-    pub fn can_self_update(&self) -> bool {
-        self.handoff.is_some()
+    fn refresh_writable_blocking(&self) -> bool {
+        let ok = self.handoff.is_some()
             && self
                 .resolved_exe_path()
                 .ok()
                 .and_then(|p| p.parent().map(can_write_dir))
-                .unwrap_or(false)
+                .unwrap_or(false);
+        self.writable_cached.store(ok, AtomicOrdering::Release);
+        ok
+    }
+
+    /// Returns cached writability without performing synchronous filesystem probes on async
+    /// worker threads (refreshed at startup and in `spawn_blocking` during check/apply).
+    pub fn can_self_update(&self) -> bool {
+        self.handoff.is_some() && self.writable_cached.load(AtomicOrdering::Acquire)
     }
 
     pub fn status_snapshot(&self) -> UpdateStatusSnapshot {
@@ -913,6 +937,18 @@ impl UpdateManager {
 
     /// Queries GitHub Releases for the latest stable release matching `BUILD_TARGET`.
     pub async fn check_latest(&self) -> Result<UpdateStatusSnapshot> {
+        if self.handoff.is_some() {
+            let exe = self.exe_path.clone();
+            if let Ok(ok) = tokio::task::spawn_blocking(move || {
+                exe.or_else(|| resolve_canonical_exe_path().ok())
+                    .and_then(|p| p.parent().map(can_write_dir))
+                    .unwrap_or(false)
+            })
+            .await
+            {
+                self.writable_cached.store(ok, AtomicOrdering::Release);
+            }
+        }
         if self
             .in_progress
             .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
@@ -1025,7 +1061,7 @@ impl UpdateManager {
                 "Self-update is unavailable in standalone mode (requires supervised monitor startup)"
             );
         };
-        if !self.can_self_update() {
+        if !self.refresh_writable_blocking() {
             bail!("Executable directory is not writable by the current user");
         }
 
@@ -1306,6 +1342,49 @@ mod tests {
 
         rollback_executable(&live, &backup).unwrap();
         assert_eq!(fs::read(&live).unwrap(), b"old-binary");
+        assert!(!backup.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extract_zip_binary_ignores_unsafe_entries_and_replaces_with_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "iway-zip-updater-test-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let zip_path = dir.join("release.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("../iway.exe", opts).unwrap();
+            zw.write_all(b"evil-traversal").unwrap();
+            zw.start_file("subdir/iway.exe", opts).unwrap();
+            zw.write_all(b"nested-ignored").unwrap();
+            zw.start_file("iway.exe", opts).unwrap();
+            zw.write_all(b"MZ-valid-windows-binary").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let staged = dir.join("iway.exe.staged");
+        extract_binary_from_zip(&zip_path, &staged).unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), b"MZ-valid-windows-binary");
+
+        let live = dir.join("iway.exe");
+        let backup = dir.join("iway.exe.bak");
+        fs::write(&live, b"MZ-old-binary").unwrap();
+        replace_executable_atomically(&live, &staged, &backup).unwrap();
+        assert_eq!(fs::read(&live).unwrap(), b"MZ-valid-windows-binary");
+        assert_eq!(fs::read(&backup).unwrap(), b"MZ-old-binary");
+
+        rollback_executable(&live, &backup).unwrap();
+        assert_eq!(fs::read(&live).unwrap(), b"MZ-old-binary");
         assert!(!backup.exists());
 
         let _ = fs::remove_dir_all(&dir);
