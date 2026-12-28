@@ -13,7 +13,7 @@ use sha2::{Digest, Sha224};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use iway::authenticate::trojan::TrojanAuthenticationManager;
-use iway::net::acl::{IpCidr, OutboundAcl, is_private_or_reserved};
+use iway::net::acl::{allow_and_normalize_outbound, is_private_or_reserved_ip};
 use iway::net::dns::lookup_cached;
 use iway::net::util::{normalize_local_addr, unmap_ipv4_mapped};
 use iway::processor::trojan::relay_tcp;
@@ -524,8 +524,9 @@ fn prop_trojan_auth_table_accepts_valid_and_rejects_mutations() {
 }
 
 /// Property 7 (Commit `2b01760` + Counterexample #1):
-/// IPv4 and IPv4-mapped IPv6 are strictly symmetric under CIDR & private-IP rules,
-/// and local-IP hairpinning can never bypass `block_private` or `blocked_cidrs`.
+/// IPv4 and IPv4-mapped IPv6 are strictly symmetric under private/reserved checks,
+/// non-admin users can never bypass local/loopback blocking, and admin users get
+/// canonicalized local forwarding.
 #[test]
 fn prop_acl_ipv4_mapped_symmetry_and_no_hairpin_bypass() {
     let mut rng = Rng::seeded(0x7707);
@@ -533,35 +534,19 @@ fn prop_acl_ipv4_mapped_symmetry_and_no_hairpin_bypass() {
         let v4 = rng.gen_ipv4();
         let mapped = IpAddr::V6(v4.to_ipv6_mapped());
         assert_eq!(
-            is_private_or_reserved(IpAddr::V4(v4)),
-            is_private_or_reserved(mapped)
-        );
-
-        let prefix = rng.next_usize(33);
-        let net_v4 = rng.gen_ipv4();
-        let cidr_v4: IpCidr = format!("{net_v4}/{prefix}").parse().unwrap();
-        let cidr_mapped: IpCidr = format!("::ffff:{net_v4}/{}", 96 + prefix).parse().unwrap();
-        assert_eq!(cidr_v4.contains(IpAddr::V4(v4)), cidr_v4.contains(mapped));
-        assert_eq!(
-            cidr_v4.contains(IpAddr::V4(v4)),
-            cidr_mapped.contains(IpAddr::V4(v4))
-        );
-        assert_eq!(
-            cidr_mapped.contains(IpAddr::V4(v4)),
-            cidr_mapped.contains(mapped)
+            is_private_or_reserved_ip(IpAddr::V4(v4)),
+            is_private_or_reserved_ip(mapped)
         );
     }
 
-    // Counterexample #1: blocking loopback CIDR must also block local host IPs that hairpin to loopback,
-    // and blocking any local interface IP directly must not be bypassed by pre-normalization.
-    let acl_block_loopback = OutboundAcl::from_raw(false, &["127.0.0.0/8".to_string()]).unwrap();
-    let acl_block_private = OutboundAcl::from_raw(true, &[]).unwrap();
     for ip in [
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
     ] {
-        assert!(acl_block_loopback.is_blocked(ip));
-        assert!(acl_block_private.is_blocked(ip));
+        let addr = SocketAddr::new(ip, 9090);
+        assert_eq!(allow_and_normalize_outbound(addr, false), None);
+        assert!(allow_and_normalize_outbound(addr, true).is_some());
     }
 }
 
@@ -681,52 +666,7 @@ async fn prop_oneshot_notifier_immutable_under_concurrent_races() {
     }
 }
 
-/// Property 11 (Counterexample #3 + active_bans fast-path invariant):
-/// Randomized ban/unban/check operations preserve IPv4/IPv4-mapped equivalence and never
-/// produce false negatives when a ban is active.
-#[test]
-fn prop_server_metrics_ban_state_and_fast_path_exactness() {
-    let mut rng = Rng::seeded(0xBB0B);
-    let security = iway::security::SecurityManager::new();
-    let pool: Vec<Ipv4Addr> = (1..=16).map(|i| Ipv4Addr::new(198, 51, 100, i)).collect();
-    let mut expected = std::collections::HashSet::<Ipv4Addr>::new();
-
-    for _ in 0..500 {
-        let ip4 = pool[rng.next_usize(pool.len())];
-        let query_ip = if rng.next_bool() {
-            IpAddr::V4(ip4)
-        } else {
-            IpAddr::V6(ip4.to_ipv6_mapped())
-        };
-
-        match rng.next_usize(3) {
-            0 => {
-                security.ban_ip(query_ip, 600, "prop-ban", false);
-                expected.insert(ip4);
-            }
-            1 => {
-                let removed = security.unban_ip(query_ip);
-                assert_eq!(removed, expected.remove(&ip4));
-            }
-            _ => {
-                assert_eq!(security.is_ip_banned(query_ip), expected.contains(&ip4));
-            }
-        }
-    }
-
-    for ip4 in &pool {
-        assert_eq!(
-            security.is_ip_banned(IpAddr::V4(*ip4)),
-            expected.contains(ip4)
-        );
-        assert_eq!(
-            security.is_ip_banned(IpAddr::V6(ip4.to_ipv6_mapped())),
-            expected.contains(ip4)
-        );
-    }
-}
-
-/// Property 12 (Counterexample #11):
+/// Property 11 (Counterexample #11):
 /// `Authenticate` Debug and Display formatting never leaks the 32-byte secret token.
 #[tokio::test]
 async fn prop_tuic_authenticate_never_leaks_token_in_debug_or_display() {

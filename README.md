@@ -6,7 +6,7 @@ High-performance TUIC v5 (QUIC / UDP / TCP) and Trojan (TLS 1.3 / TCP / UDP) mul
 
 ## Project Overview
 
-iWay is a high-performance network proxy server written in Rust. It supports **TUIC v5** over QUIC (with 0-RTT early data, a custom WAN-resilient BBRv2-style congestion controller with selectable `bbr` / `cubic` / `new_reno`, Internet-safe 1452 B path MTU discovery, RFC 9000 standard ACK cadence, zero-`bzero` `FastQuicUdpSocket` send/recv paths, batched native UDP datagram bursts, zero-copy UDP fragment reassembly, and opt-in `SO_REUSEPORT` sharding), **Trojan** over TLS 1.3 (with a zero-copy `FastTlsStream` powered by a direct `aws-lc-rs` scatter/gather TLS 1.3 record engine handed off from `rustls::server::UnbufferedServerConnection` + `KernelConnection`, transparent HTTP/HTTPS fallback, zero-copy Linux `splice(2)` plaintext fallback, opt-in Linux kTLS 1.3 offload, and opt-in `SO_REUSEPORT` TCP sharding), Linux `io_uring` + `recvmmsg`/`sendmmsg` acceleration (with automatic cross-platform fallbacks), isolated per-instance runtime services (`AppContext`, `SecurityManager`, `DnsResolver`), atomic two-phase `SIGHUP` hot-reloading, and an optional Cargo-feature-gated (`monitor`) real-time web monitoring dashboard with Prometheus `/metrics`.
+iWay is a high-performance network proxy server written in Rust. It supports **TUIC v5** over QUIC (with 0-RTT early data, a custom WAN-resilient BBRv2-style congestion controller with selectable `bbr` / `cubic` / `new_reno`, Internet-safe 1452 B path MTU discovery, RFC 9000 standard ACK cadence, zero-`bzero` `FastQuicUdpSocket` send/recv paths, batched native UDP datagram bursts, zero-copy UDP fragment reassembly, and opt-in `SO_REUSEPORT` sharding), **Trojan** over TLS 1.3 (with a zero-copy `FastTlsStream` powered by a direct `aws-lc-rs` scatter/gather TLS 1.3 record engine handed off from `rustls::server::UnbufferedServerConnection` + `KernelConnection`, transparent HTTP/HTTPS fallback, zero-copy Linux `splice(2)` plaintext fallback, opt-in Linux kTLS 1.3 offload, and opt-in `SO_REUSEPORT` TCP sharding), Linux `io_uring` + `recvmmsg`/`sendmmsg` acceleration (with automatic cross-platform fallbacks), isolated per-instance runtime services (`AppContext`, `DnsResolver`), atomic two-phase `SIGHUP` hot-reloading, and an optional Cargo-feature-gated (`monitor`) real-time web monitoring dashboard with Prometheus `/metrics`.
 
 GitHub Actions are used to test across Linux, macOS, and Windows and build release binaries.
 
@@ -46,23 +46,25 @@ Note:
   - `mimalloc` global allocator, tuned Tokio multi-thread runtime (`event_interval = 31`), static `ManagedServer` / `StagedReload` enum dispatch (zero `async-trait` boxing), compiled-out release `trace!` (`tracing/release_max_level_debug`, with unused `quinn`/`rustls` `log` bridges disabled), and fat-LTO release builds
   - Pooled QUIC→TCP chunk coalescing (merging small ~1.35 KiB QUIC packet fragments into one contiguous `write(2)` syscall while immediately releasing Quinn `Bytes` buffers) with `MaybeUninit<IoSlice>` fallback for large chunks, `64 KiB → 1 MiB` TCP→QUIC slabs avoiding redundant `EAGAIN` `try_read_buf` syscalls on short reads, cold-outlined `BatchedByteCounter` (`256 KiB` flush threshold), inline per-connection counters with allocation-free close recording, refcount-free MRU client-profile dispatch (`ClientOp`), and 64-byte cache-line-padded / sharded counters (`CachePadded`, `ShardedCounter`)
   - Zero-syscall OS coarse monotonic clock (`CLOCK_UPTIME_RAW_APPROX` on macOS commpage / `CLOCK_MONOTONIC_COARSE` on Linux vDSO) powering DNS L1 TTL checks, connection lifecycle metrics, process health sampling, and TUIC fragment expiry
-  - Per-instance `DnsResolver` with single-TLS L1 cache (`instance_id`-isolated, cached counter shard, non-invalidating misses on new domains), bounded stale-while-revalidate (`60s` fresh + `30s` background refresh), `5s` bounded negative caching, cancellation-safe singleflight deduplication, `FxBuildHasher`, fast IP-literal pre-filter, cold-split permissive ACL, and a 15-entry single-cache-line local IPv4 table
+  - Per-instance `DnsResolver` with single-TLS L1 cache (`instance_id`-isolated, cached counter shard, non-invalidating misses on new domains), bounded stale-while-revalidate (`60s` fresh + `30s` background refresh), `5s` bounded negative caching, cancellation-safe singleflight deduplication, `FxBuildHasher`, fast IP-literal pre-filter, lock-free admin/non-admin outbound access checks, and a 15-entry single-cache-line local IPv4 table
   - RFC 8305 Happy Eyeballs parallel TCP dialing with `TCP_NODELAY` and TCP keepalive
   - Saturation-safe accept loops (permit-before-accept with continuous `JoinSet` reaping) and concurrent `ServerManager::stop()` bounded by a single root `CancellationToken` and `shutdown_grace_period`
 - **Atomic hot-reloading & pre-flight validation**:
-  - `--check` / `-t` CLI mode validates `config.toml`, CIDRs, and TLS certificates/keys before restarting or reloading
+  - `--check` / `-t` CLI mode validates `config.toml` and TLS certificates/keys before restarting or reloading
   - Automatic TLS certificate renewal watcher tracking `FileIdentity` (mtime, length, and Unix `dev`/`ino` to catch symlink swaps and atomic same-second renames)
-  - Two-phase atomic Unix `SIGHUP` hot-reload (`prepare_reload` / `commit_reload`) for users, TLS certificates, Trojan `fallback_addr`, outbound ACL rules, security ban/whitelist settings, and monitor auth/theme/refresh interval without dropping active connections — automatically warning if restart-required static fields changed
-- **Built-in security controls**:
-  - Automatic IP banning on repeated authentication failures with IP whitelist support (and implicit loopback exemption)
+  - Two-phase atomic Unix `SIGHUP` hot-reload (`prepare_reload` / `commit_reload`) for users (including `admin` role & per-user limits), TLS certificates, Trojan `fallback_addr`, `[outbound]` source bindings, `[security].cert_check_interval_secs`, and monitor theme/refresh interval without dropping active connections — automatically warning if restart-required static fields changed
+- **Simple role-based security & resource limits**:
+  - **User `admin` role** (`admin = true` on `[[trojan.users]]` / `[[tuic.users]]`, default `false`, hot-reloadable live even for active connections):
+    - Non-admin users are always blocked from loopback (`127.0.0.0/8`, `::1`), host-interface IPs, private LANs (`RFC 1918`, `ULA`, `CGNAT`), link-local / cloud IMDS (`169.254.169.254`), unspecified, broadcast, multicast, and IPv4-mapped IPv6 equivalents across both TCP and UDP.
+    - Admin users can forward directly to loopback services (such as Monitor on `127.0.0.1:9090`), private LAN addresses, and the server's own public IP via automatic loopback hairpinning.
   - Strict pre-authentication resource limits (bounded TLS handshake/control buffers, bounded HTTP fallback headers/bodies, bounded TUIC pre-auth buffering, and capacity-accounted UDP reassembly limits), `Zeroizing` plaintext config & secret buffers (`SecretString` / `SecretBytes`), and exclusive `0600` Unix permissions when generating new config templates
-  - Lock-free per-`ServerManager` outbound SSRF/private-network, CIDR & pre-DNS domain routing/ACL (`[security].block_private_outbound`, `blocked_outbound_cidrs`, plus hot-reloadable `[outbound]` `blocked_domains`, `direct_domains`, `direct_cidrs`, `bind_v4`, `bind_v6`, and `bind_interface`) enforced across TUIC TCP/UDP and Trojan TCP/UDP (canonicalizing IPv4-mapped IPv6 addresses), with audit-only `ACL Blocked` client events and counters
+  - Optional hot-reloadable outbound socket source bindings (`[outbound]` `bind_v4`, `bind_v6`, `bind_interface`)
   - Per-client IP and per-user UUID traffic telemetry, optional hot-reloadable per-user `max_connections` caps, and zero-overhead lock-free GCRA `max_bytes_per_sec` bandwidth pacing
 - **Real-time runtime monitor & observability**:
-  - Optional Axum HTTP/SSE dashboard (`/`), JSON status/history/events APIs, health check (`/healthz`), and alert-ready Prometheus exposition endpoint (`/metrics`, with `# HELP` descriptions, rolling `tx`/`rx` bytes/sec gauges, `iway_server_up`, configured connection caps, TUIC/Trojan TCP & UDP packet/byte counters, process health, TLS cert expiry, security ACL/ban counters, DNS cache stats, and Linux `io_uring`/splice/kTLS counters)
-  - 6 built-in themes (`midnight`, `obsidian`, `terminal`, `daylight`, `nord`, and `mono` — *Mono Instrument* flat monochrome sheet) with live theme switching, `Comfortable`/`Compact` density toggle, tactile micro-visualizations (2×22 live TX/RX dot strip, 2×16 dot-matrix connection slot gauges, 8-column vertical relay block meter, segmented split bars), interactive hover-crosshair SVG charts (`5m`–`7d`), live connection/client/security inspection with search, CSV/JSON export, and manual IP ban/unban controls
-  - Constant-time Bearer/Basic authentication with per-IP brute-force rate limiting
-- **Automatic loopback hairpinning** when the proxy target resolves to the server itself:
+  - Optional Axum HTTP/SSE dashboard (`/`), JSON status/history/events APIs, health check (`/healthz`), and alert-ready Prometheus exposition endpoint (`/metrics`, with `# HELP` descriptions, rolling `tx`/`rx` bytes/sec gauges, `iway_server_up`, configured connection caps, TUIC/Trojan TCP & UDP packet/byte counters, process health, TLS cert expiry, DNS cache stats, and Linux `io_uring`/splice/kTLS counters)
+  - 6 built-in themes (`midnight`, `obsidian`, `terminal`, `daylight`, `nord`, and `mono` — *Mono Instrument* flat monochrome sheet) with live theme switching, `Comfortable`/`Compact` density toggle, tactile micro-visualizations (2×22 live TX/RX dot strip, 2×16 dot-matrix connection slot gauges, 8-column vertical relay block meter, segmented split bars), interactive hover-crosshair SVG charts (`5m`–`7d`), live connection/client/user inspection with search, and CSV/JSON export
+  - Designed to stay bound on loopback (`127.0.0.1:9090`) with no token ceremony — simply connect through an `admin = true` proxy user (accessing `http://127.0.0.1:9090` or `http://<server-ip>:9090` via loopback hairpinning) or an SSH tunnel
+- **Automatic loopback hairpinning** (for `admin = true` users) when the proxy target resolves to the server itself:
 
   | Original Address Type | Mapped Address | Port      |
   | --------------------- | -------------- | --------- |
@@ -76,19 +78,17 @@ assets/
 └── iway-icon-1280x640.png       # Project icon & social preview banner (1280x640)
 src/
 ├── common.rs                    # Shared leaf primitives (SecretBytes, ShardedCounter, coarse_now_ns, ActivityTracker, FxHash)
-├── runtime.rs                   # Per-instance AppContext composing metrics, security, DNS, and kTLS/io_uring flags
-├── authenticate/                # O(1) Trojan & TUIC authentication managers
+├── runtime.rs                   # Per-instance AppContext composing metrics, DNS, outbound bindings, and kTLS/io_uring flags
+├── authenticate/                # O(1) Trojan & TUIC authentication managers (with admin role flag)
 ├── config/                      # Modular configuration types, validation, restart-diffing, and loading
-│   ├── mod.rs                   # Root Config facade, validation helpers, & file loader
+│   ├── mod.rs                   # Root Config facade, UserConfig (admin/limits), validation helpers, & file loader
 │   ├── tuic.rs                  # TUIC v5 & congestion control config
 │   ├── trojan.rs                # Trojan listener, users, & fallback config
 │   ├── runtime.rs               # Runtime, task caps, kTLS/io_uring, & UDP session config
-│   ├── outbound.rs              # Hot-reloadable outbound domain/CIDR routing & source binding config
-│   ├── security.rs              # Auto-ban, whitelist, & outbound ACL config
-│   └── monitor.rs               # Monitor dashboard & auth config
+│   ├── outbound.rs              # Hot-reloadable outbound source IP/interface binding config
+│   ├── security.rs              # TLS certificate reload watcher interval config
+│   └── monitor.rs               # Monitor dashboard config
 ├── lib.rs / main.rs             # Library & binary entry points (CLI, signals, logging, mimalloc, Tokio runtime)
-├── security/                    # Active security enforcement (auto-ban, whitelist, per-instance outbound ACL)
-│   └── mod.rs                   # SecurityManager & ban/security snapshots
 ├── metrics/                     # Modular passive runtime telemetry
 │   ├── mod.rs                   # ServerMetrics facade and snapshots
 │   ├── clients.rs               # Per-client profiles (MRU TLS cache) & recent event ring
@@ -99,7 +99,7 @@ src/
 │   ├── stream.rs                # Cold-outlined BatchedByteCounter & CountingStream wrapper
 │   └── users.rs                 # Per-user traffic counters, connection caps, & GCRA rate limiting
 ├── net/                         # Networking primitives
-│   ├── acl.rs                   # Lock-free per-instance outbound SSRF/private-IP & CIDR ACL
+│   ├── acl.rs                   # Lock-free local/private outbound target guard (admin vs non-admin)
 │   ├── dns/                     # Per-instance SWR + negative-cached DNS resolver
 │   │   ├── mod.rs               # DnsResolver, instance-isolated single-TLS L1 cache, & free helpers
 │   │   ├── cache.rs             # Bounded DashMap L2 cache, singleflight, & SWR refresh
@@ -131,7 +131,7 @@ src/
 ├── protocol/                    # Decoupled wire framing & shared address codecs (Trojan & TUIC v5)
 ├── server/                      # Protocol servers, TLS, and optional runtime monitor
 │   ├── mod.rs                   # ServerManager lifecycle, typed ManagedServer/StagedReload, & 2-phase hot-reload
-│   ├── monitor/                 # Optional (`monitor` feature) HTTP/SSE monitor, auth, 6-theme dashboard (incl. `mono`), /metrics, & update UI
+│   ├── monitor/                 # Optional (`monitor` feature) HTTP/SSE monitor, 6-theme dashboard (incl. `mono`), /metrics, & update UI
 │   ├── resolver.rs              # Peer-aware dynamic TLS certificate resolver
 │   ├── tls.rs                   # Post-quantum TLS 1.3 provider, Ticketer, & TlsCertManager
 │   ├── trojan.rs                # Trojan TLS server (FastTlsAcceptor, opt-in SO_REUSEPORT & kTLS)
@@ -177,6 +177,11 @@ benches/
    # fallback_addr = "127.0.0.1:80" # Hot-reloadable; defaults to built-in 404 response if omitted
    # tcp_listeners = 1 # Set to 4..=cores on multi-core Linux servers for SO_REUSEPORT multi-acceptor TCP sharding
 
+   [[trojan.users]]
+   uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+   password = "password1"
+   # admin = true # Default false; admin users can access loopback, local-host hairpinning, and private LAN targets
+
    [tuic]
    enabled = true
    server_addr = "[::]:443"
@@ -184,6 +189,11 @@ benches/
    key_path = "server.key"
    # udp_endpoints = 1 # Set to 4..=cores on multi-core Linux servers for SO_REUSEPORT QUIC sharding (2.5x+ on 4 cores, scales linearly with cores)
    # congestion_control = "bbr" # bbr (WAN loss-tolerant BBRv2-style, default) | cubic | new_reno
+
+   [[tuic.users]]
+   uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+   password = "password1"
+   # admin = true # Default false; admin users can access loopback, local-host hairpinning, and private LAN targets
    ```
 
    Runtime, monitor, and security sections:
@@ -211,10 +221,9 @@ benches/
 
    [monitor]
    # Requires the default `monitor` Cargo feature (disabled when built with `--no-default-features`).
+   # Keep listen_addr bound to 127.0.0.1 and access via an `admin = true` proxy user (or SSH tunnel).
    enabled = false
    listen_addr = "127.0.0.1:9090"
-   # auth_token = "replace-with-strong-token" # Hot-reloadable; supports Bearer and Basic auth
-   # allowed_hosts = ["monitor.example.com"] # Optional hot-reloadable Host allowlist (loopback always allowed) for reverse proxies without auth_token
    refresh_interval_ms = 1000 # Hot-reloadable (100..=3600000 ms)
    max_clients = 16 # 1..=4096
    # Default dashboard theme (hot-reloadable; also switchable live in the browser UI):
@@ -222,24 +231,14 @@ benches/
    # theme = "midnight"
 
    [security]
-   # All [security] fields are hot-reloadable via SIGHUP.
-   auto_ban_enabled = true
-   max_failures = 20 # 1..=10000
-   window_secs = 300 # 1..=2592000 (30d)
-   ban_duration_secs = 900 # 1..=31536000 (365d)
-   # whitelist = ["127.0.0.1", "::1"] # Loopback is also implicitly exempt from auto-ban
+   # Hot-reloadable via SIGHUP.
    cert_check_interval_secs = 60 # 1..=2592000 (30d)
-   block_private_outbound = true # Blocks SSRF to loopback/private/link-local/IMDS IPs by default; allow specific LAN ranges via [outbound].direct_cidrs
-   # blocked_outbound_cidrs = ["169.254.169.254/32"]
 
    [outbound]
    # All [outbound] fields are optional and hot-reloadable via SIGHUP.
    # bind_v4 = "203.0.113.10" # Optional source IPv4 for outbound TCP & UDP sockets
    # bind_v6 = "2001:db8::10" # Optional source IPv6 for outbound TCP & UDP sockets
    # bind_interface = "eth0" # Optional Linux SO_BINDTODEVICE / macOS IP_BOUND_IF outbound interface
-   # blocked_domains = ["ads.example.com", "*.tracking.example"] # Exact or suffix (*.domain) blocks checked before DNS
-   # direct_domains = ["allow.tracking.example"] # Explicit domain allow overrides before blocked_domains
-   # direct_cidrs = ["198.51.100.0/24"] # Explicit CIDR allow overrides before block_private_outbound/blocked_outbound_cidrs
    ```
 
 4. **Validate & Run the Binary**
@@ -254,7 +253,7 @@ benches/
 
    CLI options & environment variables:
 
-   - `-t`, `--check`: validate configuration, CIDRs, and TLS certificate/key files, then exit
+   - `-t`, `--check`: validate configuration and TLS certificate/key files, then exit
    - `-V`, `--version`: print version and git commit
    - `-h`, `--help`: print usage help
    - `RUST_LOG`: override log verbosity with bare levels (`info`, `debug`) or full per-target `Targets` directives (e.g. `RUST_LOG="info,iway::server::tuic=debug"`; default: `info` in release, `debug` in debug builds)
@@ -263,7 +262,7 @@ benches/
 
    Configuration parsing enforces strict schema validation (`deny_unknown_fields`), so misspelled keys fail fast on startup, `--check`, and `SIGHUP`.
 
-   On Unix, send `SIGHUP` to atomically hot-reload users, TLS certificates, Trojan `fallback_addr`, outbound ACL rules, security settings, and monitor auth/theme/refresh interval from `config.toml` without restarting:
+   On Unix, send `SIGHUP` to atomically hot-reload users (including `admin` role & limits), TLS certificates, Trojan `fallback_addr`, `[outbound]` bindings, `[security].cert_check_interval_secs`, and monitor theme/refresh interval from `config.toml` without restarting:
 
    ```sh
    kill -HUP <pid>
@@ -299,13 +298,11 @@ When `[monitor].enabled = true`, the HTTP server exposes:
 | `/api/status` | `GET` | Full JSON metrics snapshot and throughput history |
 | `/api/history?range=...` | `GET` | Historical throughput series |
 | `/api/events` | `GET` | Live Server-Sent Events (SSE) metrics stream |
-| `/api/security/ban` | `POST` | Manually ban an IP address |
-| `/api/security/unban` | `POST` | Manually unban an IP address |
 | `/api/update/status` | `GET` | Current self-update check/download/restart status |
 | `/api/update/check` | `POST` | Query GitHub Releases for a newer matching release binary |
 | `/api/update/apply` | `POST` | Download, SHA-256 verify, pre-flight check, and perform rolling upgrade |
 
-When `auth_token` is configured, authenticate with either `Authorization: Bearer <token>` or HTTP Basic auth (any username, password = `<token>`).
+Monitor has no built-in token authentication; keep `[monitor].listen_addr = "127.0.0.1:9090"` and set `admin = true` on your own user under `[[tuic.users]]` / `[[trojan.users]]`, then open `http://127.0.0.1:9090` (or `http://<server-ip>:9090` via loopback hairpinning) through your proxy client. Non-admin users are always blocked from loopback and private targets.
 
 ### Dashboard Themes & Telemetry UI
 
@@ -324,7 +321,7 @@ Dashboard highlights:
 
 - **Tactile micro-visualizations**: 2×22 live TX/RX activity dot strip on the Throughput card, 2×16 rounded-square dot-matrix gauges for TUIC & Trojan connection slots in `mono` mode, an 8-column vertical fill block meter for Active Relays & UDP, and horizontal segmented split bars for Active Connections and Total Transferred.
 - **Interactive multi-range history (`5m`, `15m`, `1h`, `6h`, `24h`, `7d`)**: hover crosshairs, peak/live readouts, and automatic zero-allocation history sampling when no browser is connected.
-- **Live inspection & operations**: `Comfortable` / `Compact` density toggle, tabbed `Outgoing`, `Incoming`, `Recent Closed`, `Clients`, `Users` (per-UUID traffic & limits), and `Security Events` views, instant search & `Failures Only` filtering, automatic pause while text is selected, one-click `CSV` / `JSON` export, manual `+ Ban IP` / unban actions, and one-click **Check Update / Update** (HTTPS + `.sha256sum` verification, `--version`/`--check` pre-flight validation, automatic `.bak` rollback on failure, and transparent Unix supervisor rolling handoff that drains active Trojan TCP connections—and on Linux, established 1-RTT TUIC QUIC connections via unprivileged `SO_ATTACH_REUSEPORT_CBPF`—without dropping).
+- **Live inspection & operations**: `Comfortable` / `Compact` density toggle, tabbed `Outgoing`, `Incoming`, `Recent Closed`, `Clients`, `Users` (per-UUID `Admin` role badge, traffic & limits), and `Security Events` views, instant search & `Failures Only` filtering, automatic pause while text is selected, one-click `CSV` / `JSON` export, and one-click **Check Update / Update** (HTTPS + `.sha256sum` verification, `--version`/`--check` pre-flight validation, automatic `.bak` rollback on failure, and transparent Unix supervisor rolling handoff that drains active Trojan TCP connections—and on Linux, established 1-RTT TUIC QUIC connections via unprivileged `SO_ATTACH_REUSEPORT_CBPF`—without dropping).
 
 ## Testing & Benchmarks
 

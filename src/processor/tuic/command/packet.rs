@@ -61,12 +61,14 @@ impl PacketProcessor {
         let Some(target) = OutboundTarget::from_tuic(&address) else {
             bail!("Cannot resolve empty TUIC UDP target address");
         };
+        let allow_local = context.allow_local();
         let remote_addr = resolve_udp_target(
             target,
             context.socket_timeout(),
             "TUIC v5",
             connection.remote_address(),
             context.app().map(Arc::as_ref),
+            allow_local,
         )
         .await?;
 
@@ -103,6 +105,7 @@ impl PacketProcessor {
                     target,
                     remote_addr,
                     context.app().map(Arc::as_ref),
+                    allow_local,
                 )
             {
                 session.set_last_target_resolved(&address, alt_addr);

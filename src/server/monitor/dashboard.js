@@ -15,10 +15,7 @@ return d > 0 ? `${d}d ${p(h)}h ${p(m)}m ${p(r)}s` : `${p(h)}h ${p(m)}m ${p(r)}s`
 }; const fmtDurationMs = (ms) => {
 if (ms < 1000) return `${ms}ms`;
 if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-return fmtUptime(Math.floor(ms / 1000)); }; const fmtBanLeft = (exp) => { if (!exp) return ''; const left = Math.max(0, Math.round(exp - Math.floor(Date.now() / 1000)));
-if (left <= 0) return 'expiring'; if (left < 60) return `${left}s left`; if (left < 3600) return `${Math.ceil(left / 60)}m left`;
-if (left < 86400) return `${Math.floor(left / 3600)}h ${Math.floor((left % 3600) / 60)}m left`;
-return `${Math.floor(left / 86400)}d ${Math.floor((left % 86400) / 3600)}h left`; }; const fmtTimestamp = (secs) => { if (!secs) return '—'; const d = new Date(secs * 1000); const now = new Date();
+return fmtUptime(Math.floor(ms / 1000)); }; const fmtTimestamp = (secs) => { if (!secs) return '—'; const d = new Date(secs * 1000); const now = new Date();
 const p = (n) => String(n).padStart(2, '0');
 const t = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) { return t; }
@@ -51,7 +48,7 @@ return `<th${cls ? ` class="${cls}"` : ''}${c.col ? ` data-sort="${c.col}"` : ''
 }).join('') + '</tr>'; }; const switchTab = (tab, filterText) => { activeTab = tab;
 document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab)); if (filterText !== undefined) { $('conn-filter').value = filterText; }
 renderConnections(true); }; const renderConnections = (force = false) => { if (!latestSnap) return; updateTabCounts(latestSnap);
-$('ban-ip-btn').style.display = activeTab === 'clients' ? '' : 'none'; $('failures-only-btn').style.display = activeTab === 'clients' ? '' : 'none'; if (!force && (selectingInTable || hasTableSelection())) { deferredRender = true;
+$('failures-only-btn').style.display = activeTab === 'clients' ? '' : 'none'; if (!force && (selectingInTable || hasTableSelection())) { deferredRender = true;
 updateHoldIndicator(); return; } deferredRender = false; updateHoldIndicator(); const incoming = latestSnap.incoming_connections || [];
 const outgoing = latestSnap.outgoing_connections || []; const closed = latestSnap.recent_closed || []; const clients = latestSnap.clients || []; const users = latestSnap.users || [];
 const events = latestSnap.recent_client_events || []; const q = ($('conn-filter').value || '').trim().toLowerCase(); const thead = $('conn-thead'); const tbody = $('conn-tbody');
@@ -118,20 +115,15 @@ return `<tr data-row-key="${esc(key)}">` +
 { col: 'bytes', label: '↑ TX / ↓ RX', num: true }, { col: 'auth_successes', label: 'Auth OK', num: true }, { col: 'auth_failures', label: 'Auth Fail', num: true },
 { col: 'handshake_failures', label: 'HS Fail', num: true }, { col: 'fallbacks', label: 'Fallbacks', num: true }, { col: 'last_event', label: 'Status / Last Event' },
 { col: 'last_seen_secs', label: 'Last Seen', num: true }, { col: null, label: 'Actions' }, ], 'clients'); const filtered = clients.filter((c) => {
-if (failuresOnly && !(c.is_banned || c.auth_failures > 0 || c.handshake_failures > 0 || c.fallbacks > 0)) return false; if (!q) return true;
-if (q === 'banned') return Boolean(c.is_banned);
-return `${c.ip} ${(c.protocols || []).join(' ')} ${c.last_event} ${c.is_banned ? 'banned' : ''}`.toLowerCase().includes(q);
+if (failuresOnly && !(c.auth_failures > 0 || c.handshake_failures > 0 || c.fallbacks > 0)) return false; if (!q) return true;
+return `${c.ip} ${(c.protocols || []).join(' ')} ${c.last_event}`.toLowerCase().includes(q);
 }); const rows = sortRows(filtered, 'clients', { ip: (c) => c.ip, protocols: (c) => (c.protocols || []).join(','),
 total_connections: (c) => c.total_connections, bytes: (c) => (c.bytes_tx || 0) + (c.bytes_rx || 0), auth_successes: (c) => c.auth_successes, auth_failures: (c) => c.auth_failures,
 handshake_failures: (c) => c.handshake_failures, fallbacks: (c) => c.fallbacks, last_event: (c) => c.last_event, last_seen_secs: (c) => c.last_seen_secs, });
 lastVisibleRows = rows; bodyHtml = rows.length ? rows.map((c) => {
 const key = `cli:${c.ip}`;
 const protos = (c.protocols || []).map((p) => `<span class="tag">${esc(p)}</span>`).join('');
-const banLeft = c.is_banned && c.ban_expires_secs ? fmtBanLeft(c.ban_expires_secs) : '';
-const banTitle = c.ban_expires_secs ? ` title="Expires at ${esc(fmtTimestamp(c.ban_expires_secs))}"` : '';
-const statusCell = (c.is_banned ? `<span class="pill pill-err" style="margin-right:5px"${banTitle}>Banned${banLeft ? ` · ${esc(banLeft)}` : ''}</span>` : '') + statePill(c.last_event); const banBtn = c.is_banned
-? `<button class="act-btn ok" type="button" data-unban-ip="${esc(c.ip)}" title="Unban this IP">Unban</button>`
-: `<button class="act-btn danger" type="button" data-ban-ip="${esc(c.ip)}" title="Ban this IP for 15 minutes">Ban</button>`;
+const statusCell = statePill(c.last_event);
 return `<tr data-row-key="${esc(key)}">` +
 `<td class="mono">${copyCell(c.ip)}</td>` +
 `<td><div class="tag-list">${protos || '<span class="muted">—</span>'}</div></td>` +
@@ -146,26 +138,26 @@ return `<tr data-row-key="${esc(key)}">` +
 `<td><div class="row-actions">` +
 `<button class="act-btn" type="button" data-drill-tab="outgoing" data-drill-ip="${esc(c.ip)}" title="View outgoing connections for this IP">Conns</button>` +
 `<button class="act-btn" type="button" data-drill-tab="events" data-drill-ip="${esc(c.ip)}" title="View security events for this IP">Events</button>` +
-`${banBtn}` +
 `</div></td>` +
 `</tr>`;
 }).join('') : '<tr><td class="empty" colspan="11">No matching client records</td></tr>'; } else if (activeTab === 'users') { headHtml = renderHead([
 { col: 'uuid', label: 'User UUID' }, { col: 'protocols', label: 'Protocols' }, { col: 'active_connections', label: 'Active Conns', num: true },
 { col: 'total_connections', label: 'Total Conns', num: true }, { col: 'bytes', label: '↑ TX / ↓ RX', num: true },
 { col: 'max_bytes_per_sec', label: 'Limits' }, { col: 'last_seen_secs', label: 'Last Seen', num: true }, ], 'users');
-const filtered = users.filter((u) => !q || `${u.uuid} ${(u.protocols || []).join(' ')}`.toLowerCase().includes(q));
+const filtered = users.filter((u) => !q || `${u.uuid} ${(u.protocols || []).join(' ')} ${u.is_admin ? 'admin' : ''}`.toLowerCase().includes(q));
 const rows = sortRows(filtered, 'users', { uuid: (u) => u.uuid, protocols: (u) => (u.protocols || []).join(','),
 active_connections: (u) => u.active_connections, total_connections: (u) => u.total_connections,
 bytes: (u) => (u.bytes_tx || 0) + (u.bytes_rx || 0), max_bytes_per_sec: (u) => u.max_bytes_per_sec || 0, last_seen_secs: (u) => u.last_seen_secs || 0, });
 lastVisibleRows = rows; bodyHtml = rows.length ? rows.map((u) => {
 const key = `usr:${u.uuid}`;
 const protos = (u.protocols || []).map((p) => `<span class="tag">${esc(p)}</span>`).join('');
+const adminBadge = u.is_admin ? '<span class="pill pill-info" title="Can access local & private services">Admin</span>' : '';
 const limParts = [];
 if (u.max_connections) limParts.push(`max ${u.max_connections} conns`);
 if (u.max_bytes_per_sec) limParts.push(`${fmtBytes(u.max_bytes_per_sec)}/s`);
 const limText = limParts.length ? limParts.join(' · ') : 'Unlimited';
 return `<tr data-row-key="${esc(key)}">` +
-`<td class="mono">${copyCell(u.uuid)}</td>` +
+`<td class="mono"><div class="copy-wrap">${copyCell(u.uuid)}${adminBadge}</div></td>` +
 `<td><div class="tag-list">${protos || '<span class="muted">—</span>'}</div></td>` +
 `<td class="num">${u.active_connections}${u.max_connections ? ` <span class="muted">/ ${u.max_connections}</span>` : ''}</td>` +
 `<td class="num">${u.total_connections}</td>` +
@@ -178,12 +170,9 @@ return `<tr data-row-key="${esc(key)}">` +
 { col: 'detail', label: 'Detail' }, { col: null, label: 'Actions' }, ], 'events');
 const filtered = events.filter((e) => !q || `${e.protocol} ${e.event_type} ${e.client_ip} ${e.client_addr} ${e.detail}`.toLowerCase().includes(q));
 const rows = sortRows(filtered, 'events', { timestamp_secs: (e) => e.timestamp_secs, protocol: (e) => e.protocol,
-event_type: (e) => e.event_type, client_addr: (e) => e.client_addr, detail: (e) => e.detail, }); const bannedSet = new Set((latestSnap.banned_ips || []).map((b) => b.ip));
+event_type: (e) => e.event_type, client_addr: (e) => e.client_addr, detail: (e) => e.detail, });
 lastVisibleRows = rows; bodyHtml = rows.length ? rows.map((e) => {
 const key = `ev:${e.id}`;
-const isBanned = bannedSet.has(e.client_ip); const banAction = isBanned
-? `<button class="act-btn ok" type="button" data-unban-ip="${esc(e.client_ip)}" title="Unban this IP">Unban</button>`
-: `<button class="act-btn danger" type="button" data-ban-ip="${esc(e.client_ip)}" title="Ban this IP for 15 minutes">Ban</button>`;
 return `<tr data-row-key="${esc(key)}">` +
 `<td class="mono muted">${esc(fmtTimestamp(e.timestamp_secs))}</td>` +
 `<td><span class="tag">${esc(e.protocol)}</span></td>` +
@@ -192,7 +181,6 @@ return `<tr data-row-key="${esc(key)}">` +
 `<td class="detail-cell" title="${esc(e.detail)}">${copyCell(e.detail)}</td>` +
 `<td><div class="row-actions">` +
 `<button class="act-btn" type="button" data-drill-tab="clients" data-drill-ip="${esc(e.client_ip)}" title="Inspect client profile">Client</button>` +
-`${banAction}` +
 `</div></td>` +
 `</tr>`;
 }).join('') : '<tr><td class="empty" colspan="6">No matching security or failure events</td></tr>'; }
@@ -228,35 +216,21 @@ const st = sortState[activeTab] || { col, dir: 'desc' }; if (st.col === col) { s
 sortState[activeTab] = st; renderConnections(true); }); let toastTimer = null; const showToast = (msg, kind = 'ok') => { const el = $('toast'); if (!el) return;
 el.textContent = msg;
 el.className = `toast visible ${kind}`;
-clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('visible'), 2600); }; $('sec-pill').addEventListener('click', () => { failuresOnly = false;
-$('failures-only-btn').classList.remove('active'); switchTab('clients', 'banned'); }); const postSecurityAction = (endpoint, body, btn) => { if (btn) btn.disabled = true;
-fetch(endpoint, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), })
-.then(async (res) => { const data = await res.json().catch(() => null); if (!res.ok) {
-showToast((data && data.message) || `Request failed (HTTP ${res.status})`, 'err');
-return null; } if (data && data.message) showToast(data.message, 'ok'); const statusRes = await fetch('/api/status', { cache: 'no-store', credentials: 'same-origin' });
-return statusRes.ok ? statusRes.json() : null; })
-.then((payload) => { if (payload && payload.snapshot) { applySnapshot(payload.snapshot); renderConnections(true); } })
-.catch((err) => showToast(`Network error: ${err && err.message ? err.message : 'failed'}`, 'err'))
-.finally(() => { if (btn) btn.disabled = false; }); }; const tableWrap = $('conn-table-wrap'); tableWrap.addEventListener('pointerdown', () => { selectingInTable = true; });
+clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('visible'), 2600); }; const tableWrap = $('conn-table-wrap'); tableWrap.addEventListener('pointerdown', () => { selectingInTable = true; });
 const finishPointerSelection = () => { if (!selectingInTable) return; selectingInTable = false; setTimeout(() => { updateHoldIndicator();
 if (!paused && deferredRender && !hasTableSelection()) renderConnections(true); }, 120); }; window.addEventListener('pointerup', finishPointerSelection);
 window.addEventListener('pointercancel', finishPointerSelection); document.addEventListener('selectionchange', () => { updateHoldIndicator();
 if (!paused && deferredRender && !selectingInTable && !hasTableSelection()) { renderConnections(true); } }); document.addEventListener('keydown', (ev) => {
 if (ev.key === 'Escape' && selectedRowKey) { selectedRowKey = null; $('conn-tbody').querySelectorAll('tr.selected').forEach((tr) => tr.classList.remove('selected')); } });
 $('conn-tbody').addEventListener('click', (ev) => { const drillBtn = ev.target.closest('button[data-drill-tab]'); if (drillBtn) { ev.stopPropagation();
-switchTab(drillBtn.dataset.drillTab, drillBtn.dataset.drillIp || ''); return; } const banBtn = ev.target.closest('button[data-ban-ip]'); if (banBtn) { ev.stopPropagation();
-postSecurityAction('/api/security/ban', { ip: banBtn.dataset.banIp, duration_secs: 900 }, banBtn); return; } const unbanBtn = ev.target.closest('button[data-unban-ip]');
-if (unbanBtn) { ev.stopPropagation(); postSecurityAction('/api/security/unban', { ip: unbanBtn.dataset.unbanIp }, unbanBtn); return; }
+switchTab(drillBtn.dataset.drillTab, drillBtn.dataset.drillIp || ''); return; }
 const copyBtn = ev.target.closest('.copy-btn'); if (copyBtn) { ev.stopPropagation(); const val = copyBtn.dataset.copy || ''; copyText(val).then(() => {
 copyBtn.classList.add('copied'); copyBtn.innerHTML = ICON_CHECK; copyBtn.title = 'Copied!'; clearTimeout(copyBtn._t); copyBtn._t = setTimeout(() => {
 copyBtn.classList.remove('copied'); copyBtn.innerHTML = ICON_COPY; copyBtn.title = 'Copy'; }, 1200); }); return; } if (hasTableSelection()) return;
 const tr = ev.target.closest('tr[data-row-key]'); if (!tr) return; const key = tr.dataset.rowKey; selectedRowKey = selectedRowKey === key ? null : key;
 $('conn-tbody').querySelectorAll('tr.selected').forEach((el) => el.classList.remove('selected')); if (selectedRowKey) tr.classList.add('selected'); });
 document.querySelectorAll('.tab-btn').forEach((btn) => { btn.addEventListener('click', () => switchTab(btn.dataset.tab)); });
-$('conn-filter').addEventListener('input', () => renderConnections(true)); $('ban-ip-btn').addEventListener('click', () => { const rawIp = window.prompt('Enter IPv4 or IPv6 address to ban:');
-if (!rawIp || !rawIp.trim()) return; const rawMins = window.prompt('Ban duration in minutes (default 15, max 10080 / 7d):', '15'); if (rawMins === null) return;
-const mins = Math.max(1, Math.min(10080, Math.round(Number(rawMins) || 15)));
-postSecurityAction('/api/security/ban', { ip: rawIp.trim(), duration_secs: mins * 60, reason: 'Manual ban from dashboard' }, $('ban-ip-btn')); }); $('failures-only-btn').addEventListener('click', () => { failuresOnly = !failuresOnly;
+$('conn-filter').addEventListener('input', () => renderConnections(true)); $('failures-only-btn').addEventListener('click', () => { failuresOnly = !failuresOnly;
 $('failures-only-btn').classList.toggle('active', failuresOnly); renderConnections(true); }); $('pause-btn').addEventListener('click', () => { paused = !paused;
 $('pause-btn').textContent = paused ? 'Resume' : 'Pause'; $('pause-btn').classList.toggle('paused', paused); updateHoldIndicator(); if (!paused) renderConnections(true); });
 const cssVar = (name, fallback) =>
@@ -396,10 +370,7 @@ $('proc-rss').textContent = s.process.rss_bytes != null ? fmtBytes(s.process.rss
 $('proc-fds-pill').classList.toggle('warn', Boolean(fdHigh)); } if (s.dns) { const hits = (s.dns.hits || 0) + (s.dns.stale_hits || 0);
 const lookups = hits + (s.dns.misses || 0); const rate = lookups > 0 ? `${Math.round((hits / lookups) * 100)}% hit` : 'idle';
 $('dns-summary').textContent = `${rate} · ${s.dns.entries || 0} entries`;
-$('dns-pill').title = `Hits: ${s.dns.hits || 0} · Stale: ${s.dns.stale_hits || 0} · Misses: ${s.dns.misses || 0} · Neg: ${s.dns.negative_hits || 0} (${s.dns.negative_entries || 0} cached)`; } if (s.security) { const secState = s.security.auto_ban_enabled ? 'On' : 'Off';
-const aclPart = s.security.acl_blocks ? ` · ${s.security.acl_blocks} ACL` : '';
-$('sec-summary').textContent = `${secState} · ${s.security.active_bans} banned · ${s.security.banned_rejections} blocked${aclPart}`;
-$('sec-pill').classList.toggle('warn', s.security.active_bans > 0 || s.security.acl_blocks > 0); } const certs = s.certificates || [];
+$('dns-pill').title = `Hits: ${s.dns.hits || 0} · Stale: ${s.dns.stale_hits || 0} · Misses: ${s.dns.misses || 0} · Neg: ${s.dns.negative_hits || 0} (${s.dns.negative_entries || 0} cached)`; } const certs = s.certificates || [];
 const certsHtml = certs.length ? certs.map((cert) => { let cls = '';
 let txt = 'Loaded'; if (cert.days_remaining != null) { if (cert.days_remaining < 0) { cls = ' err'; txt = 'Expired'; }
 else if (cert.days_remaining === 0) { cls = ' err'; txt = '<1d left'; }

@@ -65,7 +65,7 @@ impl TuicConfig {
         copy congestion_control -> TuicCongestionControl;
     }
 
-    pub fn parse_users(&self) -> Result<Vec<(uuid::Uuid, Arc<SecretBytes>)>> {
+    pub fn parse_users(&self) -> Result<Vec<(uuid::Uuid, Arc<SecretBytes>, bool)>> {
         let mut seen = HashSet::with_capacity(self.users.len());
         let mut parsed = Vec::with_capacity(self.users.len());
         for user in &self.users {
@@ -81,6 +81,7 @@ impl TuicConfig {
             parsed.push((
                 id,
                 Arc::new(SecretBytes::from_slice(user.password().as_bytes())),
+                user.is_admin(),
             ));
         }
         Ok(parsed)

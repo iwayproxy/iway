@@ -210,6 +210,7 @@ impl ConnectProcessor {
                 app: Arc::clone(&self.app),
                 incoming: incoming.clone(),
                 user: user_stats.clone(),
+                allow_local: context.allow_local(),
             };
             relay_tasks.spawn(async move {
                 let _permits = (conn_permit, permit);
@@ -229,6 +230,7 @@ struct ConnectStreamConfig {
     app: Arc<AppContext>,
     incoming: Option<Arc<IncomingConnEntry>>,
     user: Option<Arc<UserStats>>,
+    allow_local: bool,
 }
 
 async fn setup_connect_upstream<F>(
@@ -306,6 +308,7 @@ where
         dial_failures: &cfg.app.metrics().tuic.tcp_dial_failures,
         outgoing: &outgoing,
         shutdown: None,
+        allow_local: cfg.allow_local,
     };
     // Cancel DNS resolution and TCP dialing immediately if the client aborts the stream
     // (`STOP_SENDING`) or closes the QUIC connection, releasing task permits and sockets
@@ -873,6 +876,7 @@ mod tests {
                 app: Arc::clone(&app),
                 incoming: None,
                 user: None,
+                allow_local: true,
             },
         ));
 
@@ -922,6 +926,7 @@ mod tests {
                 app: Arc::clone(&app),
                 incoming: None,
                 user: None,
+                allow_local: true,
             },
         ));
 

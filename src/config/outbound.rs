@@ -10,18 +10,9 @@ pub struct OutboundConfig {
     bind_v4: Option<String>,
     bind_v6: Option<String>,
     bind_interface: Option<String>,
-    blocked_domains: Vec<String>,
-    direct_domains: Vec<String>,
-    direct_cidrs: Vec<String>,
 }
 
 impl OutboundConfig {
-    config_getters! {
-        ref blocked_domains -> &[String];
-        ref direct_domains -> &[String];
-        ref direct_cidrs -> &[String];
-    }
-
     pub fn bind_v4(&self) -> Option<&str> {
         trimmed_nonempty(self.bind_v4.as_deref())
     }
@@ -70,18 +61,6 @@ impl OutboundConfig {
             if iface.len() > 64 {
                 bail!("[outbound].bind_interface is too long (max 64 bytes)");
             }
-        }
-        for raw in &self.blocked_domains {
-            crate::net::acl::DomainRule::parse(raw)
-                .with_context(|| format!("Invalid rule in [outbound].blocked_domains: {raw}"))?;
-        }
-        for raw in &self.direct_domains {
-            crate::net::acl::DomainRule::parse(raw)
-                .with_context(|| format!("Invalid rule in [outbound].direct_domains: {raw}"))?;
-        }
-        for raw in &self.direct_cidrs {
-            raw.parse::<crate::net::acl::IpCidr>()
-                .with_context(|| format!("Invalid CIDR in [outbound].direct_cidrs: {raw}"))?;
         }
         Ok(())
     }

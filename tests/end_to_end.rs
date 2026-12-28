@@ -168,9 +168,7 @@ key_path = "{key_path}"
 [[tuic.users]]
 uuid = "{user_uuid}"
 password = "{password}"
-
-[security]
-block_private_outbound = false
+admin = true
 "#
     );
     let config: Config = toml::from_str(&toml_cfg).unwrap();
@@ -374,9 +372,7 @@ fallback_addr = "{fb_addr}"
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "{password}"
-
-[security]
-block_private_outbound = false
+admin = true
 "#
     );
     let config: Config = toml::from_str(&toml_cfg).unwrap();
@@ -494,12 +490,24 @@ block_private_outbound = false
 }
 
 #[tokio::test]
-async fn outbound_acl_blocks_private_targets_and_hot_reloads() {
+async fn admin_role_controls_local_access_and_hot_reloads() {
     let (cert_path, key_path) = repo_cert_paths();
-    let password = "acl-test-password";
+    let trojan_password = "admin-trojan-password";
+    let tuic_uuid = Uuid::parse_str("e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b").unwrap();
+    let tuic_password = "admin-tuic-password";
 
-    let blocked_toml = format!(
-        r#"
+    #[cfg(feature = "monitor")]
+    let monitor_section = r#"
+[monitor]
+enabled = true
+listen_addr = "127.0.0.1:0"
+"#;
+    #[cfg(not(feature = "monitor"))]
+    let monitor_section = "";
+
+    let build_toml = |admin: bool| {
+        format!(
+            r#"
 [trojan]
 enabled = true
 server_addr = "127.0.0.1:0"
@@ -508,29 +516,38 @@ key_path = "{key_path}"
 
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
-password = "{password}"
+password = "{trojan_password}"
+admin = {admin}
 
-[security]
-block_private_outbound = true
+[tuic]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[tuic.users]]
+uuid = "{tuic_uuid}"
+password = "{tuic_password}"
+admin = {admin}
+{monitor_section}
 "#
-    );
-    let config: Config = toml::from_str(&blocked_toml).unwrap();
+        )
+    };
+
+    let config: Config = toml::from_str(&build_toml(false)).unwrap();
     let (_tx, rx) = watch::channel(());
     let manager = ServerManager::new_with_config(Arc::new(config), Some(rx)).unwrap();
     manager.init().await.unwrap();
     manager.start().await.unwrap();
 
     let trojan_addr = bound_addr_for(&manager, "Trojan");
+    let tuic_addr = bound_addr_for(&manager, "TUIC v5");
+    #[cfg(feature = "monitor")]
+    let monitor_addr = bound_addr_for(&manager, "Monitor");
     let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
     let connector = tokio_rustls::TlsConnector::from(build_pq_tls_client_config(vec![]));
-    let hash = sha224_hex(password);
+    let hash = sha224_hex(trojan_password);
 
-    // Attempt to reach 127.0.0.1 while block_private_outbound = true -> must fail.
-    let tcp = TcpStream::connect(trojan_addr).await.unwrap();
-    let mut tls = connector
-        .connect(ServerName::try_from("localhost").unwrap(), tcp)
-        .await
-        .unwrap();
     let mut req = BytesMut::new();
     req.put_slice(hash.as_bytes());
     req.put_slice(b"\r\n");
@@ -538,56 +555,158 @@ block_private_outbound = true
     req.put_u8(TrojanAddressType::IPv4 as u8);
     req.put_slice(&[127, 0, 0, 1]);
     req.put_u16(tcp_echo_addr.port());
-    req.put_slice(b"\r\nblocked-payload");
-    tls.write_all(&req).await.unwrap();
-    tls.flush().await.unwrap();
+    req.put_slice(b"\r\nlocal-echo-data");
 
-    let mut reply = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut reply)).await;
-    assert!(
-        reply.is_empty(),
-        "blocked private outbound must not echo data"
-    );
-    assert!(
-        manager.metrics().snapshot().trojan.tcp_dial_failures >= 1,
-        "blocked outbound should increment tcp_dial_failures"
-    );
+    // 1. Non-admin Trojan user attempting to reach 127.0.0.1 -> blocked.
+    {
+        let tcp = TcpStream::connect(trojan_addr).await.unwrap();
+        let mut tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(&req).await.unwrap();
+        tls.flush().await.unwrap();
 
-    // Hot-reload ACL to permissive (block_private_outbound = false) -> now succeeds.
-    let allowed_toml = blocked_toml.replace(
-        "block_private_outbound = true",
-        "block_private_outbound = false",
-    );
-    let allowed_cfg: Config = toml::from_str(&allowed_toml).unwrap();
-    manager.reload_config(&allowed_cfg).await.unwrap();
+        let mut reply = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut reply)).await;
+        assert!(
+            reply.is_empty(),
+            "non-admin user must not reach loopback services"
+        );
+        assert!(
+            manager.metrics().snapshot().trojan.tcp_dial_failures >= 1,
+            "blocked local outbound should increment tcp_dial_failures"
+        );
+    }
 
-    let tcp = TcpStream::connect(trojan_addr).await.unwrap();
-    let mut tls = connector
-        .connect(ServerName::try_from("localhost").unwrap(), tcp)
-        .await
-        .unwrap();
-    tls.write_all(&req).await.unwrap();
-    tls.flush().await.unwrap();
+    // 2. Establish a long-lived TUIC connection as a non-admin user; loopback Connect is blocked.
+    let client_tls = build_pq_tls_client_config(vec![b"h3".to_vec()]);
+    let quic_client =
+        quinn::crypto::rustls::QuicClientConfig::try_from((*client_tls).clone()).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
 
-    let mut echoed = [0u8; 15];
-    tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut echoed))
-        .await
+    let conn = endpoint
+        .connect(tuic_addr, "localhost")
         .unwrap()
+        .await
         .unwrap();
-    assert_eq!(&echoed, b"blocked-payload");
+    let mut token = [0u8; 32];
+    conn.export_keying_material(&mut token, tuic_uuid.as_bytes(), tuic_password.as_bytes())
+        .unwrap();
+    let mut auth_buf = BytesMut::with_capacity(50);
+    TuicHeader::new(TuicCommandType::Authenticate).write_to(&mut auth_buf);
+    auth_buf.put_slice(tuic_uuid.as_bytes());
+    auth_buf.put_slice(&token);
+    let mut auth_uni = conn.open_uni().await.unwrap();
+    auth_uni.write_all(&auth_buf).await.unwrap();
+    auth_uni.finish().unwrap();
 
+    {
+        let (mut s, mut r) = conn.open_bi().await.unwrap();
+        let mut connect_buf = BytesMut::new();
+        TuicHeader::new(TuicCommandType::Connect).write_to(&mut connect_buf);
+        TuicAddress::Socket(tcp_echo_addr).write_to_buf(&mut connect_buf);
+        connect_buf.put_slice(b"blocked");
+        s.write_all(&connect_buf).await.unwrap();
+        s.finish().unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(3), r.read_to_end(64))
+            .await
+            .unwrap();
+        assert!(
+            res.is_err(),
+            "non-admin TUIC user must be rejected from loopback"
+        );
+    }
+
+    // 3. Hot-reload `admin = true`: both Trojan and the EXISTING live TUIC connection now succeed!
+    let admin_cfg: Config = toml::from_str(&build_toml(true)).unwrap();
+    manager.reload_config(&admin_cfg).await.unwrap();
+
+    {
+        let tcp = TcpStream::connect(trojan_addr).await.unwrap();
+        let mut tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(&req).await.unwrap();
+        tls.flush().await.unwrap();
+
+        let mut echoed = [0u8; 15];
+        tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&echoed, b"local-echo-data");
+    }
+
+    {
+        let (mut s, mut r) = conn.open_bi().await.unwrap();
+        let mut connect_buf = BytesMut::new();
+        TuicHeader::new(TuicCommandType::Connect).write_to(&mut connect_buf);
+        TuicAddress::Socket(tcp_echo_addr).write_to_buf(&mut connect_buf);
+        connect_buf.put_slice(b"admin-tuic-ok");
+        s.write_all(&connect_buf).await.unwrap();
+        s.finish().unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(5), r.read_to_end(1024))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed, b"admin-tuic-ok");
+    }
+
+    // 3b. Admin TUIC user can proxy directly to Monitor bound on 127.0.0.1!
+    #[cfg(feature = "monitor")]
+    {
+        let (mut s, mut r) = conn.open_bi().await.unwrap();
+        let mut connect_buf = BytesMut::new();
+        TuicHeader::new(TuicCommandType::Connect).write_to(&mut connect_buf);
+        TuicAddress::Socket(monitor_addr).write_to_buf(&mut connect_buf);
+        connect_buf
+            .put_slice(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        s.write_all(&connect_buf).await.unwrap();
+        s.finish().unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), r.read_to_end(4096))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200") && resp_str.contains("\"status\":\"ok\""),
+            "admin user must reach Monitor over proxy, got: {resp_str}"
+        );
+    }
+
+    // 4. Hot-reload back to `admin = false`: live TUIC connection is immediately blocked again.
+    let revoked_cfg: Config = toml::from_str(&build_toml(false)).unwrap();
+    manager.reload_config(&revoked_cfg).await.unwrap();
+    {
+        let (mut s, mut r) = conn.open_bi().await.unwrap();
+        let mut connect_buf = BytesMut::new();
+        TuicHeader::new(TuicCommandType::Connect).write_to(&mut connect_buf);
+        TuicAddress::Socket(tcp_echo_addr).write_to_buf(&mut connect_buf);
+        connect_buf.put_slice(b"revoked");
+        s.write_all(&connect_buf).await.unwrap();
+        s.finish().unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(3), r.read_to_end(64))
+            .await
+            .unwrap();
+        assert!(
+            res.is_err(),
+            "revoking admin via hot-reload must immediately block loopback on live TUIC connection"
+        );
+    }
+
+    conn.close(0u32.into(), b"done");
+    endpoint.wait_idle().await;
     manager.stop().await.unwrap();
     tcp_echo_task.abort();
 }
 
 #[cfg(feature = "monitor")]
-async fn http_get(addr: SocketAddr, path: &str, bearer: Option<&str>) -> String {
+async fn http_get(addr: SocketAddr, path: &str) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let auth_line = bearer
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
-    let req =
-        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth_line}Connection: close\r\n\r\n");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut buf))
@@ -599,12 +718,11 @@ async fn http_get(addr: SocketAddr, path: &str, bearer: Option<&str>) -> String 
 
 #[cfg(feature = "monitor")]
 #[tokio::test]
-async fn monitor_prometheus_metrics_and_live_auth_token_reload() {
+async fn monitor_prometheus_metrics_and_live_theme_reload() {
     let initial_toml = r#"
 [monitor]
 enabled = true
 listen_addr = "127.0.0.1:0"
-auth_token = "initial-secret-token"
 theme = "midnight"
 "#;
     let config: Config = toml::from_str(initial_toml).unwrap();
@@ -615,15 +733,7 @@ theme = "midnight"
 
     let monitor_addr = bound_addr_for(&manager, "Monitor");
 
-    // Unauthenticated /metrics -> 401
-    let resp = http_get(monitor_addr, "/metrics", None).await;
-    assert!(
-        resp.starts_with("HTTP/1.1 401"),
-        "unexpected response: {resp}"
-    );
-
-    // Authenticated /metrics -> 200 with Prometheus exposition format
-    let resp = http_get(monitor_addr, "/metrics", Some("initial-secret-token")).await;
+    let resp = http_get(monitor_addr, "/metrics").await;
     assert!(
         resp.starts_with("HTTP/1.1 200"),
         "unexpected response: {resp}"
@@ -634,23 +744,23 @@ theme = "midnight"
     assert!(resp.contains("iway_tuic_bytes_tx_total"));
     assert!(resp.contains("iway_trojan_bytes_tx_total"));
 
-    // Hot-reload auth_token and theme
-    let rotated_toml = r#"
+    let initial_html = http_get(monitor_addr, "/").await;
+    assert!(initial_html.contains("data-theme=\"midnight\""));
+
+    // Hot-reload theme and refresh interval
+    let updated_toml = r#"
 [monitor]
 enabled = true
 listen_addr = "127.0.0.1:0"
-auth_token = "rotated-secret-token"
 theme = "nord"
+refresh_interval_ms = 500
 "#;
-    let rotated_cfg: Config = toml::from_str(rotated_toml).unwrap();
-    manager.reload_config(&rotated_cfg).await.unwrap();
+    let updated_cfg: Config = toml::from_str(updated_toml).unwrap();
+    manager.reload_config(&updated_cfg).await.unwrap();
 
-    // Old token must now be rejected; new token must succeed.
-    let old_resp = http_get(monitor_addr, "/metrics", Some("initial-secret-token")).await;
-    assert!(old_resp.starts_with("HTTP/1.1 401"));
-
-    let new_resp = http_get(monitor_addr, "/metrics", Some("rotated-secret-token")).await;
-    assert!(new_resp.starts_with("HTTP/1.1 200"));
+    let updated_html = http_get(monitor_addr, "/").await;
+    assert!(updated_html.starts_with("HTTP/1.1 200"));
+    assert!(updated_html.contains("data-theme=\"nord\""));
 
     manager.stop().await.unwrap();
 }
@@ -672,9 +782,7 @@ key_path = "{key_path}"
 [[tuic.users]]
 uuid = "{user_uuid}"
 password = "{password}"
-
-[security]
-block_private_outbound = false
+admin = true
 "#
     );
     let config: Config = toml::from_str(&toml_cfg).unwrap();
@@ -815,14 +923,12 @@ key_path = "{key_path}"
 [[tuic.users]]
 uuid = "{user_uuid}"
 password = "{password}"
+admin = true
 
 [runtime]
 max_connection_tasks = 1
 max_tasks_per_connection = 1
 auth_timeout = 2
-
-[security]
-block_private_outbound = false
 "#
     );
     let config: Config = toml::from_str(&toml_cfg).unwrap();
@@ -951,12 +1057,10 @@ key_path = "{key_path}"
 [[tuic.users]]
 uuid = "{user_uuid}"
 password = "{password}"
+admin = true
 
 [runtime]
 auth_timeout = 3
-
-[security]
-block_private_outbound = false
 "#
     );
     let config: Config = toml::from_str(&toml_cfg).unwrap();
@@ -1025,10 +1129,10 @@ block_private_outbound = false
 }
 
 #[tokio::test]
-async fn tuic_v5_invalid_auth_banned_ip_rejection_and_graceful_stop_mid_transfer() {
+async fn tuic_v5_invalid_auth_rejection_and_graceful_stop_mid_transfer() {
     let (cert_path, key_path) = repo_cert_paths();
     let user_uuid = Uuid::parse_str("e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b").unwrap();
-    let password = "tuic-autoban-password";
+    let password = "tuic-auth-password";
 
     let toml_cfg = format!(
         r#"
@@ -1041,17 +1145,11 @@ key_path = "{key_path}"
 [[tuic.users]]
 uuid = "{user_uuid}"
 password = "{password}"
+admin = true
 
 [runtime]
 auth_timeout = 3
 shutdown_grace_period = 1
-
-[security]
-auto_ban_enabled = true
-max_failures = 2
-window_secs = 60
-ban_duration_secs = 60
-block_private_outbound = false
 "#
     );
     let config: Config = toml::from_str(&toml_cfg).unwrap();
@@ -1069,7 +1167,7 @@ block_private_outbound = false
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
 
-    // 1. Invalid auth attempts must be rejected, counted, and never auto-ban loopback.
+    // 1. Invalid auth attempts must be rejected and counted.
     for _ in 0..2 {
         let conn = endpoint
             .connect(tuic_addr, "localhost")
@@ -1090,34 +1188,9 @@ block_private_outbound = false
         let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     }
 
-    let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
     assert!(manager.metrics().snapshot().tuic.auth_failures >= 2);
-    assert!(
-        !manager.security().is_ip_banned(loopback),
-        "loopback must remain exempt from automatic banning"
-    );
 
-    // 2. While explicitly banned, new QUIC handshakes from 127.0.0.1 are ignored by TUIC.
-    manager
-        .security()
-        .ban_ip(loopback, 60, "e2e-manual-ban", false);
-    assert!(manager.security().is_ip_banned(loopback));
-    let banned_attempt = tokio::time::timeout(
-        Duration::from_millis(250),
-        endpoint.connect(tuic_addr, "localhost").unwrap(),
-    )
-    .await;
-    assert!(
-        banned_attempt.is_err(),
-        "banned client must not complete QUIC handshake"
-    );
-    assert!(
-        manager.security().banned_rejections() >= 1,
-        "banned QUIC attempt must increment banned_rejections"
-    );
-
-    // 3. Unban, open a live TCP relay, then trigger ServerManager::stop() mid-transfer.
-    assert!(manager.security().unban_ip(loopback));
+    // 2. Open a live TCP relay, then trigger ServerManager::stop() mid-transfer.
     let conn = endpoint
         .connect(tuic_addr, "localhost")
         .unwrap()
@@ -1178,9 +1251,7 @@ key_path = "{key_path}"
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "{password}"
-
-[security]
-block_private_outbound = false
+admin = true
 "#
         );
         toml::from_str(&toml_cfg).unwrap()
@@ -1301,7 +1372,7 @@ block_private_outbound = false
 }
 
 #[tokio::test]
-async fn per_user_limits_tuic_duplicate_auth_and_domain_routing_e2e() {
+async fn per_user_limits_and_tuic_duplicate_auth_e2e() {
     let (cert_path, key_path) = repo_cert_paths();
     let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
     let user_uuid = Uuid::parse_str("f4a1c2b4a5d6478e9f0b1c2d3e4f5a6c").unwrap();
@@ -1319,6 +1390,7 @@ key_path = "{key_path}"
 [[trojan.users]]
 uuid = "trojan-capped"
 password = "{trojan_password}"
+admin = true
 max_connections = 1
 
 [tuic]
@@ -1330,15 +1402,8 @@ key_path = "{key_path}"
 [[tuic.users]]
 uuid = "{user_uuid}"
 password = "{tuic_password}"
+admin = true
 max_connections = 1
-
-[outbound]
-blocked_domains = ["*.blocked.example", "blocked.example"]
-direct_domains = ["allowed.blocked.example"]
-direct_cidrs = ["127.0.0.1/32"]
-
-[security]
-block_private_outbound = true
 "#
     );
     let config: Config = toml::from_str(&toml_cfg).unwrap();
@@ -1347,13 +1412,9 @@ block_private_outbound = true
     manager.init().await.unwrap();
     manager.start().await.unwrap();
 
-    // Seed offline DNS entries for domain-routing checks.
     manager
         .dns()
-        .seed_cached_ips("sub.blocked.example", &[tcp_echo_addr.ip()]);
-    manager
-        .dns()
-        .seed_cached_ips("allowed.blocked.example", &[tcp_echo_addr.ip()]);
+        .seed_cached_ips("echo.local.test", &[tcp_echo_addr.ip()]);
 
     let trojan_addr = bound_addr_for(&manager, "Trojan");
     let tuic_addr = bound_addr_for(&manager, "TUIC v5");
@@ -1361,7 +1422,6 @@ block_private_outbound = true
     let client_tls = build_pq_tls_client_config(vec![b"http/1.1".to_vec()]);
     let connector = tokio_rustls::TlsConnector::from(client_tls);
 
-    // 1. Trojan domain routing: `sub.blocked.example` is blocked even though IP is in direct_cidrs.
     let build_trojan_domain_req = |host: &str, payload: &[u8]| {
         let mut req = BytesMut::new();
         req.put_slice(sha224_hex(trojan_password).as_bytes());
@@ -1376,36 +1436,15 @@ block_private_outbound = true
         req
     };
 
-    {
-        let tcp = TcpStream::connect(trojan_addr).await.unwrap();
-        let mut tls = connector
-            .connect(ServerName::try_from("localhost").unwrap(), tcp)
-            .await
-            .unwrap();
-        tls.write_all(&build_trojan_domain_req("sub.blocked.example", b"nope"))
-            .await
-            .unwrap();
-        let mut buf = [0u8; 16];
-        let n = tokio::time::timeout(Duration::from_secs(3), tls.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap_or(0);
-        assert_eq!(n, 0, "blocked domain must not echo data");
-    }
-
-    // 2. Trojan `direct_domains` overrides `blocked_domains` + `direct_cidrs` overrides
-    //    `block_private_outbound`, AND `initial_payload` is accounted in `UserStats::bytes_tx`.
+    // 1. Admin Trojan user reaches local echo server and `initial_payload` is accounted in `UserStats::bytes_tx`.
     let tcp1 = TcpStream::connect(trojan_addr).await.unwrap();
     let mut tls1 = connector
         .connect(ServerName::try_from("localhost").unwrap(), tcp1)
         .await
         .unwrap();
-    tls1.write_all(&build_trojan_domain_req(
-        "allowed.blocked.example",
-        b"direct-ok",
-    ))
-    .await
-    .unwrap();
+    tls1.write_all(&build_trojan_domain_req("echo.local.test", b"direct-ok"))
+        .await
+        .unwrap();
     let mut echoed = [0u8; 9];
     tokio::time::timeout(Duration::from_secs(3), tls1.read_exact(&mut echoed))
         .await
@@ -1413,19 +1452,16 @@ block_private_outbound = true
         .unwrap();
     assert_eq!(&echoed, b"direct-ok");
 
-    // 3. While `tls1` holds Trojan's sole `max_connections = 1` slot, a 2nd connection is rejected.
+    // 2. While `tls1` holds Trojan's sole `max_connections = 1` slot, a 2nd connection is rejected.
     {
         let tcp2 = TcpStream::connect(trojan_addr).await.unwrap();
         let mut tls2 = connector
             .connect(ServerName::try_from("localhost").unwrap(), tcp2)
             .await
             .unwrap();
-        tls2.write_all(&build_trojan_domain_req(
-            "allowed.blocked.example",
-            b"second",
-        ))
-        .await
-        .unwrap();
+        tls2.write_all(&build_trojan_domain_req("echo.local.test", b"second"))
+            .await
+            .unwrap();
         let mut buf = [0u8; 16];
         let n = tokio::time::timeout(Duration::from_secs(3), tls2.read(&mut buf))
             .await
@@ -1448,13 +1484,14 @@ block_private_outbound = true
         .into_iter()
         .find(|u| u.uuid == "trojan-capped")
         .expect("trojan-capped user stats missing");
+    assert!(trojan_user.is_admin);
     assert!(
         trojan_user.bytes_tx >= 9,
         "initial_payload must be accounted on UserStats::bytes_tx (got {})",
         trojan_user.bytes_tx
     );
 
-    // 4. TUIC duplicate `Authenticate` on a `max_connections = 1` user must NOT evict the live
+    // 3. TUIC duplicate `Authenticate` on a `max_connections = 1` user must NOT evict the live
     //    session or inflate `total_connections`.
     let quic_tls = build_pq_tls_client_config(vec![b"h3".to_vec()]);
     let quic_client =
@@ -1501,6 +1538,7 @@ block_private_outbound = true
         .into_iter()
         .find(|u| u.uuid == user_uuid.to_string())
         .expect("tuic user stats missing");
+    assert!(tuic_user.is_admin);
     assert_eq!(
         tuic_user.total_connections, 1,
         "duplicate Authenticate must not inflate total_connections"

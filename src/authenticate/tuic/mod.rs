@@ -14,7 +14,7 @@ fn hash_uuid_slot(seed: u64, raw: u128) -> usize {
     (mixed ^ (mixed >> 32)) as usize
 }
 
-type UuidSlot = Option<(u128, Arc<SecretBytes>)>;
+type UuidSlot = Option<(u128, Arc<SecretBytes>, bool)>;
 
 /// Compact open-addressed power-of-2 UUID lookup table (<= 25% load factor) eliminating
 /// `HashMap` bucket indirection and `LazyLock` hasher seeding on the TUIC auth hot path.
@@ -28,9 +28,9 @@ struct FlatUuidTable {
 impl FlatUuidTable {
     fn from_entries<I>(user_entries: I) -> Self
     where
-        I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
+        I: IntoIterator<Item = (Uuid, Arc<SecretBytes>, bool)>,
     {
-        let entries: Vec<(Uuid, Arc<SecretBytes>)> = user_entries.into_iter().collect();
+        let entries: Vec<(Uuid, Arc<SecretBytes>, bool)> = user_entries.into_iter().collect();
         let count = entries.len();
         if count == 0 {
             return Self {
@@ -43,21 +43,24 @@ impl FlatUuidTable {
         let seed = RandomState::new().hash_one(count as u64 ^ 0x5A5A_A5A5_8765_4321);
         let cap = (count.saturating_mul(4)).next_power_of_two().max(16);
         let mask = cap - 1;
-        let mut slots: Vec<Option<(u128, Arc<SecretBytes>)>> = vec![None; cap];
+        let mut slots: Vec<UuidSlot> = vec![None; cap];
         let mut inserted = 0usize;
 
-        for (uuid, secret) in entries {
+        for (uuid, secret, is_admin) in entries {
             let key = uuid.as_u128();
             let mut idx = hash_uuid_slot(seed, key) & mask;
             loop {
                 match &mut slots[idx] {
                     None => {
-                        slots[idx] = Some((key, secret));
+                        slots[idx] = Some((key, secret, is_admin));
                         inserted += 1;
                         break;
                     }
-                    Some((existing_key, existing_secret)) if *existing_key == key => {
+                    Some((existing_key, existing_secret, existing_admin))
+                        if *existing_key == key =>
+                    {
                         *existing_secret = secret;
+                        *existing_admin = is_admin;
                         break;
                     }
                     Some(_) => idx = (idx + 1) & mask,
@@ -74,7 +77,7 @@ impl FlatUuidTable {
     }
 
     #[inline(always)]
-    fn get(&self, uuid: &Uuid) -> Option<&Arc<SecretBytes>> {
+    fn get(&self, uuid: &Uuid) -> Option<(&Arc<SecretBytes>, bool)> {
         if self.len == 0 {
             return None;
         }
@@ -84,7 +87,7 @@ impl FlatUuidTable {
             // SAFETY: `self.slots.len()` is a non-zero power of two and `self.mask = len - 1`.
             match unsafe { self.slots.get_unchecked(idx) } {
                 None => return None,
-                Some((k, secret)) if *k == key => return Some(secret),
+                Some((k, secret, is_admin)) if *k == key => return Some((secret, *is_admin)),
                 Some(_) => idx = (idx + 1) & self.mask,
             }
         }
@@ -114,6 +117,13 @@ impl TuicAuthenticationManager {
     where
         I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
     {
+        Self::with_admin(user_entries.into_iter().map(|(u, s)| (u, s, false)))
+    }
+
+    pub fn with_admin<I>(user_entries: I) -> Self
+    where
+        I: IntoIterator<Item = (Uuid, Arc<SecretBytes>, bool)>,
+    {
         TuicAuthenticationManager {
             users: ArcSwap::from(Arc::new(FlatUuidTable::from_entries(user_entries))),
         }
@@ -123,17 +133,29 @@ impl TuicAuthenticationManager {
     where
         I: IntoIterator<Item = (Uuid, Arc<SecretBytes>)>,
     {
+        self.update_users_with_admin(user_entries.into_iter().map(|(u, s)| (u, s, false)));
+    }
+
+    pub fn update_users_with_admin<I>(&self, user_entries: I)
+    where
+        I: IntoIterator<Item = (Uuid, Arc<SecretBytes>, bool)>,
+    {
         self.users
             .store(Arc::new(FlatUuidTable::from_entries(user_entries)));
     }
 
     #[inline(always)]
-    pub fn password(&self, uuid: &Uuid) -> Result<Arc<SecretBytes>> {
+    pub fn user_secret_and_admin(&self, uuid: &Uuid) -> Result<(Arc<SecretBytes>, bool)> {
         let guard = self.users.load();
         match guard.get(uuid) {
-            Some(secret) => Ok(Arc::clone(secret)),
+            Some((secret, is_admin)) => Ok((Arc::clone(secret), is_admin)),
             None => Err(err_illegal_uuid(uuid)),
         }
+    }
+
+    #[inline(always)]
+    pub fn password(&self, uuid: &Uuid) -> Result<Arc<SecretBytes>> {
+        self.user_secret_and_admin(uuid).map(|(secret, _)| secret)
     }
 }
 

@@ -199,7 +199,7 @@ pub(super) fn render_prometheus_metrics(app: &AppContext) -> String {
         escape_prom_label(snap.git_commit)
     );
 
-    let core_series: [(&str, &str, &str, u64); 18] = [
+    let core_series: [(&str, &str, &str, u64); 15] = [
         (
             "iway_uptime_seconds",
             "gauge",
@@ -213,12 +213,6 @@ pub(super) fn render_prometheus_metrics(app: &AppContext) -> String {
             snap.worker_threads as u64,
         ),
         (
-            "iway_banned_ips",
-            "gauge",
-            "Currently active banned IP addresses.",
-            snap.active_bans as u64,
-        ),
-        (
             "iway_tx_bytes_per_second",
             "gauge",
             "Rolling outbound throughput across all protocols in bytes per second.",
@@ -229,18 +223,6 @@ pub(super) fn render_prometheus_metrics(app: &AppContext) -> String {
             "gauge",
             "Rolling inbound throughput across all protocols in bytes per second.",
             snap.rx_bps,
-        ),
-        (
-            "iway_security_banned_rejections_total",
-            "counter",
-            "Connections rejected because the peer IP was banned.",
-            snap.banned_rejections,
-        ),
-        (
-            "iway_security_acl_blocks_total",
-            "counter",
-            "Outbound proxy targets blocked by the security ACL policy.",
-            snap.acl_blocks,
         ),
         (
             "iway_dns_cache_hits_total",
@@ -448,17 +430,12 @@ pub(super) fn render_prometheus_metrics(app: &AppContext) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddr;
 
     #[test]
-    fn prometheus_metrics_includes_security_acl_and_dns_cache_series() {
+    fn prometheus_metrics_includes_dns_cache_and_offload_series() {
         let app = AppContext::new();
-        let peer: SocketAddr = "198.51.100.12:12345".parse().unwrap();
-        app.record_acl_block("Trojan", peer, "Blocked TCP target 10.0.0.1:80");
-
         let body = render_prometheus_metrics(&app);
-        assert!(body.contains("iway_security_banned_rejections_total 0"));
-        assert!(body.contains("iway_security_acl_blocks_total 1"));
+        assert!(body.contains("iway_uptime_seconds "));
         assert!(body.contains("iway_dns_cache_hits_total "));
         assert!(body.contains("iway_dns_cache_stale_hits_total "));
         assert!(body.contains("iway_dns_cache_misses_total "));
@@ -468,5 +445,6 @@ mod tests {
         assert!(body.contains("iway_io_uring_enabled "));
         assert!(body.contains("iway_io_uring_ops_total "));
         assert!(body.contains("iway_io_uring_splice_bytes_total "));
+        assert!(body.contains("iway_ktls_enabled "));
     }
 }

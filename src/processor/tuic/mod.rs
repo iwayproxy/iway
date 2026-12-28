@@ -256,6 +256,7 @@ impl TuicConnectionProcessor {
             // initialized dual-stack session and address family into a single `sendmmsg`/`io_uring`
             // submission using zero-copy `Bytes::slice_ref`.
             let use_io_uring = self.app.io_uring_enabled();
+            let allow_local = context.allow_local();
             let mut batch_session: Option<(u16, UdpSession, SocketAddr)> = None;
             send_batch.clear();
             send_meta.clear();
@@ -267,6 +268,7 @@ impl TuicConnectionProcessor {
                         "TUIC v5",
                         connection.remote_address(),
                         &self.app,
+                        allow_local,
                     ) {
                         CachedUdpTarget::Allowed(addr) => Some(addr),
                         CachedUdpTarget::Blocked => {
@@ -310,6 +312,7 @@ impl TuicConnectionProcessor {
                                     &connection,
                                     &self.app,
                                     use_io_uring,
+                                    allow_local,
                                 )
                                 .await;
                             }
@@ -344,6 +347,7 @@ impl TuicConnectionProcessor {
                         &connection,
                         &self.app,
                         use_io_uring,
+                        allow_local,
                     )
                     .await;
                 }
@@ -373,6 +377,7 @@ impl TuicConnectionProcessor {
                     &connection,
                     &self.app,
                     use_io_uring,
+                    allow_local,
                 )
                 .await;
             }
@@ -467,11 +472,13 @@ impl TuicConnectionProcessor {
         let Some(fast) = parse_fast_datagram_packet(bytes) else {
             return false;
         };
+        let allow_local = context.allow_local();
         let remote_addr = match resolve_cached_udp_target(
             fast.target,
             "TUIC v5",
             connection.remote_address(),
             &self.app,
+            allow_local,
         ) {
             CachedUdpTarget::Allowed(addr) => addr,
             CachedUdpTarget::Blocked => {
@@ -496,8 +503,12 @@ impl TuicConnectionProcessor {
             Ok(false) => false,
             Err(error) => {
                 if crate::net::util::is_udp_unreachable_error(&error)
-                    && let Some(alt_addr) =
-                        lookup_allowed_family_fallback(fast.target, remote_addr, Some(&self.app))
+                    && let Some(alt_addr) = lookup_allowed_family_fallback(
+                        fast.target,
+                        remote_addr,
+                        Some(&self.app),
+                        allow_local,
+                    )
                 {
                     session_ref.set_last_target_if_changed(alt_addr, || fast.target.to_string());
                     match session_ref.try_send_packet_fast(alt_addr, fast.payload) {
@@ -574,15 +585,17 @@ fn resolve_lazy_v4_fallback(
     burst: &[Bytes],
     meta: TuicUdpBatchMeta,
     app: &AppContext,
+    allow_local: bool,
 ) -> Option<SocketAddr> {
     if !meta.orig_remote.is_ipv6() {
         return None;
     }
     let raw_frame = burst.get(meta.burst_idx)?;
     let fast = parse_fast_datagram_packet(raw_frame)?;
-    lookup_allowed_family_fallback(fast.target, meta.orig_remote, Some(app))
+    lookup_allowed_family_fallback(fast.target, meta.orig_remote, Some(app), allow_local)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_single_tuic_udp_with_fallback(
     assoc_id: u16,
     session: &UdpSession,
@@ -591,6 +604,7 @@ async fn send_single_tuic_udp_with_fallback(
     payload: &[u8],
     connection: &Arc<Connection>,
     app: &AppContext,
+    allow_local: bool,
 ) {
     match session.try_send_packet_fast(meta.orig_remote, payload) {
         Ok(true) => {}
@@ -607,7 +621,7 @@ async fn send_single_tuic_udp_with_fallback(
                 .await
             {
                 if crate::net::util::is_udp_unreachable_error(&err)
-                    && let Some(v4) = resolve_lazy_v4_fallback(burst, meta, app)
+                    && let Some(v4) = resolve_lazy_v4_fallback(burst, meta, app, allow_local)
                 {
                     let _ = session
                         .send_packet(
@@ -625,7 +639,7 @@ async fn send_single_tuic_udp_with_fallback(
         }
         Err(err) => {
             if crate::net::util::is_udp_unreachable_error(&err)
-                && let Some(v4) = resolve_lazy_v4_fallback(burst, meta, app)
+                && let Some(v4) = resolve_lazy_v4_fallback(burst, meta, app, allow_local)
             {
                 match session.try_send_packet_fast(v4, payload) {
                     Ok(true) => {}
@@ -665,6 +679,7 @@ async fn flush_tuic_udp_batch(
     connection: &Arc<Connection>,
     app: &AppContext,
     use_io_uring: bool,
+    allow_local: bool,
 ) {
     if send_batch.is_empty() {
         send_meta.clear();
@@ -674,7 +689,14 @@ async fn flush_tuic_udp_batch(
         let (_, payload) = &send_batch[0];
         let meta = send_meta[0];
         send_single_tuic_udp_with_fallback(
-            assoc_id, session, burst, meta, payload, connection, app,
+            assoc_id,
+            session,
+            burst,
+            meta,
+            payload,
+            connection,
+            app,
+            allow_local,
         )
         .await;
         send_batch.clear();
@@ -700,7 +722,14 @@ async fn flush_tuic_udp_batch(
             );
             for ((_, payload), &meta) in send_batch.iter().zip(send_meta.iter()) {
                 send_single_tuic_udp_with_fallback(
-                    assoc_id, session, burst, meta, payload, connection, app,
+                    assoc_id,
+                    session,
+                    burst,
+                    meta,
+                    payload,
+                    connection,
+                    app,
+                    allow_local,
                 )
                 .await;
             }

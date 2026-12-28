@@ -17,8 +17,6 @@ pub mod processor;
 pub mod protocol;
 #[doc(hidden)]
 pub mod runtime;
-#[doc(hidden)]
-pub mod security;
 #[cfg(feature = "monitor")]
 #[doc(hidden)]
 pub mod updater;

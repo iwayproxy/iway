@@ -45,6 +45,7 @@ pub(super) struct UdpAssociateConfig {
     pub client_addr: SocketAddr,
     pub incoming: Option<Arc<IncomingConnEntry>>,
     pub user: Option<Arc<UserStats>>,
+    pub allow_local: bool,
 }
 
 struct UdpAssocState {
@@ -54,7 +55,17 @@ struct UdpAssocState {
     app: Arc<AppContext>,
     outgoing: OutgoingConnGuard,
     user: Option<Arc<UserStats>>,
+    allow_local: bool,
     activity: ActivityTracker,
+}
+
+impl UdpAssocState {
+    #[inline(always)]
+    fn allow_local(&self) -> bool {
+        self.user
+            .as_deref()
+            .map_or(self.allow_local, UserStats::is_admin)
+    }
 }
 
 struct UdpSendContext {
@@ -130,6 +141,7 @@ where
         app: cfg.app,
         outgoing,
         user: cfg.user,
+        allow_local: cfg.allow_local,
         activity: ActivityTracker::new(),
     });
     let send_ctx = UdpSendContext {
@@ -216,6 +228,7 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                 "Trojan",
                 ctx.client_addr,
                 Some(&ctx.state.app),
+                ctx.state.allow_local(),
             ) => res,
         };
         let target = match resolved {
@@ -307,6 +320,7 @@ impl UdpSendContext {
             batch_slab,
             &self.state.app,
             self.client_addr,
+            self.state.allow_local(),
         );
         let batch_pkts = send_batch.len() as u64;
         let use_io_uring = self.state.app.io_uring_enabled();
@@ -320,6 +334,7 @@ impl UdpSendContext {
                             OutboundTarget::from_trojan(dst),
                             target,
                             Some(&self.state.app),
+                            self.state.allow_local(),
                         )
                     && let Some((alt_sock, alt_dest)) =
                         self.sockets.resolve_send_target(alt_addr) =>
@@ -365,6 +380,7 @@ impl UdpSendContext {
                             OutboundTarget::from_trojan(dst),
                             target,
                             Some(&self.state.app),
+                            self.state.allow_local(),
                         ) =>
             {
                 match self.sockets.send_to(payload, alt_addr).await {
@@ -635,6 +651,7 @@ fn has_buffered_frames<R: AsyncRead + Unpin>(
 /// resolve synchronously to `expected_destination` and appends them to `out` for
 /// single-syscall batched sending (`io_uring` / `sendmmsg`). Keeping batches uniform per
 /// destination preserves exact IPv6->IPv4 fallback and byte accounting.
+#[allow(clippy::too_many_arguments)]
 fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
     stream_reader: &mut tokio::io::Chain<Cursor<Vec<u8>>, BufReader<R>>,
     sockets: &ProxyUdpSockets,
@@ -643,6 +660,7 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
     slab: &mut BytesMut,
     app: &AppContext,
     client_addr: SocketAddr,
+    allow_local: bool,
 ) {
     use tokio::io::AsyncBufRead;
     const SEND_SLAB_CAPACITY: usize = 64 * 1024;
@@ -653,18 +671,18 @@ fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
         let Some((consumed, raw_target, payload)) = parse_buffered_trojan_udp_frame(buf) else {
             break;
         };
-        let allowed_target = match resolve_cached_udp_target(raw_target, "Trojan", client_addr, app)
-        {
-            CachedUdpTarget::Allowed(addr) => addr,
-            CachedUdpTarget::Blocked => {
-                std::pin::Pin::new(&mut *buf_reader).consume(consumed);
-                continue;
-            }
-            CachedUdpTarget::Uncached => {
-                // Uncached domain: stop batching so the normal async path resolves it.
-                break;
-            }
-        };
+        let allowed_target =
+            match resolve_cached_udp_target(raw_target, "Trojan", client_addr, app, allow_local) {
+                CachedUdpTarget::Allowed(addr) => addr,
+                CachedUdpTarget::Blocked => {
+                    std::pin::Pin::new(&mut *buf_reader).consume(consumed);
+                    continue;
+                }
+                CachedUdpTarget::Uncached => {
+                    // Uncached domain: stop batching so the normal async path resolves it.
+                    break;
+                }
+            };
         let mapped = sockets.format_addr_for_socket(allowed_target);
         if mapped != expected_destination {
             // Leave frames for other destinations unconsumed so they go through the normal
@@ -883,6 +901,7 @@ mod tests {
                 client_addr,
                 incoming: None,
                 user: None,
+                allow_local: true,
             },
         ));
 
@@ -956,6 +975,7 @@ mod tests {
                 client_addr,
                 incoming: None,
                 user: None,
+                allow_local: true,
             },
         ));
 
@@ -1066,6 +1086,7 @@ mod tests {
                 client_addr,
                 incoming: None,
                 user: None,
+                allow_local: true,
             },
         ));
 

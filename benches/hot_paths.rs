@@ -1151,13 +1151,8 @@ fn bench_quic_throughput(c: &mut Criterion) {
 fn bench_connection_lifecycle(c: &mut Criterion) {
     let mut group = c.benchmark_group("connection_lifecycle");
     let metrics = Arc::new(ServerMetrics::new());
-    let security = iway::security::SecurityManager::new();
     let peer: SocketAddr = "198.51.100.42:54321".parse().unwrap();
     let target: SocketAddr = "203.0.113.9:443".parse().unwrap();
-
-    group.bench_function("check_and_count_banned_empty", |b| {
-        b.iter(|| black_box(security.check_and_count_banned(black_box(peer.ip()))));
-    });
 
     // Warm up the client entry first to measure steady-state repeat-client accept overhead.
     metrics.record_client_connection(peer.ip(), "TUIC v5");
@@ -1202,21 +1197,31 @@ fn bench_connection_lifecycle(c: &mut Criterion) {
         });
     });
 
-    let acl_slot = iway::net::acl::OutboundAclSlot::new();
-    group.bench_function("acl_allow_and_normalize_permissive", |b| {
-        b.iter(|| black_box(acl_slot.allow_and_normalize(black_box(target))));
-    });
-
-    // Default production ACL (`block_private = true`, no domain rules):
-    // exercises single-atomic `has_domain_rules` fast path and IPv6 seqlock `LocalV6FastTable`.
-    let default_private_acl = iway::net::acl::OutboundAclSlot::new();
-    default_private_acl.install(iway::net::acl::OutboundAcl::from_raw(true, &[]).unwrap());
     let target_v6: SocketAddr = "[2001:4860:4860::8888]:443".parse().unwrap();
-    group.bench_function("acl_is_domain_blocked_default_private", |b| {
-        b.iter(|| black_box(default_private_acl.is_domain_blocked(black_box("www.youtube.com"))));
+    let loopback: SocketAddr = "127.0.0.1:9090".parse().unwrap();
+    group.bench_function("outbound_allow_v4_public_non_admin", |b| {
+        b.iter(|| {
+            black_box(iway::net::acl::allow_and_normalize_outbound(
+                black_box(target),
+                false,
+            ))
+        });
     });
-    group.bench_function("acl_allow_and_normalize_v6_public", |b| {
-        b.iter(|| black_box(default_private_acl.allow_and_normalize(black_box(target_v6))));
+    group.bench_function("outbound_allow_v6_public_non_admin", |b| {
+        b.iter(|| {
+            black_box(iway::net::acl::allow_and_normalize_outbound(
+                black_box(target_v6),
+                false,
+            ))
+        });
+    });
+    group.bench_function("outbound_allow_loopback_admin", |b| {
+        b.iter(|| {
+            black_box(iway::net::acl::allow_and_normalize_outbound(
+                black_box(loopback),
+                true,
+            ))
+        });
     });
 
     // Compare lightweight Prometheus scrape vs full dashboard snapshot under 256 active connections.

@@ -372,7 +372,7 @@ impl TrojanServer {
 }
 
 pub(super) struct StagedTrojanReload {
-    user_secrets: Vec<(String, Zeroizing<String>)>,
+    user_secrets: Vec<(String, Zeroizing<String>, bool)>,
     next_fallback: Option<SocketAddr>,
     staged_tls: StagedTlsReload,
 }
@@ -468,11 +468,6 @@ async fn accept_loop(listener: TcpListener, ctx: Arc<TrojanAcceptContext>) -> Re
                 continue;
             }
         };
-        if ctx.app.security().check_and_count_banned(peer_addr.ip()) {
-            debug!("[Trojan] Rejected connection from banned IP {}", peer_addr);
-            drop(tcp_stream);
-            continue;
-        }
         let Ok(permit) = Arc::clone(&ctx.connection_slots).try_acquire_owned() else {
             debug!(
                 "[Trojan] Connection limit reached; dropping connection from {}",

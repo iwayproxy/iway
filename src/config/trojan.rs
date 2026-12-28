@@ -83,7 +83,7 @@ impl TrojanConfig {
         }
     }
 
-    pub fn parse_user_secrets(&self) -> Result<Vec<(String, Zeroizing<String>)>> {
+    pub fn parse_user_secrets(&self) -> Result<Vec<(String, Zeroizing<String>, bool)>> {
         let mut out = Vec::with_capacity(self.users.len());
         for (idx, user) in self.users.iter().enumerate() {
             if user.password().is_empty() {
@@ -91,7 +91,11 @@ impl TrojanConfig {
             }
             user.validate_limits("trojan")?;
             let id = Self::canonicalize_user_id(user.uuid(), idx);
-            out.push((id, Zeroizing::new(user.password().to_string())));
+            out.push((
+                id,
+                Zeroizing::new(user.password().to_string()),
+                user.is_admin(),
+            ));
         }
         Ok(out)
     }

@@ -111,7 +111,7 @@ pub(crate) fn outgoing_client_addr(
         .unwrap_or_else(|| Arc::from(peer.to_string()))
 }
 
-/// Looks up an ACL-allowed cached alternate-family fallback address (IPv6->IPv4 on IPv4-only
+/// Looks up a permitted cached alternate-family fallback address (IPv6->IPv4 on IPv4-only
 /// hosts, or IPv4->IPv6 on IPv6-only hosts) when sending a UDP datagram failed with an
 /// address-family unreachable error.
 #[inline]
@@ -119,6 +119,7 @@ pub(crate) fn lookup_allowed_family_fallback(
     target: OutboundTarget<'_>,
     failed_target: SocketAddr,
     app: Option<&AppContext>,
+    allow_local: bool,
 ) -> Option<SocketAddr> {
     let OutboundTarget::Domain(host, port) = target else {
         return None;
@@ -129,80 +130,69 @@ pub(crate) fn lookup_allowed_family_fallback(
     };
     let want_v4 = failed_target.is_ipv6();
     let candidate = dns.lookup_cached_alternate_family(host, port, want_v4)?;
-    match app {
-        Some(ctx) => ctx.security().allow_and_normalize(candidate),
-        None => Some(crate::net::util::normalize_local_addr(candidate)),
-    }
+    crate::net::acl::allow_and_normalize_outbound(candidate, allow_local)
 }
 
-/// Synchronous result of resolving and ACL-checking a cached UDP destination.
+/// Synchronous result of resolving and checking a cached UDP destination.
 pub(crate) enum CachedUdpTarget {
     /// Allowed destination normalized for local hairpinning.
     Allowed(SocketAddr),
-    /// Explicitly blocked by domain policy or IP ACL (after checking all cached IPs).
+    /// Blocked because the target is local/private and the user is not an admin.
     Blocked,
     /// Domain is not yet in the DNS cache; caller should fall back to async resolution.
     Uncached,
 }
 
-/// Synchronously checks domain ACL, resolves cached IP(s) (scanning all cached dual-stack IPs
-/// when the primary family is ACL-blocked so IPv4/IPv6 failover never drops fast-path packets),
-/// and records ACL blocks on `app`.
+/// Synchronously resolves cached IP(s), enforces admin-only local access, and records blocked
+/// attempts on `app`.
 pub(crate) fn resolve_cached_udp_target(
     target: OutboundTarget<'_>,
     protocol_label: &'static str,
     client_addr: SocketAddr,
     app: &AppContext,
+    allow_local: bool,
 ) -> CachedUdpTarget {
-    if let Some(host) = target.domain_host()
-        && app.security().is_domain_blocked(host)
-    {
-        app.record_acl_block(
-            protocol_label,
-            client_addr,
-            format!("Blocked UDP domain {target}"),
-        );
-        return CachedUdpTarget::Blocked;
-    }
     let dns = app.dns().as_ref();
     let Some(cached) = target.resolve_cached(dns) else {
         return CachedUdpTarget::Uncached;
     };
-    if let Some(allowed) = app.security().allow_and_normalize(cached) {
+    if let Some(allowed) = crate::net::acl::allow_and_normalize_outbound(cached, allow_local) {
         return CachedUdpTarget::Allowed(allowed);
     }
     if let Some(all_cached) = target.resolve_cached_all(dns) {
         for candidate in all_cached {
             if candidate != cached
-                && let Some(allowed) = app.security().allow_and_normalize(candidate)
+                && let Some(allowed) =
+                    crate::net::acl::allow_and_normalize_outbound(candidate, allow_local)
             {
                 return CachedUdpTarget::Allowed(allowed);
             }
         }
     }
-    app.record_acl_block(
+    app.record_local_access_block(
         protocol_label,
         client_addr,
-        format!("Blocked UDP target {cached}"),
+        format!("Blocked non-admin UDP target {cached}"),
     );
     CachedUdpTarget::Blocked
 }
 
-/// Resolves a UDP target (using the zero-allocation DNS cache first), enforces the
-/// outbound security ACL, and records ACL blocks on `app`.
+/// Resolves a UDP target (using the zero-allocation DNS cache first), enforces admin-only local
+/// access, and records blocked attempts on `app`.
 pub(crate) async fn resolve_udp_target(
     target: OutboundTarget<'_>,
     resolve_timeout: Duration,
     protocol_label: &'static str,
     client_addr: SocketAddr,
     app: Option<&AppContext>,
+    allow_local: bool,
 ) -> Result<SocketAddr> {
     if let Some(ctx) = app {
-        match resolve_cached_udp_target(target, protocol_label, client_addr, ctx) {
+        match resolve_cached_udp_target(target, protocol_label, client_addr, ctx, allow_local) {
             CachedUdpTarget::Allowed(addr) => return Ok(addr),
             CachedUdpTarget::Blocked => {
                 return Err(anyhow!(
-                    "Blocked {protocol_label} UDP destination {target} by security ACL policy"
+                    "Blocked {protocol_label} UDP local/private destination {target} (admin required)"
                 ));
             }
             CachedUdpTarget::Uncached => {}
@@ -213,10 +203,7 @@ pub(crate) async fn resolve_udp_target(
         None => DnsResolver::global(),
     };
     let check_candidate = |raw_addr: SocketAddr| -> Option<SocketAddr> {
-        match app {
-            Some(ctx) => ctx.security().allow_and_normalize(raw_addr),
-            None => Some(crate::net::util::normalize_local_addr(raw_addr)),
-        }
+        crate::net::acl::allow_and_normalize_outbound(raw_addr, allow_local)
     };
 
     // Standalone (`app == None`) cached fast path.
@@ -239,14 +226,14 @@ pub(crate) async fn resolve_udp_target(
         }
     }
     if let Some(ctx) = app {
-        ctx.record_acl_block(
+        ctx.record_local_access_block(
             protocol_label,
             client_addr,
-            format!("Blocked UDP target {first}"),
+            format!("Blocked non-admin UDP target {first}"),
         );
     }
     Err(anyhow!(
-        "Blocked {protocol_label} UDP destination {first} by security ACL policy"
+        "Blocked {protocol_label} UDP local/private destination {first} (admin required)"
     ))
 }
 
@@ -258,6 +245,7 @@ pub(crate) struct TcpDialContext<'a> {
     pub dial_failures: &'a AtomicU64,
     pub outgoing: &'a OutgoingConnGuard,
     pub shutdown: Option<&'a CancellationToken>,
+    pub allow_local: bool,
 }
 
 impl TcpDialContext<'_> {
@@ -311,7 +299,7 @@ async fn retry_with_fresh_dns(
     let Ok(Ok(fresh_addrs)) = fresh else {
         return None;
     };
-    let Ok(allowed) = ctx.app.security().filter_allowed_addrs(fresh_addrs) else {
+    let Ok(allowed) = crate::net::acl::filter_outbound_addrs(fresh_addrs, ctx.allow_local) else {
         return None;
     };
     if allowed == previous_addrs {
@@ -336,32 +324,19 @@ pub(crate) async fn dial_outbound_tcp(
     let dial_deadline = tokio::time::Instant::now() + ctx.timeout;
     let bind = ctx.app.outbound_bind();
 
-    if let Some(host) = target.domain_host()
-        && ctx.app.security().is_domain_blocked(host)
-    {
-        ctx.app.record_acl_block(
-            ctx.protocol_label,
-            ctx.client_addr,
-            format!("Blocked TCP domain {target}"),
-        );
-        ctx.record_failure("Outbound destination blocked by domain routing policy");
-        return Err(anyhow!(
-            "Blocked {} TCP target {target} by domain policy",
-            ctx.protocol_label
-        ));
-    }
-
-    // Fast path for IP-literal targets: skip `Vec<SocketAddr>` allocation and `filter_allowed_addrs`.
+    // Fast path for IP-literal targets: skip `Vec<SocketAddr>` allocation and `filter_outbound_addrs`.
     if let OutboundTarget::Socket(raw_addr) = target {
-        let Some(allowed) = ctx.app.security().allow_and_normalize(raw_addr) else {
-            ctx.app.record_acl_block(
+        let Some(allowed) =
+            crate::net::acl::allow_and_normalize_outbound(raw_addr, ctx.allow_local)
+        else {
+            ctx.app.record_local_access_block(
                 ctx.protocol_label,
                 ctx.client_addr,
-                format!("Blocked TCP target {target}"),
+                format!("Blocked non-admin TCP target {target}"),
             );
-            ctx.record_failure("Outbound destination blocked by security ACL policy");
+            ctx.record_failure("Outbound local/private destination requires admin privileges");
             return Err(anyhow!(
-                "Blocked {} TCP target {target}",
+                "Blocked {} TCP local/private target {target} (admin required)",
                 ctx.protocol_label
             ));
         };
@@ -415,13 +390,13 @@ pub(crate) async fn dial_outbound_tcp(
         }
     };
 
-    let target_addrs = match ctx.app.security().filter_allowed_addrs(target_addrs) {
+    let target_addrs = match crate::net::acl::filter_outbound_addrs(target_addrs, ctx.allow_local) {
         Ok(addrs) => addrs,
         Err(err) => {
-            ctx.app.record_acl_block(
+            ctx.app.record_local_access_block(
                 ctx.protocol_label,
                 ctx.client_addr,
-                format!("Blocked TCP target {target}"),
+                format!("Blocked non-admin TCP target {target}"),
             );
             ctx.record_failure(err.to_string());
             return Err(err.context(format!(
@@ -514,7 +489,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dial_outbound_tcp_enforces_acl_and_connects_when_allowed() {
+    async fn dial_outbound_tcp_enforces_admin_local_access() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accept_task = tokio::spawn(async move {
@@ -522,7 +497,6 @@ mod tests {
         });
 
         let app = Arc::new(AppContext::new());
-        app.install_outbound_acl(crate::net::acl::OutboundAcl::from_raw(true, &[]).unwrap());
         let client_addr: SocketAddr = "198.51.100.1:50000".parse().unwrap();
         let dial_failures = AtomicU64::new(0);
         let outgoing = app.metrics().track_outgoing(
@@ -532,7 +506,7 @@ mod tests {
             "Connecting",
             None,
         );
-        let ctx = TcpDialContext {
+        let non_admin_ctx = TcpDialContext {
             protocol_label: "Test",
             client_addr,
             timeout: Duration::from_secs(2),
@@ -540,15 +514,15 @@ mod tests {
             dial_failures: &dial_failures,
             outgoing: &outgoing,
             shutdown: None,
+            allow_local: false,
         };
 
-        // Private loopback target must be blocked when block_private_outbound = true.
+        // Private loopback target must be blocked for non-admin users.
         assert!(
-            dial_outbound_tcp(OutboundTarget::Socket(addr), &ctx)
+            dial_outbound_tcp(OutboundTarget::Socket(addr), &non_admin_ctx)
                 .await
                 .is_err()
         );
-        assert_eq!(app.security().acl_blocks(), 1);
         assert!(
             resolve_udp_target(
                 OutboundTarget::Socket(addr),
@@ -556,17 +530,21 @@ mod tests {
                 "Test",
                 client_addr,
                 Some(app.as_ref()),
+                false,
             )
             .await
             .is_err()
         );
 
-        // Permitting private targets allows the TCP dial and UDP resolution to succeed.
-        app.install_outbound_acl(crate::net::acl::OutboundAcl::from_raw(false, &[]).unwrap());
-        let stream = dial_outbound_tcp(OutboundTarget::Socket(addr), &ctx)
+        // Admin users (`allow_local = true`) can reach local services via TCP and UDP.
+        let admin_ctx = TcpDialContext {
+            allow_local: true,
+            ..non_admin_ctx
+        };
+        let stream = dial_outbound_tcp(OutboundTarget::Socket(addr), &admin_ctx)
             .await
             .unwrap()
-            .expect("allowed TCP target should connect");
+            .expect("admin TCP target should connect");
         assert_eq!(stream.peer_addr().unwrap(), addr);
         let udp_resolved = resolve_udp_target(
             OutboundTarget::Socket(addr),
@@ -574,6 +552,7 @@ mod tests {
             "Test",
             client_addr,
             Some(app.as_ref()),
+            true,
         )
         .await
         .unwrap();

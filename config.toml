@@ -1,7 +1,8 @@
 # iWay server configuration template
 # Pre-flight validate before starting or reloading:
 #   iway --check config.toml
-# Hot-reload users, TLS certs, fallback_addr, [security] rules, and monitor auth/theme/refresh on Unix:
+# Hot-reload users (including admin role & limits), TLS certs, fallback_addr, [outbound] bindings,
+# and monitor theme/refresh on Unix:
 #   kill -HUP <pid>
 
 [trojan]
@@ -15,6 +16,7 @@ key_path = "server.key"
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "password1"
+# admin = true # Default false; admin users can access loopback, local-host hairpinning, and private LAN targets (e.g. Monitor on 127.0.0.1:9090)
 # max_connections = 64 # Optional per-user concurrent connection limit (hot-reloadable)
 # max_bytes_per_sec = 20971520 # Optional per-user aggregate bandwidth cap in bytes/s (min 1024; hot-reloadable)
 
@@ -33,6 +35,7 @@ key_path = "server.key"
 [[tuic.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "password1"
+# admin = true # Default false; admin users can access loopback, local-host hairpinning, and private LAN targets (e.g. Monitor on 127.0.0.1:9090)
 # max_connections = 64 # Optional per-user concurrent connection limit (hot-reloadable)
 # max_bytes_per_sec = 20971520 # Optional per-user aggregate bandwidth cap in bytes/s (min 1024; hot-reloadable)
 
@@ -62,10 +65,9 @@ shutdown_grace_period = 5
 
 [monitor]
 # Requires the default `monitor` Cargo feature (disabled when built with `--no-default-features`).
+# Keep listen_addr bound to 127.0.0.1 and access via an `admin = true` proxy user (or SSH tunnel).
 enabled = false
 listen_addr = "127.0.0.1:9090"
-# auth_token = "replace-with-strong-token" # Hot-reloadable; supports Bearer and Basic auth
-# allowed_hosts = ["monitor.example.com"] # Optional hot-reloadable Host allowlist (loopback always allowed) for reverse proxies without auth_token
 refresh_interval_ms = 1000 # Hot-reloadable (100..=3600000 ms)
 max_clients = 16 # 1..=4096
 # Default dashboard theme (hot-reloadable; also switchable live in the browser UI):
@@ -73,21 +75,11 @@ max_clients = 16 # 1..=4096
 # theme = "midnight"
 
 [security]
-# All [security] fields are hot-reloadable via SIGHUP.
-auto_ban_enabled = true
-max_failures = 20 # 1..=10000
-window_secs = 300 # 1..=2592000 (30d)
-ban_duration_secs = 900 # 1..=31536000 (365d)
-# whitelist = ["127.0.0.1", "::1"] # Loopback is also implicitly exempt from auto-ban
+# Hot-reloadable via SIGHUP.
 cert_check_interval_secs = 60 # 1..=2592000 (30d)
-block_private_outbound = true # Blocks SSRF to loopback/private/link-local/IMDS IPs by default; allow specific LAN ranges via [outbound].direct_cidrs
-# blocked_outbound_cidrs = ["169.254.169.254/32"]
 
 [outbound]
 # All [outbound] fields are optional and hot-reloadable via SIGHUP.
 # bind_v4 = "203.0.113.10" # Optional source IPv4 for outbound TCP & UDP sockets
 # bind_v6 = "2001:db8::10" # Optional source IPv6 for outbound TCP & UDP sockets
 # bind_interface = "eth0" # Optional Linux SO_BINDTODEVICE / macOS IP_BOUND_IF outbound interface
-# blocked_domains = ["ads.example.com", "*.tracking.example"] # Exact or suffix (*.domain) blocks checked before DNS
-# direct_domains = ["allow.tracking.example"] # Explicit domain allow overrides before blocked_domains
-# direct_cidrs = ["198.51.100.0/24"] # Explicit CIDR allow overrides before block_private_outbound/blocked_outbound_cidrs

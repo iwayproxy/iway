@@ -1,4 +1,3 @@
-mod auth;
 mod dashboard;
 mod prometheus;
 mod routes;
@@ -8,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Error, Result, bail};
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -20,7 +19,6 @@ use crate::runtime::AppContext;
 use crate::updater::UpdateManager;
 
 use super::ServerStatus;
-use auth::{AuthRateLimiter, MonitorAuthToken};
 use routes::build_router;
 
 #[derive(Clone)]
@@ -28,11 +26,8 @@ struct MonitorState {
     app: Arc<AppContext>,
     updater: Arc<UpdateManager>,
     tx: broadcast::Sender<Arc<str>>,
-    auth_token: Arc<ArcSwapOption<MonitorAuthToken>>,
-    allowed_hosts: Arc<ArcSwap<Vec<String>>>,
-    auth_rate: Arc<AuthRateLimiter>,
     sse_slots: Arc<Semaphore>,
-    sse_revocation: Arc<ArcSwap<CancellationToken>>,
+    shutdown: CancellationToken,
     default_theme: Arc<ArcSwap<String>>,
 }
 
@@ -41,8 +36,6 @@ pub struct MonitorServer {
     listen_addr: SocketAddr,
     allow_reuse_port: bool,
     updater: Arc<UpdateManager>,
-    auth_token: Arc<ArcSwapOption<MonitorAuthToken>>,
-    allowed_hosts: Arc<ArcSwap<Vec<String>>>,
     default_theme: Arc<ArcSwap<String>>,
     refresh_interval: Duration,
     refresh_interval_tx: watch::Sender<Duration>,
@@ -52,7 +45,6 @@ pub struct MonitorServer {
     status: ServerStatus,
     app: Arc<AppContext>,
     shutdown: CancellationToken,
-    sse_revocation: Arc<ArcSwap<CancellationToken>>,
     sampler_task: Option<JoinHandle<()>>,
     server_task: Option<JoinHandle<Result<(), Error>>>,
 }
@@ -71,15 +63,9 @@ impl MonitorServer {
             .parse()
             .with_context(|| "Failed to parse [monitor].listen_addr")?;
 
-        let auth_token =
-            Arc::new(ArcSwapOption::new(monitor.auth_token().map(|token| {
-                Arc::new(MonitorAuthToken::from_bytes(token.as_bytes()))
-            })));
-
         app.metrics()
             .register_server("Monitor", &listen_addr.to_string(), "Initializing");
 
-        let sse_revocation = Arc::new(ArcSwap::from_pointee(shutdown.child_token()));
         let refresh_interval = monitor.refresh_interval();
         let (refresh_interval_tx, _) = watch::channel(refresh_interval);
         let updater = updater.unwrap_or_else(|| Arc::new(UpdateManager::new(None, None)));
@@ -89,8 +75,6 @@ impl MonitorServer {
             listen_addr,
             allow_reuse_port,
             updater,
-            auth_token,
-            allowed_hosts: Arc::new(ArcSwap::from_pointee(monitor.allowed_hosts().to_vec())),
             default_theme: Arc::new(ArcSwap::from_pointee(monitor.theme().to_string())),
             refresh_interval,
             refresh_interval_tx,
@@ -100,7 +84,6 @@ impl MonitorServer {
             status: ServerStatus::Initializing(Instant::now()),
             app,
             shutdown,
-            sse_revocation,
             sampler_task: None,
             server_task: None,
         })
@@ -141,9 +124,9 @@ impl MonitorServer {
     pub(super) async fn init(&mut self) -> Result<Instant, Error> {
         let instant = Instant::now();
 
-        if !self.listen_addr.ip().is_loopback() && self.auth_token.load().is_none() {
+        if !self.listen_addr.ip().is_loopback() {
             warn!(
-                "[Monitor] Binding to non-loopback address {} without auth_token; consider setting [monitor].auth_token",
+                "[Monitor] Binding to non-loopback address {}; Monitor has no built-in auth — keep listen_addr on 127.0.0.1 and access via an admin user or SSH tunnel",
                 self.listen_addr
             );
         }
@@ -180,11 +163,8 @@ impl MonitorServer {
             app: Arc::clone(&self.app),
             updater: Arc::clone(&self.updater),
             tx: tx.clone(),
-            auth_token: Arc::clone(&self.auth_token),
-            allowed_hosts: Arc::clone(&self.allowed_hosts),
-            auth_rate: Arc::new(AuthRateLimiter::new()),
             sse_slots: Arc::new(Semaphore::new(self.max_clients.max(1))),
-            sse_revocation: Arc::clone(&self.sse_revocation),
+            shutdown: self.shutdown.clone(),
             default_theme: Arc::clone(&self.default_theme),
         };
 
@@ -207,15 +187,12 @@ impl MonitorServer {
         };
 
         self.server_task = Some(tokio::spawn(async move {
-            axum::serve(
-                bounded_listener,
-                app.into_make_service_with_connect_info::<MonitorPeerAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                shutdown.cancelled().await;
-            })
-            .await
-            .context("Monitor HTTP server error")
+            axum::serve(bounded_listener, app.into_make_service())
+                .with_graceful_shutdown(async move {
+                    shutdown.cancelled().await;
+                })
+                .await
+                .context("Monitor HTTP server error")
         }));
 
         self.status = ServerStatus::Running(instant);
@@ -269,38 +246,19 @@ impl MonitorServer {
         config.monitor().validate_runtime_fields()?;
         let monitor = config.monitor();
         Ok(StagedMonitorReload {
-            auth_token: monitor
-                .auth_token()
-                .map(|token| Arc::new(MonitorAuthToken::from_bytes(token.as_bytes()))),
-            allowed_hosts: monitor.allowed_hosts().to_vec(),
             theme: monitor.theme().to_string(),
             refresh_interval: monitor.refresh_interval(),
         })
     }
 
     pub(super) fn commit_reload(&mut self, staged: StagedMonitorReload) {
-        let prev_token = self.auth_token.swap(staged.auth_token.clone());
-        let token_changed = match (prev_token.as_deref(), staged.auth_token.as_deref()) {
-            (Some(a), Some(b)) => !a.ct_eq_token(b),
-            (None, None) => false,
-            _ => true,
-        };
-        if token_changed {
-            // Revoke all active SSE streams immediately so clients holding an old or
-            // unauthenticated session must re-authenticate with the updated token.
-            let old_revocation = self
-                .sse_revocation
-                .swap(Arc::new(self.shutdown.child_token()));
-            old_revocation.cancel();
-        }
-        self.allowed_hosts.store(Arc::new(staged.allowed_hosts));
         self.default_theme.store(Arc::new(staged.theme.clone()));
         if staged.refresh_interval != self.refresh_interval {
             self.refresh_interval = staged.refresh_interval;
             let _ = self.refresh_interval_tx.send(staged.refresh_interval);
         }
         info!(
-            "[Monitor] Hot-reloaded auth token, theme ({}), and refresh_interval ({:?})",
+            "[Monitor] Hot-reloaded theme ({}) and refresh_interval ({:?})",
             staged.theme, self.refresh_interval
         );
     }
@@ -309,21 +267,10 @@ impl MonitorServer {
 /// Bounded `TcpListener` wrapper for `axum::serve` that caps concurrent HTTP connections,
 /// enforces an initial HTTP header read deadline (15s) to neutralize Slowloris probes, and
 /// enforces an idle keep-alive timeout (30s, refreshed on read/write progress so 15s SSE
-/// keep-alives remain open) so unauthenticated keep-alive sockets cannot exhaust permits.
+/// keep-alives remain open) so idle keep-alive sockets cannot exhaust permits.
 const MONITOR_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MONITOR_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MONITOR_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct MonitorPeerAddr(pub(super) SocketAddr);
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, BoundedMonitorListener>>
-    for MonitorPeerAddr
-{
-    fn connect_info(stream: axum::serve::IncomingStream<'_, BoundedMonitorListener>) -> Self {
-        Self(*stream.remote_addr())
-    }
-}
 
 struct BoundedMonitorListener {
     inner: TcpListener,
@@ -553,15 +500,12 @@ impl axum::serve::Listener for BoundedMonitorListener {
 }
 
 pub(super) struct StagedMonitorReload {
-    auth_token: Option<Arc<MonitorAuthToken>>,
-    allowed_hosts: Vec<String>,
     theme: String,
     refresh_interval: Duration,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::auth::MONITOR_AUTH_MAX_FAILURES;
     use super::prometheus::render_prometheus_metrics;
     use super::*;
     use crate::metrics::ClientEventKind;
@@ -575,7 +519,7 @@ mod tests {
     }
 
     impl TestMonitor {
-        async fn spawn(app: Arc<AppContext>, auth_token: Option<&[u8]>) -> Self {
+        async fn spawn(app: Arc<AppContext>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let shutdown = CancellationToken::new();
@@ -584,27 +528,19 @@ mod tests {
                 app,
                 updater: Arc::new(UpdateManager::new(None, None)),
                 tx,
-                auth_token: Arc::new(ArcSwapOption::new(
-                    auth_token.map(|t| Arc::new(MonitorAuthToken::from_bytes(t))),
-                )),
-                allowed_hosts: Arc::new(ArcSwap::from_pointee(Vec::new())),
-                auth_rate: Arc::new(AuthRateLimiter::new()),
                 sse_slots: Arc::new(Semaphore::new(4)),
-                sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
+                shutdown: shutdown.clone(),
                 default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
             };
             let server_shutdown = shutdown.clone();
             let task = tokio::spawn(async move {
                 let app = build_router(state);
-                axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(async move {
-                    server_shutdown.cancelled().await;
-                })
-                .await
-                .unwrap();
+                axum::serve(listener, app.into_make_service())
+                    .with_graceful_shutdown(async move {
+                        server_shutdown.cancelled().await;
+                    })
+                    .await
+                    .unwrap();
             });
             Self {
                 addr,
@@ -649,7 +585,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn monitor_server_serves_dashboard_status_and_enforces_auth() {
+    async fn monitor_server_serves_dashboard_status_history_and_update_apis() {
         let app = Arc::new(AppContext::new());
         let metrics = app.metrics();
         metrics.register_server("TUIC v5", "[::]:443", "Running");
@@ -675,22 +611,15 @@ mod tests {
             "198.51.100.99:40002".parse().unwrap(),
             "TLS handshake timed out",
         );
-        let mon = TestMonitor::spawn(Arc::clone(&app), Some(b"secret123")).await;
-        let auth = "Host: localhost\r\nAuthorization: Bearer secret123\r\n";
+        let mon = TestMonitor::spawn(Arc::clone(&app)).await;
+        let host = "Host: localhost\r\n";
 
-        let unauth_resp = mon.get("/api/status", "Host: localhost\r\n").await;
-        assert!(unauth_resp.starts_with("HTTP/1.1 401"));
-        assert!(
-            unauth_resp
-                .to_ascii_lowercase()
-                .contains("www-authenticate: basic")
-        );
-
-        let health_resp = mon.get("/healthz", auth).await;
+        let health_resp = mon.get("/healthz", host).await;
         assert!(health_resp.starts_with("HTTP/1.1 200"));
         assert!(health_resp.contains("\"status\":\"ok\""));
+        assert!(health_resp.contains("frame-ancestors 'none'"));
 
-        let ok_resp = mon.get("/api/status", auth).await;
+        let ok_resp = mon.get("/api/status", host).await;
         assert!(ok_resp.starts_with("HTTP/1.1 200"));
         assert!(ok_resp.contains("\"TUIC v5\""));
         assert!(ok_resp.contains("192.0.2.55:50000"));
@@ -701,120 +630,26 @@ mod tests {
         assert!(ok_resp.contains("Invalid authentication token"));
         assert!(ok_resp.contains("TLS handshake timed out"));
 
-        let hist_resp = mon.get("/api/history?range=24h", auth).await;
+        let hist_resp = mon.get("/api/history?range=24h", host).await;
         assert!(hist_resp.starts_with("HTTP/1.1 200"));
         assert!(hist_resp.contains("\"range\":\"24h\""));
         assert!(hist_resp.contains("\"window_secs\":86400"));
 
-        let ban_resp = mon
-            .post_json(
-                "/api/security/ban",
-                auth,
-                r#"{"ip":"198.51.100.99","duration_secs":600}"#,
-            )
-            .await;
-        assert!(ban_resp.starts_with("HTTP/1.1 200"));
-        assert!(
-            app.security()
-                .is_ip_banned("198.51.100.99".parse().unwrap())
-        );
-
-        let unban_resp = mon
-            .post_json("/api/security/unban", auth, r#"{"ip":"198.51.100.99"}"#)
-            .await;
-        assert!(unban_resp.starts_with("HTTP/1.1 200"));
-        assert!(
-            !app.security()
-                .is_ip_banned("198.51.100.99".parse().unwrap())
-        );
-
-        let html_resp = mon.get("/", auth).await;
+        let html_resp = mon.get("/", host).await;
         assert!(html_resp.starts_with("HTTP/1.1 200"));
         assert!(html_resp.contains("iWay Runtime Monitor"));
         assert!(html_resp.contains("id=\"update-btn\""));
 
-        let unauth_update = mon.get("/api/update/status", "Host: localhost\r\n").await;
-        assert!(unauth_update.starts_with("HTTP/1.1 401"));
-
-        let update_status = mon.get("/api/update/status", auth).await;
+        let update_status = mon.get("/api/update/status", host).await;
         assert!(update_status.starts_with("HTTP/1.1 200"));
         assert!(update_status.contains(crate::VERSION));
         assert!(update_status.contains(crate::BUILD_TARGET));
         assert!(update_status.contains("\"phase\":\"idle\""));
 
-        let apply_without_handoff = mon.post_json("/api/update/apply", auth, "{}").await;
+        let apply_without_handoff = mon.post_json("/api/update/apply", host, "{}").await;
         assert!(apply_without_handoff.starts_with("HTTP/1.1 400"));
 
         mon.stop().await;
-    }
-
-    #[tokio::test]
-    async fn monitor_auth_rate_limits_repeated_failures() {
-        let mon = TestMonitor::spawn(Arc::new(AppContext::new()), Some(b"real-secret")).await;
-
-        for _ in 0..MONITOR_AUTH_MAX_FAILURES {
-            let resp = mon
-                .get(
-                    "/api/status",
-                    "Host: localhost\r\nAuthorization: Bearer wrong\r\n",
-                )
-                .await;
-            assert!(resp.starts_with("HTTP/1.1 401"));
-        }
-
-        let resp = mon
-            .get(
-                "/api/status",
-                "Host: localhost\r\nAuthorization: Bearer real-secret\r\n",
-            )
-            .await;
-        assert!(resp.starts_with("HTTP/1.1 429"));
-        assert!(resp.to_ascii_lowercase().contains("retry-after:"));
-
-        mon.stop().await;
-    }
-
-    #[tokio::test]
-    async fn monitor_allows_reverse_proxy_host_and_blocks_cross_origin_post() {
-        // Loopback monitor without `auth_token` must work behind reverse proxies (e.g. Nginx,
-        // Caddy, Cloudflare Tunnel) that forward custom `Host` headers and terminate auth.
-        let unauth = TestMonitor::spawn(Arc::new(AppContext::new()), None).await;
-        let r1 = unauth
-            .get("/api/status", "Host: monitor.example.com\r\n")
-            .await;
-        assert!(
-            r1.starts_with("HTTP/1.1 200"),
-            "reverse-proxy Host header must succeed without auth_token: {r1}"
-        );
-
-        let body = r#"{"ip":"198.51.100.1","duration_secs":60}"#;
-        let r2 = unauth
-            .post_json(
-                "/api/security/ban",
-                "Host: monitor.example.com\r\nOrigin: https://monitor.example.com\r\nSec-Fetch-Site: same-origin\r\n",
-                body,
-            )
-            .await;
-        assert!(r2.starts_with("HTTP/1.1 200"), "expected 200, got {r2}");
-
-        let r3 = unauth
-            .post_json(
-                "/api/security/ban",
-                "Host: monitor.example.com\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n",
-                body,
-            )
-            .await;
-        assert!(r3.starts_with("HTTP/1.1 403"), "expected 403, got {r3}");
-        assert!(r3.to_ascii_lowercase().contains("connection: close"));
-        unauth.stop().await;
-
-        let authed = TestMonitor::spawn(Arc::new(AppContext::new()), Some(b"proxy-secret")).await;
-        let r_unauth = authed
-            .get("/api/status", "Host: monitor.example.com\r\n")
-            .await;
-        assert!(r_unauth.starts_with("HTTP/1.1 401"));
-        assert!(r_unauth.to_ascii_lowercase().contains("connection: close"));
-        authed.stop().await;
     }
 
     #[tokio::test]
@@ -876,11 +711,11 @@ theme = "nord"
     }
 
     #[tokio::test]
-    async fn monitor_healthz_degraded_and_invalid_security_ip_returns_400() {
+    async fn monitor_healthz_degraded_returns_503() {
         let app = Arc::new(AppContext::new());
         app.metrics()
             .register_server("TUIC v5", "[::]:443", "Stopped");
-        let mon = TestMonitor::spawn(Arc::clone(&app), None).await;
+        let mon = TestMonitor::spawn(Arc::clone(&app)).await;
         let host = format!("Host: 127.0.0.1:{}\r\n", mon.addr.port());
 
         let health = mon.get("/healthz", &host).await;
@@ -890,55 +725,32 @@ theme = "nord"
         );
         assert!(health.contains("\"status\":\"degraded\""));
 
-        let bad_ban = mon
-            .post_json("/api/security/ban", &host, r#"{"ip":"not-an-ip"}"#)
-            .await;
-        assert!(
-            bad_ban.starts_with("HTTP/1.1 400"),
-            "expected 400, got {bad_ban}"
-        );
-
-        let bad_unban = mon
-            .post_json("/api/security/unban", &host, r#"{"ip":"999.999.1.1"}"#)
-            .await;
-        assert!(
-            bad_unban.starts_with("HTTP/1.1 400"),
-            "expected 400, got {bad_unban}"
-        );
-
         mon.stop().await;
     }
 
     #[tokio::test]
-    async fn monitor_sse_streams_events_caps_clients_and_revokes_on_reload() {
+    async fn monitor_sse_streams_events_caps_clients_and_closes_on_shutdown() {
         let app = Arc::new(AppContext::new());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let shutdown = CancellationToken::new();
         let (tx, _rx) = broadcast::channel::<Arc<str>>(8);
-        let sse_revocation = Arc::new(ArcSwap::from_pointee(shutdown.child_token()));
         let state = MonitorState {
             app,
             updater: Arc::new(UpdateManager::new(None, None)),
             tx: tx.clone(),
-            auth_token: Arc::new(ArcSwapOption::new(None)),
-            allowed_hosts: Arc::new(ArcSwap::from_pointee(Vec::new())),
-            auth_rate: Arc::new(AuthRateLimiter::new()),
             sse_slots: Arc::new(Semaphore::new(1)),
-            sse_revocation: Arc::clone(&sse_revocation),
+            shutdown: shutdown.clone(),
             default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
         };
         let server_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                server_shutdown.cancelled().await;
-            })
-            .await
-            .unwrap();
+            axum::serve(listener, build_router(state).into_make_service())
+                .with_graceful_shutdown(async move {
+                    server_shutdown.cancelled().await;
+                })
+                .await
+                .unwrap();
         });
 
         let mut sse1 = TcpStream::connect(addr).await.unwrap();
@@ -1003,16 +815,14 @@ theme = "nord"
         }
         assert!(String::from_utf8_lossy(&tick_buf).contains(r#"{"tick":1}"#));
 
-        // Revoking SSE token (as auth_token hot-reload does) must terminate the active stream.
-        let prev = sse_revocation.swap(Arc::new(shutdown.child_token()));
-        prev.cancel();
+        // Cancelling shutdown token must terminate the active SSE stream cleanly.
+        shutdown.cancel();
         let mut drained = Vec::new();
         tokio::time::timeout(Duration::from_secs(2), sse1.read_to_end(&mut drained))
             .await
-            .expect("SSE stream must close promptly on revocation")
+            .expect("SSE stream must close promptly on shutdown")
             .unwrap();
 
-        shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
             .unwrap()
@@ -1075,78 +885,5 @@ theme = "nord"
         .expect("write stall timeout did not fire")
         .unwrap_err();
         assert_eq!(write_err.kind(), std::io::ErrorKind::TimedOut);
-    }
-
-    #[tokio::test]
-    async fn monitor_enforces_allowed_hosts_and_rejects_same_site_csrf() {
-        let app = Arc::new(AppContext::new());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let shutdown = CancellationToken::new();
-        let (tx, _rx) = broadcast::channel::<Arc<str>>(8);
-        let state = MonitorState {
-            app,
-            updater: Arc::new(UpdateManager::new(None, None)),
-            tx,
-            auth_token: Arc::new(ArcSwapOption::new(None)),
-            allowed_hosts: Arc::new(ArcSwap::from_pointee(vec![
-                "monitor.example.com".to_string(),
-            ])),
-            auth_rate: Arc::new(AuthRateLimiter::new()),
-            sse_slots: Arc::new(Semaphore::new(4)),
-            sse_revocation: Arc::new(ArcSwap::from_pointee(shutdown.child_token())),
-            default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
-        };
-        let server_shutdown = shutdown.clone();
-        let task = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                server_shutdown.cancelled().await;
-            })
-            .await
-            .unwrap();
-        });
-
-        let send = |req: String| async move {
-            let mut s = TcpStream::connect(addr).await.unwrap();
-            s.write_all(req.as_bytes()).await.unwrap();
-            let mut resp = String::new();
-            tokio::time::timeout(Duration::from_secs(2), s.read_to_string(&mut resp))
-                .await
-                .unwrap()
-                .unwrap();
-            resp
-        };
-
-        // Allowed configured reverse-proxy host succeeds.
-        let ok = send(
-            "GET /api/status HTTP/1.1\r\nHost: monitor.example.com\r\nConnection: close\r\n\r\n"
-                .to_string(),
-        )
-        .await;
-        assert!(ok.starts_with("HTTP/1.1 200"), "got: {ok}");
-        assert!(ok.contains("frame-ancestors 'none'"));
-
-        // Unlisted DNS-rebound Host is rejected with 403.
-        let rebound = send(
-            "GET /api/status HTTP/1.1\r\nHost: evil.rebind.example\r\nConnection: close\r\n\r\n"
-                .to_string(),
-        )
-        .await;
-        assert!(rebound.starts_with("HTTP/1.1 403"), "got: {rebound}");
-
-        // `Sec-Fetch-Site: same-site` on mutating POST is rejected (403) even with matching Host.
-        let same_site = send(
-            "POST /api/security/ban HTTP/1.1\r\nHost: monitor.example.com\r\nSec-Fetch-Site: same-site\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"ip\":\"198.51.100.1\"}"
-                .to_string(),
-        )
-        .await;
-        assert!(same_site.starts_with("HTTP/1.1 403"), "got: {same_site}");
-
-        shutdown.cancel();
-        task.await.unwrap();
     }
 }

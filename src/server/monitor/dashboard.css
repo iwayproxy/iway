@@ -832,16 +832,6 @@ svg.spark {
   color: var(--rose);
 }
 
-.health-pill.clickable {
-  cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
-}
-
-.health-pill.clickable:hover {
-  border-color: var(--cyan);
-  background: var(--surface-hover);
-}
-
 .cert-list {
   display: flex;
   flex-direction: column;
@@ -1258,24 +1248,6 @@ table.conn th.sorted {
 .act-btn:hover {
   border-color: var(--cyan);
   color: var(--text);
-}
-
-.act-btn.danger {
-  color: var(--rose);
-}
-
-.act-btn.danger:hover {
-  border-color: var(--rose);
-  background: var(--pill-err-bg);
-}
-
-.act-btn.ok {
-  color: var(--green);
-}
-
-.act-btn.ok:hover {
-  border-color: var(--green);
-  background: var(--pill-ok-bg);
 }
 
 table.conn td {
@@ -1810,17 +1782,6 @@ table.conn tbody tr.selected .copy-btn,
 :root[data-theme="mono"] .act-btn:hover {
   border-color: #18181b;
   color: #111113;
-}
-
-:root[data-theme="mono"] .act-btn.danger {
-  color: #18181b;
-  border-color: #a1a1aa;
-}
-
-:root[data-theme="mono"] .act-btn.danger:hover {
-  background: #18181b;
-  border-color: #18181b;
-  color: #ffffff;
 }
 
 :root[data-theme="mono"] .hold-pill {

@@ -119,13 +119,14 @@ impl TrojanConnectionProcessor {
         shutdown: CancellationToken,
     ) -> Result<()> {
         let mut prefixed = PrefixedStream::new(initial_plaintext, tcp_stream, peer_closed);
-        let Some((trojan_request, mut initial_payload, _user_guard)) = self
+        let Some((trojan_request, mut initial_payload, _user_guard, is_admin)) = self
             .read_request_or_fallback(&mut prefixed, &context, &shutdown)
             .await?
         else {
             return Ok(());
         };
         let user_stats = _user_guard.as_ref().map(|g| Arc::clone(g.stats()));
+        let allow_local = is_admin;
 
         match trojan_request.command {
             CommandType::Connect => {
@@ -143,6 +144,7 @@ impl TrojanConnectionProcessor {
                     &initial_payload,
                     &context,
                     user_init.as_deref(),
+                    allow_local,
                     &shutdown,
                     |mut server_stream, outgoing| async move {
                         crate::net::relay::relay_tcp_zero_copy_ktls(
@@ -172,8 +174,15 @@ impl TrojanConnectionProcessor {
                 .await
             }
             CommandType::UdpAssociate => {
-                self.handle_udp_associate(prefixed, initial_payload, &context, user_stats, shutdown)
-                    .await
+                self.handle_udp_associate(
+                    prefixed,
+                    initial_payload,
+                    &context,
+                    user_stats,
+                    allow_local,
+                    shutdown,
+                )
+                .await
             }
         }
     }
@@ -189,13 +198,14 @@ impl TrojanConnectionProcessor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let Some((trojan_request, initial_payload, _user_guard)) = self
+        let Some((trojan_request, initial_payload, _user_guard, is_admin)) = self
             .read_request_or_fallback(&mut stream, &context, &shutdown)
             .await?
         else {
             return Ok(());
         };
         let user_stats = _user_guard.as_ref().map(|g| Arc::clone(g.stats()));
+        let allow_local = is_admin;
 
         match trojan_request.command {
             CommandType::Connect => {
@@ -207,6 +217,7 @@ impl TrojanConnectionProcessor {
                     &initial_payload,
                     &context,
                     user_init.as_deref(),
+                    allow_local,
                     &shutdown,
                     |server_stream, outgoing| async move {
                         let counted_upstream =
@@ -220,8 +231,15 @@ impl TrojanConnectionProcessor {
                 .await
             }
             CommandType::UdpAssociate => {
-                self.handle_udp_associate(stream, initial_payload, &context, user_stats, shutdown)
-                    .await
+                self.handle_udp_associate(
+                    stream,
+                    initial_payload,
+                    &context,
+                    user_stats,
+                    allow_local,
+                    shutdown,
+                )
+                .await
             }
         }
     }
@@ -236,13 +254,14 @@ impl TrojanConnectionProcessor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let Some((trojan_request, initial_payload, _user_guard)) = self
+        let Some((trojan_request, initial_payload, _user_guard, is_admin)) = self
             .read_request_or_fallback(&mut stream, &context, &shutdown)
             .await?
         else {
             return Ok(());
         };
         let user_stats = _user_guard.as_ref().map(|g| Arc::clone(g.stats()));
+        let allow_local = is_admin;
 
         match trojan_request.command {
             CommandType::Connect => {
@@ -254,6 +273,7 @@ impl TrojanConnectionProcessor {
                     &initial_payload,
                     &context,
                     user_init.as_deref(),
+                    allow_local,
                     &shutdown,
                     |server_stream, outgoing| async move {
                         let counted_upstream =
@@ -266,8 +286,15 @@ impl TrojanConnectionProcessor {
                 .await
             }
             CommandType::UdpAssociate => {
-                self.handle_udp_associate(stream, initial_payload, &context, user_stats, shutdown)
-                    .await
+                self.handle_udp_associate(
+                    stream,
+                    initial_payload,
+                    &context,
+                    user_stats,
+                    allow_local,
+                    shutdown,
+                )
+                .await
             }
         }
     }
@@ -278,6 +305,7 @@ impl TrojanConnectionProcessor {
         initial_payload: Vec<u8>,
         context: &RuntimeContext,
         user: Option<Arc<UserStats>>,
+        allow_local: bool,
         shutdown: CancellationToken,
     ) -> Result<()>
     where
@@ -294,6 +322,7 @@ impl TrojanConnectionProcessor {
                 client_addr: context.client_addr,
                 incoming: context.incoming.clone(),
                 user,
+                allow_local,
             },
         )
         .await
@@ -304,18 +333,18 @@ impl TrojanConnectionProcessor {
         stream: &mut S,
         context: &Arc<RuntimeContext>,
         shutdown: &CancellationToken,
-    ) -> Result<Option<(TrojanRequest, Vec<u8>, Option<UserConnGuard>)>>
+    ) -> Result<Option<(TrojanRequest, Vec<u8>, Option<UserConnGuard>, bool)>>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let mut matched_user: Option<Arc<str>> = None;
+        let mut matched_user: Option<(Arc<str>, bool)> = None;
         let Some(read_result) = run_cancellable(
             Some(shutdown),
             tokio::time::timeout(
                 self.request_timeout,
                 TrojanRequest::read_from_with_verifier(&mut *stream, |hash| {
-                    if let Some(uid) = self.auth.authenticate_hash_bytes(hash) {
-                        matched_user = Some(uid);
+                    if let Some((uid, is_admin)) = self.auth.authenticate_hash_bytes(hash) {
+                        matched_user = Some((uid, is_admin));
                         true
                     } else {
                         false
@@ -351,7 +380,7 @@ impl TrojanConnectionProcessor {
                 request,
                 initial_payload,
             })) => {
-                let user_guard = if let Some(uid) = matched_user.as_deref() {
+                let (user_guard, is_admin) = if let Some((uid, is_admin)) = matched_user.as_ref() {
                     let Some(guard) = self
                         .app
                         .metrics()
@@ -365,9 +394,9 @@ impl TrojanConnectionProcessor {
                         );
                         bail!("Trojan user {uid} reached max_connections limit");
                     };
-                    Some(guard)
+                    (Some(guard), *is_admin)
                 } else {
-                    None
+                    (None, false)
                 };
                 self.app
                     .metrics()
@@ -379,7 +408,7 @@ impl TrojanConnectionProcessor {
                 if let Some(incoming) = &context.incoming {
                     incoming.set_state("Active");
                 }
-                Ok(Some((request, initial_payload, user_guard)))
+                Ok(Some((request, initial_payload, user_guard, is_admin)))
             }
             Ok(Err(error)) if is_peer_abort_error(&error) => {
                 tracing::debug!(
@@ -497,6 +526,7 @@ impl TrojanConnectionProcessor {
         initial_payload: &[u8],
         context: &RuntimeContext,
         user: Option<&crate::metrics::UserStats>,
+        allow_local: bool,
         shutdown: &CancellationToken,
     ) -> Result<Option<(TcpStream, OutgoingConnGuard, ActiveGuard)>> {
         let outgoing =
@@ -516,6 +546,7 @@ impl TrojanConnectionProcessor {
             dial_failures: &self.app.metrics().trojan.tcp_dial_failures,
             outgoing: &outgoing,
             shutdown: Some(shutdown),
+            allow_local,
         };
         let Some(mut server_stream) =
             dial_outbound_tcp(OutboundTarget::from_trojan(&request.address), &dial_ctx).await?
@@ -556,12 +587,14 @@ impl TrojanConnectionProcessor {
         Ok(Some((server_stream, outgoing, relay_guard)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_connect_relay<F, Fut>(
         &self,
         request: &TrojanRequest,
         initial_payload: &[u8],
         context: &RuntimeContext,
         user: Option<&crate::metrics::UserStats>,
+        allow_local: bool,
         shutdown: &CancellationToken,
         relay: F,
     ) -> Result<()>
@@ -570,7 +603,14 @@ impl TrojanConnectionProcessor {
         Fut: std::future::Future<Output = Result<()>>,
     {
         let Some((server_stream, outgoing, _relay_guard)) = self
-            .prepare_connect_relay(request, initial_payload, context, user, shutdown)
+            .prepare_connect_relay(
+                request,
+                initial_payload,
+                context,
+                user,
+                allow_local,
+                shutdown,
+            )
             .await?
         else {
             return Ok(());
@@ -738,9 +778,11 @@ mod tests {
         let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy_listener.local_addr().unwrap();
 
-        let auth = Arc::new(TrojanAuthenticationManager::new(vec![
-            "ktls-secret".to_string(),
-        ]));
+        let auth = Arc::new(TrojanAuthenticationManager::from_user_secrets(vec![(
+            "ktls-admin".to_string(),
+            zeroize::Zeroizing::new("ktls-secret".to_string()),
+            true,
+        )]));
         let app = Arc::new(AppContext::new());
         let metrics = Arc::clone(app.metrics());
         let processor = TrojanConnectionProcessor::new(auth, app);
@@ -860,9 +902,11 @@ mod tests {
             let _ = sock.read(&mut buf).await;
         });
 
-        let auth = Arc::new(TrojanAuthenticationManager::new(vec![
-            "abort-secret".to_string(),
-        ]));
+        let auth = Arc::new(TrojanAuthenticationManager::from_user_secrets(vec![(
+            "abort-admin".to_string(),
+            zeroize::Zeroizing::new("abort-secret".to_string()),
+            true,
+        )]));
         let app = Arc::new(AppContext::new());
         let metrics = Arc::clone(app.metrics());
         let processor = TrojanConnectionProcessor::new(auth, app);

@@ -17,6 +17,7 @@ const RATE_LIMIT_MAX_SLEEP: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UserLimits {
+    pub admin: bool,
     pub max_connections: Option<usize>,
     pub max_bytes_per_sec: Option<u64>,
 }
@@ -24,6 +25,7 @@ pub struct UserLimits {
 #[derive(Debug, Clone, Serialize)]
 pub struct UserSnapshot {
     pub uuid: String,
+    pub is_admin: bool,
     pub protocols: Vec<&'static str>,
     pub active_connections: usize,
     pub total_connections: u64,
@@ -43,6 +45,7 @@ type UserMap = DashMap<Arc<str>, Arc<UserStats>, FxBuildHasher>;
 /// `CountingStream` / UDP limit checks never suffer MESI false-sharing invalidations across cores.
 pub struct UserStats {
     uuid: Arc<str>,
+    admin: AtomicBool,
     max_connections: AtomicUsize,
     max_bytes_per_sec: AtomicU64,
     deconfigured: AtomicBool,
@@ -60,6 +63,7 @@ impl UserStats {
     fn new(uuid: Arc<str>, limits: UserLimits, registry: Option<Weak<UserMap>>) -> Self {
         Self {
             uuid,
+            admin: AtomicBool::new(limits.admin),
             max_connections: AtomicUsize::new(limits.max_connections.unwrap_or(0)),
             max_bytes_per_sec: AtomicU64::new(limits.max_bytes_per_sec.unwrap_or(0)),
             deconfigured: AtomicBool::new(false),
@@ -78,7 +82,13 @@ impl UserStats {
         &self.uuid
     }
 
+    #[inline(always)]
+    pub fn is_admin(&self) -> bool {
+        self.admin.load(Ordering::Acquire)
+    }
+
     fn apply_limits(&self, limits: UserLimits) {
+        self.admin.store(limits.admin, Ordering::Release);
         self.max_connections
             .store(limits.max_connections.unwrap_or(0), Ordering::Release);
         self.max_bytes_per_sec
@@ -241,6 +251,7 @@ impl UserStats {
         let max_bps = self.max_bytes_per_sec.load(Ordering::Relaxed);
         UserSnapshot {
             uuid: self.uuid.to_string(),
+            is_admin: self.admin.load(Ordering::Acquire),
             protocols,
             active_connections: self.active_connections.load(Ordering::Relaxed),
             total_connections: self.total_connections.load(Ordering::Relaxed),
@@ -305,6 +316,7 @@ impl UserRegistry {
         let mut configured = std::collections::HashMap::new();
         for (uuid, limits) in entries {
             let entry = configured.entry(uuid).or_insert(limits);
+            entry.admin |= limits.admin;
             // If the same UUID is enabled in both TUIC and Trojan, apply the stricter cap.
             entry.max_connections = match (entry.max_connections, limits.max_connections) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -329,6 +341,7 @@ impl UserRegistry {
                 } else {
                     let prev_rate = stats.max_bytes_per_sec.load(Ordering::Acquire);
                     stats.apply_limits(UserLimits {
+                        admin: false,
                         max_connections: None,
                         max_bytes_per_sec: (prev_rate > 0).then_some(prev_rate),
                     });
@@ -416,6 +429,7 @@ mod tests {
         reg.configure_limits([(
             "user-a".to_string(),
             UserLimits {
+                admin: false,
                 max_connections: Some(2),
                 max_bytes_per_sec: None,
             },
@@ -457,6 +471,7 @@ mod tests {
         let capped = UserStats::new(
             Arc::from("u1"),
             UserLimits {
+                admin: false,
                 max_connections: None,
                 max_bytes_per_sec: Some(100_000), // 100 KB/s
             },
@@ -489,6 +504,7 @@ mod tests {
         reg.configure_limits([(
             "revoked-user".to_string(),
             UserLimits {
+                admin: false,
                 max_connections: Some(2),
                 max_bytes_per_sec: Some(50_000),
             },

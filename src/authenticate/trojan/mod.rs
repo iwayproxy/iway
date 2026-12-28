@@ -70,6 +70,7 @@ struct DigestSlot {
     words: [u64; 7],
     user_idx: u32,
     occupied: u8,
+    admin: u8,
 }
 
 impl DigestSlot {
@@ -77,6 +78,7 @@ impl DigestSlot {
         words: [0u64; 7],
         user_idx: 0,
         occupied: 0,
+        admin: 0,
     };
 }
 
@@ -93,15 +95,15 @@ struct ZeroizingHashTable {
 
 impl ZeroizingHashTable {
     fn from_password_slice<S: AsRef<str>>(passwords: &[S]) -> Self {
-        let entries: Vec<(String, &str)> = passwords
+        let entries: Vec<(String, &str, bool)> = passwords
             .iter()
             .enumerate()
-            .map(|(i, p)| (format!("trojan-user-{i}"), p.as_ref()))
+            .map(|(i, p)| (format!("trojan-user-{i}"), p.as_ref(), false))
             .collect();
         Self::from_user_entries(&entries)
     }
 
-    fn from_user_entries<I, S>(entries: &[(I, S)]) -> Self
+    fn from_user_entries<I, S>(entries: &[(I, S, bool)]) -> Self
     where
         I: AsRef<str>,
         S: AsRef<str>,
@@ -123,7 +125,7 @@ impl ZeroizingHashTable {
         let mut user_ids = Vec::with_capacity(count);
         let mut inserted = 0usize;
 
-        for (user_id, pwd) in entries {
+        for (user_id, pwd, is_admin) in entries {
             let mut hasher = Sha224::new();
             hasher.update(pwd.as_ref().as_bytes());
             let mut raw: [u8; 28] = hasher.finalize().into();
@@ -139,6 +141,7 @@ impl ZeroizingHashTable {
                         words,
                         user_idx: uid_idx,
                         occupied: 1,
+                        admin: u8::from(*is_admin),
                     };
                     inserted += 1;
                     break;
@@ -174,13 +177,14 @@ impl ZeroizingHashTable {
     }
 
     #[inline(always)]
-    fn lookup_user_words(&self, candidate: &[u64; 7]) -> Option<Arc<str>> {
+    fn lookup_user_words(&self, candidate: &[u64; 7]) -> Option<(Arc<str>, bool)> {
         if self.user_count == 0 {
             return None;
         }
         let mut idx = hash_words_slot(self.seed, candidate) & self.mask;
         let mut matched = Choice::from(0u8);
         let mut matched_idx = 0usize;
+        let mut matched_admin = false;
         loop {
             // SAFETY: `self.slots.len()` is a non-zero power of two and `self.mask = len - 1`.
             let slot = unsafe { self.slots.get_unchecked(idx) };
@@ -190,12 +194,15 @@ impl ZeroizingHashTable {
             let eq = Self::ct_eq_words(&slot.words, candidate);
             if bool::from(eq) {
                 matched_idx = slot.user_idx as usize;
+                matched_admin = slot.admin != 0;
             }
             matched |= eq;
             idx = (idx + 1) & self.mask;
         }
         if bool::from(matched) {
-            self.user_ids.get(matched_idx).cloned()
+            self.user_ids
+                .get(matched_idx)
+                .map(|id| (Arc::clone(id), matched_admin))
         } else {
             None
         }
@@ -248,7 +255,7 @@ impl TrojanAuthenticationManager {
         }
     }
 
-    pub fn from_user_secrets(entries: Vec<(String, Zeroizing<String>)>) -> Self {
+    pub fn from_user_secrets(entries: Vec<(String, Zeroizing<String>, bool)>) -> Self {
         let table = ZeroizingHashTable::from_user_entries(&entries);
         Self {
             valid_hashes: ArcSwap::from(Arc::new(table)),
@@ -268,7 +275,7 @@ impl TrojanAuthenticationManager {
         self.valid_hashes.store(Arc::new(table));
     }
 
-    pub fn update_user_secrets(&self, entries: Vec<(String, Zeroizing<String>)>) {
+    pub fn update_user_secrets(&self, entries: Vec<(String, Zeroizing<String>, bool)>) {
         let table = ZeroizingHashTable::from_user_entries(&entries);
         self.valid_hashes.store(Arc::new(table));
     }
@@ -295,9 +302,9 @@ impl TrojanAuthenticationManager {
         result
     }
 
-    /// Constant-time 56-byte SHA-224 hex verification returning the matched user's identifier.
+    /// Constant-time 56-byte SHA-224 hex verification returning `(user_id, is_admin)`.
     #[inline(always)]
-    pub fn authenticate_hash_bytes(&self, received_hash: &[u8]) -> Option<Arc<str>> {
+    pub fn authenticate_hash_bytes(&self, received_hash: &[u8]) -> Option<(Arc<str>, bool)> {
         let Ok(received_arr): Result<&[u8; HEX_HASH_LEN], _> = received_hash.try_into() else {
             log_invalid_hash_len();
             return None;

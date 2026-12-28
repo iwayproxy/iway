@@ -49,9 +49,12 @@ impl AuthenticateProcessor {
             );
         }
 
-        let password_opt = self.authenticate_manager.password(authenticate.uuid()).ok();
-        let secret_bytes: &[u8] = match &password_opt {
-            Some(pw) => pw.as_ref(),
+        let auth_entry = self
+            .authenticate_manager
+            .user_secret_and_admin(authenticate.uuid())
+            .ok();
+        let secret_bytes: &[u8] = match &auth_entry {
+            Some((pw, _)) => pw.as_ref(),
             None => DUMMY_PASSWORD,
         };
 
@@ -92,7 +95,9 @@ impl AuthenticateProcessor {
             return Ok(());
         }
 
-        if password_opt.is_some() && matches!(verified, Ok(true)) {
+        if let Some((_, is_admin)) = auth_entry
+            && matches!(verified, Ok(true))
+        {
             if !context.claim_auth_success() {
                 return Ok(());
             }
@@ -114,6 +119,7 @@ impl AuthenticateProcessor {
                     .await;
                 bail!("TUIC user {uuid_str} reached max_connections limit");
             };
+            context.set_admin(is_admin);
             context.set_user_guard(user_guard);
             if context.auth_done(true).await {
                 if context.mark_auth_recorded() {
@@ -130,7 +136,7 @@ impl AuthenticateProcessor {
             }
             Ok(())
         } else {
-            let detail = if password_opt.is_none() {
+            let detail = if auth_entry.is_none() {
                 format!("Unknown UUID {}", authenticate.uuid())
             } else {
                 format!("Invalid token (UUID {})", authenticate.uuid())

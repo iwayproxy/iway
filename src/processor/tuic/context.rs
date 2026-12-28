@@ -44,6 +44,7 @@ pub(crate) struct RuntimeContext {
     app: Option<Arc<AppContext>>,
     incoming: Option<Arc<IncomingConnEntry>>,
     user: OnceLock<UserConnGuard>,
+    is_admin: AtomicBool,
     handshake_done: Option<watch::Receiver<Option<bool>>>,
     handshake_meta: Option<Arc<str>>,
     auth_claimed: AtomicBool,
@@ -70,6 +71,7 @@ impl RuntimeContext {
             app,
             incoming,
             user: OnceLock::new(),
+            is_admin: AtomicBool::new(false),
             handshake_done: None,
             handshake_meta: None,
             auth_claimed: AtomicBool::new(false),
@@ -103,6 +105,20 @@ impl RuntimeContext {
 
     pub fn set_user_guard(&self, guard: UserConnGuard) {
         let _ = self.user.set(guard);
+    }
+
+    pub fn set_admin(&self, admin: bool) {
+        self.is_admin.store(admin, Ordering::Release);
+    }
+
+    /// Returns whether the authenticated user on this connection has admin privileges
+    /// (live-synced with `UserStats` across `SIGHUP` hot-reloads).
+    #[inline(always)]
+    pub fn allow_local(&self) -> bool {
+        if let Some(guard) = self.user.get() {
+            return guard.stats().is_admin();
+        }
+        self.is_admin.load(Ordering::Acquire)
     }
 
     /// Claims the one-shot right to complete successful authentication for this connection,

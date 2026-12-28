@@ -222,13 +222,12 @@ document.documentElement.setAttribute('data-density', savedDensity); }} }} catch
     </div>
     <div class="sys-section">
       <div class="sys-head">
-        <h2>Runtime &amp; Security</h2>
+        <h2>Runtime</h2>
       </div>
       <div class="health-strip" id="health-strip">
         <div class="health-pill" id="proc-rss-pill"><span class="hp-k">Memory RSS</span><strong id="proc-rss">—</strong></div>
         <div class="health-pill" id="proc-fds-pill"><span class="hp-k">Open FDs</span><strong id="proc-fds">—</strong></div>
         <div class="health-pill health-span" id="dns-pill" title="DNS cache hit rate and entry count"><span class="hp-k">DNS Cache</span><strong id="dns-summary">—</strong></div>
-        <div class="health-pill health-span clickable" id="sec-pill" title="Click to view banned clients"><span class="hp-k">Auto-Ban</span><strong id="sec-summary">—</strong></div>
       </div>
     </div>
     <div class="sys-section">
@@ -314,8 +313,7 @@ document.documentElement.setAttribute('data-density', savedDensity); }} }} catch
     </div>
     <div class="conn-context-actions">
       <span class="rows-meta muted" id="rows-meta"></span>
-      <button class="ctrl-btn" id="ban-ip-btn" type="button" style="display:none" title="Manually ban an IPv4 or IPv6 address">+ Ban IP</button>
-      <button class="ctrl-btn" id="failures-only-btn" type="button" style="display:none" title="Show only clients with auth failures, handshake failures, fallbacks, or active bans">Failures Only</button>
+      <button class="ctrl-btn" id="failures-only-btn" type="button" style="display:none" title="Show only clients with auth failures, handshake failures, or fallbacks">Failures Only</button>
     </div>
   </div>
   <div class="table-wrap" id="conn-table-wrap">

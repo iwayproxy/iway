@@ -21,7 +21,6 @@ use tuic::TuicServer;
 use crate::metrics::{ServerMetrics, UserLimits};
 use crate::net::dns::DnsResolver;
 use crate::runtime::AppContext;
-use crate::security::SecurityManager;
 use crate::server::tls::{TlsCertManager, cert_remaining_days};
 
 #[cfg(feature = "monitor")]
@@ -415,6 +414,7 @@ fn configure_user_limits(
                 entries.push((
                     id.to_string(),
                     UserLimits {
+                        admin: user.is_admin(),
                         max_connections: user.max_connections(),
                         max_bytes_per_sec: user.max_bytes_per_sec(),
                     },
@@ -428,6 +428,7 @@ fn configure_user_limits(
             entries.push((
                 id,
                 UserLimits {
+                    admin: user.is_admin(),
                     max_connections: user.max_connections(),
                     max_bytes_per_sec: user.max_bytes_per_sec(),
                 },
@@ -490,32 +491,16 @@ impl ServerManager {
             );
             #[cfg(feature = "monitor")]
             summary.push(format!(
-                "Monitor: listen={}, auth={}, theme={}",
+                "Monitor: listen={}, theme={}",
                 config.monitor().listen_addr(),
-                if config.monitor().auth_token().is_some() {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
                 config.monitor().theme()
             ));
         }
 
         summary.push(format!(
-            "Security: auto_ban={}, block_private_outbound={}, blocked_cidrs={}",
-            config.security().auto_ban_enabled(),
-            config.security().block_private_outbound(),
-            config.security().blocked_outbound_cidrs().len()
+            "Security: cert_check_interval={}s (local/private forwarding restricted to admin users)",
+            config.security().cert_check_interval().as_secs(),
         ));
-
-        if config.monitor().enabled()
-            && config.monitor().auth_token().is_none()
-            && !config.security().block_private_outbound()
-        {
-            summary.push(
-                "WARNING: [monitor] is enabled without auth_token while [security].block_private_outbound = false; authenticated proxy users can reach loopback Monitor endpoints (set auth_token or block_private_outbound = true)".to_string(),
-            );
-        }
 
         #[cfg(unix)]
         {
@@ -559,23 +544,7 @@ impl ServerManager {
         if !config.any_server_enabled() {
             bail!("No servers are enabled");
         }
-        if config.monitor().enabled()
-            && config.monitor().auth_token().is_none()
-            && !config.security().block_private_outbound()
-        {
-            warn!(
-                "[Security] [monitor] is enabled without auth_token while [security].block_private_outbound = false; authenticated proxy users can reach loopback Monitor endpoints"
-            );
-        }
 
-        let acl = crate::net::acl::OutboundAcl::from_policies(
-            config.security().block_private_outbound(),
-            config.security().blocked_outbound_cidrs(),
-            config.outbound().direct_cidrs(),
-            config.outbound().blocked_domains(),
-            config.outbound().direct_domains(),
-        )
-        .context("Failed to configure outbound ACL")?;
         let outbound_bind = config
             .outbound()
             .to_bind_config()
@@ -636,9 +605,7 @@ impl ServerManager {
             }
         }
 
-        // Only install security subsystems after every server has been constructed cleanly.
-        app.configure_security(config.security());
-        app.install_outbound_acl(acl);
+        // Only install runtime configuration after every server has been constructed cleanly.
         app.install_outbound_bind(outbound_bind);
         configure_user_limits(app.metrics(), &config, &config);
 
@@ -663,10 +630,6 @@ impl ServerManager {
         Arc::clone(self.app.metrics())
     }
 
-    pub fn security(&self) -> Arc<SecurityManager> {
-        Arc::clone(self.app.security())
-    }
-
     pub fn dns(&self) -> Arc<DnsResolver> {
         Arc::clone(self.app.dns())
     }
@@ -682,16 +645,8 @@ impl ServerManager {
         }
         config.validate().context("Invalid reload configuration")?;
 
-        // Phase 1: Validate every candidate subsystem (ACL + all running servers) and stage
-        // all external resources (certs/keys) once before mutating any live state.
-        let acl = crate::net::acl::OutboundAcl::from_policies(
-            config.security().block_private_outbound(),
-            config.security().blocked_outbound_cidrs(),
-            config.outbound().direct_cidrs(),
-            config.outbound().blocked_domains(),
-            config.outbound().direct_domains(),
-        )
-        .context("Failed to validate outbound ACL")?;
+        // Phase 1: Validate every candidate subsystem and stage all external resources
+        // (certs/keys) once before mutating any live state.
         let outbound_bind = config
             .outbound()
             .to_bind_config()
@@ -716,11 +671,8 @@ impl ServerManager {
             );
         }
 
-        // Phase 2: Infallibly commit validated changes atomically across ACL, security policy,
-        // and all servers.
-        self.app.install_outbound_acl(acl);
+        // Phase 2: Infallibly commit validated changes atomically across all servers.
         self.app.install_outbound_bind(outbound_bind);
-        self.app.configure_security(config.security());
         configure_user_limits(self.app.metrics(), &self.startup_config, config);
         for (server, staged) in self.servers.iter().zip(staged_updates) {
             let mut server = server.lock().await;
@@ -1014,51 +966,23 @@ mod tests {
     }
 
     #[test]
-    fn server_managers_isolate_outbound_acl_and_dns_instances() {
-        let strict_cfg: crate::config::Config = toml::from_str(
+    fn server_managers_isolate_dns_and_metrics_instances() {
+        let cfg: crate::config::Config = toml::from_str(
             r#"
 [tuic]
 enabled = true
 server_addr = "127.0.0.1:0"
 cert_path = "server.crt"
 key_path = "server.key"
-
-[security]
-block_private_outbound = true
-"#,
-        )
-        .unwrap();
-        let open_cfg: crate::config::Config = toml::from_str(
-            r#"
-[tuic]
-enabled = true
-server_addr = "127.0.0.1:0"
-cert_path = "server.crt"
-key_path = "server.key"
-
-[security]
-block_private_outbound = false
 "#,
         )
         .unwrap();
 
-        let strict_mgr = ServerManager::new_with_config(Arc::new(strict_cfg), None).unwrap();
-        let open_mgr = ServerManager::new_with_config(Arc::new(open_cfg), None).unwrap();
+        let mgr_a = ServerManager::new_with_config(Arc::new(cfg.clone()), None).unwrap();
+        let mgr_b = ServerManager::new_with_config(Arc::new(cfg), None).unwrap();
 
-        let private_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        assert!(
-            strict_mgr
-                .security()
-                .allow_and_normalize(private_addr)
-                .is_none()
-        );
-        assert!(
-            open_mgr
-                .security()
-                .allow_and_normalize(private_addr)
-                .is_some()
-        );
-        assert!(!Arc::ptr_eq(&strict_mgr.dns(), &open_mgr.dns()));
+        assert!(!Arc::ptr_eq(&mgr_a.dns(), &mgr_b.dns()));
+        assert!(!Arc::ptr_eq(&mgr_a.metrics(), &mgr_b.metrics()));
     }
 
     #[test]

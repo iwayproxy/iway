@@ -50,9 +50,6 @@ pub(crate) use runtime::DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION;
 pub(crate) use runtime::DEFAULT_MAX_TASKS_PER_CONNECTION;
 #[cfg(test)]
 pub(crate) use security::DEFAULT_CERT_CHECK_INTERVAL_SECS;
-pub(crate) use security::{
-    DEFAULT_SECURITY_BAN_DURATION_SECS, DEFAULT_SECURITY_MAX_FAILURES, DEFAULT_SECURITY_WINDOW_SECS,
-};
 
 pub(super) const DEFAULT_SERVER_ADDR: &str = "[::]:443";
 pub(super) const DEFAULT_CERT_PATH: &str = "server.crt";
@@ -130,6 +127,10 @@ pub(super) fn validate_tls_endpoint(
 pub struct UserConfig {
     uuid: String,
     password: SecretString,
+    /// When `true`, allows this user to access local services (loopback, host-interface
+    /// hairpinning, and private LAN/IMDS addresses). Defaults to `false`.
+    #[serde(default)]
+    admin: bool,
     /// Optional maximum concurrent connections allowed for this user (`None` = unlimited).
     #[serde(default)]
     max_connections: Option<usize>,
@@ -145,6 +146,10 @@ impl UserConfig {
 
     pub fn password(&self) -> &str {
         self.password.as_str()
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.admin
     }
 
     pub fn max_connections(&self) -> Option<usize> {
@@ -366,6 +371,7 @@ mod tests {
         config.tuic.users = vec![UserConfig {
             uuid: "not-a-uuid".to_string(),
             password: "password".into(),
+            admin: false,
             max_connections: None,
             max_bytes_per_sec: None,
         }];
@@ -379,6 +385,7 @@ mod tests {
         let user = UserConfig {
             uuid: "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b".to_string(),
             password: "super-secret-password".into(),
+            admin: false,
             max_connections: None,
             max_bytes_per_sec: None,
         };
@@ -394,13 +401,9 @@ mod tests {
     }
 
     #[test]
-    fn validates_monitor_config_and_redacts_token_debug() {
+    fn validates_monitor_config() {
         let mut config = Config::default();
         config.monitor.enabled = true;
-        config.monitor.auth_token = Some("my-secret-token".into());
-        let debug_str = format!("{:?}", config.monitor);
-        assert!(!debug_str.contains("my-secret-token"));
-        assert!(debug_str.contains("[REDACTED]"));
         assert!(config.validate().is_ok());
 
         config.monitor.refresh_interval_ms = 50;
@@ -461,11 +464,6 @@ mod tests {
         let config = Config::from_file(&template_path).expect("config.toml should parse cleanly");
         assert!(config.tuic().enabled());
         assert_eq!(config.tuic().udp_endpoints(), 1);
-        assert!(config.security().auto_ban_enabled());
-        assert_eq!(
-            config.security().max_failures(),
-            DEFAULT_SECURITY_MAX_FAILURES
-        );
         assert_eq!(
             config.security().cert_check_interval(),
             Duration::from_secs(DEFAULT_CERT_CHECK_INTERVAL_SECS)
@@ -532,8 +530,7 @@ mod tests {
         hot_only.trojan.fallback_addr = Some("127.0.0.1:8080".to_string());
         hot_only.monitor.theme = "daylight".to_string();
         hot_only.monitor.refresh_interval_ms = 2000;
-        hot_only.security.max_failures = 5;
-        hot_only.security.block_private_outbound = false;
+        hot_only.security.cert_check_interval_secs = 120;
         assert!(base.restart_required_changes(&hot_only).is_empty());
 
         let mut static_changed = base.clone();
@@ -578,15 +575,29 @@ mod tests {
     }
 
     #[test]
-    fn defaults_block_private_outbound_and_rejects_unknown_fields() {
-        let default_cfg: Config = toml::from_str("").unwrap();
-        assert!(default_cfg.security().block_private_outbound());
+    fn user_admin_defaults_false_and_rejects_unknown_fields() {
+        let cfg: Config = toml::from_str(
+            r#"
+[tuic]
+enabled = true
+[[tuic.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "pw1"
+admin = true
+[[tuic.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a88"
+password = "pw2"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.tuic().users()[0].is_admin());
+        assert!(!cfg.tuic().users()[1].is_admin());
 
-        // Misspelled top-level and section keys must be rejected instead of silently ignored.
-        assert!(toml::from_str::<Config>("[secrity]\nauto_ban_enabled = true\n").is_err());
-        assert!(toml::from_str::<Config>("[security]\nblock_private_outbounds = true\n").is_err());
-        assert!(toml::from_str::<Config>("[monitor]\nauth_tokens = \"secret\"\n").is_err());
-        assert!(toml::from_str::<Config>("[outbound]\ndirect_cidr = []\n").is_err());
+        // Misspelled or removed keys must be rejected instead of silently ignored.
+        assert!(toml::from_str::<Config>("[secrity]\ncert_check_interval_secs = 60\n").is_err());
+        assert!(toml::from_str::<Config>("[security]\nblock_private_outbound = true\n").is_err());
+        assert!(toml::from_str::<Config>("[monitor]\nauth_token = \"secret\"\n").is_err());
+        assert!(toml::from_str::<Config>("[outbound]\ndirect_cidrs = []\n").is_err());
         assert!(toml::from_str::<Config>("[runtime]\nworker_thread = 4\n").is_err());
         assert!(toml::from_str::<Config>("[udp_session]\nmax_session = 64\n").is_err());
         assert!(toml::from_str::<Config>("[trojan]\nfallback = \"127.0.0.1:80\"\n").is_err());
@@ -639,6 +650,7 @@ enabled = true
 [[tuic.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "pw"
+admin = true
 max_connections = 16
 max_bytes_per_sec = 1048576
 
@@ -646,9 +658,6 @@ max_bytes_per_sec = 1048576
 bind_v4 = "127.0.0.1"
 bind_v6 = "::1"
 bind_interface = "lo0"
-blocked_domains = ["*.ads.example", "bad.example"]
-direct_domains = ["ok.ads.example"]
-direct_cidrs = ["10.0.0.0/8"]
 "#,
         )
         .unwrap();
@@ -666,19 +675,10 @@ max_bytes_per_sec = 512
         )
         .unwrap();
         assert!(bad_rate.validate().is_err());
-
-        let bad_domain: Config = toml::from_str(
-            r#"
-[outbound]
-blocked_domains = ["bad.*.example"]
-"#,
-        )
-        .unwrap();
-        assert!(bad_domain.validate().is_err());
     }
 
     #[test]
-    fn rejects_duplicate_trojan_passwords_self_fallback_excessive_timeouts_and_bad_allowed_hosts() {
+    fn rejects_duplicate_trojan_passwords_self_fallback_and_excessive_timeouts() {
         let dup_pw: Config = toml::from_str(
             r#"
 [trojan]
@@ -717,15 +717,5 @@ tcp_connect_timeout = 999999999
         )
         .unwrap();
         assert!(huge_timeout.validate().is_err());
-
-        let bad_host: Config = toml::from_str(
-            r#"
-[monitor]
-enabled = true
-allowed_hosts = ["bad/host"]
-"#,
-        )
-        .unwrap();
-        assert!(bad_host.validate().is_err());
     }
 }

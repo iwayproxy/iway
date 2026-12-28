@@ -9,7 +9,6 @@ use parking_lot::RwLock;
 use serde::Serialize;
 
 use crate::common::{evict_batch_by_key, truncate_detail, unix_now_secs};
-use crate::security::{BanRecord, SecurityManager};
 
 use super::connections::ActiveBytesByIp;
 
@@ -26,7 +25,6 @@ pub enum ClientEventKind {
     TlsFallback,
     RequestTimeout,
     AclBlocked,
-    IpBanned,
 }
 
 impl ClientEventKind {
@@ -37,8 +35,7 @@ impl ClientEventKind {
             ClientEventKind::PlaintextProbe => "Plaintext Probe",
             ClientEventKind::TlsFallback => "TLS Fallback",
             ClientEventKind::RequestTimeout => "Request Timeout",
-            ClientEventKind::AclBlocked => "ACL Blocked",
-            ClientEventKind::IpBanned => "IP Banned",
+            ClientEventKind::AclBlocked => "Local Blocked",
         }
     }
 }
@@ -69,8 +66,6 @@ pub struct ClientProfileSnapshot {
     pub fallbacks: u64,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
-    pub is_banned: bool,
-    pub ban_expires_secs: Option<u64>,
     pub last_event: Cow<'static, str>,
 }
 
@@ -79,8 +74,7 @@ const PROTO_TABLE: [&[&str]; 4] = [&[], &["TUIC v5"], &["Trojan"], &["TUIC v5", 
 const CLIENT_EVENT_CONNECTED: u8 = 0;
 const CLIENT_EVENT_AUTHENTICATED: u8 = 1;
 const CLIENT_EVENT_CLOSED: u8 = 2;
-const CLIENT_EVENT_UNBANNED: u8 = 3;
-const CLIENT_EVENT_CUSTOM: u8 = 4;
+const CLIENT_EVENT_CUSTOM: u8 = 3;
 
 #[inline(always)]
 fn encode_client_event_code(s: &str) -> u8 {
@@ -88,7 +82,6 @@ fn encode_client_event_code(s: &str) -> u8 {
         "Connected" => CLIENT_EVENT_CONNECTED,
         "Authenticated" => CLIENT_EVENT_AUTHENTICATED,
         "Closed" => CLIENT_EVENT_CLOSED,
-        "Unbanned" => CLIENT_EVENT_UNBANNED,
         _ => CLIENT_EVENT_CUSTOM,
     }
 }
@@ -99,7 +92,6 @@ fn decode_client_event_code(code: u8) -> Option<&'static str> {
         CLIENT_EVENT_CONNECTED => Some("Connected"),
         CLIENT_EVENT_AUTHENTICATED => Some("Authenticated"),
         CLIENT_EVENT_CLOSED => Some("Closed"),
-        CLIENT_EVENT_UNBANNED => Some("Unbanned"),
         _ => None,
     }
 }
@@ -190,12 +182,7 @@ impl ClientProfile {
         self.total_connections.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn snapshot(
-        &self,
-        active_tx: u64,
-        active_rx: u64,
-        ban_expires_secs: Option<u64>,
-    ) -> ClientProfileSnapshot {
+    pub(super) fn snapshot(&self, active_tx: u64, active_rx: u64) -> ClientProfileSnapshot {
         let mask = self.protocols_mask.load(Ordering::Relaxed);
         let protocols = PROTO_TABLE[(mask & 0b11) as usize];
         let code = self.last_event_code.load(Ordering::Acquire);
@@ -221,8 +208,6 @@ impl ClientProfile {
                 .closed_bytes_rx
                 .load(Ordering::Relaxed)
                 .saturating_add(active_rx),
-            is_banned: ban_expires_secs.is_some(),
-            ban_expires_secs,
             last_event,
         }
     }
@@ -267,10 +252,6 @@ enum ClientOp {
         protocol: &'static str,
         tx: u64,
         rx: u64,
-    },
-    ManualBan {
-        now_secs: u64,
-        event: Cow<'static, str>,
     },
     Event {
         now_secs: u64,
@@ -379,10 +360,6 @@ impl ServerMetrics {
                 entry.closed_bytes_tx.fetch_add(tx, Ordering::Relaxed);
                 entry.closed_bytes_rx.fetch_add(rx, Ordering::Relaxed);
             }
-            ClientOp::ManualBan { now_secs, event } => {
-                entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
-                entry.set_last_event(event);
-            }
             ClientOp::Event {
                 now_secs,
                 protocol,
@@ -401,7 +378,7 @@ impl ServerMetrics {
                     ClientEventKind::PlaintextProbe | ClientEventKind::TlsFallback => {
                         entry.fallbacks.fetch_add(1, Ordering::Relaxed);
                     }
-                    ClientEventKind::AclBlocked | ClientEventKind::IpBanned => {}
+                    ClientEventKind::AclBlocked => {}
                 }
                 entry.set_last_event(event_msg);
             }
@@ -537,55 +514,6 @@ impl ServerMetrics {
         );
     }
 
-    pub fn record_ban_event(&self, record: &BanRecord) {
-        if !self.detailed_tracking_enabled() {
-            return;
-        }
-        let ban_event: Cow<'static, str> = Cow::Owned(format!("IP Banned: {}", record.reason));
-        if !record.auto {
-            // Ensure manually banned IPs (even if unseen) appear in the dashboard Clients tab.
-            self.with_client_fast(
-                record.ip,
-                record.now_secs,
-                "Security",
-                ban_event.clone(),
-                ClientOp::ManualBan {
-                    now_secs: record.now_secs,
-                    event: ban_event,
-                },
-            );
-        } else if let Some(entry) = self.clients.get(&record.ip) {
-            entry
-                .last_seen_secs
-                .fetch_max(record.now_secs, Ordering::Relaxed);
-            entry.set_last_event(ban_event);
-        }
-
-        self.push_client_event(ClientEventSnapshot {
-            id: self.next_event_id.fetch_add(1, Ordering::Relaxed),
-            timestamp_secs: record.now_secs,
-            uptime_secs: self.started_at.elapsed().as_secs(),
-            protocol: "Security",
-            event_type: ClientEventKind::IpBanned.as_str(),
-            client_ip: record.ip.to_string(),
-            client_addr: record.ip.to_string(),
-            detail: format!("{} (for {}s)", record.reason, record.duration_secs),
-        });
-    }
-
-    pub fn record_unban_event(&self, ip: IpAddr) {
-        if !self.detailed_tracking_enabled() {
-            return;
-        }
-        let ip = ip.to_canonical();
-        if let Some(entry) = self.clients.get(&ip) {
-            entry
-                .last_seen_secs
-                .fetch_max(unix_now_secs(), Ordering::Relaxed);
-            entry.set_last_event(Cow::Borrowed("Unbanned"));
-        }
-    }
-
     pub fn record_client_event(
         &self,
         protocol: &'static str,
@@ -636,45 +564,32 @@ impl ServerMetrics {
 
     pub(super) fn snapshot_clients(
         &self,
-        now: Instant,
-        now_secs: u64,
         active_bytes_by_ip: &ActiveBytesByIp,
-        security: Option<&SecurityManager>,
     ) -> (Vec<ClientProfileSnapshot>, Vec<ClientEventSnapshot>) {
-        // Pack `(is_banned, last_seen_secs, failures)` into one `u64` sort key so
+        // Pack `(last_seen_secs, failures)` into one `u64` sort key so
         // `select_nth_unstable_by_key` + `sort_unstable_by_key` operate on compact
         // cache-friendly entries without moving full `ClientProfileSnapshot` structs.
         struct RankedClient {
             sort_key: u64,
             profile: Arc<ClientProfile>,
             ip: IpAddr,
-            ban_expires: Option<u64>,
         }
 
-        let has_active_bans = security.is_some_and(SecurityManager::has_active_bans);
         let has_active_bytes = !active_bytes_by_ip.is_empty();
         let mut ranked: Vec<RankedClient> = Vec::with_capacity(MAX_SNAPSHOT_CONNECTIONS + 64);
         for entry in self.clients.iter() {
             let ip = *entry.key();
             let profile = Arc::clone(entry.value());
-            let ban_expires = if has_active_bans {
-                security.and_then(|s| s.ban_expires_unix(ip, now, now_secs))
-            } else {
-                None
-            };
             let last_seen = profile.last_seen_secs.load(Ordering::Relaxed);
             let failures = profile
                 .auth_failures
                 .load(Ordering::Relaxed)
                 .saturating_add(profile.handshake_failures.load(Ordering::Relaxed));
-            let sort_key = (u64::from(ban_expires.is_some()) << 63)
-                | ((last_seen & 0x3FFF_FFFF_FFFF) << 17)
-                | failures.min(0x1_FFFF);
+            let sort_key = ((last_seen & 0x7FFF_FFFF_FFFF) << 17) | failures.min(0x1_FFFF);
             ranked.push(RankedClient {
                 sort_key,
                 profile,
                 ip,
-                ban_expires,
             });
         }
 
@@ -694,7 +609,7 @@ impl ServerMetrics {
                 } else {
                     (0, 0)
                 };
-                c.profile.snapshot(active_tx, active_rx, c.ban_expires)
+                c.profile.snapshot(active_tx, active_rx)
             })
             .collect();
 

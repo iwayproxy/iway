@@ -75,7 +75,7 @@ impl TuicServer {
         app.metrics()
             .register_server("TUIC v5", &socket.to_string(), "Initializing");
 
-        let auth = Arc::new(TuicAuthenticationManager::new(user_entries));
+        let auth = Arc::new(TuicAuthenticationManager::with_admin(user_entries));
         let processor = Arc::new(TuicConnectionProcessor::with_auth(
             Arc::clone(&auth),
             config.runtime().max_connection_tasks(),
@@ -206,18 +206,6 @@ async fn run_accept_loop(endpoint: Endpoint, ctx: Arc<TuicAcceptContext>) -> Res
             },
         };
 
-        if ctx
-            .app
-            .security()
-            .check_and_count_banned(incoming.remote_address().ip())
-        {
-            debug!(
-                "Rejected TUIC connection from banned IP {}",
-                incoming.remote_address()
-            );
-            incoming.ignore();
-            continue;
-        }
         let Ok(permit) = Arc::clone(&ctx.connection_slots).try_acquire_owned() else {
             debug!(
                 "TUIC connection limit reached; refusing connection from {}",
@@ -1100,7 +1088,7 @@ impl TuicServer {
             cert_snap.path,
             cert_snap.expires_at,
         );
-        self.auth.update_users(staged.users);
+        self.auth.update_users_with_admin(staged.users);
         info!(
             "[TUIC v5] Hot-reloaded TLS certificate and {} user(s)",
             user_count
@@ -1121,7 +1109,7 @@ impl TuicServer {
 }
 
 pub(super) struct StagedTuicReload {
-    users: Vec<(uuid::Uuid, Arc<SecretBytes>)>,
+    users: Vec<(uuid::Uuid, Arc<SecretBytes>, bool)>,
     staged_tls: StagedTlsReload,
 }
 

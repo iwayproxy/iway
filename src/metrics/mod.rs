@@ -16,7 +16,6 @@ use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 
-pub use crate::security::{BannedIpSnapshot, SecuritySnapshot};
 pub use clients::{ClientEventKind, ClientEventSnapshot, ClientProfileSnapshot};
 pub use connections::{
     ClosedConnectionSnapshot, IncomingConnEntry, IncomingConnGuard, IncomingConnectionSnapshot,
@@ -39,7 +38,6 @@ use crate::common::{
     FxBuildHasher, coarse_elapsed_secs, coarse_now_ns, truncate_detail, unix_now_secs,
 };
 use crate::net::dns::DnsCacheStats;
-use crate::security::SecurityManager;
 use clients::ClientProfile;
 use connections::ClosedConnectionRecord;
 use history::HistoryState;
@@ -100,8 +98,6 @@ pub struct MetricsSnapshot {
     pub process: ProcessHealthSnapshot,
     pub dns: crate::net::dns::DnsCacheStats,
     pub certificates: Vec<CertInfoSnapshot>,
-    pub security: SecuritySnapshot,
-    pub banned_ips: Vec<BannedIpSnapshot>,
     pub total_active_connections: usize,
     pub total_active_relays: usize,
     pub total_active_udp_sessions: usize,
@@ -130,9 +126,6 @@ pub struct PrometheusSnapshot {
     pub servers: Vec<ServerStateInfo>,
     pub tx_bps: u64,
     pub rx_bps: u64,
-    pub active_bans: usize,
-    pub banned_rejections: u64,
-    pub acl_blocks: u64,
     pub trojan: TrojanSnapshot,
     pub tuic: TuicSnapshot,
     pub process: ProcessHealthSnapshot,
@@ -389,26 +382,10 @@ impl ServerMetrics {
     /// Fast scalar-only snapshot for Prometheus `/metrics` scrapes: avoids locking or
     /// cloning `incoming_connections`, `outgoing_connections`, `clients`, and event rings.
     #[inline]
-    pub fn prometheus_snapshot_with(
-        &self,
-        security: Option<&SecurityManager>,
-    ) -> PrometheusSnapshot {
+    pub fn prometheus_snapshot(&self) -> PrometheusSnapshot {
         let now_ns = coarse_now_ns();
         let uptime_secs = coarse_elapsed_secs(self.started_coarse_ns, now_ns);
         let now_secs = self.recalibrate_wall_clock(now_ns);
-        let (active_bans, banned_rejections, acl_blocks) = match security {
-            Some(sec) => {
-                if sec.has_active_bans() {
-                    sec.prune_expired_bans(Instant::now());
-                }
-                (
-                    sec.active_bans_count(),
-                    sec.banned_rejections(),
-                    sec.acl_blocks(),
-                )
-            }
-            None => (0, 0, 0),
-        };
         PrometheusSnapshot {
             version: crate::VERSION,
             git_commit: crate::GIT_COMMIT,
@@ -417,9 +394,6 @@ impl ServerMetrics {
             servers: self.snapshot_servers(),
             tx_bps: self.last_tx_bps.load(Ordering::Relaxed),
             rx_bps: self.last_rx_bps.load(Ordering::Relaxed),
-            active_bans,
-            banned_rejections,
-            acl_blocks,
             trojan: self.trojan.snapshot(),
             tuic: self.tuic.snapshot(),
             process: self.process_health.snapshot_coarse(now_ns),
@@ -428,17 +402,7 @@ impl ServerMetrics {
         }
     }
 
-    #[inline]
-    pub fn prometheus_snapshot(&self) -> PrometheusSnapshot {
-        self.prometheus_snapshot_with(None)
-    }
-
-    pub fn snapshot_with(
-        &self,
-        security: Option<&SecurityManager>,
-        dns: DnsCacheStats,
-    ) -> MetricsSnapshot {
-        let now = Instant::now();
+    pub fn snapshot_with(&self, dns: DnsCacheStats) -> MetricsSnapshot {
         let now_ns = coarse_now_ns();
         let uptime_secs = coarse_elapsed_secs(self.started_coarse_ns, now_ns);
         let now_secs = self.recalibrate_wall_clock(now_ns);
@@ -446,18 +410,13 @@ impl ServerMetrics {
         let tuic = self.tuic.snapshot();
         let tx_bps = self.last_tx_bps.load(Ordering::Relaxed);
         let rx_bps = self.last_rx_bps.load(Ordering::Relaxed);
-        let (security_snap, banned_ips) = match security {
-            Some(sec) => sec.snapshot(now, now_secs),
-            None => (SecuritySnapshot::default(), Vec::new()),
-        };
         let connections::ConnectionsSnapshot {
             incoming: incoming_connections,
             outgoing: outgoing_connections,
             recent_closed,
             active_bytes_by_ip,
         } = self.snapshot_connections(now_ns);
-        let (clients, recent_client_events) =
-            self.snapshot_clients(now, now_secs, &active_bytes_by_ip, security);
+        let (clients, recent_client_events) = self.snapshot_clients(&active_bytes_by_ip);
         MetricsSnapshot {
             version: crate::VERSION,
             git_commit: crate::GIT_COMMIT,
@@ -468,8 +427,6 @@ impl ServerMetrics {
             process: self.process_health.snapshot_coarse(now_ns),
             dns,
             certificates: self.snapshot_certificates(now_secs),
-            security: security_snap,
-            banned_ips,
             total_active_connections: trojan.active_connections + tuic.active_connections,
             total_active_relays: trojan.active_tcp_relays + tuic.active_tcp_relays,
             total_active_udp_sessions: trojan.active_udp_sessions + tuic.active_udp_sessions,
@@ -489,21 +446,17 @@ impl ServerMetrics {
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
-        self.snapshot_with(None, DnsCacheStats::default())
+        self.snapshot_with(DnsCacheStats::default())
     }
 
-    pub fn status_payload_with(
-        &self,
-        security: Option<&SecurityManager>,
-        dns: DnsCacheStats,
-    ) -> StatusPayload {
-        let snapshot = self.snapshot_with(security, dns);
+    pub fn status_payload_with(&self, dns: DnsCacheStats) -> StatusPayload {
+        let snapshot = self.snapshot_with(dns);
         let history = self.history.read().points_vec();
         StatusPayload { snapshot, history }
     }
 
     pub fn status_payload(&self) -> StatusPayload {
-        self.status_payload_with(None, DnsCacheStats::default())
+        self.status_payload_with(DnsCacheStats::default())
     }
 
     pub fn history_payload(&self, range: HistoryRange) -> HistoryPayload {
@@ -537,8 +490,7 @@ mod tests {
             metrics.record_client_connection(peer.ip(), "TUIC v5");
             guards.push(metrics.track_incoming("TUIC v5", peer, "Active"));
         }
-        app.ban_ip("203.0.113.77".parse().unwrap(), 300, "test", false);
-        app.record_acl_block(
+        app.record_local_access_block(
             "Trojan",
             "198.51.100.1:1234".parse().unwrap(),
             "Blocked 10.0.0.1:80",
@@ -546,9 +498,6 @@ mod tests {
 
         let prom = app.prometheus_snapshot();
         let full = app.snapshot();
-        assert_eq!(prom.active_bans, full.banned_ips.len());
-        assert_eq!(prom.banned_rejections, full.security.banned_rejections);
-        assert_eq!(prom.acl_blocks, full.security.acl_blocks);
         assert_eq!(prom.tuic.active_connections, full.tuic.active_connections);
         assert_eq!(prom.trojan.bytes_tx, full.trojan.bytes_tx);
 
