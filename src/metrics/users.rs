@@ -17,15 +17,24 @@ const RATE_LIMIT_MAX_SLEEP: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UserLimits {
-    pub admin: bool,
+    pub tuic_admin: bool,
+    pub trojan_admin: bool,
     pub max_connections: Option<usize>,
     pub max_bytes_per_sec: Option<u64>,
+}
+
+impl UserLimits {
+    #[inline]
+    fn admin_mask(self) -> u8 {
+        (if self.tuic_admin { PROTO_TUIC } else { 0 })
+            | (if self.trojan_admin { PROTO_TROJAN } else { 0 })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UserSnapshot {
     pub uuid: String,
-    pub is_admin: bool,
+    pub admin_protocols: Vec<&'static str>,
     pub protocols: Vec<&'static str>,
     pub active_connections: usize,
     pub total_connections: u64,
@@ -45,7 +54,7 @@ type UserMap = DashMap<Arc<str>, Arc<UserStats>, FxBuildHasher>;
 /// `CountingStream` / UDP limit checks never suffer MESI false-sharing invalidations across cores.
 pub struct UserStats {
     uuid: Arc<str>,
-    admin: AtomicBool,
+    admin_protocols: AtomicU8,
     max_connections: AtomicUsize,
     max_bytes_per_sec: AtomicU64,
     deconfigured: AtomicBool,
@@ -63,7 +72,7 @@ impl UserStats {
     fn new(uuid: Arc<str>, limits: UserLimits, registry: Option<Weak<UserMap>>) -> Self {
         Self {
             uuid,
-            admin: AtomicBool::new(limits.admin),
+            admin_protocols: AtomicU8::new(limits.admin_mask()),
             max_connections: AtomicUsize::new(limits.max_connections.unwrap_or(0)),
             max_bytes_per_sec: AtomicU64::new(limits.max_bytes_per_sec.unwrap_or(0)),
             deconfigured: AtomicBool::new(false),
@@ -82,13 +91,21 @@ impl UserStats {
         &self.uuid
     }
 
+    /// Returns whether this user has `admin = true` specifically under `[[tuic.users]]`.
     #[inline(always)]
-    pub fn is_admin(&self) -> bool {
-        self.admin.load(Ordering::Acquire)
+    pub fn is_tuic_admin(&self) -> bool {
+        (self.admin_protocols.load(Ordering::Acquire) & PROTO_TUIC) != 0
+    }
+
+    /// Returns whether this user has `admin = true` specifically under `[[trojan.users]]`.
+    #[inline(always)]
+    pub fn is_trojan_admin(&self) -> bool {
+        (self.admin_protocols.load(Ordering::Acquire) & PROTO_TROJAN) != 0
     }
 
     fn apply_limits(&self, limits: UserLimits) {
-        self.admin.store(limits.admin, Ordering::Release);
+        self.admin_protocols
+            .store(limits.admin_mask(), Ordering::Release);
         self.max_connections
             .store(limits.max_connections.unwrap_or(0), Ordering::Release);
         self.max_bytes_per_sec
@@ -247,11 +264,19 @@ impl UserStats {
         if proto_bits & PROTO_TROJAN != 0 {
             protocols.push("Trojan");
         }
+        let admin_bits = self.admin_protocols.load(Ordering::Acquire);
+        let mut admin_protocols = Vec::with_capacity(2);
+        if admin_bits & PROTO_TUIC != 0 {
+            admin_protocols.push("TUIC v5");
+        }
+        if admin_bits & PROTO_TROJAN != 0 {
+            admin_protocols.push("Trojan");
+        }
         let max_conns = self.max_connections.load(Ordering::Relaxed);
         let max_bps = self.max_bytes_per_sec.load(Ordering::Relaxed);
         UserSnapshot {
             uuid: self.uuid.to_string(),
-            is_admin: self.admin.load(Ordering::Acquire),
+            admin_protocols,
             protocols,
             active_connections: self.active_connections.load(Ordering::Relaxed),
             total_connections: self.total_connections.load(Ordering::Relaxed),
@@ -316,7 +341,10 @@ impl UserRegistry {
         let mut configured = std::collections::HashMap::new();
         for (uuid, limits) in entries {
             let entry = configured.entry(uuid).or_insert(limits);
-            entry.admin |= limits.admin;
+            // Keep TUIC and Trojan admin privileges strictly isolated even when both protocols
+            // share the same user UUID.
+            entry.tuic_admin |= limits.tuic_admin;
+            entry.trojan_admin |= limits.trojan_admin;
             // If the same UUID is enabled in both TUIC and Trojan, apply the stricter cap.
             entry.max_connections = match (entry.max_connections, limits.max_connections) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -341,7 +369,8 @@ impl UserRegistry {
                 } else {
                     let prev_rate = stats.max_bytes_per_sec.load(Ordering::Acquire);
                     stats.apply_limits(UserLimits {
-                        admin: false,
+                        tuic_admin: false,
+                        trojan_admin: false,
                         max_connections: None,
                         max_bytes_per_sec: (prev_rate > 0).then_some(prev_rate),
                     });
@@ -429,7 +458,8 @@ mod tests {
         reg.configure_limits([(
             "user-a".to_string(),
             UserLimits {
-                admin: false,
+                tuic_admin: false,
+                trojan_admin: false,
                 max_connections: Some(2),
                 max_bytes_per_sec: None,
             },
@@ -471,7 +501,8 @@ mod tests {
         let capped = UserStats::new(
             Arc::from("u1"),
             UserLimits {
-                admin: false,
+                tuic_admin: false,
+                trojan_admin: false,
                 max_connections: None,
                 max_bytes_per_sec: Some(100_000), // 100 KB/s
             },
@@ -504,7 +535,8 @@ mod tests {
         reg.configure_limits([(
             "revoked-user".to_string(),
             UserLimits {
-                admin: false,
+                tuic_admin: false,
+                trojan_admin: false,
                 max_connections: Some(2),
                 max_bytes_per_sec: Some(50_000),
             },
@@ -523,5 +555,63 @@ mod tests {
             reg.snapshots().is_empty(),
             "deconfigured user must be pruned once their final active session closes"
         );
+    }
+
+    #[test]
+    fn admin_flags_stay_isolated_per_protocol_for_shared_uuid() {
+        let reg = UserRegistry::new();
+        reg.configure_limits([
+            (
+                "shared-uuid".to_string(),
+                UserLimits {
+                    tuic_admin: false,
+                    trojan_admin: false,
+                    max_connections: None,
+                    max_bytes_per_sec: None,
+                },
+            ),
+            (
+                "shared-uuid".to_string(),
+                UserLimits {
+                    tuic_admin: false,
+                    trojan_admin: true,
+                    max_connections: None,
+                    max_bytes_per_sec: None,
+                },
+            ),
+        ]);
+        let g = reg
+            .try_acquire_connection("shared-uuid", "TUIC v5", 10)
+            .unwrap();
+        assert!(!g.stats().is_tuic_admin());
+        assert!(g.stats().is_trojan_admin());
+        let snap = reg.snapshots();
+        assert_eq!(snap[0].admin_protocols, vec!["Trojan"]);
+
+        // Flip via hot-reload: TUIC admin true, Trojan admin false.
+        reg.configure_limits([
+            (
+                "shared-uuid".to_string(),
+                UserLimits {
+                    tuic_admin: true,
+                    trojan_admin: false,
+                    max_connections: None,
+                    max_bytes_per_sec: None,
+                },
+            ),
+            (
+                "shared-uuid".to_string(),
+                UserLimits {
+                    tuic_admin: false,
+                    trojan_admin: false,
+                    max_connections: None,
+                    max_bytes_per_sec: None,
+                },
+            ),
+        ]);
+        assert!(g.stats().is_tuic_admin());
+        assert!(!g.stats().is_trojan_admin());
+        let snap = reg.snapshots();
+        assert_eq!(snap[0].admin_protocols, vec!["TUIC v5"]);
     }
 }

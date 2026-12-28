@@ -64,7 +64,7 @@ impl UdpAssocState {
     fn allow_local(&self) -> bool {
         self.user
             .as_deref()
-            .map_or(self.allow_local, UserStats::is_admin)
+            .map_or(self.allow_local, UserStats::is_trojan_admin)
     }
 }
 

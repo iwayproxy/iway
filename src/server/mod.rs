@@ -414,7 +414,8 @@ fn configure_user_limits(
                 entries.push((
                     id.to_string(),
                     UserLimits {
-                        admin: user.is_admin(),
+                        tuic_admin: user.is_admin(),
+                        trojan_admin: false,
                         max_connections: user.max_connections(),
                         max_bytes_per_sec: user.max_bytes_per_sec(),
                     },
@@ -428,7 +429,8 @@ fn configure_user_limits(
             entries.push((
                 id,
                 UserLimits {
-                    admin: user.is_admin(),
+                    tuic_admin: false,
+                    trojan_admin: user.is_admin(),
                     max_connections: user.max_connections(),
                     max_bytes_per_sec: user.max_bytes_per_sec(),
                 },

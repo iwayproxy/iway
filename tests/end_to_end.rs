@@ -505,7 +505,7 @@ listen_addr = "127.0.0.1:0"
     #[cfg(not(feature = "monitor"))]
     let monitor_section = "";
 
-    let build_toml = |admin: bool| {
+    let build_toml = |trojan_admin: bool, tuic_admin: bool| {
         format!(
             r#"
 [trojan]
@@ -517,7 +517,7 @@ key_path = "{key_path}"
 [[trojan.users]]
 uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
 password = "{trojan_password}"
-admin = {admin}
+admin = {trojan_admin}
 
 [tuic]
 enabled = true
@@ -528,13 +528,13 @@ key_path = "{key_path}"
 [[tuic.users]]
 uuid = "{tuic_uuid}"
 password = "{tuic_password}"
-admin = {admin}
+admin = {tuic_admin}
 {monitor_section}
 "#
         )
     };
 
-    let config: Config = toml::from_str(&build_toml(false)).unwrap();
+    let config: Config = toml::from_str(&build_toml(false, false)).unwrap();
     let (_tx, rx) = watch::channel(());
     let manager = ServerManager::new_with_config(Arc::new(config), Some(rx)).unwrap();
     manager.init().await.unwrap();
@@ -619,10 +619,10 @@ admin = {admin}
         );
     }
 
-    // 3. Hot-reload `admin = true`: both Trojan and the EXISTING live TUIC connection now succeed!
-    let admin_cfg: Config = toml::from_str(&build_toml(true)).unwrap();
-    manager.reload_config(&admin_cfg).await.unwrap();
-
+    // 2b. Cross-protocol isolation with identical UUID: granting admin ONLY to Trojan
+    //     must allow Trojan loopback access while STILL blocking TUIC on the same UUID!
+    let trojan_only_cfg: Config = toml::from_str(&build_toml(true, false)).unwrap();
+    manager.reload_config(&trojan_only_cfg).await.unwrap();
     {
         let tcp = TcpStream::connect(trojan_addr).await.unwrap();
         let mut tls = connector
@@ -638,6 +638,44 @@ admin = {admin}
             .unwrap()
             .unwrap();
         assert_eq!(&echoed, b"local-echo-data");
+    }
+    {
+        let (mut s, mut r) = conn.open_bi().await.unwrap();
+        let mut connect_buf = BytesMut::new();
+        TuicHeader::new(TuicCommandType::Connect).write_to(&mut connect_buf);
+        TuicAddress::Socket(tcp_echo_addr).write_to_buf(&mut connect_buf);
+        connect_buf.put_slice(b"still-blocked");
+        s.write_all(&connect_buf).await.unwrap();
+        s.finish().unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(3), r.read_to_end(64))
+            .await
+            .unwrap();
+        assert!(
+            res.is_err(),
+            "Trojan admin = true must NOT leak admin to TUIC sharing the same UUID"
+        );
+    }
+
+    // 3. Hot-reload `tuic_admin = true, trojan_admin = false`: the EXISTING live TUIC connection
+    //    now succeeds, while Trojan is blocked (proving reverse isolation too)!
+    let tuic_only_cfg: Config = toml::from_str(&build_toml(false, true)).unwrap();
+    manager.reload_config(&tuic_only_cfg).await.unwrap();
+
+    {
+        let tcp = TcpStream::connect(trojan_addr).await.unwrap();
+        let mut tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(&req).await.unwrap();
+        tls.flush().await.unwrap();
+
+        let mut reply = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut reply)).await;
+        assert!(
+            reply.is_empty(),
+            "TUIC admin = true must NOT leak admin to Trojan sharing the same UUID"
+        );
     }
 
     {
@@ -678,7 +716,7 @@ admin = {admin}
     }
 
     // 4. Hot-reload back to `admin = false`: live TUIC connection is immediately blocked again.
-    let revoked_cfg: Config = toml::from_str(&build_toml(false)).unwrap();
+    let revoked_cfg: Config = toml::from_str(&build_toml(false, false)).unwrap();
     manager.reload_config(&revoked_cfg).await.unwrap();
     {
         let (mut s, mut r) = conn.open_bi().await.unwrap();
@@ -1484,7 +1522,7 @@ max_connections = 1
         .into_iter()
         .find(|u| u.uuid == "trojan-capped")
         .expect("trojan-capped user stats missing");
-    assert!(trojan_user.is_admin);
+    assert_eq!(trojan_user.admin_protocols, vec!["Trojan"]);
     assert!(
         trojan_user.bytes_tx >= 9,
         "initial_payload must be accounted on UserStats::bytes_tx (got {})",
@@ -1538,7 +1576,7 @@ max_connections = 1
         .into_iter()
         .find(|u| u.uuid == user_uuid.to_string())
         .expect("tuic user stats missing");
-    assert!(tuic_user.is_admin);
+    assert_eq!(tuic_user.admin_protocols, vec!["TUIC v5"]);
     assert_eq!(
         tuic_user.total_connections, 1,
         "duplicate Authenticate must not inflate total_connections"

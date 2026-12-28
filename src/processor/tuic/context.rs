@@ -111,12 +111,13 @@ impl RuntimeContext {
         self.is_admin.store(admin, Ordering::Release);
     }
 
-    /// Returns whether the authenticated user on this connection has admin privileges
-    /// (live-synced with `UserStats` across `SIGHUP` hot-reloads).
+    /// Returns whether the authenticated TUIC user on this connection has admin privileges
+    /// (live-synced with `UserStats::is_tuic_admin` across `SIGHUP` hot-reloads, isolated
+    /// from any `[[trojan.users]]` entry sharing the same UUID).
     #[inline(always)]
     pub fn allow_local(&self) -> bool {
         if let Some(guard) = self.user.get() {
-            return guard.stats().is_admin();
+            return guard.stats().is_tuic_admin();
         }
         self.is_admin.load(Ordering::Acquire)
     }

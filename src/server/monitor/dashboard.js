@@ -144,14 +144,15 @@ return `<tr data-row-key="${esc(key)}">` +
 { col: 'uuid', label: 'User UUID' }, { col: 'protocols', label: 'Protocols' }, { col: 'active_connections', label: 'Active Conns', num: true },
 { col: 'total_connections', label: 'Total Conns', num: true }, { col: 'bytes', label: '↑ TX / ↓ RX', num: true },
 { col: 'max_bytes_per_sec', label: 'Limits' }, { col: 'last_seen_secs', label: 'Last Seen', num: true }, ], 'users');
-const filtered = users.filter((u) => !q || `${u.uuid} ${(u.protocols || []).join(' ')} ${u.is_admin ? 'admin' : ''}`.toLowerCase().includes(q));
+const filtered = users.filter((u) => !q || `${u.uuid} ${(u.protocols || []).join(' ')} ${(u.admin_protocols || []).length ? `admin ${(u.admin_protocols || []).join(' ')}` : ''}`.toLowerCase().includes(q));
 const rows = sortRows(filtered, 'users', { uuid: (u) => u.uuid, protocols: (u) => (u.protocols || []).join(','),
 active_connections: (u) => u.active_connections, total_connections: (u) => u.total_connections,
 bytes: (u) => (u.bytes_tx || 0) + (u.bytes_rx || 0), max_bytes_per_sec: (u) => u.max_bytes_per_sec || 0, last_seen_secs: (u) => u.last_seen_secs || 0, });
 lastVisibleRows = rows; bodyHtml = rows.length ? rows.map((u) => {
 const key = `usr:${u.uuid}`;
 const protos = (u.protocols || []).map((p) => `<span class="tag">${esc(p)}</span>`).join('');
-const adminBadge = u.is_admin ? '<span class="pill pill-info" title="Can access local & private services">Admin</span>' : '';
+const adminProtos = u.admin_protocols || [];
+const adminBadge = adminProtos.length ? `<span class="pill pill-info" title="Admin local/private access for: ${esc(adminProtos.join(', '))}">Admin (${esc(adminProtos.join(' / '))})</span>` : '';
 const limParts = [];
 if (u.max_connections) limParts.push(`max ${u.max_connections} conns`);
 if (u.max_bytes_per_sec) limParts.push(`${fmtBytes(u.max_bytes_per_sec)}/s`);
