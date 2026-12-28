@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use super::ensure_nonzero;
+use super::{DeprecatedField, ensure_nonzero};
 
 pub(crate) const DEFAULT_MONITOR_LISTEN_ADDR: &str = "127.0.0.1:9090";
 pub(crate) const DEFAULT_MONITOR_REFRESH_INTERVAL_MS: u64 = 1000;
@@ -21,6 +21,10 @@ pub struct MonitorConfig {
     pub(super) refresh_interval_ms: u64,
     max_clients: usize,
     pub(super) theme: String,
+    #[serde(default, skip_serializing)]
+    auth_token: Option<DeprecatedField>,
+    #[serde(default, skip_serializing)]
+    allowed_hosts: Option<DeprecatedField>,
 }
 
 impl Default for MonitorConfig {
@@ -31,6 +35,8 @@ impl Default for MonitorConfig {
             refresh_interval_ms: DEFAULT_MONITOR_REFRESH_INTERVAL_MS,
             max_clients: DEFAULT_MONITOR_MAX_CLIENTS,
             theme: DEFAULT_MONITOR_THEME.to_string(),
+            auth_token: None,
+            allowed_hosts: None,
         }
     }
 }
@@ -41,6 +47,15 @@ impl MonitorConfig {
         ref listen_addr -> &str;
         copy max_clients -> usize;
         ref theme -> &str;
+    }
+
+    pub(super) fn collect_deprecated_fields(&self, out: &mut Vec<&'static str>) {
+        if self.auth_token.is_some() {
+            out.push("monitor.auth_token");
+        }
+        if self.allowed_hosts.is_some() {
+            out.push("monitor.allowed_hosts");
+        }
     }
 
     pub fn refresh_interval(&self) -> Duration {

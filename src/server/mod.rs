@@ -504,6 +504,14 @@ impl ServerManager {
             config.security().cert_check_interval().as_secs(),
         ));
 
+        let deprecated = config.deprecated_fields();
+        if !deprecated.is_empty() {
+            summary.push(format!(
+                "WARNING: Deprecated config fields ignored ({}); local/private access is now controlled per user via admin = true",
+                deprecated.join(", ")
+            ));
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -608,6 +616,13 @@ impl ServerManager {
         }
 
         // Only install runtime configuration after every server has been constructed cleanly.
+        let deprecated = config.deprecated_fields();
+        if !deprecated.is_empty() {
+            warn!(
+                "[Config] Ignoring deprecated configuration fields ({}); local/private access is now controlled per user via admin = true",
+                deprecated.join(", ")
+            );
+        }
         app.install_outbound_bind(outbound_bind);
         configure_user_limits(app.metrics(), &config, &config);
 
@@ -663,6 +678,14 @@ impl ServerManager {
                 .await
                 .with_context(|| format!("Failed to prepare reload for server {name}"))?;
             staged_updates.push(staged);
+        }
+
+        let deprecated = config.deprecated_fields();
+        if !deprecated.is_empty() {
+            warn!(
+                "[Config] Hot-reload ignoring deprecated configuration fields ({}); local/private access is now controlled per user via admin = true",
+                deprecated.join(", ")
+            );
         }
 
         let restart_diffs = self.startup_config.restart_required_changes(config);

@@ -55,6 +55,22 @@ pub(super) const DEFAULT_SERVER_ADDR: &str = "[::]:443";
 pub(super) const DEFAULT_CERT_PATH: &str = "server.crt";
 pub(super) const DEFAULT_KEY_PATH: &str = "server.key";
 
+/// Marker deserialized from removed legacy configuration keys so older `config.toml` files
+/// continue to load smoothly with a deprecation warning while `deny_unknown_fields` still
+/// rejects genuine typos. Discards the value immediately without retaining secrets in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DeprecatedField;
+
+impl<'de> serde::Deserialize<'de> for DeprecatedField {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Self)
+    }
+}
+
 /// String wrapper that redacts itself in `Debug` output and zeroizes its heap buffer on drop.
 #[derive(Clone, Default, Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(transparent)]
@@ -200,6 +216,16 @@ impl Config {
         ref monitor -> &MonitorConfig;
         ref security -> &SecurityConfig;
         ref outbound -> &OutboundConfig;
+    }
+
+    /// Lists any deprecated v4.9 security/monitor/outbound keys still present in this config
+    /// so startup, `--check`, and `SIGHUP` can emit clear migration warnings without failing.
+    pub fn deprecated_fields(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        self.monitor.collect_deprecated_fields(&mut out);
+        self.security.collect_deprecated_fields(&mut out);
+        self.outbound.collect_deprecated_fields(&mut out);
+        out
     }
 
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
@@ -593,11 +619,8 @@ password = "pw2"
         assert!(cfg.tuic().users()[0].is_admin());
         assert!(!cfg.tuic().users()[1].is_admin());
 
-        // Misspelled or removed keys must be rejected instead of silently ignored.
+        // Genuine typos in unknown keys must still be rejected by `deny_unknown_fields`.
         assert!(toml::from_str::<Config>("[secrity]\ncert_check_interval_secs = 60\n").is_err());
-        assert!(toml::from_str::<Config>("[security]\nblock_private_outbound = true\n").is_err());
-        assert!(toml::from_str::<Config>("[monitor]\nauth_token = \"secret\"\n").is_err());
-        assert!(toml::from_str::<Config>("[outbound]\ndirect_cidrs = []\n").is_err());
         assert!(toml::from_str::<Config>("[runtime]\nworker_thread = 4\n").is_err());
         assert!(toml::from_str::<Config>("[udp_session]\nmax_session = 64\n").is_err());
         assert!(toml::from_str::<Config>("[trojan]\nfallback = \"127.0.0.1:80\"\n").is_err());
@@ -607,6 +630,55 @@ password = "pw2"
             )
             .is_err()
         );
+
+        // Removed v4.9 keys are accepted smoothly for backward compatibility and reported
+        // via `deprecated_fields()` so operators receive a migration warning without breakage.
+        let legacy: Config = toml::from_str(
+            r#"
+[monitor]
+auth_token = "old-secret"
+allowed_hosts = ["monitor.example.com"]
+
+[security]
+auto_ban_enabled = true
+max_failures = 20
+window_secs = 300
+ban_duration_secs = 900
+whitelist = ["127.0.0.1"]
+cert_check_interval_secs = 60
+block_private_outbound = true
+blocked_outbound_cidrs = ["169.254.169.254/32"]
+
+[outbound]
+blocked_domains = ["ads.example.com"]
+direct_domains = ["ok.example.com"]
+direct_cidrs = ["127.0.0.1/32"]
+"#,
+        )
+        .unwrap();
+        assert!(legacy.validate().is_ok());
+        assert_eq!(
+            legacy.deprecated_fields(),
+            vec![
+                "monitor.auth_token",
+                "monitor.allowed_hosts",
+                "security.auto_ban_enabled",
+                "security.max_failures",
+                "security.window_secs",
+                "security.ban_duration_secs",
+                "security.whitelist",
+                "security.block_private_outbound",
+                "security.blocked_outbound_cidrs",
+                "outbound.blocked_domains",
+                "outbound.direct_domains",
+                "outbound.direct_cidrs",
+            ]
+        );
+        // Fresh serialized configs must never emit deprecated fields.
+        let serialized = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!serialized.contains("auth_token"));
+        assert!(!serialized.contains("auto_ban_enabled"));
+        assert!(!serialized.contains("direct_cidrs"));
     }
 
     #[test]
