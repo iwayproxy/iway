@@ -68,7 +68,7 @@ struct UdpSessionInner {
     socket_timeout: Duration,
     activity: ActivityTracker,
     next_pkt_id: AtomicU16,
-    last_tx_v4: AtomicU64,
+    last_tx_key: AtomicU64,
     closed: AtomicBool,
     cancel: CancellationToken,
     sockets: OnceCell<ProxyUdpSockets>,
@@ -142,7 +142,7 @@ impl UdpSession {
                 socket_timeout,
                 activity: ActivityTracker::new(),
                 next_pkt_id: AtomicU16::new(0),
-                last_tx_v4: AtomicU64::new(0),
+                last_tx_key: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
                 cancel: CancellationToken::new(),
                 sockets: OnceCell::new(),
@@ -218,12 +218,25 @@ impl UdpSession {
     }
 
     #[inline]
-    fn pack_v4_key(addr: SocketAddr) -> u64 {
+    fn pack_target_key(addr: SocketAddr) -> u64 {
+        const IPV4_TARGET_KEY_TAG: u64 = 1u64 << 48;
+        const IPV6_TARGET_KEY_TAG: u64 = 1u64 << 63;
         match addr {
             SocketAddr::V4(v4) => {
-                (1u64 << 48) | (u64::from(u32::from(*v4.ip())) << 16) | u64::from(v4.port())
+                IPV4_TARGET_KEY_TAG | (u64::from(u32::from(*v4.ip())) << 16) | u64::from(v4.port())
             }
-            SocketAddr::V6(_) => 0,
+            SocketAddr::V6(v6) => {
+                let bits = v6.ip().to_bits();
+                let hi = (bits >> 64) as u64;
+                let lo = bits as u64;
+                let mut h = hi.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ lo.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                    ^ (u64::from(v6.port()).wrapping_mul(0x94D0_49BB_1331_11EB));
+                h ^= h >> 30;
+                h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                h ^= h >> 27;
+                IPV6_TARGET_KEY_TAG | (h & !IPV6_TARGET_KEY_TAG)
+            }
         }
     }
 
@@ -235,14 +248,12 @@ impl UdpSession {
         let Some(outgoing) = &self.inner.outgoing else {
             return;
         };
-        let key = Self::pack_v4_key(resolved);
-        if key != 0 && self.inner.last_tx_v4.load(Ordering::Relaxed) == key {
+        let key = Self::pack_target_key(resolved);
+        if self.inner.last_tx_key.load(Ordering::Relaxed) == key {
             return;
         }
         if outgoing.resolved_addr_matches(resolved) {
-            if key != 0 {
-                self.inner.last_tx_v4.store(key, Ordering::Relaxed);
-            }
+            self.inner.last_tx_key.store(key, Ordering::Relaxed);
             return;
         }
         outgoing.set_target(make_target());
@@ -254,12 +265,10 @@ impl UdpSession {
 
     fn record_tx_packets(&self, remote_addr: SocketAddr, packets: u64, bytes: u64) {
         if let Some(outgoing) = &self.inner.outgoing {
-            let key = Self::pack_v4_key(remote_addr);
-            if key == 0 || self.inner.last_tx_v4.load(Ordering::Relaxed) != key {
+            let key = Self::pack_target_key(remote_addr);
+            if self.inner.last_tx_key.load(Ordering::Relaxed) != key {
                 outgoing.set_resolved_addr(remote_addr);
-                if key != 0 {
-                    self.inner.last_tx_v4.store(key, Ordering::Relaxed);
-                }
+                self.inner.last_tx_key.store(key, Ordering::Relaxed);
             }
         }
         if let Some(metrics) = &self.inner.metrics {
@@ -468,6 +477,33 @@ impl UdpSession {
         let mut fragments = self.inner.fragments.lock();
         let Some(completed_id) = fragments.accept(
             packet,
+            self.inner.max_reassembly_bytes,
+            self.inner.reassembly_timeout,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(fragments.take(completed_id))
+    }
+
+    /// Zero-copy inline variant of [`Self::accept_and_take`] that avoids constructing a `Packet`
+    /// (and avoids cloning `Bytes` or allocating `Address` on non-zero continuation fragments).
+    #[inline]
+    pub fn accept_parts_and_take(
+        &self,
+        pkt_id: u16,
+        frag_total: u8,
+        frag_id: u8,
+        payload: &[u8],
+        address: Option<Address>,
+    ) -> anyhow::Result<Option<(Bytes, Option<Address>)>> {
+        let mut fragments = self.inner.fragments.lock();
+        let Some(completed_id) = fragments.accept_parts(
+            pkt_id,
+            frag_total,
+            frag_id,
+            payload,
+            address,
             self.inner.max_reassembly_bytes,
             self.inner.reassembly_timeout,
         )?

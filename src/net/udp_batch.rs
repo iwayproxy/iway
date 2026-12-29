@@ -26,11 +26,12 @@ mod imp {
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
 
-    /// 64 KiB aligned per-datagram slot (exact multiple of 64-byte cache line and 4 KiB page)
-    /// accommodating the largest possible UDP datagram (65,507 B payload) without odd-stride
-    /// misalignment. Thread-local memory upper bound: `UDP_BATCH_SIZE * UDP_SLOT_SIZE` = 4 MiB
-    /// per active Tokio worker thread (zero global mutex contention, zero `mmap`/`munmap` churn).
-    const UDP_SLOT_SIZE: usize = 64 * 1024;
+    const UDP_SLOT_PAYLOAD_CAP: usize = 64 * 1024;
+    /// Stagger each slot by +1 cache line (64 B) past 64 KiB so consecutive `recvmmsg` slots
+    /// map to distinct L1d/L2 cache sets instead of aliasing on identical power-of-two indices.
+    /// Thread-local memory upper bound: `UDP_BATCH_SIZE * UDP_SLOT_STRIDE` = 4,198,400 B (~4 MiB)
+    /// per active Tokio worker thread.
+    const UDP_SLOT_STRIDE: usize = UDP_SLOT_PAYLOAD_CAP + 64;
 
     /// Heap-allocated `recvmmsg` buffers stored as `NonNull` raw pointers (not `Box`) so
     /// moving `BatchStorage` between pool and stack never triggers Rust `Box` `noalias`
@@ -64,7 +65,7 @@ mod imp {
                 ));
                 drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                     self.bufs.as_ptr(),
-                    UDP_BATCH_SIZE * UDP_SLOT_SIZE,
+                    UDP_BATCH_SIZE * UDP_SLOT_STRIDE,
                 )));
             }
         }
@@ -75,7 +76,7 @@ mod imp {
             // Allocate 4 MiB uninitialized slot storage so new batch buffers skip eager zero-fill;
             // `recvmmsg(2)` writes `msg_len` bytes before any slot slice is constructed.
             let bufs_ptr = Box::into_raw(Box::<[u8]>::new_uninit_slice(
-                UDP_BATCH_SIZE * UDP_SLOT_SIZE,
+                UDP_BATCH_SIZE * UDP_SLOT_STRIDE,
             ))
             .cast::<MaybeUninit<u8>>();
             // SAFETY: POSIX `sockaddr_storage`, `iovec`, and `mmsghdr` are plain-old-data C structs.
@@ -98,8 +99,8 @@ mod imp {
                     let iov_slot = iovs_ptr.add(i);
                     let addr_slot = addrs_ptr.add(i);
                     iov_slot.write(libc::iovec {
-                        iov_base: bufs_ptr.add(i * UDP_SLOT_SIZE).cast(),
-                        iov_len: UDP_SLOT_SIZE,
+                        iov_base: bufs_ptr.add(i * UDP_SLOT_STRIDE).cast(),
+                        iov_len: UDP_SLOT_PAYLOAD_CAP,
                     });
                     let mut hdr: libc::msghdr = zeroed();
                     hdr.msg_name = addr_slot.cast();
@@ -205,14 +206,15 @@ mod imp {
 
             for i in 0..received {
                 // SAFETY: `i < received <= count <= UDP_BATCH_SIZE`; kernel has finished writing
-                // `msgs[i]`, `addrs[i]`, and `bufs[i * UDP_SLOT_SIZE .. +len]`.
+                // `msgs[i]`, `addrs[i]`, and `bufs[i * UDP_SLOT_STRIDE .. +len]` where
+                // `len <= UDP_SLOT_PAYLOAD_CAP < UDP_SLOT_STRIDE`.
                 let (src, payload) = unsafe {
                     let msg = &*msgs_ptr.add(i);
-                    let len = (msg.msg_len as usize).min(UDP_SLOT_SIZE);
+                    let len = (msg.msg_len as usize).min(UDP_SLOT_PAYLOAD_CAP);
                     let namelen = msg.msg_hdr.msg_namelen;
                     let src = sockaddr_to_socket_addr(&*storage.addrs.as_ptr().add(i), namelen);
                     let payload = std::slice::from_raw_parts(
-                        storage.bufs.as_ptr().add(i * UDP_SLOT_SIZE).cast::<u8>(),
+                        storage.bufs.as_ptr().add(i * UDP_SLOT_STRIDE).cast::<u8>(),
                         len,
                     );
                     (src, payload)

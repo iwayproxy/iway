@@ -287,33 +287,64 @@ impl FragmentStore {
         reassembly_timeout: Duration,
     ) -> anyhow::Result<Option<u16>> {
         packet.validate_fragmentation()?;
-        if packet.frag_total == 1 {
+        let address = (!matches!(packet.address, Address::None)).then_some(packet.address);
+        self.accept_parts(
+            packet.pkt_id,
+            packet.frag_total,
+            packet.frag_id,
+            &packet.payload,
+            address,
+            max_reassembly_bytes,
+            reassembly_timeout,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn accept_parts(
+        &mut self,
+        packet_id: u16,
+        frag_total: u8,
+        frag_id: u8,
+        payload: &[u8],
+        address: Option<Address>,
+        max_reassembly_bytes: usize,
+        reassembly_timeout: Duration,
+    ) -> anyhow::Result<Option<u16>> {
+        if frag_total == 0
+            || frag_total > crate::protocol::tuic::command::packet::MAX_FRAGMENT_COUNT
+            || frag_id >= frag_total
+        {
+            anyhow::bail!(
+                "Invalid TUIC UDP fragmentation metadata (frag_id={frag_id}, frag_total={frag_total})"
+            );
+        }
+        if frag_total == 1 {
             anyhow::bail!("Single-fragment packets do not need reassembly");
+        }
+        if payload.len() > MAX_UDP_PACKET_SIZE {
+            anyhow::bail!("TUIC UDP fragment exceeds the maximum payload size");
         }
         // Per TUIC v5 spec, only fragment 0 carries the destination address; non-zero fragments
         // must use `Address::None` and cannot overwrite or hijack the packet destination.
-        if packet.frag_id > 0 && !matches!(packet.address, Address::None) {
+        if frag_id > 0 && address.is_some() {
             anyhow::bail!("Non-zero TUIC fragment must not carry a destination address");
         }
-        let packet_address = (packet.frag_id == 0 && !matches!(packet.address, Address::None))
-            .then_some(packet.address);
-
-        let packet_id = packet.pkt_id;
-        let payload_size = packet.payload.len();
+        let packet_address = if frag_id == 0 { address } else { None };
+        let payload_size = payload.len();
 
         // Fast path: continuation fragment (frag_id > 0) for the inline active packet with
         // matching fragment count — skips both `Instant::now()` and `HashMap` completely.
-        if packet.frag_id > 0
+        if frag_id > 0
             && let Some((active_id, existing)) = &mut self.active
             && *active_id == packet_id
-            && existing.fragment_count == packet.frag_total
+            && existing.fragment_count == frag_total
         {
             match Self::accept_into_existing(
                 existing,
                 packet_id,
-                packet.frag_total,
-                packet.frag_id,
-                &packet.payload,
+                frag_total,
+                frag_id,
+                payload,
                 packet_address,
                 self.bytes,
                 self.total_fragments,
@@ -344,9 +375,9 @@ impl FragmentStore {
             match Self::accept_into_existing(
                 existing,
                 packet_id,
-                packet.frag_total,
-                packet.frag_id,
-                &packet.payload,
+                frag_total,
+                frag_id,
+                payload,
                 packet_address,
                 self.bytes,
                 self.total_fragments,
@@ -381,8 +412,8 @@ impl FragmentStore {
                 anyhow::bail!("TUIC reassembly fragment count limit exceeded");
             }
             let initial_cap = initial_reassembly_cap(
-                packet.frag_id,
-                packet.frag_total,
+                frag_id,
+                frag_total,
                 payload_size,
                 max_reassembly_bytes.saturating_sub(self.bytes),
             );
@@ -392,7 +423,7 @@ impl FragmentStore {
                 BytesMut::new()
             };
             let mut frag_pkt = FragmentedPacket {
-                fragment_count: packet.frag_total,
+                fragment_count: frag_total,
                 in_order_next: 0,
                 received_bitmap: 0,
                 in_order_buf,
@@ -401,7 +432,7 @@ impl FragmentStore {
                 created_at_ns: now_ns,
                 address: packet_address,
             };
-            frag_pkt.insert_fragment(packet.frag_id, &packet.payload);
+            frag_pkt.insert_fragment(frag_id, payload);
             self.active = Some((packet_id, frag_pkt));
             self.bytes += payload_size;
             self.total_fragments += 1;
@@ -422,9 +453,9 @@ impl FragmentStore {
                 match Self::accept_into_existing(
                     existing,
                     packet_id,
-                    packet.frag_total,
-                    packet.frag_id,
-                    &packet.payload,
+                    frag_total,
+                    frag_id,
+                    payload,
                     packet_address,
                     current_bytes,
                     current_total_frags,
@@ -469,14 +500,10 @@ impl FragmentStore {
                 let prealloc_budget = max_reassembly_bytes
                     .saturating_sub(current_bytes)
                     .min(payload_size.saturating_add(remaining_slack));
-                let initial_cap = initial_reassembly_cap(
-                    packet.frag_id,
-                    packet.frag_total,
-                    payload_size,
-                    prealloc_budget,
-                );
+                let initial_cap =
+                    initial_reassembly_cap(frag_id, frag_total, payload_size, prealloc_budget);
                 let mut frag_pkt = FragmentedPacket {
-                    fragment_count: packet.frag_total,
+                    fragment_count: frag_total,
                     in_order_next: 0,
                     received_bitmap: 0,
                     in_order_buf: BytesMut::with_capacity(initial_cap),
@@ -485,7 +512,7 @@ impl FragmentStore {
                     created_at_ns: now_ns,
                     address: packet_address,
                 };
-                frag_pkt.insert_fragment(packet.frag_id, &packet.payload);
+                frag_pkt.insert_fragment(frag_id, payload);
                 self.spilled_reserved_slack = self
                     .spilled_reserved_slack
                     .saturating_add(Self::packet_slack(&frag_pkt));

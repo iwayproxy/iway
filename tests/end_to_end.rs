@@ -275,6 +275,105 @@ admin = true
     }
     assert_eq!(seen_burst.len(), BURST_COUNT);
 
+    // 3d. Multi-fragment native UDP datagrams: in-order, out-of-order, and first-packet on a fresh
+    // association (verifies inline arrival-order reassembly and `FallbackAssembled` socket init).
+    let reassemble_native_reply =
+        |conn: quinn::Connection, expected_assoc: u16, expected_len: usize| async move {
+            let mut frags: Vec<Option<Vec<u8>>> = Vec::new();
+            let mut received = 0usize;
+            loop {
+                let reply = tokio::time::timeout(Duration::from_secs(5), conn.read_datagram())
+                    .await
+                    .expect("timed out waiting for fragmented TUIC reply")
+                    .unwrap();
+                let TuicCommand::Packet(pkt) = TuicCommand::parse_bytes(reply).unwrap() else {
+                    panic!("expected TUIC Packet datagram response");
+                };
+                assert_eq!(pkt.assoc_id, expected_assoc);
+                if pkt.frag_total == 1 {
+                    assert_eq!(pkt.payload.len(), expected_len);
+                    return pkt.payload.to_vec();
+                }
+                if frags.is_empty() {
+                    frags.resize(pkt.frag_total as usize, None);
+                }
+                if frags[pkt.frag_id as usize].is_none() {
+                    frags[pkt.frag_id as usize] = Some(pkt.payload.to_vec());
+                    received += 1;
+                }
+                if received == pkt.frag_total as usize {
+                    let mut assembled = Vec::with_capacity(expected_len);
+                    for f in frags {
+                        assembled.extend_from_slice(&f.unwrap());
+                    }
+                    assert_eq!(assembled.len(), expected_len);
+                    return assembled;
+                }
+            }
+        };
+
+    let frag_payload: Vec<u8> = (0..2600usize)
+        .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+        .collect();
+    let max_dgram = conn.max_datagram_size().unwrap_or(1200).min(1200);
+    // In-order fragmented burst on warmed assoc_id = 1.
+    let mut enc_buf = BytesMut::new();
+    let mut in_order_frames = Vec::new();
+    iway::protocol::tuic::command::packet::Packet::encode_socket_packets_into(
+        &frag_payload,
+        1,
+        100,
+        udp_echo_addr,
+        Some(max_dgram),
+        &mut enc_buf,
+        |frame| in_order_frames.push(frame),
+    )
+    .unwrap();
+    assert!(in_order_frames.len() >= 3, "expected >=3 TUIC fragments");
+    for frame in in_order_frames {
+        conn.send_datagram(frame).unwrap();
+    }
+    let echoed_in_order = reassemble_native_reply(conn.clone(), 1, frag_payload.len()).await;
+    assert_eq!(echoed_in_order, frag_payload);
+
+    // Out-of-order fragmented packet (last, first, middle...) on warmed assoc_id = 1.
+    let mut ooo_frames = Vec::new();
+    iway::protocol::tuic::command::packet::Packet::encode_socket_packets_into(
+        &frag_payload,
+        1,
+        101,
+        udp_echo_addr,
+        Some(max_dgram),
+        &mut enc_buf,
+        |frame| ooo_frames.push(frame),
+    )
+    .unwrap();
+    let last_frame = ooo_frames.pop().unwrap();
+    conn.send_datagram(last_frame).unwrap();
+    for frame in ooo_frames {
+        conn.send_datagram(frame).unwrap();
+    }
+    let echoed_ooo = reassemble_native_reply(conn.clone(), 1, frag_payload.len()).await;
+    assert_eq!(echoed_ooo, frag_payload);
+
+    // First-packet fragmented datagram on a brand-new assoc_id = 3 (socket not yet initialized).
+    let mut fresh_frames = Vec::new();
+    iway::protocol::tuic::command::packet::Packet::encode_socket_packets_into(
+        &frag_payload,
+        3,
+        102,
+        udp_echo_addr,
+        Some(max_dgram),
+        &mut enc_buf,
+        |frame| fresh_frames.push(frame),
+    )
+    .unwrap();
+    for frame in fresh_frames {
+        conn.send_datagram(frame).unwrap();
+    }
+    let echoed_fresh = reassemble_native_reply(conn.clone(), 3, frag_payload.len()).await;
+    assert_eq!(echoed_fresh, frag_payload);
+
     // 3c. QUIC-mode UDP relay (`UdpRelayMode::Quic` over unidirectional QUIC streams).
     let mut quic_udp_buf = BytesMut::new();
     TuicHeader::new(TuicCommandType::Packet).write_to(&mut quic_udp_buf);

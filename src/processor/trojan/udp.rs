@@ -1,12 +1,15 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
+#[cfg(test)]
+use anyhow::bail;
 use bytes::{BufMut, Bytes, BytesMut};
+#[cfg(test)]
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, split};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -14,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::common::ActivityTracker;
 use crate::metrics::{IncomingConnEntry, OutgoingConnGuard, UserStats};
 use crate::net::io_uring_engine::send_udp_batch_owned_with;
+use crate::net::relay::{acquire_relay_buf, release_relay_buf};
 use crate::net::udp_batch::{RecvBatchControl, UDP_BATCH_SIZE, UdpRecvBatch};
 use crate::net::util::{
     ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets_with_bind,
@@ -28,6 +32,9 @@ use crate::runtime::AppContext;
 
 const UDP_FLUSH_BATCH_LIMIT: usize = 128 * 1024;
 const UDP_RESP_CHANNEL_BATCHES: usize = 256;
+const TROJAN_UDP_READ_BUF_CAP: usize = 128 * 1024;
+// Max valid Trojan UDP frame: 1 (atyp) + 1 (domain len) + 255 (domain) + 2 (port) + 2 (len) + 2 (CRLF) + 65535 (payload).
+const TROJAN_UDP_MAX_FRAME_LEN: usize = 1 + 1 + 255 + 2 + 2 + 2 + u16::MAX as usize;
 
 /// Pre-encoded batch of Trojan UDP wire frames produced by `receive_udp_packets` so each
 /// `recvmmsg` wakeup crosses `mpsc` once and writes directly to TLS with zero extra copy.
@@ -115,8 +122,7 @@ where
         });
 
     let (raw_reader, mut stream_writer) = split(stream);
-    let stream_reader =
-        Cursor::new(initial_payload).chain(BufReader::with_capacity(128 * 1024, raw_reader));
+    let read_buf = TrojanUdpReadBuf::new(initial_payload);
     let (udp_resp_tx, udp_resp_rx) = mpsc::channel::<EncodedUdpBatch>(UDP_RESP_CHANNEL_BATCHES);
     let cancel = cfg.shutdown.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
@@ -150,7 +156,7 @@ where
         client_addr: cfg.client_addr,
         state: Arc::clone(&state),
     };
-    assoc_tasks.spawn(run_udp_send_loop(stream_reader, send_ctx));
+    assoc_tasks.spawn(run_udp_send_loop(raw_reader, read_buf, send_ctx));
 
     run_udp_write_loop(&mut stream_writer, udp_resp_rx, &state).await;
 
@@ -168,13 +174,89 @@ where
     Ok(())
 }
 
+struct TrojanUdpReadBuf {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Drop for TrojanUdpReadBuf {
+    fn drop(&mut self) {
+        release_relay_buf(std::mem::take(&mut self.buf));
+    }
+}
+
+impl TrojanUdpReadBuf {
+    fn new(initial_payload: Vec<u8>) -> Self {
+        let cap = initial_payload.len().max(TROJAN_UDP_READ_BUF_CAP);
+        let mut buf = acquire_relay_buf(cap);
+        buf.clear();
+        buf.extend_from_slice(&initial_payload);
+        Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    fn buffered(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
+    }
+
+    #[inline]
+    fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        let rem = self.buf.len() - self.pos;
+        if rem == 0 {
+            self.buf.clear();
+        } else {
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(rem);
+        }
+        self.pos = 0;
+    }
+
+    async fn read_more<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> std::io::Result<usize> {
+        let spare = self.buf.capacity() - self.buf.len();
+        if self.pos > 0 && (spare < 16 * 1024 || self.buf.len() - self.pos > spare) {
+            self.compact();
+        }
+        if self.buf.len() == self.buf.capacity() {
+            if self.buf.len() < TROJAN_UDP_MAX_FRAME_LEN {
+                self.buf.reserve(TROJAN_UDP_MAX_FRAME_LEN - self.buf.len());
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Trojan UDP frame exceeds maximum protocol length",
+                ));
+            }
+        }
+        reader.read_buf(&mut self.buf).await
+    }
+}
+
+#[inline]
+fn outbound_target_to_trojan_address(target: OutboundTarget<'_>) -> Address {
+    match target {
+        OutboundTarget::Socket(sa) => Address::Socket(sa),
+        OutboundTarget::Domain(host, port) => Address::Domain(host.to_owned(), port),
+    }
+}
+
 async fn run_udp_send_loop<R: AsyncRead + Unpin>(
-    mut stream_reader: tokio::io::Chain<Cursor<Vec<u8>>, BufReader<R>>,
+    mut raw_reader: R,
+    mut read_buf: TrojanUdpReadBuf,
     ctx: UdpSendContext,
 ) {
-    use tokio::io::AsyncBufReadExt as _;
-
-    let mut payload = Vec::new();
+    const SEND_SLAB_CAPACITY: usize = 64 * 1024;
+    let mut slow_payload = Vec::new();
     let mut send_batch: Vec<(SocketAddr, Bytes)> = Vec::new();
     let mut batch_slab = BytesMut::new();
     let mut last_dst: Option<Address> = None;
@@ -183,27 +265,300 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
     tokio::pin!(idle_sleep);
 
     loop {
-        // Fast path: inspect already-buffered bytes (or perform a single `fill_buf()` read) and
-        // parse complete IP/cached-DNS frames zero-copy without per-frame `poll_read` calls,
-        // domain `String` allocations, or intermediate payload `Vec` copies.
-        let fast_handled = {
-            let mut fast_done = false;
-            let mut closed = false;
-            let fill_ok = {
-                let fill_fut = stream_reader.fill_buf();
-                tokio::pin!(fill_fut);
-                loop {
+        let allow_local = ctx.state.allow_local();
+        let use_io_uring = ctx.state.app.io_uring_enabled();
+
+        enum NextAction {
+            NeedMore,
+            Malformed(&'static str),
+            Consumed(usize),
+            ResolveUncached { consumed: usize, dst: Address },
+        }
+
+        let action = {
+            let buf = read_buf.buffered();
+            match parse_buffered_trojan_udp_frame(buf) {
+                FrameParse::Incomplete => NextAction::NeedMore,
+                FrameParse::Malformed(reason) => NextAction::Malformed(reason),
+                FrameParse::Complete {
+                    consumed: first_consumed,
+                    target: first_raw,
+                    payload: first_payload,
+                } => match resolve_cached_udp_target(
+                    first_raw,
+                    "Trojan",
+                    || ctx.client_addr,
+                    &ctx.state.app,
+                    allow_local,
+                ) {
+                    CachedUdpTarget::Blocked => NextAction::Consumed(first_consumed),
+                    CachedUdpTarget::Uncached => {
+                        slow_payload.clear();
+                        slow_payload.extend_from_slice(first_payload);
+                        NextAction::ResolveUncached {
+                            consumed: first_consumed,
+                            dst: outbound_target_to_trojan_address(first_raw),
+                        }
+                    }
+                    CachedUdpTarget::Allowed(first_target) => 'allowed: {
+                        let Some((batch_sock, first_dest)) =
+                            ctx.sockets.resolve_send_target(first_target)
+                        else {
+                            break 'allowed NextAction::Consumed(first_consumed);
+                        };
+                        let mut total_consumed = first_consumed;
+                        let mut prev_raw = first_raw;
+                        let mut prev_allowed = first_target;
+                        let mut prev_dest = first_dest;
+
+                        // Peek for a second batchable frame on the same socket before touching
+                        // any multi-slot batch array or io_uring slab so single interactive
+                        // packets pay zero batch setup overhead.
+                        let mut second_item: Option<(
+                            OutboundTarget<'_>,
+                            SocketAddr,
+                            SocketAddr,
+                            &[u8],
+                        )> = None;
+                        while total_consumed < buf.len() {
+                            let FrameParse::Complete {
+                                consumed: c,
+                                target: next_raw,
+                                payload: next_payload,
+                            } = parse_buffered_trojan_udp_frame(&buf[total_consumed..])
+                            else {
+                                break;
+                            };
+                            if next_raw == prev_raw {
+                                total_consumed += c;
+                                second_item =
+                                    Some((next_raw, prev_allowed, prev_dest, next_payload));
+                                break;
+                            }
+                            match resolve_cached_udp_target(
+                                next_raw,
+                                "Trojan",
+                                || ctx.client_addr,
+                                &ctx.state.app,
+                                allow_local,
+                            ) {
+                                CachedUdpTarget::Blocked => {
+                                    total_consumed += c;
+                                }
+                                CachedUdpTarget::Allowed(next_allowed) => {
+                                    let Some((next_sock, next_dest)) =
+                                        ctx.sockets.resolve_send_target(next_allowed)
+                                    else {
+                                        break;
+                                    };
+                                    if !Arc::ptr_eq(next_sock, batch_sock) {
+                                        break;
+                                    }
+                                    total_consumed += c;
+                                    second_item =
+                                        Some((next_raw, next_allowed, next_dest, next_payload));
+                                    break;
+                                }
+                                CachedUdpTarget::Uncached => break,
+                            }
+                        }
+
+                        if let Some((sec_raw, sec_allowed, sec_dest, sec_payload)) = second_item {
+                            let mut slices = [(first_dest, first_payload); UDP_BATCH_SIZE];
+                            let mut origs = [(first_raw, first_target); UDP_BATCH_SIZE];
+                            slices[1] = (sec_dest, sec_payload);
+                            origs[1] = (sec_raw, sec_allowed);
+                            let mut count = 2usize;
+                            prev_raw = sec_raw;
+                            prev_allowed = sec_allowed;
+                            prev_dest = sec_dest;
+
+                            while count < UDP_BATCH_SIZE && total_consumed < buf.len() {
+                                let FrameParse::Complete {
+                                    consumed: c,
+                                    target: next_raw,
+                                    payload: next_payload,
+                                } = parse_buffered_trojan_udp_frame(&buf[total_consumed..])
+                                else {
+                                    break;
+                                };
+                                if next_raw == prev_raw {
+                                    slices[count] = (prev_dest, next_payload);
+                                    origs[count] = (prev_raw, prev_allowed);
+                                    count += 1;
+                                    total_consumed += c;
+                                    continue;
+                                }
+                                match resolve_cached_udp_target(
+                                    next_raw,
+                                    "Trojan",
+                                    || ctx.client_addr,
+                                    &ctx.state.app,
+                                    allow_local,
+                                ) {
+                                    CachedUdpTarget::Blocked => {
+                                        total_consumed += c;
+                                    }
+                                    CachedUdpTarget::Allowed(next_allowed) => {
+                                        let Some((next_sock, next_dest)) =
+                                            ctx.sockets.resolve_send_target(next_allowed)
+                                        else {
+                                            break;
+                                        };
+                                        if !Arc::ptr_eq(next_sock, batch_sock) {
+                                            break;
+                                        }
+                                        slices[count] = (next_dest, next_payload);
+                                        origs[count] = (next_raw, next_allowed);
+                                        prev_raw = next_raw;
+                                        prev_allowed = next_allowed;
+                                        prev_dest = next_dest;
+                                        count += 1;
+                                        total_consumed += c;
+                                    }
+                                    CachedUdpTarget::Uncached => break,
+                                }
+                            }
+
+                            if last_resolved != Some(prev_allowed) {
+                                ctx.state.outgoing.set_target(prev_raw.to_string());
+                                ctx.state.outgoing.set_resolved_addr(prev_allowed);
+                                last_resolved = Some(prev_allowed);
+                                last_dst = None;
+                            }
+
+                            if use_io_uring {
+                                send_batch.clear();
+                                for &(dest, slice) in &slices[..count] {
+                                    if batch_slab.capacity() < slice.len() {
+                                        batch_slab.reserve(slice.len().max(SEND_SLAB_CAPACITY));
+                                    }
+                                    batch_slab.put_slice(slice);
+                                    send_batch.push((dest, batch_slab.split().freeze()));
+                                }
+                                let outcome =
+                                    send_udp_batch_owned_with(batch_sock, &send_batch, true).await;
+                                if outcome.packets_sent > 0 {
+                                    ctx.record_and_pace_sent(
+                                        outcome.packets_sent as u64,
+                                        outcome.bytes_sent,
+                                    )
+                                    .await;
+                                }
+                                if let Some(err) = outcome.error {
+                                    if is_udp_unreachable_io_error(&err) {
+                                        for idx in outcome.failed_indices {
+                                            if idx < count {
+                                                let (orig_raw, orig_allowed) = origs[idx];
+                                                ctx.retry_alternate_family(
+                                                    orig_raw,
+                                                    orig_allowed,
+                                                    slices[idx].1,
+                                                    allow_local,
+                                                    &mut last_resolved,
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    } else {
+                                        tracing::debug!(
+                                            "Failed batched Trojan UDP io_uring send: {}",
+                                            err
+                                        );
+                                    }
+                                }
+                            } else {
+                                let outcome = crate::net::udp_batch::send_batch_partial(
+                                    batch_sock,
+                                    &slices[..count],
+                                )
+                                .await;
+                                if outcome.packets_sent > 0 {
+                                    ctx.record_and_pace_sent(
+                                        outcome.packets_sent as u64,
+                                        outcome.bytes_sent,
+                                    )
+                                    .await;
+                                }
+                                if let Some(err) = outcome.error {
+                                    if is_udp_unreachable_io_error(&err) {
+                                        for i in outcome.packets_sent..count {
+                                            let (orig_raw, orig_allowed) = origs[i];
+                                            ctx.retry_alternate_family(
+                                                orig_raw,
+                                                orig_allowed,
+                                                slices[i].1,
+                                                allow_local,
+                                                &mut last_resolved,
+                                            )
+                                            .await;
+                                        }
+                                    } else {
+                                        tracing::debug!("Failed batched Trojan UDP send: {}", err);
+                                    }
+                                }
+                            }
+                        } else {
+                            if last_resolved != Some(first_target) {
+                                ctx.state.outgoing.set_target(first_raw.to_string());
+                                ctx.state.outgoing.set_resolved_addr(first_target);
+                                last_resolved = Some(first_target);
+                                last_dst = None;
+                            }
+                            match batch_sock.send_to(first_payload, first_dest).await {
+                                Ok(sent) => {
+                                    ctx.record_and_pace_sent(1, sent).await;
+                                }
+                                Err(err) if is_udp_unreachable_io_error(&err) => {
+                                    ctx.retry_alternate_family(
+                                        first_raw,
+                                        first_target,
+                                        first_payload,
+                                        allow_local,
+                                        &mut last_resolved,
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        "Failed to send UDP to {}: {}",
+                                        first_target,
+                                        err
+                                    );
+                                }
+                            }
+                        }
+                        NextAction::Consumed(total_consumed)
+                    }
+                },
+            }
+        };
+
+        match action {
+            NextAction::Consumed(n) => {
+                read_buf.consume(n);
+            }
+            NextAction::Malformed(reason) => {
+                tracing::debug!("Failed to read Trojan UDP frame: {}", reason);
+                ctx.state.client_aborted.store(true, Ordering::Release);
+                ctx.state.cancel.cancel();
+                break;
+            }
+            NextAction::NeedMore => {
+                let had_partial = !read_buf.buffered().is_empty();
+                let read_fut = read_buf.read_more(&mut raw_reader);
+                tokio::pin!(read_fut);
+                let ok = loop {
                     tokio::select! {
                         biased;
-                        _ = ctx.state.cancel.cancelled() => {
-                            closed = true;
-                            break false;
-                        }
-                        res = &mut fill_fut => match res {
-                            Ok([]) => {
+                        _ = ctx.state.cancel.cancelled() => break false,
+                        res = &mut read_fut => match res {
+                            Ok(0) => {
+                                if had_partial {
+                                    tracing::debug!("Unexpected EOF while reading Trojan UDP frame");
+                                }
                                 ctx.state.client_aborted.store(true, Ordering::Release);
                                 ctx.state.cancel.cancel();
-                                closed = true;
                                 break false;
                             }
                             Ok(_) => {
@@ -214,7 +569,6 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                 tracing::debug!("Failed to read Trojan UDP frame: {}", error);
                                 ctx.state.client_aborted.store(true, Ordering::Release);
                                 ctx.state.cancel.cancel();
-                                closed = true;
                                 break false;
                             }
                         },
@@ -225,274 +579,48 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                 ctx.state.idle_timeout,
                             ) {
                                 ctx.state.cancel.cancel();
-                                closed = true;
                                 break false;
                             }
                         }
                     }
-                }
-            };
-            if closed {
-                break;
-            }
-            if fill_ok {
-                let allow_local = ctx.state.allow_local();
-                let use_io_uring = ctx.state.app.io_uring_enabled();
-                let (cursor, buf_reader) = stream_reader.get_mut();
-                let cursor_rem = cursor
-                    .get_ref()
-                    .len()
-                    .saturating_sub(cursor.position() as usize);
-                // Only take the direct borrowed-slice fast path when reading from `BufReader`
-                // (after any tiny initial payload prefix has drained).
-                if cursor_rem == 0 {
-                    let buf = buf_reader.buffer();
-                    if let Some((first_consumed, raw_target, first_payload)) =
-                        parse_buffered_trojan_udp_frame(buf)
-                    {
-                        match resolve_cached_udp_target(
-                            raw_target,
-                            "Trojan",
-                            || ctx.client_addr,
-                            &ctx.state.app,
-                            allow_local,
-                        ) {
-                            CachedUdpTarget::Blocked => {
-                                std::pin::Pin::new(&mut *buf_reader).consume(first_consumed);
-                                fast_done = true;
-                            }
-                            CachedUdpTarget::Allowed(target) => {
-                                if last_resolved != Some(target) {
-                                    ctx.state.outgoing.set_target(raw_target.to_string());
-                                    ctx.state.outgoing.set_resolved_addr(target);
-                                    last_resolved = Some(target);
-                                    last_dst = None;
-                                }
-                                // On the default `!use_io_uring` (`sendmmsg`) path, coalesce up to
-                                // `UDP_BATCH_SIZE` buffered frames targeting the same destination
-                                // directly as zero-copy slices out of `buf_reader.buffer()`.
-                                let mut total_consumed = first_consumed;
-                                if !use_io_uring
-                                    && let Some((batch_sock, destination)) =
-                                        ctx.sockets.resolve_send_target(target)
-                                {
-                                    let mut slices = [(destination, first_payload); UDP_BATCH_SIZE];
-                                    let mut count = 1usize;
-                                    while count < UDP_BATCH_SIZE {
-                                        let tail = &buf[total_consumed..];
-                                        let Some((c, next_raw, next_payload)) =
-                                            parse_buffered_trojan_udp_frame(tail)
-                                        else {
-                                            break;
-                                        };
-                                        match resolve_cached_udp_target(
-                                            next_raw,
-                                            "Trojan",
-                                            || ctx.client_addr,
-                                            &ctx.state.app,
-                                            allow_local,
-                                        ) {
-                                            CachedUdpTarget::Allowed(next_allowed) => {
-                                                if ctx.sockets.format_addr_for_socket(next_allowed)
-                                                    != destination
-                                                {
-                                                    break;
-                                                }
-                                                slices[count] = (destination, next_payload);
-                                                count += 1;
-                                                total_consumed += c;
-                                            }
-                                            CachedUdpTarget::Blocked => {
-                                                total_consumed += c;
-                                            }
-                                            CachedUdpTarget::Uncached => break,
-                                        }
-                                    }
-                                    if count >= 2 {
-                                        let outcome = crate::net::udp_batch::send_batch_partial(
-                                            batch_sock,
-                                            &slices[..count],
-                                        )
-                                        .await;
-                                        if outcome.packets_sent > 0 {
-                                            ctx.record_and_pace_sent(
-                                                outcome.packets_sent as u64,
-                                                outcome.bytes_sent,
-                                            )
-                                            .await;
-                                        }
-                                        if let Some(err) = outcome.error {
-                                            if crate::net::util::is_udp_unreachable_io_error(&err) {
-                                                if let Some(alt) =
-                                                    crate::processor::outbound::lookup_allowed_family_fallback(
-                                                        raw_target,
-                                                        target,
-                                                        Some(&ctx.state.app),
-                                                        allow_local,
-                                                    )
-                                                {
-                                                    ctx.state.outgoing.set_resolved_addr(alt);
-                                                    last_resolved = Some(alt);
-                                                    for (_, p) in &slices[outcome.packets_sent..count]
-                                                    {
-                                                        if let Ok(s) =
-                                                            ctx.sockets.send_to(p, alt).await
-                                                        {
-                                                            ctx.record_and_pace_sent(1, s).await;
-                                                        }
-                                                    }
-                                                }
-                                            } else {
-                                                tracing::debug!(
-                                                    "Failed batched Trojan UDP send to {}: {}",
-                                                    target,
-                                                    err
-                                                );
-                                            }
-                                        }
-                                        std::pin::Pin::new(&mut *buf_reader)
-                                            .consume(total_consumed);
-                                        fast_done = true;
-                                    } else {
-                                        match ctx.sockets.send_to(first_payload, target).await {
-                                            Ok(sent) => {
-                                                ctx.record_and_pace_sent(1, sent).await;
-                                            }
-                                            Err(err)
-                                                if crate::net::util::is_udp_unreachable_io_error(
-                                                    &err,
-                                                ) =>
-                                            {
-                                                if let Some(alt) =
-                                                    crate::processor::outbound::lookup_allowed_family_fallback(
-                                                        raw_target,
-                                                        target,
-                                                        Some(&ctx.state.app),
-                                                        allow_local,
-                                                    )
-                                                    && let Ok(s) = ctx
-                                                        .sockets
-                                                        .send_to(first_payload, alt)
-                                                        .await
-                                                {
-                                                    ctx.state.outgoing.set_resolved_addr(alt);
-                                                    last_resolved = Some(alt);
-                                                    ctx.record_and_pace_sent(1, s).await;
-                                                }
-                                            }
-                                            Err(err) => {
-                                                tracing::debug!(
-                                                    "Failed to send UDP to {}: {}",
-                                                    target,
-                                                    err
-                                                );
-                                            }
-                                        }
-                                        std::pin::Pin::new(&mut *buf_reader)
-                                            .consume(first_consumed);
-                                        fast_done = true;
-                                    }
-                                }
-                            }
-                            CachedUdpTarget::Uncached => {}
-                        }
-                    }
+                };
+                if !ok {
+                    break;
                 }
             }
-            fast_done
-        };
-        if fast_handled {
-            continue;
-        }
-
-        // Slow path (frame straddles buffer boundary, initial cursor bytes, `io_uring` batching,
-        // or uncached domain DNS lookup): pin `read_trojan_udp_frame` outside the idle-timer select
-        // loop so waking to refresh `idle_sleep` never cancels an in-flight frame read.
-        let dst = {
-            let read_fut = read_trojan_udp_frame(&mut stream_reader, &mut payload);
-            tokio::pin!(read_fut);
-            loop {
-                tokio::select! {
+            NextAction::ResolveUncached { consumed, dst } => {
+                read_buf.consume(consumed);
+                let resolved = tokio::select! {
                     biased;
-                    _ = ctx.state.cancel.cancelled() => break None,
-                    result = &mut read_fut => match result {
-                        Ok(dst) => {
-                            ctx.state.activity.touch_coalesced(ctx.state.idle_timeout);
-                            break Some(dst);
-                        }
-                        Err(error) => {
-                            tracing::debug!("Failed to read Trojan UDP frame: {}", error);
-                            ctx.state.client_aborted.store(true, Ordering::Release);
-                            ctx.state.cancel.cancel();
-                            break None;
-                        }
-                    },
-                    _ = &mut idle_sleep => {
-                        if reset_idle_or_expired(
-                            idle_sleep.as_mut(),
-                            &ctx.state.activity,
-                            ctx.state.idle_timeout,
-                        ) {
-                            ctx.state.cancel.cancel();
-                            break None;
-                        }
+                    _ = ctx.state.cancel.cancelled() => break,
+                    res = resolve_udp_target(
+                        OutboundTarget::from_trojan(&dst),
+                        ctx.dns_timeout,
+                        "Trojan",
+                        || ctx.client_addr,
+                        Some(&ctx.state.app),
+                        allow_local,
+                    ) => res,
+                };
+                let target = match resolved {
+                    Ok(target) => target,
+                    Err(error) => {
+                        tracing::debug!("Skipping Trojan UDP target {}: {error:#}", dst);
+                        continue;
                     }
+                };
+                if last_dst.as_ref() != Some(&dst) {
+                    ctx.state.outgoing.set_target(dst.to_string());
+                    last_dst = Some(dst);
                 }
+                if last_resolved != Some(target) {
+                    ctx.state.outgoing.set_resolved_addr(target);
+                    last_resolved = Some(target);
+                }
+                ctx.send_single(target, &slow_payload, last_dst.as_ref(), &mut last_resolved)
+                    .await;
             }
-        };
-        let Some(dst) = dst else {
-            break;
-        };
-
-        let resolved = tokio::select! {
-            biased;
-            _ = ctx.state.cancel.cancelled() => break,
-            res = resolve_udp_target(
-                OutboundTarget::from_trojan(&dst),
-                ctx.dns_timeout,
-                "Trojan",
-                || ctx.client_addr,
-                Some(&ctx.state.app),
-                ctx.state.allow_local(),
-            ) => res,
-        };
-        let target = match resolved {
-            Ok(target) => target,
-            Err(error) => {
-                tracing::debug!("Skipping Trojan UDP target {}: {error:#}", dst);
-                continue;
-            }
-        };
-
-        if last_dst.as_ref() != Some(&dst) {
-            ctx.state.outgoing.set_target(dst.to_string());
-            last_dst = Some(dst);
         }
-        if last_resolved != Some(target) {
-            ctx.state.outgoing.set_resolved_addr(target);
-            last_resolved = Some(target);
-        }
-
-        if let Some((batch_sock, destination)) = ctx.sockets.resolve_send_target(target)
-            && has_buffered_frames(&stream_reader)
-        {
-            ctx.send_dual_batch(
-                batch_sock,
-                destination,
-                &mut stream_reader,
-                target,
-                &payload,
-                &mut send_batch,
-                &mut batch_slab,
-                last_dst.as_ref(),
-                &mut last_resolved,
-            )
-            .await;
-            continue;
-        }
-
-        ctx.send_single(target, &payload, last_dst.as_ref(), &mut last_resolved)
-            .await;
     }
 }
 
@@ -517,83 +645,35 @@ impl UdpSendContext {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn send_dual_batch<R: AsyncRead + Unpin>(
+    #[cold]
+    async fn retry_alternate_family(
         &self,
-        batch_sock: &Arc<UdpSocket>,
-        destination: SocketAddr,
-        stream_reader: &mut tokio::io::Chain<Cursor<Vec<u8>>, BufReader<R>>,
-        target: SocketAddr,
-        first_payload: &[u8],
-        send_batch: &mut Vec<(SocketAddr, Bytes)>,
-        batch_slab: &mut BytesMut,
-        last_dst: Option<&Address>,
+        raw_target: OutboundTarget<'_>,
+        failed_target: SocketAddr,
+        payload: &[u8],
+        allow_local: bool,
         last_resolved: &mut Option<SocketAddr>,
     ) {
-        const SEND_SLAB_CAPACITY: usize = 64 * 1024;
-        send_batch.clear();
-        if batch_slab.capacity() < first_payload.len() {
-            batch_slab.reserve(first_payload.len().max(SEND_SLAB_CAPACITY));
-        }
-        batch_slab.put_slice(first_payload);
-        send_batch.push((destination, batch_slab.split().freeze()));
-        drain_buffered_dual_frames(
-            stream_reader,
-            &self.sockets,
-            destination,
-            send_batch,
-            batch_slab,
-            &self.state.app,
-            self.client_addr,
-            self.state.allow_local(),
-        );
-        let use_io_uring = self.state.app.io_uring_enabled();
-        let outcome = send_udp_batch_owned_with(batch_sock, send_batch, use_io_uring).await;
-        if outcome.packets_sent > 0 {
-            self.record_and_pace_sent(outcome.packets_sent as u64, outcome.bytes_sent)
-                .await;
-        }
-        if let Some(error) = outcome.error {
-            if is_udp_unreachable_io_error(&error)
-                && !outcome.failed_indices.is_empty()
-                && let Some(dst) = last_dst
-                && let Some(alt_addr) = crate::processor::outbound::lookup_allowed_family_fallback(
-                    OutboundTarget::from_trojan(dst),
-                    target,
-                    Some(&self.state.app),
-                    self.state.allow_local(),
-                )
-                && let Some((alt_sock, alt_dest)) = self.sockets.resolve_send_target(alt_addr)
-            {
-                let retry_batch: Vec<(SocketAddr, Bytes)> = outcome
-                    .failed_indices
-                    .iter()
-                    .filter_map(|&idx| send_batch.get(idx))
-                    .map(|(dest, payload)| {
-                        let next_dest = if *dest == destination {
-                            alt_dest
-                        } else {
-                            *dest
-                        };
-                        (next_dest, payload.clone())
-                    })
-                    .collect();
-                let fb = send_udp_batch_owned_with(alt_sock, &retry_batch, use_io_uring).await;
-                if fb.packets_sent > 0 {
+        if let Some(alt_addr) = crate::processor::outbound::lookup_allowed_family_fallback(
+            raw_target,
+            failed_target,
+            Some(&self.state.app),
+            allow_local,
+        ) {
+            match self.sockets.send_to(payload, alt_addr).await {
+                Ok(sent) => {
                     self.state.outgoing.set_resolved_addr(alt_addr);
                     *last_resolved = Some(alt_addr);
-                    self.record_and_pace_sent(fb.packets_sent as u64, fb.bytes_sent)
-                        .await;
+                    self.record_and_pace_sent(1, sent).await;
                 }
-                if let Some(fallback_err) = fb.error {
+                Err(fallback_err) => {
                     tracing::debug!(
-                        "Failed to send UDP batch (alternate-family fallback {}): {}",
-                        alt_dest,
+                        "Failed to send UDP to {} (alternate-family fallback {}): {}",
+                        failed_target,
+                        alt_addr,
                         fallback_err
                     );
                 }
-            } else {
-                tracing::debug!("Failed to send UDP batch: {}", error);
             }
         }
     }
@@ -609,30 +689,16 @@ impl UdpSendContext {
             Ok(sent) => self.record_and_pace_sent(1, sent).await,
             Err(error)
                 if is_udp_unreachable_io_error(&error)
-                    && let Some(dst) = last_dst
-                    && let Some(alt_addr) =
-                        crate::processor::outbound::lookup_allowed_family_fallback(
-                            OutboundTarget::from_trojan(dst),
-                            target,
-                            Some(&self.state.app),
-                            self.state.allow_local(),
-                        ) =>
+                    && let Some(dst) = last_dst =>
             {
-                match self.sockets.send_to(payload, alt_addr).await {
-                    Ok(sent) => {
-                        self.state.outgoing.set_resolved_addr(alt_addr);
-                        *last_resolved = Some(alt_addr);
-                        self.record_and_pace_sent(1, sent).await;
-                    }
-                    Err(fallback_err) => {
-                        tracing::debug!(
-                            "Failed to send UDP to {} (alternate-family fallback {}): {}",
-                            target,
-                            alt_addr,
-                            fallback_err
-                        );
-                    }
-                }
+                self.retry_alternate_family(
+                    OutboundTarget::from_trojan(dst),
+                    target,
+                    payload,
+                    self.state.allow_local(),
+                    last_resolved,
+                )
+                .await;
             }
             Err(error) => tracing::debug!("Failed to send UDP to {}: {}", target, error),
         }
@@ -889,86 +955,63 @@ async fn receive_udp_packets(
     }
 }
 
-#[inline]
-fn has_buffered_frames<R: AsyncRead + Unpin>(
-    stream_reader: &tokio::io::Chain<Cursor<Vec<u8>>, BufReader<R>>,
-) -> bool {
-    let (cursor, buf_reader) = stream_reader.get_ref();
-    let cursor_done = (cursor.position() as usize) >= cursor.get_ref().len();
-    cursor_done && !buf_reader.buffer().is_empty()
+enum FrameParse<'a> {
+    Complete {
+        consumed: usize,
+        target: OutboundTarget<'a>,
+        payload: &'a [u8],
+    },
+    Incomplete,
+    Malformed(&'static str),
 }
 
-/// Peeks complete Trojan UDP frames already buffered inside `BufReader` whose targets
-/// resolve synchronously to `expected_destination` and appends them to `out` for
-/// single-syscall batched sending (`io_uring` / `sendmmsg`). Keeping batches uniform per
-/// destination preserves exact IPv6->IPv4 fallback and byte accounting.
-#[allow(clippy::too_many_arguments)]
-fn drain_buffered_dual_frames<R: AsyncRead + Unpin>(
-    stream_reader: &mut tokio::io::Chain<Cursor<Vec<u8>>, BufReader<R>>,
-    sockets: &ProxyUdpSockets,
-    expected_destination: SocketAddr,
-    out: &mut Vec<(SocketAddr, Bytes)>,
-    slab: &mut BytesMut,
-    app: &AppContext,
-    client_addr: SocketAddr,
-    allow_local: bool,
-) {
-    use tokio::io::AsyncBufRead;
-    const SEND_SLAB_CAPACITY: usize = 64 * 1024;
-
-    let (_, buf_reader) = stream_reader.get_mut();
-    while out.len() < UDP_BATCH_SIZE {
-        let buf = buf_reader.buffer();
-        let Some((consumed, raw_target, payload)) = parse_buffered_trojan_udp_frame(buf) else {
-            break;
-        };
-        let allowed_target =
-            match resolve_cached_udp_target(raw_target, "Trojan", || client_addr, app, allow_local)
-            {
-                CachedUdpTarget::Allowed(addr) => addr,
-                CachedUdpTarget::Blocked => {
-                    std::pin::Pin::new(&mut *buf_reader).consume(consumed);
-                    continue;
-                }
-                CachedUdpTarget::Uncached => {
-                    // Uncached domain: stop batching so the normal async path resolves it.
-                    break;
-                }
+/// Parses a complete Trojan UDP frame from an in-memory buffer slice without consuming it,
+/// distinguishing incomplete frames (need more bytes) from protocol-malformed frames.
+fn parse_buffered_trojan_udp_frame(buf: &[u8]) -> FrameParse<'_> {
+    let Some(&atyp_byte) = buf.first() else {
+        return FrameParse::Incomplete;
+    };
+    let Ok(atyp) = AddressType::from_u8(atyp_byte) else {
+        return FrameParse::Malformed("Invalid Trojan UDP address type");
+    };
+    let addr_total = match atyp {
+        AddressType::IPv4 => 1 + 4 + 2,
+        AddressType::IPv6 => 1 + 16 + 2,
+        AddressType::DomainName => {
+            let Some(&dlen) = buf.get(1) else {
+                return FrameParse::Incomplete;
             };
-        let mapped = sockets.format_addr_for_socket(allowed_target);
-        if mapped != expected_destination {
-            // Leave frames for other destinations unconsumed so they go through the normal
-            // path with their own target tracking and IPv6->IPv4 fallback.
-            break;
+            if dlen == 0 {
+                return FrameParse::Malformed("Empty Trojan UDP domain name");
+            }
+            1 + 1 + (dlen as usize) + 2
         }
-        if slab.capacity() < payload.len() {
-            slab.reserve(payload.len().max(SEND_SLAB_CAPACITY));
-        }
-        slab.put_slice(payload);
-        let payload_bytes = slab.split().freeze();
-        std::pin::Pin::new(&mut *buf_reader).consume(consumed);
-        out.push((mapped, payload_bytes));
+    };
+    if buf.len() < addr_total + 4 {
+        return FrameParse::Incomplete;
     }
-}
-
-/// Parses a complete Trojan UDP frame from an in-memory buffer slice without consuming it.
-/// Returns `None` if the frame is incomplete or malformed (caller falls back to async reader).
-fn parse_buffered_trojan_udp_frame<'a>(
-    buf: &'a [u8],
-) -> Option<(usize, OutboundTarget<'a>, &'a [u8])> {
-    let atyp = AddressType::from_u8(*buf.first()?).ok()?;
-    let (target, body_len) = OutboundTarget::parse_wire_body(atyp.wire_kind(), &buf[1..])?;
+    let Some((target, body_len)) = OutboundTarget::parse_wire_body(atyp.wire_kind(), &buf[1..])
+    else {
+        return FrameParse::Malformed("Invalid Trojan UDP address");
+    };
     let pos = 1 + body_len;
-    if buf.len() < pos + 4 || &buf[pos + 2..pos + 4] != b"\r\n" {
-        return None;
+    if &buf[pos + 2..pos + 4] != b"\r\n" {
+        return FrameParse::Malformed("Invalid CRLF");
     }
     let payload_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
     let payload_start = pos + 4;
-    let payload_end = payload_start.checked_add(payload_len)?;
-    let payload = buf.get(payload_start..payload_end)?;
-    Some((payload_end, target, payload))
+    let payload_end = payload_start + payload_len;
+    if buf.len() < payload_end {
+        return FrameParse::Incomplete;
+    }
+    FrameParse::Complete {
+        consumed: payload_end,
+        target,
+        payload: &buf[payload_start..payload_end],
+    }
 }
 
+#[cfg(test)]
 async fn read_trojan_udp_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     payload: &mut Vec<u8>,
@@ -1363,5 +1406,158 @@ mod tests {
             encode_trojan_udp_frame(&mut generic, &Address::Socket(sa), payload).unwrap();
             assert_eq!(fast, generic);
         }
+    }
+
+    #[tokio::test]
+    async fn heterogeneous_multi_destination_burst_relays_all_peers() {
+        let mut echo_addrs = Vec::new();
+        let mut echo_tasks = Vec::new();
+        for _ in 0..4 {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            echo_addrs.push(sock.local_addr().unwrap());
+            echo_tasks.push(tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let _ = sock.send_to(&buf[..n], peer).await;
+                }
+            }));
+        }
+
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let app = Arc::new(AppContext::new());
+        let shutdown = CancellationToken::new();
+        let assoc_task = tokio::spawn(handle_udp_associate_stream(
+            server,
+            Vec::new(),
+            UdpAssociateConfig {
+                dns_timeout: Duration::from_secs(1),
+                idle_timeout: Duration::from_secs(5),
+                shutdown: shutdown.clone(),
+                app,
+                client_addr: "127.0.0.1:50010".parse().unwrap(),
+                incoming: None,
+                user: None,
+                allow_local: true,
+            },
+        ));
+
+        let mut wire = BytesMut::new();
+        let mut expected = std::collections::HashSet::new();
+        for idx in 0..32usize {
+            let dst = echo_addrs[idx % echo_addrs.len()];
+            let msg = format!("peer-{idx:02}-payload");
+            encode_trojan_udp_frame(&mut wire, &Address::Socket(dst), msg.as_bytes()).unwrap();
+            expected.insert((dst, msg));
+        }
+        client.write_all(&wire).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut got = std::collections::HashSet::new();
+        let mut recv_payload = Vec::new();
+        for _ in 0..32 {
+            let addr = timeout(
+                Duration::from_secs(3),
+                read_trojan_udp_frame(&mut client, &mut recv_payload),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let Address::Socket(sa) = addr else {
+                panic!("expected socket addr");
+            };
+            got.insert((sa, String::from_utf8(recv_payload.clone()).unwrap()));
+        }
+        assert_eq!(got, expected);
+
+        shutdown.cancel();
+        for t in echo_tasks {
+            t.abort();
+        }
+        timeout(Duration::from_secs(2), assoc_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn frame_straddling_read_buffer_boundary_relays_intact() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((n, peer)) = echo.recv_from(&mut buf).await else {
+                    break;
+                };
+                let _ = echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let app = Arc::new(AppContext::new());
+        let shutdown = CancellationToken::new();
+        let assoc_task = tokio::spawn(handle_udp_associate_stream(
+            server,
+            Vec::new(),
+            UdpAssociateConfig {
+                dns_timeout: Duration::from_secs(1),
+                idle_timeout: Duration::from_secs(5),
+                shutdown: shutdown.clone(),
+                app,
+                client_addr: "127.0.0.1:50011".parse().unwrap(),
+                incoming: None,
+                user: None,
+                allow_local: true,
+            },
+        ));
+
+        // 150 frames × ~1035 B (~155 KiB > 128 KiB read buffer) guarantees at least one frame
+        // straddles the 128 KiB compaction boundary.
+        const COUNT: usize = 150;
+        let mut wire = BytesMut::with_capacity(COUNT * 1040);
+        for idx in 0..COUNT {
+            let mut payload = vec![(idx & 0xFF) as u8; 1024];
+            payload[0..2].copy_from_slice(&(idx as u16).to_be_bytes());
+            encode_trojan_udp_frame(&mut wire, &Address::Socket(echo_addr), &payload).unwrap();
+        }
+        let writer = tokio::spawn(async move {
+            // Write in odd chunks (1300 B) so frames straddle both read and buffer boundaries.
+            for chunk in wire.chunks(1300) {
+                client.write_all(chunk).await.unwrap();
+            }
+            client.flush().await.unwrap();
+            client
+        });
+        let mut client = writer.await.unwrap();
+
+        let mut seen = vec![false; COUNT];
+        let mut recv_payload = Vec::new();
+        for _ in 0..COUNT {
+            let addr = timeout(
+                Duration::from_secs(3),
+                read_trojan_udp_frame(&mut client, &mut recv_payload),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(addr, Address::Socket(echo_addr));
+            assert_eq!(recv_payload.len(), 1024);
+            let idx = u16::from_be_bytes([recv_payload[0], recv_payload[1]]) as usize;
+            assert!(recv_payload[2..].iter().all(|&b| b == (idx & 0xFF) as u8));
+            seen[idx] = true;
+        }
+        assert!(seen.into_iter().all(|v| v));
+
+        shutdown.cancel();
+        echo_task.abort();
+        timeout(Duration::from_secs(2), assoc_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

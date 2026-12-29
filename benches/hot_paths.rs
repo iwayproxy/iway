@@ -11,34 +11,39 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha224};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use iway::authenticate::trojan::TrojanAuthenticationManager;
 use iway::authenticate::tuic::{SecretBytes, TuicAuthenticationManager};
+use iway::config::Config;
 use iway::metrics::{CountingStream, ServerMetrics};
 use iway::net::dns::{DnsResolver, lookup_cached, resolve_host};
 use iway::net::util::bind_tuned_udp_socket;
 use iway::processor::trojan::relay_tcp;
 use iway::processor::tuic::session::UdpSession;
-use iway::protocol::trojan::address::AddressType as TrojanAddressType;
+use iway::protocol::trojan::address::{Address as TrojanAddress, AddressType as TrojanAddressType};
 use iway::protocol::trojan::command::{
     CommandType as TrojanCommandType, ReadTrojanRequest, TrojanRequest,
 };
 use iway::protocol::tuic::address::Address as TuicAddress;
-use iway::protocol::tuic::command::Command as TuicCommand;
 use iway::protocol::tuic::command::packet::Packet as TuicPacket;
+use iway::protocol::tuic::command::{Command as TuicCommand, CommandType as TuicCommandType};
+use iway::protocol::tuic::header::Header as TuicHeader;
 use iway::server::resolver::PeerAwareCertResolver;
 use iway::server::tls::{
     FastTlsAcceptor, TLS_PROTOCOL_VERSIONS, build_certified_key, build_tls_provider,
     build_tls_server_config, load_certs, load_key, relay_fast_tls,
 };
 use iway::server::{
-    build_tuic_endpoint_config, build_tuic_transport_config, wrap_fast_quic_udp_socket,
+    ServerManager, build_tuic_endpoint_config, build_tuic_transport_config,
+    wrap_fast_quic_udp_socket,
 };
 
 fn bench_tuic_packet_codecs(c: &mut Criterion) {
@@ -1259,6 +1264,624 @@ fn bench_connection_lifecycle(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_bound_addr(manager: &ServerManager, server_name: &str) -> SocketAddr {
+    let snap = manager.metrics().snapshot();
+    snap.servers
+        .iter()
+        .find(|s| s.name == server_name)
+        .unwrap_or_else(|| panic!("server {server_name} not registered"))
+        .listen_addr
+        .parse()
+        .unwrap()
+}
+
+fn bench_sha224_hex(password: &str) -> String {
+    let digest = Sha224::digest(password.as_bytes());
+    let mut out = String::with_capacity(56);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn bench_build_tuic_native_frame(
+    assoc_id: u16,
+    pkt_id: u16,
+    frag_total: u8,
+    frag_id: u8,
+    addr: Option<SocketAddr>,
+    payload: &[u8],
+) -> Bytes {
+    let mut buf = BytesMut::with_capacity(32 + payload.len());
+    TuicHeader::new(TuicCommandType::Packet).write_to(&mut buf);
+    buf.put_u16(assoc_id);
+    buf.put_u16(pkt_id);
+    buf.put_u8(frag_total);
+    buf.put_u8(frag_id);
+    buf.put_u16(payload.len() as u16);
+    match addr {
+        Some(a) => TuicAddress::Socket(a).write_to_buf(&mut buf),
+        None => TuicAddress::None.write_to_buf(&mut buf),
+    }
+    buf.put_slice(payload);
+    buf.freeze()
+}
+
+fn bench_udp_relay_throughput(c: &mut Criterion) {
+    let mut group = c.benchmark_group("udp_relay_throughput");
+    group.sample_size(20);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cert_path = manifest_dir
+        .join("server.crt")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let key_path = manifest_dir
+        .join("server.key")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let tuic_uuid = Uuid::parse_str("a1b2c3d4-e5f6-4789-abcd-ef0123456789").unwrap();
+    let tuic_password = "bench-tuic-udp-password";
+    let trojan_password = "bench-trojan-udp-password";
+    let trojan_hash = bench_sha224_hex(trojan_password);
+
+    let toml_cfg = format!(
+        r#"
+[tuic]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[tuic.users]]
+uuid = "{tuic_uuid}"
+password = "{tuic_password}"
+admin = true
+
+[trojan]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[trojan.users]]
+uuid = "{tuic_uuid}"
+password = "{trojan_password}"
+admin = true
+"#
+    );
+
+    let (_stop_tx, stop_rx) = watch::channel(());
+    let (manager, tuic_addr, trojan_addr) = rt.block_on(async {
+        let cfg: Config = toml::from_str(&toml_cfg).unwrap();
+        let mgr = Arc::new(ServerManager::new_with_config(Arc::new(cfg), Some(stop_rx)).unwrap());
+        mgr.init().await.unwrap();
+        mgr.start().await.unwrap();
+        let tuic_addr = bench_bound_addr(&mgr, "TUIC v5");
+        let trojan_addr = bench_bound_addr(&mgr, "Trojan");
+        (mgr, tuic_addr, trojan_addr)
+    });
+
+    // Shared authenticated TUIC v5 QUIC connection with large datagram buffers.
+    let (_tuic_ep, tuic_conn) = rt.block_on(async {
+        let provider = build_tls_provider();
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(BenchAcceptAnyCert(provider)))
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_client = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+        let mut cfg = quinn::ClientConfig::new(Arc::new(quic_client));
+        let mut transport = quinn::TransportConfig::default();
+        transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+        transport.datagram_send_buffer_size(4 * 1024 * 1024);
+        cfg.transport_config(Arc::new(transport));
+
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(cfg);
+        let conn = ep.connect(tuic_addr, "localhost").unwrap().await.unwrap();
+
+        let mut token = [0u8; 32];
+        conn.export_keying_material(&mut token, tuic_uuid.as_bytes(), tuic_password.as_bytes())
+            .unwrap();
+        let mut auth_buf = BytesMut::with_capacity(50);
+        TuicHeader::new(TuicCommandType::Authenticate).write_to(&mut auth_buf);
+        auth_buf.put_slice(tuic_uuid.as_bytes());
+        auth_buf.put_slice(&token);
+        let mut auth_uni = conn.open_uni().await.unwrap();
+        auth_uni.write_all(&auth_buf).await.unwrap();
+        auth_uni.finish().unwrap();
+        // Wait briefly so auth completes before steady-state UDP bursts.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        (ep, conn)
+    });
+
+    // 1. TUIC Native single-fragment 1024 B echo (128 packets in 16-packet windows).
+    {
+        const PKTS: usize = 128;
+        const PAYLOAD_LEN: usize = 1024;
+        const WINDOW: usize = 16;
+        let (echo_addr, echo_task) = rt.block_on(async {
+            let sock = UdpSocket::from_std(
+                bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap(), 4 * 1024 * 1024).unwrap(),
+            )
+            .unwrap();
+            let addr = sock.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                    let _ = sock.send_to(&buf[..n], peer).await;
+                }
+            });
+            // Prime TUIC UDP session assoc_id = 1.
+            let warmup = bench_build_tuic_native_frame(1, 0, 1, 0, Some(addr), b"warmup");
+            tuic_conn.send_datagram(warmup).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(3), tuic_conn.read_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            (addr, task)
+        });
+
+        let frames: Arc<Vec<Bytes>> = Arc::new(
+            (0..PKTS)
+                .map(|i| {
+                    let mut p = vec![0x42u8; PAYLOAD_LEN];
+                    p[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+                    bench_build_tuic_native_frame(1, (i + 1) as u16, 1, 0, Some(echo_addr), &p)
+                })
+                .collect(),
+        );
+        group.throughput(Throughput::Bytes((PKTS * PAYLOAD_LEN * 2) as u64));
+        group.bench_function("tuic_udp_native_single_1024b_x128", |b| {
+            b.to_async(&rt).iter(|| {
+                let conn = tuic_conn.clone();
+                let frames = Arc::clone(&frames);
+                async move {
+                    let mut rx_bytes = 0usize;
+                    for chunk in frames.chunks(WINDOW) {
+                        for f in chunk {
+                            conn.send_datagram_wait(f.clone()).await.unwrap();
+                        }
+                        for _ in 0..chunk.len() {
+                            let dgram =
+                                tokio::time::timeout(Duration::from_secs(3), conn.read_datagram())
+                                    .await
+                                    .unwrap()
+                                    .unwrap();
+                            rx_bytes += dgram.len();
+                        }
+                    }
+                    assert!(rx_bytes >= PKTS * PAYLOAD_LEN);
+                    black_box(rx_bytes)
+                }
+            });
+        });
+        echo_task.abort();
+    }
+
+    // 2. TUIC Native fragmented 2800 B (3 fragments each = 192 QUIC datagrams) -> upstream sink.
+    {
+        const PKTS: usize = 64;
+        const PAYLOAD_LEN: usize = 2800;
+        const FRAG_LEN: usize = 1000; // 1000 + 1000 + 800 = 2800 (3 fragments per packet)
+        const WINDOW: usize = 16;
+
+        let (sink_addr, sink_rx, sink_task) = rt.block_on(async {
+            let sock = UdpSocket::from_std(
+                bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap(), 4 * 1024 * 1024).unwrap(),
+            )
+            .unwrap();
+            let addr = sock.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel::<usize>(256);
+            let task = tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok((n, _)) = sock.recv_from(&mut buf).await {
+                    if tx.send(n).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            // Prime TUIC UDP session assoc_id = 2.
+            let warmup = bench_build_tuic_native_frame(2, 0, 1, 0, Some(addr), b"warm2");
+            tuic_conn.send_datagram(warmup).unwrap();
+            (addr, Arc::new(tokio::sync::Mutex::new(rx)), task)
+        });
+        // Drain warmup token.
+        rt.block_on(async {
+            let mut rx = sink_rx.lock().await;
+            let got = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, 5);
+        });
+
+        let pkt_id_seq = Arc::new(AtomicU64::new(10));
+        let payload = Arc::new(vec![0x7Du8; PAYLOAD_LEN]);
+        group.throughput(Throughput::Bytes((PKTS * PAYLOAD_LEN) as u64));
+        group.bench_function("tuic_udp_native_frag3_2800b_x64", |b| {
+            b.to_async(&rt).iter(|| {
+                let conn = tuic_conn.clone();
+                let sink_rx = Arc::clone(&sink_rx);
+                let payload = Arc::clone(&payload);
+                let pkt_id_seq = Arc::clone(&pkt_id_seq);
+                async move {
+                    let mut rx = sink_rx.lock().await;
+                    let mut total = 0usize;
+                    let base =
+                        pkt_id_seq.fetch_add(PKTS as u64, std::sync::atomic::Ordering::Relaxed);
+                    for chunk_start in (0..PKTS).step_by(WINDOW) {
+                        let chunk_end = (chunk_start + WINDOW).min(PKTS);
+                        for i in chunk_start..chunk_end {
+                            let pid = (base + i as u64) as u16;
+                            let f0 = bench_build_tuic_native_frame(
+                                2,
+                                pid,
+                                3,
+                                0,
+                                Some(sink_addr),
+                                &payload[0..FRAG_LEN],
+                            );
+                            let f1 = bench_build_tuic_native_frame(
+                                2,
+                                pid,
+                                3,
+                                1,
+                                None,
+                                &payload[FRAG_LEN..FRAG_LEN * 2],
+                            );
+                            let f2 = bench_build_tuic_native_frame(
+                                2,
+                                pid,
+                                3,
+                                2,
+                                None,
+                                &payload[FRAG_LEN * 2..PAYLOAD_LEN],
+                            );
+                            conn.send_datagram_wait(f0).await.unwrap();
+                            conn.send_datagram_wait(f1).await.unwrap();
+                            conn.send_datagram_wait(f2).await.unwrap();
+                        }
+                        for _ in chunk_start..chunk_end {
+                            let n = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(n, PAYLOAD_LEN);
+                            total += n;
+                        }
+                    }
+                    assert_eq!(total, PKTS * PAYLOAD_LEN);
+                    black_box(total)
+                }
+            });
+        });
+        sink_task.abort();
+    }
+
+    // 3. TUIC Native multi-peer IPv6 alternating destinations (16 IPv6 sinks, 128 packets).
+    {
+        const PEERS: usize = 16;
+        const PKTS: usize = 128;
+        const PAYLOAD_LEN: usize = 512;
+        const WINDOW: usize = 32;
+
+        let (peer_addrs, sink_rx, sink_tasks) = rt.block_on(async {
+            let use_v6 = UdpSocket::bind("[::1]:0").await.is_ok();
+            let bind_str = if use_v6 { "[::1]:0" } else { "127.0.0.1:0" };
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<usize>(512);
+            let mut addrs = Vec::with_capacity(PEERS);
+            let mut tasks = Vec::with_capacity(PEERS);
+            for _ in 0..PEERS {
+                let sock = UdpSocket::from_std(
+                    bind_tuned_udp_socket(bind_str.parse().unwrap(), 1024 * 1024).unwrap(),
+                )
+                .unwrap();
+                addrs.push(sock.local_addr().unwrap());
+                let tx_i = tx.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    while let Ok((n, _)) = sock.recv_from(&mut buf).await {
+                        if tx_i.send(n).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            // Prime TUIC UDP session assoc_id = 3.
+            let warmup = bench_build_tuic_native_frame(3, 0, 1, 0, Some(addrs[0]), b"warm3");
+            tuic_conn.send_datagram(warmup).unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, 5);
+            (addrs, Arc::new(tokio::sync::Mutex::new(rx)), tasks)
+        });
+
+        let frames: Arc<Vec<Bytes>> = Arc::new(
+            (0..PKTS)
+                .map(|i| {
+                    let addr = peer_addrs[i % PEERS];
+                    let p = vec![0x33u8; PAYLOAD_LEN];
+                    bench_build_tuic_native_frame(3, (i + 1) as u16, 1, 0, Some(addr), &p)
+                })
+                .collect(),
+        );
+        group.throughput(Throughput::Bytes((PKTS * PAYLOAD_LEN) as u64));
+        group.bench_function("tuic_udp_native_multi_peer_v6_x128", |b| {
+            b.to_async(&rt).iter(|| {
+                let conn = tuic_conn.clone();
+                let frames = Arc::clone(&frames);
+                let sink_rx = Arc::clone(&sink_rx);
+                async move {
+                    let mut rx = sink_rx.lock().await;
+                    let mut total = 0usize;
+                    for chunk in frames.chunks(WINDOW) {
+                        for f in chunk {
+                            conn.send_datagram_wait(f.clone()).await.unwrap();
+                        }
+                        for _ in 0..chunk.len() {
+                            let n = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(n, PAYLOAD_LEN);
+                            total += n;
+                        }
+                    }
+                    assert_eq!(total, PKTS * PAYLOAD_LEN);
+                    black_box(total)
+                }
+            });
+        });
+        for t in sink_tasks {
+            t.abort();
+        }
+    }
+
+    // 4. Trojan UDP_ASSOCIATE full-duplex echo (256 x 1024 B = 256 KiB, crossing 128 KiB read buffer).
+    {
+        const PKTS: usize = 256;
+        const PAYLOAD_LEN: usize = 1024;
+        const BURST: usize = 32;
+
+        let provider = build_tls_provider();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(BenchAcceptAnyCert(provider)))
+                .with_no_client_auth(),
+        );
+        let connector = tokio_rustls::TlsConnector::from(client_tls);
+
+        let (echo_addr, echo_task, tls_client) = rt.block_on(async {
+            let sock = UdpSocket::from_std(
+                bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap(), 4 * 1024 * 1024).unwrap(),
+            )
+            .unwrap();
+            let addr = sock.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                    let _ = sock.send_to(&buf[..n], peer).await;
+                }
+            });
+
+            let tcp = tokio::net::TcpStream::connect(trojan_addr).await.unwrap();
+            let _ = tcp.set_nodelay(true);
+            let mut tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            let mut req = BytesMut::new();
+            req.put_slice(trojan_hash.as_bytes());
+            req.put_slice(b"\r\n");
+            req.put_u8(TrojanCommandType::UdpAssociate as u8);
+            TrojanAddress::Socket(addr).write_to_buf(&mut req).unwrap();
+            req.put_slice(b"\r\n");
+            // Warmup frame.
+            TrojanAddress::Socket(addr).write_to_buf(&mut req).unwrap();
+            req.put_u16(4);
+            req.put_slice(b"\r\nwarm");
+            tls.write_all(&req).await.unwrap();
+            tls.flush().await.unwrap();
+            let _ = TrojanAddress::read_from(&mut tls).await.unwrap();
+            let mut h = [0u8; 4];
+            tls.read_exact(&mut h).await.unwrap();
+            let mut w = [0u8; 4];
+            tls.read_exact(&mut w).await.unwrap();
+            assert_eq!(&w, b"warm");
+            (addr, task, Arc::new(tokio::sync::Mutex::new(tls)))
+        });
+
+        let mut burst_buf = BytesMut::with_capacity(BURST * (11 + PAYLOAD_LEN));
+        let payload = vec![0x61u8; PAYLOAD_LEN];
+        for _ in 0..BURST {
+            TrojanAddress::Socket(echo_addr)
+                .write_to_buf(&mut burst_buf)
+                .unwrap();
+            burst_buf.put_u16(PAYLOAD_LEN as u16);
+            burst_buf.put_slice(b"\r\n");
+            burst_buf.put_slice(&payload);
+        }
+        let burst_bytes = burst_buf.freeze();
+        let expected_reply_bytes = BURST * (11 + PAYLOAD_LEN);
+
+        group.throughput(Throughput::Bytes((PKTS * PAYLOAD_LEN * 2) as u64));
+        group.bench_function("trojan_udp_duplex_1024b_x256", |b| {
+            b.to_async(&rt).iter(|| {
+                let tls_client = Arc::clone(&tls_client);
+                let burst_bytes = burst_bytes.clone();
+                async move {
+                    let mut tls = tls_client.lock().await;
+                    let (mut r, mut w) = tokio::io::split(&mut *tls);
+                    let rounds = PKTS / BURST;
+                    let send_fut = async {
+                        for _ in 0..rounds {
+                            w.write_all(&burst_bytes).await.unwrap();
+                        }
+                        w.flush().await.unwrap();
+                    };
+                    let recv_fut = async {
+                        let mut got = 0usize;
+                        let target = rounds * expected_reply_bytes;
+                        let mut scratch = [0u8; 16 * 1024];
+                        while got < target {
+                            let n =
+                                tokio::time::timeout(Duration::from_secs(3), r.read(&mut scratch))
+                                    .await
+                                    .unwrap()
+                                    .unwrap();
+                            assert!(n > 0);
+                            got += n;
+                        }
+                        got
+                    };
+                    let ((), got) = tokio::join!(send_fut, recv_fut);
+                    assert_eq!(got, rounds * expected_reply_bytes);
+                    black_box(got)
+                }
+            });
+        });
+        echo_task.abort();
+    }
+
+    // 5. Trojan UDP_ASSOCIATE multi-destination burst (16 distinct loopback sinks, 256 packets).
+    {
+        const PEERS: usize = 16;
+        const PKTS: usize = 256;
+        const PAYLOAD_LEN: usize = 512;
+
+        let provider = build_tls_provider();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(BenchAcceptAnyCert(provider)))
+                .with_no_client_auth(),
+        );
+        let connector = tokio_rustls::TlsConnector::from(client_tls);
+
+        let (peer_addrs, sink_rx, sink_tasks, tls_client) = rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<usize>(512);
+            let mut addrs = Vec::with_capacity(PEERS);
+            let mut tasks = Vec::with_capacity(PEERS);
+            for _ in 0..PEERS {
+                let sock = UdpSocket::from_std(
+                    bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap(), 1024 * 1024).unwrap(),
+                )
+                .unwrap();
+                addrs.push(sock.local_addr().unwrap());
+                let tx_i = tx.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    while let Ok((n, _)) = sock.recv_from(&mut buf).await {
+                        if tx_i.send(n).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+
+            let tcp = tokio::net::TcpStream::connect(trojan_addr).await.unwrap();
+            let _ = tcp.set_nodelay(true);
+            let mut tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            let mut req = BytesMut::new();
+            req.put_slice(trojan_hash.as_bytes());
+            req.put_slice(b"\r\n");
+            req.put_u8(TrojanCommandType::UdpAssociate as u8);
+            TrojanAddress::Socket(addrs[0])
+                .write_to_buf(&mut req)
+                .unwrap();
+            req.put_slice(b"\r\n");
+            // Warmup frame.
+            TrojanAddress::Socket(addrs[0])
+                .write_to_buf(&mut req)
+                .unwrap();
+            req.put_u16(5);
+            req.put_slice(b"\r\nwarm5");
+            tls.write_all(&req).await.unwrap();
+            tls.flush().await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, 5);
+            (
+                addrs,
+                Arc::new(tokio::sync::Mutex::new(rx)),
+                tasks,
+                Arc::new(tokio::sync::Mutex::new(tls)),
+            )
+        });
+
+        let mut all_frames = BytesMut::with_capacity(PKTS * (11 + PAYLOAD_LEN));
+        let payload = vec![0x55u8; PAYLOAD_LEN];
+        for i in 0..PKTS {
+            TrojanAddress::Socket(peer_addrs[i % PEERS])
+                .write_to_buf(&mut all_frames)
+                .unwrap();
+            all_frames.put_u16(PAYLOAD_LEN as u16);
+            all_frames.put_slice(b"\r\n");
+            all_frames.put_slice(&payload);
+        }
+        let all_frames = all_frames.freeze();
+
+        group.throughput(Throughput::Bytes((PKTS * PAYLOAD_LEN) as u64));
+        group.bench_function("trojan_udp_multi_dest_16peers_x256", |b| {
+            b.to_async(&rt).iter(|| {
+                let tls_client = Arc::clone(&tls_client);
+                let sink_rx = Arc::clone(&sink_rx);
+                let all_frames = all_frames.clone();
+                async move {
+                    let mut tls = tls_client.lock().await;
+                    let mut rx = sink_rx.lock().await;
+                    tls.write_all(&all_frames).await.unwrap();
+                    tls.flush().await.unwrap();
+                    let mut total = 0usize;
+                    for _ in 0..PKTS {
+                        let n = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(n, PAYLOAD_LEN);
+                        total += n;
+                    }
+                    assert_eq!(total, PKTS * PAYLOAD_LEN);
+                    black_box(total)
+                }
+            });
+        });
+        for t in sink_tasks {
+            t.abort();
+        }
+    }
+
+    rt.block_on(async {
+        let _ = manager.stop().await;
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_tuic_packet_codecs,
@@ -1266,6 +1889,7 @@ criterion_group!(
     bench_connection_lifecycle,
     bench_tls13_handshakes,
     bench_relay_throughput,
-    bench_quic_throughput
+    bench_quic_throughput,
+    bench_udp_relay_throughput
 );
 criterion_main!(benches);

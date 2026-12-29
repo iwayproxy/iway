@@ -25,38 +25,88 @@ use crate::processor::outbound::{
 use crate::processor::tuic::command::CommandUniprocessor;
 use crate::processor::tuic::context::{RuntimeContext, TaskGroup};
 use crate::processor::tuic::session::{UdpRelayMode, UdpSession};
-use crate::protocol::tuic::address::AddressType as TuicAddressType;
+use crate::protocol::tuic::address::{Address as TuicAddress, AddressType as TuicAddressType};
+use crate::protocol::tuic::command::packet::{MAX_FRAGMENT_COUNT, MAX_UDP_PACKET_SIZE, Packet};
 use crate::protocol::tuic::command::{Command, CommandType};
 use crate::protocol::tuic::header::Header;
 use crate::runtime::AppContext;
 
 struct FastDatagramPacket<'a> {
     assoc_id: u16,
-    target: OutboundTarget<'a>,
+    pkt_id: u16,
+    frag_total: u8,
+    frag_id: u8,
+    target: Option<OutboundTarget<'a>>,
     payload: &'a [u8],
 }
 
-/// Zero-allocation parser for single-fragment TUIC v5 `Packet` datagrams.
-/// Returns `None` for non-Packet commands, fragmented packets, or malformed frames so
-/// the caller falls back to full `Command::parse_bytes`.
+enum FastDatagramOutcome {
+    Handled,
+    FallbackRaw,
+    FallbackAssembled(Packet),
+}
+
+#[inline]
+fn outbound_target_to_tuic_address(target: OutboundTarget<'_>) -> TuicAddress {
+    match target {
+        OutboundTarget::Socket(sa) => TuicAddress::Socket(sa),
+        OutboundTarget::Domain(host, port) => TuicAddress::Domain(host.to_owned(), port),
+    }
+}
+
+#[inline]
+fn assembled_single_packet(
+    assoc_id: u16,
+    pkt_id: u16,
+    address: TuicAddress,
+    payload: Bytes,
+) -> Packet {
+    Packet {
+        header: Header::new(CommandType::Packet),
+        assoc_id,
+        pkt_id,
+        frag_total: 1,
+        frag_id: 0,
+        size: payload.len() as u16,
+        address,
+        payload,
+    }
+}
+
+/// Zero-allocation parser for single- and multi-fragment TUIC v5 `Packet` datagrams.
+/// Returns `None` for non-Packet commands or malformed frames so the caller falls back
+/// to full `Command::parse_bytes`.
 fn parse_fast_datagram_packet(bytes: &[u8]) -> Option<FastDatagramPacket<'_>> {
     // Fixed header: version (1) + cmd (1) + assoc_id (2) + pkt_id (2) + frag_total (1) + frag_id (1) + size (2)
     if bytes.len() < 11 || bytes[0] != 0x05 || bytes[1] != 0x02 {
         return None;
     }
-    if bytes[6] != 1 || bytes[7] != 0 {
+    let assoc_id = u16::from_be_bytes([bytes[2], bytes[3]]);
+    let pkt_id = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let frag_total = bytes[6];
+    let frag_id = bytes[7];
+    if frag_total == 0 || frag_total > MAX_FRAGMENT_COUNT || frag_id >= frag_total {
         return None;
     }
-    let assoc_id = u16::from_be_bytes([bytes[2], bytes[3]]);
     let size = u16::from_be_bytes([bytes[8], bytes[9]]) as usize;
-    if size > crate::protocol::tuic::command::packet::MAX_UDP_PACKET_SIZE {
+    if size > MAX_UDP_PACKET_SIZE {
         return None;
     }
     let addr_slice = &bytes[10..];
-    let addr_kind = TuicAddressType::try_from(*addr_slice.first()?)
-        .ok()?
-        .wire_kind()?;
-    let (target, body_len) = OutboundTarget::parse_wire_body(addr_kind, &addr_slice[1..])?;
+    let addr_type = TuicAddressType::try_from(*addr_slice.first()?).ok()?;
+    let (target, body_len) = match addr_type {
+        TuicAddressType::None => {
+            if frag_total == 1 {
+                return None;
+            }
+            (None, 0)
+        }
+        other => {
+            let addr_kind = other.wire_kind()?;
+            let (target, len) = OutboundTarget::parse_wire_body(addr_kind, &addr_slice[1..])?;
+            (Some(target), len)
+        }
+    };
     let payload_start = 10 + 1 + body_len;
     let payload_end = payload_start.checked_add(size)?;
     if payload_end != bytes.len() {
@@ -65,6 +115,9 @@ fn parse_fast_datagram_packet(bytes: &[u8]) -> Option<FastDatagramPacket<'_>> {
     let payload = bytes.get(payload_start..payload_end)?;
     Some(FastDatagramPacket {
         assoc_id,
+        pkt_id,
+        frag_total,
+        frag_id,
         target,
         payload,
     })
@@ -122,6 +175,7 @@ impl TuicConnectionProcessor {
                     // `connection_tasks` or allocate 64 KiB packet buffers before auth succeeds,
                     // while valid `Authenticate` commands remain immune to global saturation.
                     let authenticated = context.is_authenticated();
+                    let mut prefetched_assembled: Option<Packet> = None;
                     let prefetched = if authenticated {
                         // Zero-spawn inline fast path for single-packet QUIC-mode UDP datagrams:
                         // a single `read_chunks` acquires `conn.state.lock()` once (and marks
@@ -130,15 +184,19 @@ impl TuicConnectionProcessor {
                         match try_read_uni_chunks_nowait(&mut recv_stream, &mut chunks) {
                             Some(Ok(Some(1))) => {
                                 let chunk = std::mem::take(&mut chunks[0]);
-                                if self.try_handle_fast_datagram(
+                                match self.try_handle_fast_datagram(
                                     &chunk,
                                     &context,
                                     &connection,
                                     &mut cached_session,
                                 ) {
-                                    continue;
+                                    FastDatagramOutcome::Handled => continue,
+                                    FastDatagramOutcome::FallbackRaw => Some(chunk),
+                                    FastDatagramOutcome::FallbackAssembled(packet) => {
+                                        prefetched_assembled = Some(packet);
+                                        None
+                                    }
                                 }
-                                Some(chunk)
                             }
                             Some(Ok(Some(2))) => {
                                 let mut combined =
@@ -146,15 +204,19 @@ impl TuicConnectionProcessor {
                                 combined.extend_from_slice(&chunks[0]);
                                 combined.extend_from_slice(&chunks[1]);
                                 let combined = combined.freeze();
-                                if self.try_handle_fast_datagram(
+                                match self.try_handle_fast_datagram(
                                     &combined,
                                     &context,
                                     &connection,
                                     &mut cached_session,
                                 ) {
-                                    continue;
+                                    FastDatagramOutcome::Handled => continue,
+                                    FastDatagramOutcome::FallbackRaw => Some(combined),
+                                    FastDatagramOutcome::FallbackAssembled(packet) => {
+                                        prefetched_assembled = Some(packet);
+                                        None
+                                    }
                                 }
-                                Some(combined)
                             }
                             Some(Ok(Some(_))) | Some(Ok(None)) | Some(Err(_)) => continue,
                             None => None,
@@ -183,14 +245,30 @@ impl TuicConnectionProcessor {
                         };
                         (probe_permit, None, true)
                     };
-                    command_tasks.spawn(handle_uni_stream(
-                        recv_stream,
-                        prefetched,
-                        conn_permit,
-                        global_permit,
-                        pre_auth,
-                        Arc::clone(&uni_ctx),
-                    ));
+                    if let Some(packet) = prefetched_assembled {
+                        let uni_ctx = Arc::clone(&uni_ctx);
+                        command_tasks.spawn(async move {
+                            let _permits = (conn_permit, global_permit);
+                            uni_ctx
+                                .command_processor
+                                .process(
+                                    Arc::clone(&uni_ctx.context),
+                                    Arc::clone(&uni_ctx.connection),
+                                    Command::Packet(packet),
+                                    UdpRelayMode::Quic,
+                                )
+                                .await
+                        });
+                    } else {
+                        command_tasks.spawn(handle_uni_stream(
+                            recv_stream,
+                            prefetched,
+                            conn_permit,
+                            global_permit,
+                            pre_auth,
+                            Arc::clone(&uni_ctx),
+                        ));
+                    }
                 }
             }
         }
@@ -231,6 +309,7 @@ impl TuicConnectionProcessor {
         let mut command_tasks = TaskGroup::new("TUIC datagram command");
         let mut cached_session: Option<(u16, session::UdpSessionWeak)> = None;
         let mut burst: Vec<Bytes> = Vec::with_capacity(UDP_BATCH_SIZE);
+        let mut assembled: Vec<(TuicAddress, Bytes)> = Vec::with_capacity(UDP_BATCH_SIZE);
         let mut send_batch: Vec<(SocketAddr, Bytes)> = Vec::with_capacity(UDP_BATCH_SIZE);
         let mut send_meta: Vec<TuicUdpBatchMeta> = Vec::with_capacity(UDP_BATCH_SIZE);
         let conn_closed = connection.closed();
@@ -275,139 +354,309 @@ impl TuicConnectionProcessor {
                 }
             } else {
                 // Zero-allocation single-packet fast path (0 added latency for interactive UDP).
-                if !self.try_handle_fast_datagram(
+                match self.try_handle_fast_datagram(
                     &first,
                     &context,
                     &connection,
                     &mut cached_session,
                 ) {
-                    self.handle_slow_datagram(
-                        first,
-                        &context,
-                        &connection,
-                        &mut cached_session,
-                        &datagram_slots,
-                        &conn_task_slots,
-                        &connection_tasks,
-                        &mut command_tasks,
-                    );
+                    FastDatagramOutcome::Handled => {}
+                    FastDatagramOutcome::FallbackRaw => {
+                        self.handle_slow_datagram(
+                            first,
+                            &context,
+                            &connection,
+                            &mut cached_session,
+                            &datagram_slots,
+                            &conn_task_slots,
+                            &connection_tasks,
+                            &mut command_tasks,
+                        );
+                    }
+                    FastDatagramOutcome::FallbackAssembled(packet) => {
+                        self.try_spawn_slow_packet(
+                            packet,
+                            &context,
+                            &connection,
+                            &datagram_slots,
+                            &conn_task_slots,
+                            &connection_tasks,
+                            &mut command_tasks,
+                        );
+                    }
                 }
                 continue;
             }
 
-            // Burst path (2..=64 datagrams): coalesce fast-path packets targeting the same
-            // initialized dual-stack session and address family into a single `sendmmsg`/`io_uring`
-            // submission. On the default `sendmmsg` path, forward borrowed slices directly from
-            // `burst` to avoid per-packet `Bytes` refcount atomics.
+            // Burst path (2..=64 datagrams): reassemble multi-fragment packets inline in arrival
+            // order and coalesce fast-path packets targeting the same initialized session and
+            // address family into a single `sendmmsg`/`io_uring` submission.
             let use_io_uring = self.app.io_uring_enabled();
             let allow_local = context.allow_local();
             let mut batch_session: Option<(u16, UdpSession, SocketAddr, bool)> = None;
-            let mut last_ip_allowed: Option<(SocketAddr, SocketAddr)> = None;
+            let mut last_target_allowed: Option<(OutboundTarget<'_>, SocketAddr)> = None;
+            assembled.clear();
             send_batch.clear();
             send_meta.clear();
 
+            struct BurstReadyItem<'a> {
+                assoc_id: u16,
+                owned_session: Option<UdpSession>,
+                remote_addr: SocketAddr,
+                send_addr: SocketAddr,
+                assembled_item: Option<(TuicAddress, Bytes)>,
+                slice_payload: &'a [u8],
+            }
+
             for (burst_idx, bytes) in burst.iter().enumerate() {
-                if let Some(fast) = parse_fast_datagram_packet(bytes) {
-                    let remote_addr = if let OutboundTarget::Socket(raw_ip) = fast.target
-                        && let Some((cached_raw, cached_allowed)) = last_ip_allowed
-                        && cached_raw == raw_ip
-                    {
-                        Some(cached_allowed)
-                    } else {
-                        match resolve_cached_udp_target(
-                            fast.target,
-                            "TUIC v5",
-                            || connection.remote_address(),
-                            &self.app,
-                            allow_local,
-                        ) {
-                            CachedUdpTarget::Allowed(addr) => {
-                                if let OutboundTarget::Socket(raw_ip) = fast.target {
-                                    last_ip_allowed = Some((raw_ip, addr));
-                                }
-                                Some(addr)
+                let mut slow_assembled: Option<Packet> = None;
+                let ready: Option<BurstReadyItem<'_>> = if let Some(fast) =
+                    parse_fast_datagram_packet(bytes)
+                {
+                    if fast.frag_total > 1 {
+                        let owned_session = if batch_session
+                            .as_ref()
+                            .is_some_and(|(id, s, _, _)| *id == fast.assoc_id && !s.is_closed())
+                        {
+                            None
+                        } else {
+                            match resolve_or_get_session(
+                                &context,
+                                fast.assoc_id,
+                                &mut cached_session,
+                            ) {
+                                Some(s) => Some(s),
+                                None => continue,
                             }
-                            CachedUdpTarget::Blocked => {
-                                debug!("Blocked TUIC fast-path UDP destination {}", fast.target);
+                        };
+                        let session_ref = owned_session
+                            .as_ref()
+                            .unwrap_or_else(|| &batch_session.as_ref().expect("checked above").1);
+                        let owned_addr = fast.target.map(outbound_target_to_tuic_address);
+                        let (assembled_payload, address) = match session_ref.accept_parts_and_take(
+                            fast.pkt_id,
+                            fast.frag_total,
+                            fast.frag_id,
+                            fast.payload,
+                            owned_addr,
+                        ) {
+                            Ok(Some((payload, Some(address)))) => (payload, address),
+                            Ok(Some((_, None))) => {
+                                debug!(
+                                    "No address stored for fragmented TUIC packet: associate_id={}, packet_id={}",
+                                    fast.assoc_id, fast.pkt_id
+                                );
                                 continue;
                             }
-                            CachedUdpTarget::Uncached => None,
-                        }
-                    };
-                    if let Some(remote_addr) = remote_addr {
-                        let resolved_session = match &cached_session {
-                            Some((id, weak)) if *id == fast.assoc_id => {
-                                weak.upgrade().filter(|s| !s.is_closed())
+                            Ok(None) => continue,
+                            Err(error) => {
+                                debug!("Dropped TUIC fragmented UDP datagram: {}", error);
+                                continue;
                             }
-                            _ => None,
                         };
-                        let session = match resolved_session {
-                            Some(s) => s,
-                            None => match context.get_session(fast.assoc_id) {
-                                Ok(s) => {
-                                    cached_session = Some((fast.assoc_id, s.downgrade()));
-                                    s
+                        let Some(target) = OutboundTarget::from_tuic(&address) else {
+                            debug!(
+                                "Dropped TUIC fragmented UDP packet with empty address: associate_id={}, packet_id={}",
+                                fast.assoc_id, fast.pkt_id
+                            );
+                            continue;
+                        };
+                        let remote_addr = if let OutboundTarget::Socket(raw_ip) = target
+                            && let Some((OutboundTarget::Socket(cached_raw), cached_allowed)) =
+                                last_target_allowed
+                            && cached_raw == raw_ip
+                        {
+                            Some(cached_allowed)
+                        } else {
+                            match resolve_cached_udp_target(
+                                target,
+                                "TUIC v5",
+                                || connection.remote_address(),
+                                &self.app,
+                                allow_local,
+                            ) {
+                                CachedUdpTarget::Allowed(addr) => {
+                                    if let OutboundTarget::Socket(raw_ip) = target {
+                                        last_target_allowed =
+                                            Some((OutboundTarget::Socket(raw_ip), addr));
+                                    }
+                                    Some(addr)
                                 }
-                                Err(error) => {
-                                    debug!("Dropped TUIC fast-path UDP datagram: {}", error);
+                                CachedUdpTarget::Blocked => {
+                                    debug!("Blocked TUIC fast-path UDP destination {}", target);
                                     continue;
                                 }
-                            },
+                                CachedUdpTarget::Uncached => None,
+                            }
                         };
-                        // Skip inline burst coalescing for rate-limited users so per-user GCRA
-                        // sleeps never head-of-line block `process_datagram` (heartbeats,
-                        // dissociations, and sibling UDP associations).
-                        if !session.has_tx_rate_limit()
-                            && let Some((_, send_addr)) = session.batch_socket_if_ready(remote_addr)
+                        if let Some(remote_addr) = remote_addr
+                            && !session_ref.has_tx_rate_limit()
+                            && let Some((_, send_addr)) =
+                                session_ref.batch_socket_if_ready(remote_addr)
                         {
-                            let send_is_v6 = send_addr.is_ipv6();
-                            if let Some((cur_id, _, _, cur_send_v6)) = &batch_session
-                                && (*cur_id != fast.assoc_id || *cur_send_v6 != send_is_v6)
-                            {
-                                let (prev_assoc_id, prev_session, prev_remote, _) =
-                                    batch_session.take().expect("checked above");
-                                flush_tuic_udp_batch(
-                                    prev_assoc_id,
-                                    &prev_session,
-                                    prev_remote,
-                                    &burst,
-                                    &mut send_batch,
-                                    &mut send_meta,
-                                    &connection,
-                                    &self.app,
-                                    use_io_uring,
-                                    allow_local,
-                                )
-                                .await;
-                            }
-                            session.set_last_target_if_changed(remote_addr, || {
-                                fast.target.to_string()
-                            });
-                            if batch_session.is_none() {
-                                batch_session =
-                                    Some((fast.assoc_id, session, remote_addr, send_is_v6));
-                            } else if let Some((_, _, last_remote, last_send_v6)) =
-                                &mut batch_session
-                            {
-                                *last_remote = remote_addr;
-                                *last_send_v6 = send_is_v6;
-                            }
-                            let payload_start =
-                                fast.payload.as_ptr() as usize - bytes.as_ptr() as usize;
-                            let payload_end = payload_start + fast.payload.len();
-                            if use_io_uring {
-                                send_batch.push((send_addr, bytes.slice_ref(fast.payload)));
-                            }
-                            send_meta.push(TuicUdpBatchMeta {
+                            Some(BurstReadyItem {
+                                assoc_id: fast.assoc_id,
+                                owned_session,
+                                remote_addr,
                                 send_addr,
-                                orig_remote: remote_addr,
-                                burst_idx,
-                                payload_start,
-                                payload_end,
+                                assembled_item: Some((address, assembled_payload)),
+                                slice_payload: &[][..],
+                            })
+                        } else {
+                            slow_assembled = Some(assembled_single_packet(
+                                fast.assoc_id,
+                                fast.pkt_id,
+                                address,
+                                assembled_payload,
+                            ));
+                            None
+                        }
+                    } else {
+                        let target = fast.target.expect("single-fragment packet has target");
+                        let remote_addr = if let Some((cached_target, cached_allowed)) =
+                            last_target_allowed
+                            && cached_target == target
+                        {
+                            Some(cached_allowed)
+                        } else {
+                            match resolve_cached_udp_target(
+                                target,
+                                "TUIC v5",
+                                || connection.remote_address(),
+                                &self.app,
+                                allow_local,
+                            ) {
+                                CachedUdpTarget::Allowed(addr) => {
+                                    last_target_allowed = Some((target, addr));
+                                    Some(addr)
+                                }
+                                CachedUdpTarget::Blocked => {
+                                    debug!("Blocked TUIC fast-path UDP destination {}", target);
+                                    continue;
+                                }
+                                CachedUdpTarget::Uncached => None,
+                            }
+                        };
+                        if let Some(remote_addr) = remote_addr {
+                            let owned_session = if batch_session
+                                .as_ref()
+                                .is_some_and(|(id, s, _, _)| *id == fast.assoc_id && !s.is_closed())
+                            {
+                                None
+                            } else {
+                                match resolve_or_get_session(
+                                    &context,
+                                    fast.assoc_id,
+                                    &mut cached_session,
+                                ) {
+                                    Some(s) => Some(s),
+                                    None => continue,
+                                }
+                            };
+                            let session_ref = owned_session.as_ref().unwrap_or_else(|| {
+                                &batch_session.as_ref().expect("checked above").1
                             });
-                            continue;
+                            // Skip inline burst coalescing for rate-limited users so per-user
+                            // GCRA sleeps never head-of-line block `process_datagram`.
+                            if !session_ref.has_tx_rate_limit()
+                                && let Some((_, send_addr)) =
+                                    session_ref.batch_socket_if_ready(remote_addr)
+                            {
+                                Some(BurstReadyItem {
+                                    assoc_id: fast.assoc_id,
+                                    owned_session,
+                                    remote_addr,
+                                    send_addr,
+                                    assembled_item: None,
+                                    slice_payload: fast.payload,
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
                         }
                     }
+                } else {
+                    None
+                };
+
+                if let Some(BurstReadyItem {
+                    assoc_id,
+                    owned_session,
+                    remote_addr,
+                    send_addr,
+                    assembled_item,
+                    slice_payload,
+                }) = ready
+                {
+                    let send_is_v6 = send_addr.is_ipv6();
+                    let need_flush =
+                        batch_session
+                            .as_ref()
+                            .is_some_and(|(cur_id, _, _, cur_v6)| {
+                                *cur_id != assoc_id || *cur_v6 != send_is_v6
+                            });
+                    let next_owned = if need_flush {
+                        let reused = owned_session
+                            .or_else(|| batch_session.as_ref().map(|(_, s, _, _)| s.clone()));
+                        let (prev_assoc_id, prev_session, prev_remote, _) =
+                            batch_session.take().expect("checked above");
+                        flush_tuic_udp_batch(
+                            prev_assoc_id,
+                            &prev_session,
+                            prev_remote,
+                            &burst,
+                            &mut assembled,
+                            &mut send_batch,
+                            &mut send_meta,
+                            &connection,
+                            &self.app,
+                            use_io_uring,
+                            allow_local,
+                        )
+                        .await;
+                        reused
+                    } else {
+                        owned_session
+                    };
+                    if let Some((_, _, last_remote, last_v6)) = &mut batch_session {
+                        *last_remote = remote_addr;
+                        *last_v6 = send_is_v6;
+                    } else {
+                        batch_session = Some((
+                            assoc_id,
+                            next_owned.expect("session available when batch_session is None"),
+                            remote_addr,
+                            send_is_v6,
+                        ));
+                    }
+                    let source = if let Some((address, assembled_payload)) = assembled_item {
+                        if use_io_uring {
+                            send_batch.push((send_addr, assembled_payload.clone()));
+                        }
+                        let assembled_idx = assembled.len();
+                        assembled.push((address, assembled_payload));
+                        BatchPayloadSource::Assembled(assembled_idx)
+                    } else {
+                        let payload_start =
+                            slice_payload.as_ptr() as usize - bytes.as_ptr() as usize;
+                        let payload_end = payload_start + slice_payload.len();
+                        if use_io_uring {
+                            send_batch.push((send_addr, bytes.slice_ref(slice_payload)));
+                        }
+                        BatchPayloadSource::Burst {
+                            burst_idx,
+                            payload_start,
+                            payload_end,
+                        }
+                    };
+                    send_meta.push(TuicUdpBatchMeta {
+                        send_addr,
+                        orig_remote: remote_addr,
+                        source,
+                    });
+                    continue;
                 }
 
                 // Flush any pending fast-path batch before handling a slow/control datagram so
@@ -418,6 +667,7 @@ impl TuicConnectionProcessor {
                         &prev_session,
                         prev_remote,
                         &burst,
+                        &mut assembled,
                         &mut send_batch,
                         &mut send_meta,
                         &connection,
@@ -427,8 +677,17 @@ impl TuicConnectionProcessor {
                     )
                     .await;
                 }
-                if !self.try_handle_fast_datagram(bytes, &context, &connection, &mut cached_session)
-                {
+                if let Some(packet) = slow_assembled {
+                    self.try_spawn_slow_packet(
+                        packet,
+                        &context,
+                        &connection,
+                        &datagram_slots,
+                        &conn_task_slots,
+                        &connection_tasks,
+                        &mut command_tasks,
+                    );
+                } else {
                     self.handle_slow_datagram(
                         bytes.clone(),
                         &context,
@@ -448,6 +707,7 @@ impl TuicConnectionProcessor {
                     &prev_session,
                     prev_remote,
                     &burst,
+                    &mut assembled,
                     &mut send_batch,
                     &mut send_meta,
                     &connection,
@@ -457,6 +717,7 @@ impl TuicConnectionProcessor {
                 )
                 .await;
             }
+            assembled.clear();
             burst.clear();
             if conn_closed {
                 break;
@@ -500,57 +761,181 @@ impl TuicConnectionProcessor {
                 debug!("Rejected non-datagram TUIC command received via QUIC datagram");
             }
             Command::Packet(packet) => {
-                // Never block the datagram receive loop on slow-path task saturation:
-                // UDP datagrams are unreliable, and blocking here would head-of-line
-                // stall fast-path UDP, Heartbeat, and Dissociate on this connection.
-                let Ok(permit) = Arc::clone(datagram_slots).try_acquire_owned() else {
-                    debug!("Dropped TUIC slow-path UDP datagram (per-connection datagram cap)");
-                    return;
-                };
-                let Ok(conn_permit) = Arc::clone(conn_task_slots).try_acquire_owned() else {
-                    debug!("Dropped TUIC slow-path UDP datagram (per-connection task cap)");
-                    return;
-                };
-                let Ok(task_permit) = Arc::clone(connection_tasks).try_acquire_owned() else {
-                    debug!("Dropped TUIC slow-path UDP datagram (global task cap)");
-                    return;
-                };
-
-                let context = Arc::clone(context);
-                let command_processor = Arc::clone(&self.command_processor);
-                let connection = Arc::clone(connection);
-                command_tasks.spawn(async move {
-                    let _permits = (permit, conn_permit, task_permit);
-                    command_processor
-                        .process(
-                            context,
-                            connection,
-                            Command::Packet(packet),
-                            UdpRelayMode::Native,
-                        )
-                        .await
-                });
+                self.try_spawn_slow_packet(
+                    packet,
+                    context,
+                    connection,
+                    datagram_slots,
+                    conn_task_slots,
+                    connection_tasks,
+                    command_tasks,
+                );
             }
         }
     }
 
-    /// Zero-allocation, zero-spawn fast path for single-fragment IP or DNS-cached domain UDP
-    /// datagrams whose persistent socket is already initialized.
-    /// Returns `true` if the datagram was handled (sent, blocked, or dropped), or `false`
-    /// when the caller should fall back to the async slow path.
+    #[allow(clippy::too_many_arguments)]
+    fn try_spawn_slow_packet(
+        &self,
+        packet: Packet,
+        context: &Arc<RuntimeContext>,
+        connection: &Arc<Connection>,
+        datagram_slots: &Arc<tokio::sync::Semaphore>,
+        conn_task_slots: &Arc<tokio::sync::Semaphore>,
+        connection_tasks: &Arc<tokio::sync::Semaphore>,
+        command_tasks: &mut TaskGroup,
+    ) {
+        // Never block the datagram receive loop on slow-path task saturation:
+        // UDP datagrams are unreliable, and blocking here would head-of-line
+        // stall fast-path UDP, Heartbeat, and Dissociate on this connection.
+        let Ok(permit) = Arc::clone(datagram_slots).try_acquire_owned() else {
+            debug!("Dropped TUIC slow-path UDP datagram (per-connection datagram cap)");
+            return;
+        };
+        let Ok(conn_permit) = Arc::clone(conn_task_slots).try_acquire_owned() else {
+            debug!("Dropped TUIC slow-path UDP datagram (per-connection task cap)");
+            return;
+        };
+        let Ok(task_permit) = Arc::clone(connection_tasks).try_acquire_owned() else {
+            debug!("Dropped TUIC slow-path UDP datagram (global task cap)");
+            return;
+        };
+
+        let context = Arc::clone(context);
+        let command_processor = Arc::clone(&self.command_processor);
+        let connection = Arc::clone(connection);
+        command_tasks.spawn(async move {
+            let _permits = (permit, conn_permit, task_permit);
+            command_processor
+                .process(
+                    context,
+                    connection,
+                    Command::Packet(packet),
+                    UdpRelayMode::Native,
+                )
+                .await
+        });
+    }
+
+    /// Zero-spawn inline fast path for single- and multi-fragment TUIC UDP datagrams.
+    /// Fragments are reassembled inline in arrival order, and completed payloads on
+    /// initialized sockets are sent immediately without spawning tasks.
     fn try_handle_fast_datagram(
         &self,
         bytes: &[u8],
         context: &RuntimeContext,
         connection: &Connection,
         cached_session: &mut Option<(u16, session::UdpSessionWeak)>,
-    ) -> bool {
+    ) -> FastDatagramOutcome {
         let Some(fast) = parse_fast_datagram_packet(bytes) else {
-            return false;
+            return FastDatagramOutcome::FallbackRaw;
         };
         let allow_local = context.allow_local();
+
+        if fast.frag_total > 1 {
+            let Some(session) = resolve_or_get_session(context, fast.assoc_id, cached_session)
+            else {
+                return FastDatagramOutcome::Handled;
+            };
+            let owned_addr = fast.target.map(outbound_target_to_tuic_address);
+            let (assembled_payload, address) = match session.accept_parts_and_take(
+                fast.pkt_id,
+                fast.frag_total,
+                fast.frag_id,
+                fast.payload,
+                owned_addr,
+            ) {
+                Ok(Some((payload, Some(address)))) => (payload, address),
+                Ok(Some((_, None))) => {
+                    debug!(
+                        "No address stored for fragmented TUIC packet: associate_id={}, packet_id={}",
+                        fast.assoc_id, fast.pkt_id
+                    );
+                    return FastDatagramOutcome::Handled;
+                }
+                Ok(None) => return FastDatagramOutcome::Handled,
+                Err(error) => {
+                    debug!("Dropped TUIC fragmented UDP datagram: {}", error);
+                    return FastDatagramOutcome::Handled;
+                }
+            };
+            let Some(target) = OutboundTarget::from_tuic(&address) else {
+                debug!(
+                    "Dropped TUIC fragmented UDP packet with empty address: associate_id={}, packet_id={}",
+                    fast.assoc_id, fast.pkt_id
+                );
+                return FastDatagramOutcome::Handled;
+            };
+            let remote_addr = match resolve_cached_udp_target(
+                target,
+                "TUIC v5",
+                || connection.remote_address(),
+                &self.app,
+                allow_local,
+            ) {
+                CachedUdpTarget::Allowed(addr) => addr,
+                CachedUdpTarget::Blocked => {
+                    debug!("Blocked TUIC fast-path UDP destination {}", target);
+                    return FastDatagramOutcome::Handled;
+                }
+                CachedUdpTarget::Uncached => {
+                    return FastDatagramOutcome::FallbackAssembled(assembled_single_packet(
+                        fast.assoc_id,
+                        fast.pkt_id,
+                        address,
+                        assembled_payload,
+                    ));
+                }
+            };
+            session.set_last_target_if_changed(remote_addr, || address.to_string());
+            return match session.try_send_packet_fast(remote_addr, &assembled_payload) {
+                Ok(true) => FastDatagramOutcome::Handled,
+                Ok(false) => FastDatagramOutcome::FallbackAssembled(assembled_single_packet(
+                    fast.assoc_id,
+                    fast.pkt_id,
+                    address,
+                    assembled_payload,
+                )),
+                Err(error) => {
+                    if crate::net::util::is_udp_unreachable_error(&error)
+                        && let Some(alt_addr) = lookup_allowed_family_fallback(
+                            target,
+                            remote_addr,
+                            Some(&self.app),
+                            allow_local,
+                        )
+                    {
+                        session.set_last_target_if_changed(alt_addr, || address.to_string());
+                        match session.try_send_packet_fast(alt_addr, &assembled_payload) {
+                            Ok(true) => return FastDatagramOutcome::Handled,
+                            Ok(false) => {
+                                return FastDatagramOutcome::FallbackAssembled(
+                                    assembled_single_packet(
+                                        fast.assoc_id,
+                                        fast.pkt_id,
+                                        address,
+                                        assembled_payload,
+                                    ),
+                                );
+                            }
+                            Err(fallback_err) => {
+                                debug!(
+                                    "TUIC fast-path UDP alternate-family fallback send failed: {}",
+                                    fallback_err
+                                );
+                                return FastDatagramOutcome::Handled;
+                            }
+                        }
+                    }
+                    debug!("TUIC fast-path UDP send failed: {}", error);
+                    FastDatagramOutcome::Handled
+                }
+            };
+        }
+
+        let target = fast.target.expect("single-fragment packet has target");
         let remote_addr = match resolve_cached_udp_target(
-            fast.target,
+            target,
             "TUIC v5",
             || connection.remote_address(),
             &self.app,
@@ -558,65 +943,42 @@ impl TuicConnectionProcessor {
         ) {
             CachedUdpTarget::Allowed(addr) => addr,
             CachedUdpTarget::Blocked => {
-                debug!("Blocked TUIC fast-path UDP destination {}", fast.target);
-                return true;
+                debug!("Blocked TUIC fast-path UDP destination {}", target);
+                return FastDatagramOutcome::Handled;
             }
-            CachedUdpTarget::Uncached => return false,
+            CachedUdpTarget::Uncached => return FastDatagramOutcome::FallbackRaw,
         };
-        let session = match cached_session {
-            Some((id, weak)) if *id == fast.assoc_id => match weak.upgrade() {
-                Some(s) if !s.is_closed() => s,
-                _ => match context.get_session(fast.assoc_id) {
-                    Ok(s) => {
-                        *cached_session = Some((fast.assoc_id, s.downgrade()));
-                        s
-                    }
-                    Err(error) => {
-                        debug!("Dropped TUIC fast-path UDP datagram: {}", error);
-                        return true;
-                    }
-                },
-            },
-            slot => match context.get_session(fast.assoc_id) {
-                Ok(s) => {
-                    *slot = Some((fast.assoc_id, s.downgrade()));
-                    s
-                }
-                Err(error) => {
-                    debug!("Dropped TUIC fast-path UDP datagram: {}", error);
-                    return true;
-                }
-            },
+        let Some(session) = resolve_or_get_session(context, fast.assoc_id, cached_session) else {
+            return FastDatagramOutcome::Handled;
         };
-        let session_ref = &session;
-        session_ref.set_last_target_if_changed(remote_addr, || fast.target.to_string());
-        match session_ref.try_send_packet_fast(remote_addr, fast.payload) {
-            Ok(true) => true,
-            Ok(false) => false,
+        session.set_last_target_if_changed(remote_addr, || target.to_string());
+        match session.try_send_packet_fast(remote_addr, fast.payload) {
+            Ok(true) => FastDatagramOutcome::Handled,
+            Ok(false) => FastDatagramOutcome::FallbackRaw,
             Err(error) => {
                 if crate::net::util::is_udp_unreachable_error(&error)
                     && let Some(alt_addr) = lookup_allowed_family_fallback(
-                        fast.target,
+                        target,
                         remote_addr,
                         Some(&self.app),
                         allow_local,
                     )
                 {
-                    session_ref.set_last_target_if_changed(alt_addr, || fast.target.to_string());
-                    match session_ref.try_send_packet_fast(alt_addr, fast.payload) {
-                        Ok(true) => return true,
-                        Ok(false) => return false,
+                    session.set_last_target_if_changed(alt_addr, || target.to_string());
+                    match session.try_send_packet_fast(alt_addr, fast.payload) {
+                        Ok(true) => return FastDatagramOutcome::Handled,
+                        Ok(false) => return FastDatagramOutcome::FallbackRaw,
                         Err(fallback_err) => {
                             debug!(
                                 "TUIC fast-path UDP alternate-family fallback send failed: {}",
                                 fallback_err
                             );
-                            return true;
+                            return FastDatagramOutcome::Handled;
                         }
                     }
                 }
                 debug!("TUIC fast-path UDP send failed: {}", error);
-                true
+                FastDatagramOutcome::Handled
             }
         }
     }
@@ -677,13 +1039,74 @@ fn try_read_datagram_nowait(
     }
 }
 
+#[inline]
+fn resolve_or_get_session(
+    context: &RuntimeContext,
+    assoc_id: u16,
+    cached_session: &mut Option<(u16, session::UdpSessionWeak)>,
+) -> Option<UdpSession> {
+    if let Some((id, weak)) = cached_session
+        && *id == assoc_id
+        && let Some(s) = weak.upgrade().filter(|s| !s.is_closed())
+    {
+        return Some(s);
+    }
+    match context.get_session(assoc_id) {
+        Ok(s) => {
+            *cached_session = Some((assoc_id, s.downgrade()));
+            Some(s)
+        }
+        Err(error) => {
+            debug!("Dropped TUIC fast-path UDP datagram: {}", error);
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BatchPayloadSource {
+    Burst {
+        burst_idx: usize,
+        payload_start: usize,
+        payload_end: usize,
+    },
+    Assembled(usize),
+}
+
 #[derive(Clone, Copy)]
 struct TuicUdpBatchMeta {
     send_addr: SocketAddr,
     orig_remote: SocketAddr,
-    burst_idx: usize,
-    payload_start: usize,
-    payload_end: usize,
+    source: BatchPayloadSource,
+}
+
+impl TuicUdpBatchMeta {
+    #[inline]
+    fn payload<'a>(&self, burst: &'a [Bytes], assembled: &'a [(TuicAddress, Bytes)]) -> &'a [u8] {
+        match self.source {
+            BatchPayloadSource::Burst {
+                burst_idx,
+                payload_start,
+                payload_end,
+            } => &burst[burst_idx][payload_start..payload_end],
+            BatchPayloadSource::Assembled(idx) => &assembled[idx].1,
+        }
+    }
+
+    fn format_target(&self, burst: &[Bytes], assembled: &[(TuicAddress, Bytes)]) -> String {
+        match self.source {
+            BatchPayloadSource::Burst { burst_idx, .. } => burst
+                .get(burst_idx)
+                .and_then(|raw| parse_fast_datagram_packet(raw))
+                .and_then(|fast| fast.target)
+                .map(|target| target.to_string())
+                .unwrap_or_else(|| self.orig_remote.to_string()),
+            BatchPayloadSource::Assembled(idx) => assembled
+                .get(idx)
+                .map(|(addr, _)| addr.to_string())
+                .unwrap_or_else(|| self.orig_remote.to_string()),
+        }
+    }
 }
 
 /// Lazily resolves an alternate-family (IPv6→IPv4 or IPv4→IPv6) fallback ONLY after a UDP
@@ -692,13 +1115,23 @@ struct TuicUdpBatchMeta {
 #[cold]
 fn resolve_lazy_family_fallback(
     burst: &[Bytes],
+    assembled: &[(TuicAddress, Bytes)],
     meta: TuicUdpBatchMeta,
     app: &AppContext,
     allow_local: bool,
 ) -> Option<SocketAddr> {
-    let raw_frame = burst.get(meta.burst_idx)?;
-    let fast = parse_fast_datagram_packet(raw_frame)?;
-    lookup_allowed_family_fallback(fast.target, meta.orig_remote, Some(app), allow_local)
+    match meta.source {
+        BatchPayloadSource::Burst { burst_idx, .. } => {
+            let raw_frame = burst.get(burst_idx)?;
+            let fast = parse_fast_datagram_packet(raw_frame)?;
+            lookup_allowed_family_fallback(fast.target?, meta.orig_remote, Some(app), allow_local)
+        }
+        BatchPayloadSource::Assembled(idx) => {
+            let (addr, _) = assembled.get(idx)?;
+            let target = OutboundTarget::from_tuic(addr)?;
+            lookup_allowed_family_fallback(target, meta.orig_remote, Some(app), allow_local)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -706,6 +1139,7 @@ async fn send_single_tuic_udp_with_fallback(
     assoc_id: u16,
     session: &UdpSession,
     burst: &[Bytes],
+    assembled: &[(TuicAddress, Bytes)],
     meta: TuicUdpBatchMeta,
     payload: &[u8],
     connection: &Arc<Connection>,
@@ -727,7 +1161,8 @@ async fn send_single_tuic_udp_with_fallback(
                 .await
             {
                 if crate::net::util::is_udp_unreachable_error(&err)
-                    && let Some(alt) = resolve_lazy_family_fallback(burst, meta, app, allow_local)
+                    && let Some(alt) =
+                        resolve_lazy_family_fallback(burst, assembled, meta, app, allow_local)
                 {
                     let _ = session
                         .send_packet(
@@ -745,7 +1180,8 @@ async fn send_single_tuic_udp_with_fallback(
         }
         Err(err) => {
             if crate::net::util::is_udp_unreachable_error(&err)
-                && let Some(alt) = resolve_lazy_family_fallback(burst, meta, app, allow_local)
+                && let Some(alt) =
+                    resolve_lazy_family_fallback(burst, assembled, meta, app, allow_local)
             {
                 match session.try_send_packet_fast(alt, payload) {
                     Ok(true) => {}
@@ -783,6 +1219,7 @@ async fn flush_tuic_udp_batch(
     session: &UdpSession,
     last_remote: SocketAddr,
     burst: &[Bytes],
+    assembled: &mut Vec<(TuicAddress, Bytes)>,
     send_batch: &mut Vec<(SocketAddr, Bytes)>,
     send_meta: &mut Vec<TuicUdpBatchMeta>,
     connection: &Arc<Connection>,
@@ -790,17 +1227,21 @@ async fn flush_tuic_udp_batch(
     use_io_uring: bool,
     allow_local: bool,
 ) {
-    if send_meta.is_empty() {
+    let Some(&last_meta) = send_meta.last() else {
         send_batch.clear();
+        assembled.clear();
         return;
-    }
+    };
+    session.set_last_target_if_changed(last_remote, || last_meta.format_target(burst, assembled));
+
     if send_meta.len() == 1 {
         let meta = send_meta[0];
-        let payload = &burst[meta.burst_idx][meta.payload_start..meta.payload_end];
+        let payload = meta.payload(burst, assembled);
         send_single_tuic_udp_with_fallback(
             assoc_id,
             session,
             burst,
+            assembled,
             meta,
             payload,
             connection,
@@ -810,11 +1251,13 @@ async fn flush_tuic_udp_batch(
         .await;
         send_batch.clear();
         send_meta.clear();
+        assembled.clear();
         return;
     }
     let Some((sock, _)) = session.batch_socket_if_ready(last_remote) else {
         send_batch.clear();
         send_meta.clear();
+        assembled.clear();
         return;
     };
     if use_io_uring {
@@ -832,11 +1275,12 @@ async fn flush_tuic_udp_batch(
                 );
                 for idx in outcome.failed_indices {
                     if let Some(&meta) = send_meta.get(idx) {
-                        let payload = &burst[meta.burst_idx][meta.payload_start..meta.payload_end];
+                        let payload = meta.payload(burst, assembled);
                         send_single_tuic_udp_with_fallback(
                             assoc_id,
                             session,
                             burst,
+                            assembled,
                             meta,
                             payload,
                             connection,
@@ -852,15 +1296,12 @@ async fn flush_tuic_udp_batch(
         }
     } else {
         // Default `sendmmsg` path: pass zero-copy borrowed slices directly from `burst`
-        // without per-packet `Bytes` atomic refcount RMWs, and track exact partial sends so
-        // an error mid-batch neither loses counts nor double-sends already-transmitted packets.
+        // and `assembled` without per-packet `Bytes` atomic refcount RMWs, tracking exact
+        // partial sends so mid-batch errors neither lose counts nor double-send packets.
         let mut slices = [(last_remote, &[][..]); UDP_BATCH_SIZE];
         let count = send_meta.len().min(UDP_BATCH_SIZE);
         for (slot, meta) in slices[..count].iter_mut().zip(send_meta.iter()) {
-            *slot = (
-                meta.send_addr,
-                &burst[meta.burst_idx][meta.payload_start..meta.payload_end],
-            );
+            *slot = (meta.send_addr, meta.payload(burst, assembled));
         }
         let outcome = crate::net::udp_batch::send_batch_partial(sock, &slices[..count]).await;
         if outcome.packets_sent > 0 {
@@ -875,11 +1316,12 @@ async fn flush_tuic_udp_batch(
                     count.saturating_sub(outcome.packets_sent)
                 );
                 for &meta in send_meta[outcome.packets_sent..count].iter() {
-                    let payload = &burst[meta.burst_idx][meta.payload_start..meta.payload_end];
+                    let payload = meta.payload(burst, assembled);
                     send_single_tuic_udp_with_fallback(
                         assoc_id,
                         session,
                         burst,
+                        assembled,
                         meta,
                         payload,
                         connection,
@@ -895,6 +1337,7 @@ async fn flush_tuic_udp_batch(
     }
     send_batch.clear();
     send_meta.clear();
+    assembled.clear();
 }
 
 async fn read_uni_with_timeout<T>(
@@ -1055,7 +1498,7 @@ mod tests {
     use std::net::SocketAddr;
 
     #[test]
-    fn fast_datagram_parser_handles_ip_and_domain_and_rejects_fragments() {
+    fn fast_datagram_parser_handles_single_and_fragmented_frames_and_rejects_invalid() {
         let mut buf = BytesMut::new();
         let src: SocketAddr = "198.51.100.7:5353".parse().unwrap();
         crate::protocol::tuic::command::packet::Packet::encode_socket_packets_into(
@@ -1068,13 +1511,18 @@ mod tests {
             |frame| {
                 let fast = parse_fast_datagram_packet(&frame).expect("single IPv4 frame");
                 assert_eq!(fast.assoc_id, 42);
+                assert_eq!(fast.pkt_id, 1);
+                assert_eq!(fast.frag_total, 1);
+                assert_eq!(fast.frag_id, 0);
                 assert_eq!(fast.payload, b"hello");
-                assert!(matches!(fast.target, OutboundTarget::Socket(addr) if addr == src));
+                assert!(matches!(
+                    fast.target,
+                    Some(OutboundTarget::Socket(addr)) if addr == src
+                ));
             },
         )
         .unwrap();
 
-        // Domain-addressed single-fragment packet
         let mut domain_frame = vec![0x05, 0x02, 0x00, 0x07, 0x00, 0x01, 0x01, 0x00, 0x00, 0x04];
         domain_frame.push(0x00); // AddressType::Domain
         domain_frame.push(11);
@@ -1086,17 +1534,44 @@ mod tests {
         assert_eq!(fast.payload, b"ping");
         assert!(matches!(
             fast.target,
-            OutboundTarget::Domain("example.com", 443)
+            Some(OutboundTarget::Domain("example.com", 443))
         ));
 
-        // Multi-fragment packet must return None so full parser + reassembly handles it.
         let mut padded_frame = domain_frame.clone();
         padded_frame.extend_from_slice(b"trailing");
         assert!(parse_fast_datagram_packet(&padded_frame).is_none());
         assert!(Command::parse_bytes(bytes::Bytes::from(padded_frame)).is_err());
 
-        domain_frame[6] = 2; // frag_total = 2
-        assert!(parse_fast_datagram_packet(&domain_frame).is_none());
+        // Multi-fragment frame 0 with domain address parses inline.
+        domain_frame[6] = 2; // frag_total = 2, frag_id = 0
+        let frag0 = parse_fast_datagram_packet(&domain_frame).expect("frag 0 parses inline");
+        assert_eq!(frag0.frag_total, 2);
+        assert_eq!(frag0.frag_id, 0);
+        assert!(matches!(
+            frag0.target,
+            Some(OutboundTarget::Domain("example.com", 443))
+        ));
+
+        // Continuation fragment (frag_id = 1) with AddressType::None parses inline.
+        let mut frag1_frame = vec![0x05, 0x02, 0x00, 0x07, 0x00, 0x01, 0x02, 0x01, 0x00, 0x04];
+        frag1_frame.push(0xFF); // AddressType::None
+        frag1_frame.extend_from_slice(b"pong");
+        let frag1 = parse_fast_datagram_packet(&frag1_frame).expect("frag 1 parses inline");
+        assert_eq!(frag1.frag_total, 2);
+        assert_eq!(frag1.frag_id, 1);
+        assert!(frag1.target.is_none());
+        assert_eq!(frag1.payload, b"pong");
+
+        // Single-fragment frame with AddressType::None must return None.
+        let mut invalid_single_none = frag1_frame.clone();
+        invalid_single_none[6] = 1;
+        invalid_single_none[7] = 0;
+        assert!(parse_fast_datagram_packet(&invalid_single_none).is_none());
+
+        // Invalid fragmentation metadata (frag_id >= frag_total) must return None.
+        let mut invalid_frag_id = frag1_frame;
+        invalid_frag_id[7] = 2;
+        assert!(parse_fast_datagram_packet(&invalid_frag_id).is_none());
 
         // Heartbeat command must return None.
         assert!(parse_fast_datagram_packet(&[0x05, 0x04]).is_none());

@@ -1,0 +1,938 @@
+#!/usr/bin/env python3
+"""Isolated end-to-end verification driver for the compiled `iway` binary."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+
+ADMIN_UUID = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+ADMIN_PASS = "verify-admin-pass"
+USER_UUID = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a88"
+USER_PASS = "verify-user-pass"
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parents[4]
+
+
+def default_binary() -> Path:
+    root = repo_root()
+    for rel in ("target/debug/iway", "target/release/iway"):
+        candidate = root / rel
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return root / "target/debug/iway"
+
+
+def resolve_state_dir(args: argparse.Namespace) -> Path:
+    if getattr(args, "state_dir", None):
+        return Path(args.state_dir)
+    env_dir = os.environ.get("IWAY_VERIFY_STATE_DIR")
+    if env_dir:
+        return Path(env_dir)
+    run_id = getattr(args, "run_id", None) or "default"
+    base = Path("/tmp") if os.name == "posix" and Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+    return base / f"iway-verify-{run_id}"
+
+
+def alloc_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def alloc_udp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def write_evidence(path_str: str | None, payload: Any) -> None:
+    if not path_str:
+        return
+    path = Path(path_str)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(payload, str):
+        path.write_text(payload, encoding="utf-8")
+    else:
+        path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+
+
+def emit(payload: Any, evidence_path: str | None = None) -> None:
+    write_evidence(evidence_path, payload)
+    if isinstance(payload, str):
+        sys.stdout.write(payload)
+        if not payload.endswith("\n"):
+            sys.stdout.write("\n")
+    else:
+        sys.stdout.write(json.dumps(payload, indent=2, sort_keys=False) + "\n")
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def load_instance(state_dir: Path) -> dict[str, Any]:
+    meta_path = state_dir / "instance.json"
+    if not meta_path.is_file():
+        raise SystemExit(f"Instance metadata not found at {meta_path}; run `launch` first.")
+    return json.loads(meta_path.read_text(encoding="utf-8"))
+
+
+def render_config(
+    trojan_port: int,
+    tuic_port: int,
+    monitor_port: int,
+    cert_path: Path,
+    key_path: Path,
+    theme: str = "midnight",
+    refresh_ms: int = 500,
+    extra_users: list[tuple[str, str, bool]] | None = None,
+) -> str:
+    users = [
+        (ADMIN_UUID, ADMIN_PASS, True),
+        (USER_UUID, USER_PASS, False),
+    ]
+    if extra_users:
+        users.extend(extra_users)
+
+    def fmt_users(table: str) -> str:
+        blocks = []
+        for uuid_val, pw, is_admin in users:
+            blocks.append(
+                f"[[{table}.users]]\n"
+                f'uuid = "{uuid_val}"\n'
+                f'password = "{pw}"\n'
+                f"admin = {'true' if is_admin else 'false'}\n"
+            )
+        return "\n".join(blocks)
+
+    return (
+        "[trojan]\n"
+        "enabled = true\n"
+        f'server_addr = "127.0.0.1:{trojan_port}"\n'
+        f'cert_path = "{cert_path}"\n'
+        f'key_path = "{key_path}"\n\n'
+        f"{fmt_users('trojan')}\n"
+        "[tuic]\n"
+        "enabled = true\n"
+        f'server_addr = "127.0.0.1:{tuic_port}"\n'
+        f'cert_path = "{cert_path}"\n'
+        f'key_path = "{key_path}"\n\n'
+        f"{fmt_users('tuic')}\n"
+        "[udp_session]\n"
+        "session_timeout = 30\n"
+        "socket_timeout = 10\n\n"
+        "[runtime]\n"
+        "worker_threads = 2\n"
+        "max_connection_tasks = 256\n"
+        "max_tasks_per_connection = 64\n"
+        "max_datagrams_per_connection = 64\n"
+        "max_tuic_connections = 64\n"
+        "tcp_connect_timeout = 5\n"
+        "tls_handshake_timeout = 5\n"
+        "auth_timeout = 5\n"
+        "shutdown_grace_period = 2\n\n"
+        "[monitor]\n"
+        "enabled = true\n"
+        f'listen_addr = "127.0.0.1:{monitor_port}"\n'
+        f"refresh_interval_ms = {refresh_ms}\n"
+        "max_clients = 16\n"
+        f'theme = "{theme}"\n\n'
+        "[security]\n"
+        "cert_check_interval_secs = 60\n"
+    )
+
+
+def generate_self_signed_cert(cert_path: Path, key_path: Path) -> None:
+    cmd = [
+        "openssl",
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-keyout",
+        str(key_path),
+        "-out",
+        str(cert_path),
+        "-days",
+        "30",
+        "-nodes",
+        "-subj",
+        "/CN=localhost",
+        "-addext",
+        "subjectAltName=DNS:localhost,IP:127.0.0.1",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise SystemExit(f"openssl cert generation failed ({res.returncode}): {res.stderr.strip()}")
+    os.chmod(key_path, 0o600)
+    os.chmod(cert_path, 0o644)
+
+
+def parse_version_output(binary: Path) -> tuple[str, str]:
+    res = subprocess.run([str(binary), "--version"], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise SystemExit(f"Failed to run `{binary} --version`: {res.stderr.strip()}")
+    line = res.stdout.strip()
+    # Format: `iway 4.12.3 (7645377)` or `iway 4.12.3 (7645377-dirty)`
+    parts = line.split()
+    version = parts[1] if len(parts) >= 2 else line
+    commit = parts[2].strip("()") if len(parts) >= 3 else ""
+    return version, commit
+
+
+def raw_http_request(
+    port: int,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    host_override: str | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    req_headers = dict(headers or {})
+    if host_override is not None:
+        req_headers["Host"] = host_override
+    try:
+        conn.putrequest(method, path, skip_host=host_override is not None)
+        for k, v in req_headers.items():
+            conn.putheader(k, v)
+        if body is not None:
+            conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+        resp = conn.getresponse()
+        raw_body = resp.read()
+        text_body = raw_body.decode("utf-8", errors="replace")
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        parsed_json = None
+        if "application/json" in resp_headers.get("content-type", ""):
+            try:
+                parsed_json = json.loads(text_body)
+            except json.JSONDecodeError:
+                parsed_json = None
+        return {
+            "status": resp.status,
+            "reason": resp.reason,
+            "headers": resp_headers,
+            "body": text_body,
+            "json": parsed_json,
+        }
+    finally:
+        conn.close()
+
+
+def encode_trojan_addr(host: str, port: int) -> bytes:
+    try:
+        ip4 = socket.inet_pton(socket.AF_INET, host)
+        return b"\x01" + ip4 + struct.pack("!H", port)
+    except OSError:
+        pass
+    try:
+        ip6 = socket.inet_pton(socket.AF_INET6, host)
+        return b"\x04" + ip6 + struct.pack("!H", port)
+    except OSError:
+        pass
+    encoded = host.encode("ascii")
+    if len(encoded) > 255:
+        raise ValueError("Domain exceeds 255 bytes")
+    return b"\x03" + bytes([len(encoded)]) + encoded + struct.pack("!H", port)
+
+
+def parse_host_port(spec: str, monitor_port: int) -> tuple[str, int]:
+    if spec == "monitor":
+        return "127.0.0.1", monitor_port
+    if spec.startswith("["):
+        host, rest = spec[1:].split("]", 1)
+        return host, int(rest.lstrip(":"))
+    host, port_str = spec.rsplit(":", 1)
+    return host, int(port_str)
+
+
+def recv_exact(sock: ssl.SSLSocket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError(f"Unexpected EOF after {len(buf)}/{n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def read_trojan_udp_packet(sock: ssl.SSLSocket) -> tuple[str, int, bytes]:
+    atype = recv_exact(sock, 1)[0]
+    if atype == 0x01:
+        host = socket.inet_ntop(socket.AF_INET, recv_exact(sock, 4))
+    elif atype == 0x04:
+        host = socket.inet_ntop(socket.AF_INET6, recv_exact(sock, 16))
+    elif atype == 0x03:
+        dlen = recv_exact(sock, 1)[0]
+        host = recv_exact(sock, dlen).decode("utf-8", errors="replace")
+    else:
+        raise ValueError(f"Unknown Trojan UDP address type 0x{atype:02x}")
+    port = struct.unpack("!H", recv_exact(sock, 2))[0]
+    length = struct.unpack("!H", recv_exact(sock, 2))[0]
+    crlf = recv_exact(sock, 2)
+    if crlf != b"\r\n":
+        raise ValueError(f"Expected CRLF in Trojan UDP frame, got {crlf!r}")
+    payload = recv_exact(sock, length)
+    return host, port, payload
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    state_dir = resolve_state_dir(args)
+    meta_path = state_dir / "instance.json"
+    if meta_path.is_file():
+        existing = json.loads(meta_path.read_text(encoding="utf-8"))
+        if pid_alive(int(existing["pid"])):
+            raise SystemExit(
+                f"Instance for state dir {state_dir} is already running (PID {existing['pid']}). "
+                "Run `cleanup` first or choose a new `--run-id`."
+            )
+    shutil.rmtree(state_dir, ignore_errors=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "logs").mkdir(parents=True, exist_ok=True)
+
+    binary = Path(args.bin) if args.bin else default_binary()
+    if not binary.is_file():
+        raise SystemExit(f"Binary not found at {binary}. Run `cargo build --offline --bin iway` first.")
+
+    version, commit = parse_version_output(binary)
+    cert_path = state_dir / "server.crt"
+    key_path = state_dir / "server.key"
+    generate_self_signed_cert(cert_path, key_path)
+
+    trojan_port = alloc_tcp_port()
+    tuic_port = alloc_udp_port()
+    monitor_port = alloc_tcp_port()
+    while monitor_port == trojan_port:
+        monitor_port = alloc_tcp_port()
+
+    config_path = state_dir / "config.toml"
+    config_text = render_config(
+        trojan_port=trojan_port,
+        tuic_port=tuic_port,
+        monitor_port=monitor_port,
+        cert_path=cert_path,
+        key_path=key_path,
+    )
+    config_path.write_text(config_text, encoding="utf-8")
+    os.chmod(config_path, 0o600)
+
+    log_path = state_dir / "server.log"
+    log_file = log_path.open("w", encoding="utf-8")
+    env = os.environ.copy()
+    env["IWAY_NO_SUPERVISOR"] = "1"
+    env["IWAY_LOG_DIR"] = str(state_dir / "logs")
+    env.setdefault("RUST_LOG", "info")
+
+    proc = subprocess.Popen(
+        [str(binary), str(config_path)],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        env=env,
+        start_new_session=True,
+    )
+    log_file.close()
+
+    meta = {
+        "run_id": args.run_id,
+        "state_dir": str(state_dir),
+        "binary": str(binary),
+        "version": version,
+        "git_commit": commit,
+        "pid": proc.pid,
+        "trojan_port": trojan_port,
+        "tuic_port": tuic_port,
+        "monitor_port": monitor_port,
+        "monitor_url": f"http://127.0.0.1:{monitor_port}",
+        "config_path": str(config_path),
+        "cert_path": str(cert_path),
+        "key_path": str(key_path),
+        "log_path": str(log_path),
+        "theme": "midnight",
+        "refresh_ms": 500,
+        "extra_users": [],
+    }
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    deadline = time.monotonic() + float(args.timeout)
+    health_ok = False
+    log_ready = False
+    last_err = ""
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            raise SystemExit(
+                f"iway exited prematurely with code {proc.returncode}.\n--- server.log ---\n{log_tail}"
+            )
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        if "ServerManager: Servers started in" in log_text:
+            log_ready = True
+        try:
+            resp = raw_http_request(monitor_port, "GET", "/healthz", timeout=1.0)
+            if resp["status"] == 200 and (resp["json"] or {}).get("status") == "ok":
+                health_ok = True
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)
+        if log_ready and health_ok:
+            emit({"ok": True, "action": "launch", "instance": meta}, args.evidence)
+            return 0
+        time.sleep(0.1)
+
+    # Launch timed out; clean up our own process before failing.
+    try:
+        os.kill(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+    raise SystemExit(
+        f"Timed out waiting for iway readiness (log_ready={log_ready}, health_ok={health_ok}, last_err={last_err}).\n"
+        f"--- server.log ---\n{log_tail}"
+    )
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    state_dir = resolve_state_dir(args)
+    meta = load_instance(state_dir)
+    pid = int(meta["pid"])
+    checks: dict[str, Any] = {
+        "pid_alive": pid_alive(pid),
+        "healthz_ok": False,
+        "version_matches": False,
+        "servers_running_on_expected_ports": False,
+    }
+    errors: list[str] = []
+
+    if not checks["pid_alive"]:
+        errors.append(f"PID {pid} is not running")
+
+    health_json = None
+    status_json = None
+    if checks["pid_alive"]:
+        try:
+            health = raw_http_request(int(meta["monitor_port"]), "GET", "/healthz", timeout=3.0)
+            health_json = health["json"]
+            if health["status"] == 200 and (health_json or {}).get("status") == "ok":
+                checks["healthz_ok"] = True
+            else:
+                errors.append(f"/healthz returned status {health['status']}: {health['body']}")
+            if health_json and health_json.get("version") == meta["version"]:
+                checks["version_matches"] = True
+            else:
+                errors.append(
+                    f"Version mismatch: expected {meta['version']}, got {(health_json or {}).get('version')}"
+                )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"/healthz request failed: {exc}")
+
+        try:
+            status_resp = raw_http_request(int(meta["monitor_port"]), "GET", "/api/status", timeout=3.0)
+            status_json = status_resp["json"]
+            snapshot = (status_json or {}).get("snapshot") or {}
+            expected = {
+                "Trojan": f"127.0.0.1:{meta['trojan_port']}",
+                "TUIC v5": f"127.0.0.1:{meta['tuic_port']}",
+                "Monitor": f"127.0.0.1:{meta['monitor_port']}",
+            }
+            seen = {
+                srv["name"]: (srv["listen_addr"], srv["status"])
+                for srv in snapshot.get("servers", [])
+            }
+            mismatches = []
+            for name, addr in expected.items():
+                got = seen.get(name)
+                if got != (addr, "Running"):
+                    mismatches.append(f"{name}: expected ({addr}, Running), got {got}")
+            if not mismatches:
+                checks["servers_running_on_expected_ports"] = True
+            else:
+                errors.extend(mismatches)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"/api/status request failed: {exc}")
+
+    ok = all(checks.values()) and not errors
+    report = {
+        "ok": ok,
+        "action": "doctor",
+        "run_id": meta["run_id"],
+        "pid": pid,
+        "monitor_url": meta["monitor_url"],
+        "version": meta["version"],
+        "git_commit": meta["git_commit"],
+        "checks": checks,
+        "healthz": health_json,
+        "errors": errors,
+    }
+    emit(report, args.evidence)
+    return 0 if ok else 1
+
+
+def cmd_cli(args: argparse.Namespace) -> int:
+    binary = Path(args.bin) if args.bin else default_binary()
+    if not binary.is_file():
+        raise SystemExit(f"Binary not found at {binary}")
+    cli_args = list(args.cli_args)
+    if cli_args and cli_args[0] == "--":
+        cli_args = cli_args[1:]
+    res = subprocess.run([str(binary), *cli_args], capture_output=True, text=True, check=False)
+    report = {
+        "action": "cli",
+        "command": [str(binary), *cli_args],
+        "exit_code": res.returncode,
+        "stdout": res.stdout,
+        "stderr": res.stderr,
+    }
+    emit(report, args.evidence)
+    return res.returncode
+
+
+def cmd_http(args: argparse.Namespace) -> int:
+    state_dir = resolve_state_dir(args)
+    meta = load_instance(state_dir)
+    headers: dict[str, str] = {}
+    for item in args.header:
+        if ":" not in item:
+            raise SystemExit(f"Invalid --header '{item}'; expected 'Name: Value'")
+        k, v = item.split(":", 1)
+        headers[k.strip()] = v.strip()
+    body = args.body.encode("utf-8") if args.body is not None else None
+    resp = raw_http_request(
+        port=int(meta["monitor_port"]),
+        method=args.method.upper(),
+        path=args.path,
+        headers=headers,
+        body=body,
+        host_override=args.host,
+        timeout=float(args.timeout),
+    )
+    report = {
+        "action": "http",
+        "method": args.method.upper(),
+        "path": args.path,
+        "host": args.host or f"127.0.0.1:{meta['monitor_port']}",
+        **resp,
+    }
+    emit(report, args.evidence)
+    return 0
+
+
+def cmd_sse(args: argparse.Namespace) -> int:
+    state_dir = resolve_state_dir(args)
+    meta = load_instance(state_dir)
+    conn = http.client.HTTPConnection("127.0.0.1", int(meta["monitor_port"]), timeout=float(args.timeout))
+    events: list[dict[str, Any]] = []
+    try:
+        conn.request("GET", "/api/events", headers={"Accept": "text/event-stream"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise SystemExit(f"/api/events returned HTTP {resp.status}")
+        cur_event = None
+        cur_data: list[str] = []
+        deadline = time.monotonic() + float(args.timeout)
+        while len(events) < int(args.events) and time.monotonic() < deadline:
+            raw_line = resp.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line == "":
+                if cur_event is not None or cur_data:
+                    data_str = "\n".join(cur_data)
+                    parsed = None
+                    try:
+                        parsed = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        pass
+                    servers_list = None
+                    if isinstance(parsed, dict):
+                        if isinstance(parsed.get("snapshot"), dict):
+                            servers_list = parsed["snapshot"].get("servers")
+                        elif isinstance(parsed.get("servers"), list):
+                            servers_list = parsed.get("servers")
+                    events.append(
+                        {
+                            "event": cur_event or "message",
+                            "data_bytes": len(data_str.encode("utf-8")),
+                            "json_keys": sorted(parsed.keys()) if isinstance(parsed, dict) else None,
+                            "server_count": len(servers_list) if isinstance(servers_list, list) else None,
+                        }
+                    )
+                    cur_event = None
+                    cur_data = []
+            elif line.startswith("event:"):
+                cur_event = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                cur_data.append(line.split(":", 1)[1].lstrip())
+    finally:
+        conn.close()
+
+    ok = len(events) >= int(args.events)
+    report = {
+        "ok": ok,
+        "action": "sse",
+        "requested_events": int(args.events),
+        "received_events": len(events),
+        "events": events,
+    }
+    emit(report, args.evidence)
+    return 0 if ok else 1
+
+
+def make_tls_context(cert_path: str) -> ssl.SSLContext:
+    ctx = ssl.create_default_context(cafile=cert_path)
+    ctx.check_hostname = True
+    return ctx
+
+
+def cmd_trojan_tcp(args: argparse.Namespace) -> int:
+    state_dir = resolve_state_dir(args)
+    meta = load_instance(state_dir)
+    host, port = parse_host_port(args.target, int(meta["monitor_port"]))
+    pw_hash = hashlib.sha224(args.password.encode("utf-8")).hexdigest().encode("ascii")
+    frame = pw_hash + b"\r\n\x01" + encode_trojan_addr(host, port) + b"\r\n"
+    payload = args.request.encode("utf-8").decode("unicode_escape").encode("utf-8")
+
+    ctx = make_tls_context(meta["cert_path"])
+    chunks: list[bytes] = []
+    err_msg: str | None = None
+    try:
+        with socket.create_connection(("127.0.0.1", int(meta["trojan_port"])), timeout=5.0) as raw:
+            with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+                tls.settimeout(3.0)
+                tls.sendall(frame + payload)
+                while True:
+                    try:
+                        data = tls.recv(8192)
+                    except socket.timeout:
+                        break
+                    if not data:
+                        break
+                    chunks.append(data)
+    except Exception as exc:  # noqa: BLE001
+        err_msg = str(exc)
+
+    response = b"".join(chunks).decode("utf-8", errors="replace")
+    report = {
+        "action": "trojan-tcp",
+        "target": f"{host}:{port}",
+        "bytes_received": sum(len(c) for c in chunks),
+        "response": response,
+        "error": err_msg,
+    }
+    emit(report, args.evidence)
+    return 0 if err_msg is None else 1
+
+
+def cmd_trojan_fallback(args: argparse.Namespace) -> int:
+    state_dir = resolve_state_dir(args)
+    meta = load_instance(state_dir)
+    payload = args.request.encode("utf-8").decode("unicode_escape").encode("utf-8")
+    ctx = make_tls_context(meta["cert_path"])
+    chunks: list[bytes] = []
+    with socket.create_connection(("127.0.0.1", int(meta["trojan_port"])), timeout=5.0) as raw:
+        with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+            tls.settimeout(3.0)
+            tls.sendall(payload)
+            while True:
+                try:
+                    data = tls.recv(4096)
+                except socket.timeout:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+    response = b"".join(chunks).decode("utf-8", errors="replace")
+    report = {
+        "action": "trojan-fallback",
+        "request": args.request,
+        "response": response,
+    }
+    emit(report, args.evidence)
+    return 0
+
+
+def cmd_trojan_udp(args: argparse.Namespace) -> int:
+    state_dir = resolve_state_dir(args)
+    meta = load_instance(state_dir)
+    echo_sock = None
+    echo_thread = None
+    stop_evt = threading.Event()
+    try:
+        if args.echo:
+            echo_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            echo_sock.bind(("127.0.0.1", 0))
+            echo_sock.settimeout(0.2)
+            host, port = "127.0.0.1", int(echo_sock.getsockname()[1])
+
+            def echo_loop() -> None:
+                assert echo_sock is not None
+                while not stop_evt.is_set():
+                    try:
+                        data, peer = echo_sock.recvfrom(65535)
+                        echo_sock.sendto(data, peer)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+            echo_thread = threading.Thread(target=echo_loop, daemon=True)
+            echo_thread.start()
+        else:
+            if not args.target:
+                raise SystemExit("Pass either `--echo` or `--target <host:port>`.")
+            host, port = parse_host_port(args.target, int(meta["monitor_port"]))
+
+        pw_hash = hashlib.sha224(args.password.encode("utf-8")).hexdigest().encode("ascii")
+        addr_wire = encode_trojan_addr(host, port)
+        payload = args.payload.encode("utf-8")
+        handshake = pw_hash + b"\r\n\x03" + addr_wire + b"\r\n"
+        udp_pkt = addr_wire + struct.pack("!H", len(payload)) + b"\r\n" + payload
+
+        ctx = make_tls_context(meta["cert_path"])
+        with socket.create_connection(("127.0.0.1", int(meta["trojan_port"])), timeout=5.0) as raw:
+            with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+                tls.settimeout(3.0)
+                tls.sendall(handshake + udp_pkt)
+                r_host, r_port, r_payload = read_trojan_udp_packet(tls)
+
+        matched = r_payload == payload
+        report = {
+            "ok": matched,
+            "action": "trojan-udp",
+            "target": f"{host}:{port}",
+            "sent_payload": args.payload,
+            "received_from": f"{r_host}:{r_port}",
+            "received_payload": r_payload.decode("utf-8", errors="replace"),
+            "payload_matched": matched,
+        }
+        emit(report, args.evidence)
+        return 0 if matched else 1
+    finally:
+        stop_evt.set()
+        if echo_sock is not None:
+            echo_sock.close()
+        if echo_thread is not None:
+            echo_thread.join(timeout=1.0)
+
+
+def cmd_reload(args: argparse.Namespace) -> int:
+    state_dir = resolve_state_dir(args)
+    meta_path = state_dir / "instance.json"
+    meta = load_instance(state_dir)
+    pid = int(meta["pid"])
+    if not pid_alive(pid):
+        raise SystemExit(f"Instance PID {pid} is not running.")
+
+    config_path = Path(meta["config_path"])
+    log_path = Path(meta["log_path"])
+    prev_log_len = log_path.stat().st_size if log_path.is_file() else 0
+
+    backup_text = config_path.read_text(encoding="utf-8")
+    if args.corrupt_config:
+        config_path.write_text("this is not valid = [toml\n", encoding="utf-8")
+        os.chmod(config_path, 0o600)
+        expected_marker = "keeping previous configuration"
+    else:
+        theme = args.theme or meta.get("theme", "midnight")
+        refresh_ms = int(args.refresh_ms) if args.refresh_ms is not None else int(meta.get("refresh_ms", 500))
+        extra_users = [tuple(u) for u in meta.get("extra_users", [])]
+        if args.add_user:
+            parts = args.add_user.split(":")
+            if len(parts) != 3:
+                raise SystemExit("--add-user format is <uuid>:<password>:<true|false>")
+            extra_users.append((parts[0], parts[1], parts[2].lower() == "true"))
+        new_cfg = render_config(
+            trojan_port=int(meta["trojan_port"]),
+            tuic_port=int(meta["tuic_port"]),
+            monitor_port=int(meta["monitor_port"]),
+            cert_path=Path(meta["cert_path"]),
+            key_path=Path(meta["key_path"]),
+            theme=theme,
+            refresh_ms=refresh_ms,
+            extra_users=extra_users,
+        )
+        config_path.write_text(new_cfg, encoding="utf-8")
+        os.chmod(config_path, 0o600)
+        meta["theme"] = theme
+        meta["refresh_ms"] = refresh_ms
+        meta["extra_users"] = [list(u) for u in extra_users]
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        expected_marker = "Configuration hot-reloaded successfully"
+
+    os.kill(pid, signal.SIGHUP)
+    deadline = time.monotonic() + float(args.timeout)
+    delta = ""
+    matched = False
+    while time.monotonic() < deadline:
+        with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+            fh.seek(prev_log_len)
+            delta = fh.read()
+        if expected_marker in delta:
+            matched = True
+            break
+        time.sleep(0.05)
+
+    if args.corrupt_config:
+        # Restore valid config on disk after proving failed reload kept previous state.
+        config_path.write_text(backup_text, encoding="utf-8")
+        os.chmod(config_path, 0o600)
+
+    report = {
+        "ok": matched and pid_alive(pid),
+        "action": "reload",
+        "pid": pid,
+        "pid_still_alive": pid_alive(pid),
+        "corrupt_config": bool(args.corrupt_config),
+        "expected_marker": expected_marker,
+        "marker_found": matched,
+        "log_delta": delta.strip(),
+    }
+    emit(report, args.evidence)
+    return 0 if report["ok"] else 1
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    state_dir = resolve_state_dir(args)
+    meta_path = state_dir / "instance.json"
+    pid = None
+    graceful = False
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        pid = int(meta["pid"])
+        if pid_alive(pid):
+            os.kill(pid, signal.SIGTERM)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if not pid_alive(pid):
+                    graceful = True
+                    break
+                time.sleep(0.05)
+            if pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                time.sleep(0.1)
+    shutil.rmtree(state_dir, ignore_errors=True)
+    report = {
+        "ok": True,
+        "action": "cleanup",
+        "pid": pid,
+        "graceful_exit": graceful,
+        "removed_state_dir": str(state_dir),
+    }
+    emit(report, args.evidence)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Drive an isolated local iWay instance for verification.")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def add_common(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--run-id", default="default", help="Isolation key for state dir")
+        sp.add_argument("--state-dir", help="Explicit disposable state directory")
+        sp.add_argument("--evidence", help="Optional path to save proof JSON outside state dir")
+
+    sp_launch = sub.add_parser("launch", help="Start an isolated iWay instance")
+    add_common(sp_launch)
+    sp_launch.add_argument("--bin", help="Path to compiled iway binary")
+    sp_launch.add_argument("--timeout", type=float, default=10.0, help="Readiness timeout seconds")
+    sp_launch.set_defaults(func=cmd_launch)
+
+    sp_doc = sub.add_parser("doctor", help="Verify running instance health and ownership")
+    add_common(sp_doc)
+    sp_doc.set_defaults(func=cmd_doctor)
+
+    sp_cli = sub.add_parser("cli", help="Invoke the compiled iway CLI directly")
+    add_common(sp_cli)
+    sp_cli.add_argument("--bin", help="Path to compiled iway binary")
+    sp_cli.add_argument("cli_args", nargs=argparse.REMAINDER, help="Arguments passed to iway")
+    sp_cli.set_defaults(func=cmd_cli)
+
+    sp_http = sub.add_parser("http", help="Send an HTTP request to Monitor")
+    add_common(sp_http)
+    sp_http.add_argument("method", help="HTTP method (GET, POST, ...)")
+    sp_http.add_argument("path", help="Request path (e.g. /api/status)")
+    sp_http.add_argument("--header", action="append", default=[], help="Header as 'Name: Value'")
+    sp_http.add_argument("--host", help="Explicit Host header override (for DNS rebinding tests)")
+    sp_http.add_argument("--body", help="Optional request body")
+    sp_http.add_argument("--timeout", type=float, default=5.0)
+    sp_http.set_defaults(func=cmd_http)
+
+    sp_sse = sub.add_parser("sse", help="Read SSE events from /api/events")
+    add_common(sp_sse)
+    sp_sse.add_argument("--events", type=int, default=2, help="Number of SSE events to collect")
+    sp_sse.add_argument("--timeout", type=float, default=5.0)
+    sp_sse.set_defaults(func=cmd_sse)
+
+    sp_tcp = sub.add_parser("trojan-tcp", help="Send a real Trojan TCP CONNECT request over TLS")
+    add_common(sp_tcp)
+    sp_tcp.add_argument("--password", required=True, help="Trojan user password")
+    sp_tcp.add_argument("--target", required=True, help="Target host:port or 'monitor'")
+    sp_tcp.add_argument("--request", default="GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    sp_tcp.set_defaults(func=cmd_trojan_tcp)
+
+    sp_fb = sub.add_parser("trojan-fallback", help="Send non-Trojan HTTP over TLS to trigger fallback")
+    add_common(sp_fb)
+    sp_fb.add_argument("--request", default="GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    sp_fb.set_defaults(func=cmd_trojan_fallback)
+
+    sp_udp = sub.add_parser("trojan-udp", help="Send a real Trojan UDP_ASSOCIATE packet over TLS")
+    add_common(sp_udp)
+    sp_udp.add_argument("--password", required=True, help="Trojan user password")
+    sp_udp.add_argument("--target", help="Target host:port (omit when using --echo)")
+    sp_udp.add_argument("--echo", action="store_true", help="Spawn a temporary loopback UDP echo target")
+    sp_udp.add_argument("--payload", default="iway-udp-verify", help="UDP payload string")
+    sp_udp.set_defaults(func=cmd_trojan_udp)
+
+    sp_reload = sub.add_parser("reload", help="Modify config and trigger SIGHUP hot-reload")
+    add_common(sp_reload)
+    sp_reload.add_argument("--theme", help="New [monitor].theme value")
+    sp_reload.add_argument("--refresh-ms", type=int, help="New [monitor].refresh_interval_ms")
+    sp_reload.add_argument("--add-user", help="Append user as <uuid>:<password>:<true|false>")
+    sp_reload.add_argument("--corrupt-config", action="store_true", help="Test invalid TOML reload resilience")
+    sp_reload.add_argument("--timeout", type=float, default=5.0)
+    sp_reload.set_defaults(func=cmd_reload)
+
+    sp_clean = sub.add_parser("cleanup", help="Stop only this run's PID and delete state dir")
+    add_common(sp_clean)
+    sp_clean.set_defaults(func=cmd_cleanup)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
