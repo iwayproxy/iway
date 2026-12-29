@@ -29,7 +29,7 @@ enum CounterDirection {
 }
 
 /// Batched byte counter that coalesces bulk atomic updates (>= 256 KiB) while flushing
-/// small/interactive chunks (< 8 KiB) immediately and flushing any remainder on drop.
+/// small/interactive chunks (< 512 B) immediately and flushing any remainder on idle/drop.
 #[derive(Default)]
 pub(crate) struct BatchedByteCounter {
     primary: PrimaryCounter,
@@ -121,13 +121,18 @@ impl BatchedByteCounter {
 
     /// Bulk-stream variant for TUIC QUIC loops where 1.4–7 KiB packet bursts arrive continuously;
     /// avoids flushing shared per-connection atomics on every QUIC read while still flushing
-    /// single-packet interactive traffic (`< 1400 B`) promptly.
+    /// small interactive frames (`< 512 B`) immediately.
     #[inline(always)]
     pub(crate) fn record_bulk(&mut self, delta: u64) {
         self.pending += delta;
         if self.pending >= COUNTER_FLUSH_THRESHOLD || delta < BULK_INTERACTIVE_THRESHOLD {
             self.flush_slow();
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending != 0
     }
 
     #[inline(always)]

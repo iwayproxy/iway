@@ -654,7 +654,26 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
         } else {
             QUIC_READ_CHUNK_BATCH
         };
-        let Some(n) = quic_recv.read_chunks(&mut chunks[..max_chunks]).await? else {
+        // When batched bytes are pending, try a non-blocking poll first: bulk bursts return
+        // immediately (0 extra locks/flushes), while going idle flushes pending bytes before
+        // parking so keep-alive/interactive streams never hide up to 256 KiB from Monitor.
+        let n_opt = if counters.has_pending() {
+            let quick = {
+                let mut fut = std::pin::pin!(quic_recv.read_chunks(&mut chunks[..max_chunks]));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                std::future::Future::poll(fut.as_mut(), &mut cx)
+            };
+            match quick {
+                std::task::Poll::Ready(res) => res?,
+                std::task::Poll::Pending => {
+                    counters.flush();
+                    quic_recv.read_chunks(&mut chunks[..max_chunks]).await?
+                }
+            }
+        } else {
+            quic_recv.read_chunks(&mut chunks[..max_chunks]).await?
+        };
+        let Some(n) = n_opt else {
             break;
         };
         if n == 0 {
@@ -785,7 +804,21 @@ async fn copy_tcp_to_quic_counted(
         if buf.capacity() < capped_read {
             buf.reserve(slab_capacity.max(capped_read));
         }
-        let n = tcp_read.read_buf(&mut buf.limit(capped_read)).await?;
+        // When batched bytes are pending, try non-blocking `try_read_buf` first: bulk bursts
+        // proceed with 0 extra syscalls/flushes, while going idle (`WouldBlock`) flushes pending
+        // bytes immediately so keep-alive streams never stall up to 256 KiB unflushed.
+        let n = if counters.has_pending() {
+            match tcp_read.as_ref().try_read_buf(&mut buf.limit(capped_read)) {
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    counters.flush();
+                    tcp_read.read_buf(&mut buf.limit(capped_read)).await?
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            tcp_read.read_buf(&mut buf.limit(capped_read)).await?
+        };
         if n == 0 {
             break;
         }

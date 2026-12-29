@@ -240,6 +240,10 @@ impl RuntimeContext {
         self.notifier.is_authenticated()
     }
 
+    pub fn is_auth_resolved(&self) -> bool {
+        self.notifier.is_resolved()
+    }
+
     pub fn get_session(&self, associate_id: u16) -> anyhow::Result<UdpSession> {
         if let Some(session) = self.udp_sessions.get(&associate_id)
             && session.touch_if_active(Instant::now(), self.udp.session_timeout)

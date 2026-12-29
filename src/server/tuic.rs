@@ -331,9 +331,14 @@ async fn monitor_zero_rtt_handshake(
 
 async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcceptContext>) {
     let peer_addr = incoming.remote_address();
+    let _conn_guard = ctx.app.metrics().tuic.track_connection();
     ctx.app
         .metrics()
         .record_client_connection(peer_addr.ip(), "TUIC v5");
+    let incoming_guard = ctx
+        .app
+        .metrics()
+        .track_incoming("TUIC v5", peer_addr, "Handshaking");
     let mut connecting = match incoming.accept() {
         Ok(connecting) => connecting,
         Err(error) => {
@@ -389,11 +394,7 @@ async fn handle_incoming_connection(incoming: quinn::Incoming, ctx: Arc<TuicAcce
         }
     };
 
-    let _conn_guard = ctx.app.metrics().tuic.track_connection();
-    let incoming_guard =
-        ctx.app
-            .metrics()
-            .track_incoming("TUIC v5", connection.remote_address(), "Authenticating");
+    incoming_guard.set_state("Authenticating");
     let (hs_tx, hs_rx) =
         tokio::sync::watch::channel::<Option<bool>>(if zero_rtt_accepted.is_some() {
             None

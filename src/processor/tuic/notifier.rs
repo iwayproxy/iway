@@ -73,6 +73,10 @@ impl OneShotNotifier {
         self.state.load(Ordering::Acquire) == AUTH_STATE_AUTHENTICATED
     }
 
+    pub fn is_resolved(&self) -> bool {
+        self.state.load(Ordering::Acquire) != AUTH_STATE_UNSET
+    }
+
     pub async fn wait(&self) -> AuthWaitResult {
         self.wait_timeout(self.auth_timeout).await
     }

@@ -55,6 +55,14 @@ mod unix_imp {
     const NEW_WORKER_READY_TIMEOUT: Duration = Duration::from_secs(30);
     const MIN_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
     const SHUTDOWN_WAIT_SLACK: Duration = Duration::from_secs(10);
+    const MAX_METRICS_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+    struct DrainingWorker {
+        pid: u32,
+        child: Child,
+        ipc_reader: Option<BufReader<StdUnixStream>>,
+        partial_line: String,
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum ReadyOutcome {
@@ -411,20 +419,69 @@ mod unix_imp {
         out
     }
 
-    fn reap_draining_children(draining: &mut Vec<Child>) {
-        draining.retain_mut(|child| match child.try_wait() {
-            Ok(Some(_)) => false,
+    /// Non-blockingly drains any complete `METRICS_DELTA ` lines from a draining worker's IPC
+    /// socket and forwards them to the currently active worker.
+    fn pump_draining_worker_ipc(worker: &mut DrainingWorker, active: Option<&mut ManagedWorker>) {
+        let Some(reader) = worker.ipc_reader.as_mut() else {
+            return;
+        };
+        let mut active = active;
+        loop {
+            match reader.read_line(&mut worker.partial_line) {
+                Ok(0) => {
+                    worker.ipc_reader = None;
+                    worker.partial_line.clear();
+                    break;
+                }
+                Ok(_) => {
+                    if !worker.partial_line.ends_with('\n') {
+                        if worker.partial_line.len() > MAX_METRICS_IPC_LINE_BYTES {
+                            worker.partial_line.clear();
+                            worker.ipc_reader = None;
+                        }
+                        break;
+                    }
+                    let trimmed = worker.partial_line.trim();
+                    if trimmed.starts_with("METRICS_DELTA ")
+                        && trimmed.len() <= MAX_METRICS_IPC_LINE_BYTES
+                        && let Some(act) = active.as_deref_mut()
+                    {
+                        let _ = act.send_line(trimmed);
+                    }
+                    worker.partial_line.clear();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    worker.ipc_reader = None;
+                    worker.partial_line.clear();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn reap_draining_children(
+        draining: &mut Vec<DrainingWorker>,
+        mut active: Option<&mut ManagedWorker>,
+    ) {
+        draining.retain_mut(|worker| match worker.child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                pump_draining_worker_ipc(worker, active.as_deref_mut());
+                if let Some(act) = active.as_deref_mut() {
+                    let _ = act.send_line(&format!("METRICS_DRAIN_CLEAR {}", worker.pid));
+                }
+                false
+            }
             Ok(None) => true,
-            Err(_) => false,
         });
     }
 
-    fn terminate_draining_children(draining: &mut Vec<Child>, wait_timeout: Duration) {
+    fn terminate_draining_children(draining: &mut Vec<DrainingWorker>, wait_timeout: Duration) {
         if draining.is_empty() {
             return;
         }
-        for child in draining.iter() {
-            let pid = child.id() as i32;
+        for worker in draining.iter() {
+            let pid = worker.child.id() as i32;
             if pid > 0 {
                 // SAFETY: forwarding SIGTERM to our direct draining child.
                 unsafe {
@@ -434,27 +491,27 @@ mod unix_imp {
         }
         let deadline = Instant::now() + wait_timeout;
         while Instant::now() < deadline {
-            reap_draining_children(draining);
+            reap_draining_children(draining, None);
             if draining.is_empty() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        for child in draining.iter_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+        for worker in draining.iter_mut() {
+            let _ = worker.child.kill();
+            let _ = worker.child.wait();
         }
         draining.clear();
     }
 
     fn shutdown_all_children(
         active: &mut ManagedWorker,
-        draining: &mut Vec<Child>,
+        draining: &mut Vec<DrainingWorker>,
         wait_timeout: Duration,
     ) {
         active.send_signal(libc::SIGTERM);
-        for child in draining.iter() {
-            let pid = child.id() as i32;
+        for worker in draining.iter() {
+            let pid = worker.child.id() as i32;
             if pid > 0 {
                 // SAFETY: forwarding SIGTERM to our direct draining child.
                 unsafe {
@@ -468,7 +525,7 @@ mod unix_imp {
             if !active_done && matches!(active.child.try_wait(), Ok(Some(_)) | Err(_)) {
                 active_done = true;
             }
-            reap_draining_children(draining);
+            reap_draining_children(draining, None);
             if active_done && draining.is_empty() {
                 return;
             }
@@ -478,9 +535,9 @@ mod unix_imp {
             let _ = active.child.kill();
             let _ = active.child.wait();
         }
-        for child in draining.iter_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+        for worker in draining.iter_mut() {
+            let _ = worker.child.kill();
+            let _ = worker.child.wait();
         }
         draining.clear();
     }
@@ -559,11 +616,12 @@ mod unix_imp {
             }
         }
 
-        let mut draining: Vec<Child> = Vec::new();
+        let mut draining: Vec<DrainingWorker> = Vec::new();
         let mut pending_solo_notify = false;
+        let mut pending_metrics_seed: Option<String> = None;
         let exit_code = loop {
             let had_draining = !draining.is_empty();
-            reap_draining_children(&mut draining);
+            reap_draining_children(&mut draining, Some(&mut active));
             if (had_draining || pending_solo_notify) && draining.is_empty() {
                 let _ = active.send_line("SOLO");
                 pending_solo_notify = false;
@@ -579,20 +637,38 @@ mod unix_imp {
             }
 
             let ipc_fd = active.ipc_reader.get_ref().as_raw_fd();
-            let mut pfds = [
-                libc::pollfd {
-                    fd: sig_read_fd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: ipc_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            // SAFETY: `pfds` is a valid 2-element stack array.
-            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 500) };
+            let mut pfds = Vec::with_capacity(2 + draining.len());
+            pfds.push(libc::pollfd {
+                fd: sig_read_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            pfds.push(libc::pollfd {
+                fd: ipc_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            let mut draining_poll_indices = Vec::with_capacity(draining.len());
+            for (idx, worker) in draining.iter().enumerate() {
+                if let Some(reader) = worker.ipc_reader.as_ref() {
+                    pfds.push(libc::pollfd {
+                        fd: reader.get_ref().as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    draining_poll_indices.push(idx);
+                }
+            }
+            let has_buffered_ipc = !active.ipc_reader.buffer().is_empty();
+            let poll_timeout_ms = if has_buffered_ipc { 0 } else { 500 };
+            // SAFETY: `pfds` is a valid contiguous buffer of `pfds.len()` `pollfd` entries.
+            let ret = unsafe {
+                libc::poll(
+                    pfds.as_mut_ptr(),
+                    pfds.len() as libc::nfds_t,
+                    poll_timeout_ms,
+                )
+            };
             if ret < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
@@ -610,7 +686,7 @@ mod unix_imp {
                     match sig {
                         libc::SIGTERM | libc::SIGINT => should_stop = true,
                         libc::SIGHUP => active.send_signal(libc::SIGHUP),
-                        libc::SIGCHLD => reap_draining_children(&mut draining),
+                        libc::SIGCHLD => reap_draining_children(&mut draining, Some(&mut active)),
                         _ => {}
                     }
                 }
@@ -620,7 +696,17 @@ mod unix_imp {
                 }
             }
 
-            if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            for (poll_slot, &drain_idx) in draining_poll_indices.iter().enumerate() {
+                if pfds[2 + poll_slot].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+                    && let Some(worker) = draining.get_mut(drain_idx)
+                {
+                    pump_draining_worker_ipc(worker, Some(&mut active));
+                }
+            }
+
+            if has_buffered_ipc
+                || pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+            {
                 let mut line = String::new();
                 match active.ipc_reader.read_line(&mut line) {
                     Ok(0) => {
@@ -629,9 +715,14 @@ mod unix_imp {
                     }
                     Ok(_) => {
                         let trimmed = line.trim();
-                        if trimmed == "UPGRADE" || trimmed.starts_with("UPGRADE ") {
+                        if trimmed.starts_with("METRICS_SEED ") {
+                            if trimmed.len() <= MAX_METRICS_IPC_LINE_BYTES {
+                                pending_metrics_seed = Some(trimmed.to_owned());
+                            }
+                        } else if trimmed == "UPGRADE" || trimmed.starts_with("UPGRADE ") {
                             let backup_path = exe_path.with_file_name(".iway.bak");
                             if !draining.is_empty() {
+                                pending_metrics_seed = None;
                                 if backup_path.exists() {
                                     let _ = rollback_executable(&exe_path, &backup_path);
                                 }
@@ -657,6 +748,9 @@ mod unix_imp {
                                     ) {
                                         Ok(ReadyOutcome::Ready) => {
                                             let _ = std::fs::remove_file(&backup_path);
+                                            if let Some(seed_line) = pending_metrics_seed.take() {
+                                                let _ = next_worker.send_line(&seed_line);
+                                            }
                                             let _ = active.send_line("DRAIN");
                                             let old = std::mem::replace(&mut active, next_worker);
                                             active_quic_gen = next_gen;
@@ -664,7 +758,22 @@ mod unix_imp {
                                                 crate::config::Config::from_file(config_path)
                                                     .map(|c| c.tuic().udp_endpoints())
                                                     .unwrap_or(active_quic_shards);
-                                            draining.push(old.child);
+                                            let old_pid = old.child.id();
+                                            let old_reader = if set_nonblocking(
+                                                old.ipc_reader.get_ref().as_raw_fd(),
+                                            )
+                                            .is_ok()
+                                            {
+                                                Some(old.ipc_reader)
+                                            } else {
+                                                None
+                                            };
+                                            draining.push(DrainingWorker {
+                                                pid: old_pid,
+                                                child: old.child,
+                                                ipc_reader: old_reader,
+                                                partial_line: String::new(),
+                                            });
                                             pending_solo_notify = true;
                                             if pending_sighup {
                                                 active.send_signal(libc::SIGHUP);
@@ -686,6 +795,7 @@ mod unix_imp {
                                             break ExitCode::SUCCESS;
                                         }
                                         Err(err) => {
+                                            pending_metrics_seed = None;
                                             let _ = next_worker.child.kill();
                                             let _ = next_worker.child.wait();
                                             if backup_path.exists() {
@@ -703,6 +813,7 @@ mod unix_imp {
                                     }
                                 }
                                 Err(err) => {
+                                    pending_metrics_seed = None;
                                     if backup_path.exists() {
                                         let _ = rollback_executable(&exe_path, &backup_path);
                                     }
@@ -725,12 +836,20 @@ mod unix_imp {
         exit_code
     }
 
+    #[derive(Default)]
+    struct MetricsBridgeState {
+        metrics: Option<Arc<crate::metrics::ServerMetrics>>,
+        buffered_seed: Option<crate::metrics::handoff::MetricsHandoff>,
+        drain_tracker: Option<crate::metrics::handoff::DrainDeltaTracker>,
+    }
+
     /// Worker-side handle to the supervisor IPC socket.
     pub struct WorkerSupervisorBridge {
         writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
         pending_reply: Arc<Mutex<Option<oneshot::Sender<Result<()>>>>>,
-        drain_rx: oneshot::Receiver<()>,
-        solo_rx: tokio::sync::mpsc::Receiver<()>,
+        metrics_state: Arc<parking_lot::Mutex<MetricsBridgeState>>,
+        drain_rx: Option<oneshot::Receiver<()>>,
+        solo_rx: Option<tokio::sync::mpsc::Receiver<()>>,
     }
 
     impl WorkerSupervisorBridge {
@@ -772,10 +891,12 @@ mod unix_imp {
 
             let pending_reply: Arc<Mutex<Option<oneshot::Sender<Result<()>>>>> =
                 Arc::new(Mutex::new(None));
+            let metrics_state = Arc::new(parking_lot::Mutex::new(MetricsBridgeState::default()));
             let (drain_tx, drain_rx) = oneshot::channel();
             let (solo_tx, solo_rx) = tokio::sync::mpsc::channel(4);
 
             let reader_pending = Arc::clone(&pending_reply);
+            let reader_metrics = Arc::clone(&metrics_state);
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(read_half);
                 let mut line = String::new();
@@ -800,6 +921,44 @@ mod unix_imp {
                                 && let Some(tx) = reader_pending.lock().await.take()
                             {
                                 let _ = tx.send(Err(anyhow!("{err_msg}")));
+                            } else if let Some(json) = trimmed.strip_prefix("METRICS_SEED ") {
+                                if let Ok(seed) = serde_json::from_str::<
+                                    crate::metrics::handoff::MetricsHandoff,
+                                >(json)
+                                {
+                                    let metrics_and_seed = {
+                                        let mut st = reader_metrics.lock();
+                                        if let Some(m) = st.metrics.as_ref() {
+                                            Some((Arc::clone(m), seed))
+                                        } else {
+                                            st.buffered_seed = Some(seed);
+                                            None
+                                        }
+                                    };
+                                    if let Some((m, seed)) = metrics_and_seed {
+                                        m.import_handoff(seed);
+                                    }
+                                }
+                            } else if let Some(json) = trimmed.strip_prefix("METRICS_DELTA ") {
+                                if let Ok(delta) = serde_json::from_str::<
+                                    crate::metrics::handoff::DrainMetricsDelta,
+                                >(json)
+                                {
+                                    let metrics =
+                                        reader_metrics.lock().metrics.as_ref().map(Arc::clone);
+                                    if let Some(m) = metrics {
+                                        m.apply_drain_delta(delta);
+                                    }
+                                }
+                            } else if let Some(pid_str) =
+                                trimmed.strip_prefix("METRICS_DRAIN_CLEAR ")
+                                && let Ok(pid) = pid_str.trim().parse::<u32>()
+                            {
+                                let metrics =
+                                    reader_metrics.lock().metrics.as_ref().map(Arc::clone);
+                                if let Some(m) = metrics {
+                                    m.clear_drain_overlay(pid);
+                                }
                             }
                         }
                     }
@@ -809,9 +968,23 @@ mod unix_imp {
             Ok(Self {
                 writer: Arc::new(Mutex::new(write_half)),
                 pending_reply,
-                drain_rx,
-                solo_rx,
+                metrics_state,
+                drain_rx: Some(drain_rx),
+                solo_rx: Some(solo_rx),
             })
+        }
+
+        /// Attaches this worker's `ServerMetrics` instance so incoming `METRICS_SEED` /
+        /// `METRICS_DELTA` messages are applied automatically and outgoing upgrades export state.
+        pub fn attach_metrics(&self, metrics: Arc<crate::metrics::ServerMetrics>) {
+            let buffered = {
+                let mut st = self.metrics_state.lock();
+                st.metrics = Some(Arc::clone(&metrics));
+                st.buffered_seed.take()
+            };
+            if let Some(seed) = buffered {
+                metrics.import_handoff(seed);
+            }
         }
 
         /// Signals to the supervisor that this worker has bound all listeners and started serving.
@@ -827,9 +1000,11 @@ mod unix_imp {
         pub fn handoff_callback(&self) -> UpgradeHandoffFn {
             let writer = Arc::clone(&self.writer);
             let pending = Arc::clone(&self.pending_reply);
+            let metrics_state = Arc::clone(&self.metrics_state);
             Arc::new(move |_exe_path, backup_path| {
                 let writer = Arc::clone(&writer);
                 let pending = Arc::clone(&pending);
+                let metrics_state = Arc::clone(&metrics_state);
                 Box::pin(async move {
                     let (tx, rx) = oneshot::channel();
                     {
@@ -839,6 +1014,20 @@ mod unix_imp {
                         }
                         *slot = Some(tx);
                     }
+                    // Export in-memory Monitor metrics seed and initialize `DrainDeltaTracker`
+                    // anchored at the exact same counter baseline before triggering `UPGRADE`.
+                    // Older (`<= v4.11.0`) parent supervisors ignore `METRICS_SEED` harmlessly.
+                    let seed_line = {
+                        let metrics = metrics_state.lock().metrics.as_ref().map(Arc::clone);
+                        metrics.and_then(|m| {
+                            let (seed, tracker) = m.export_handoff();
+                            metrics_state.lock().drain_tracker = Some(tracker);
+                            serde_json::to_string(&seed)
+                                .ok()
+                                .filter(|s| s.len() + 14 <= MAX_METRICS_IPC_LINE_BYTES)
+                                .map(|json| format!("METRICS_SEED {json}\n"))
+                        })
+                    };
                     // Keep sending the backup path argument for backward compatibility with
                     // long-lived `<= v4.7.3` parent supervisors (which never restart during
                     // rolling upgrades and match `strip_prefix("UPGRADE ")`). New supervisors
@@ -846,31 +1035,107 @@ mod unix_imp {
                     let cmd = format!("UPGRADE {}\n", backup_path.display());
                     {
                         let mut w = writer.lock().await;
+                        if let Some(seed) = seed_line
+                            && let Err(err) = w.write_all(seed.as_bytes()).await
+                        {
+                            let _ = pending.lock().await.take();
+                            metrics_state.lock().drain_tracker = None;
+                            return Err(err).context("Failed to send METRICS_SEED to supervisor");
+                        }
                         if let Err(err) = w.write_all(cmd.as_bytes()).await {
                             let _ = pending.lock().await.take();
+                            metrics_state.lock().drain_tracker = None;
                             return Err(err)
                                 .context("Failed to send UPGRADE command to supervisor");
                         }
                         if let Err(err) = w.flush().await {
                             let _ = pending.lock().await.take();
+                            metrics_state.lock().drain_tracker = None;
                             return Err(err).context("Failed to flush UPGRADE command");
                         }
                     }
-                    match tokio::time::timeout(Duration::from_secs(45), rx).await {
+                    let outcome = match tokio::time::timeout(Duration::from_secs(45), rx).await {
                         Ok(Ok(res)) => res,
-                        Ok(Err(_)) => bail!("Supervisor closed IPC channel during upgrade handoff"),
+                        Ok(Err(_)) => Err(anyhow!(
+                            "Supervisor closed IPC channel during upgrade handoff"
+                        )),
                         Err(_) => {
                             let _ = pending.lock().await.take();
-                            bail!("Timed out waiting for supervisor upgrade confirmation")
+                            Err(anyhow!(
+                                "Timed out waiting for supervisor upgrade confirmation"
+                            ))
                         }
+                    };
+                    if outcome.is_err() {
+                        metrics_state.lock().drain_tracker = None;
                     }
+                    outcome
                 })
             })
         }
 
+        /// Streams 1-second incremental `METRICS_DELTA` updates (plus one final flush once
+        /// `stop` fires after `drain_for_upgrade` completes) so traffic on draining connections
+        /// remains visible in the replacement worker's Monitor and zero bytes are lost on exit.
+        pub async fn run_drain_telemetry_loop(
+            &self,
+            metrics: Arc<crate::metrics::ServerMetrics>,
+            stop: tokio_util::sync::CancellationToken,
+        ) {
+            let mut tracker = self
+                .metrics_state
+                .lock()
+                .drain_tracker
+                .take()
+                .unwrap_or_else(|| metrics.export_handoff().1);
+            let pid = std::process::id();
+            let mut ticker = crate::common::make_skip_interval(Duration::from_secs(1));
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let delta = tracker.next_delta(&metrics, pid, false);
+                        if self.send_drain_delta(&delta).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let final_delta = tracker.next_delta(&metrics, pid, true);
+            let _ = self.send_drain_delta(&final_delta).await;
+        }
+
+        async fn send_drain_delta(
+            &self,
+            delta: &crate::metrics::handoff::DrainMetricsDelta,
+        ) -> Result<()> {
+            let json = serde_json::to_string(delta)?;
+            if json.len() + 15 > MAX_METRICS_IPC_LINE_BYTES {
+                return Ok(());
+            }
+            let line = format!("METRICS_DELTA {json}\n");
+            let mut w = self.writer.lock().await;
+            w.write_all(line.as_bytes()).await?;
+            w.flush().await?;
+            Ok(())
+        }
+
+        /// Takes the `DRAIN` and `SOLO` receivers while keeping the bridge handle alive for
+        /// sending `METRICS_DELTA` updates during `UpgradeDrain`.
+        pub fn take_receivers(
+            &mut self,
+        ) -> Option<(oneshot::Receiver<()>, tokio::sync::mpsc::Receiver<()>)> {
+            Some((self.drain_rx.take()?, self.solo_rx.take()?))
+        }
+
         /// Takes the `DRAIN` and `SOLO` receivers driven by the supervisor IPC reader task.
-        pub fn into_receivers(self) -> (oneshot::Receiver<()>, tokio::sync::mpsc::Receiver<()>) {
-            (self.drain_rx, self.solo_rx)
+        pub fn into_receivers(
+            mut self,
+        ) -> (oneshot::Receiver<()>, tokio::sync::mpsc::Receiver<()>) {
+            self.take_receivers().expect("receivers only taken once")
         }
     }
 
@@ -954,6 +1219,103 @@ mod unix_imp {
                 .await
                 .unwrap()
                 .unwrap();
+        }
+
+        #[tokio::test]
+        async fn worker_supervisor_ipc_relays_metrics_seed_and_drain_deltas() {
+            let (old_parent, old_child_fd) = create_ipc_socketpair().unwrap();
+            set_nonblocking(old_parent.as_raw_fd()).unwrap();
+            let (old_p_read, mut old_p_write) =
+                TokioUnixStream::from_std(old_parent).unwrap().into_split();
+            let mut old_p_reader = tokio::io::BufReader::new(old_p_read);
+
+            let (new_parent, new_child_fd) = create_ipc_socketpair().unwrap();
+            set_nonblocking(new_parent.as_raw_fd()).unwrap();
+            let (_new_p_read, mut new_p_write) =
+                TokioUnixStream::from_std(new_parent).unwrap().into_split();
+
+            let old_metrics = Arc::new(crate::metrics::ServerMetrics::new());
+            old_metrics.tuic.bytes_tx.add(1024);
+            old_metrics.tuic.bytes_rx.add(2048);
+            let old_bridge =
+                WorkerSupervisorBridge::from_std_stream(StdUnixStream::from(old_child_fd)).unwrap();
+            old_bridge.attach_metrics(Arc::clone(&old_metrics));
+
+            let new_metrics = Arc::new(crate::metrics::ServerMetrics::new());
+            let new_bridge =
+                WorkerSupervisorBridge::from_std_stream(StdUnixStream::from(new_child_fd)).unwrap();
+            new_bridge.attach_metrics(Arc::clone(&new_metrics));
+
+            // 1. Old worker initiates upgrade -> sends METRICS_SEED then UPGRADE.
+            let handoff = old_bridge.handoff_callback();
+            let upg_task = tokio::spawn(async move {
+                handoff(PathBuf::from("/tmp/iway"), PathBuf::from("/tmp/.iway.bak")).await
+            });
+
+            let mut seed_line = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                old_p_reader.read_line(&mut seed_line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(seed_line.starts_with("METRICS_SEED "));
+
+            let mut upg_line = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                old_p_reader.read_line(&mut upg_line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(upg_line.starts_with("UPGRADE "));
+
+            // Supervisor forwards METRICS_SEED to new worker and sends DRAIN to old worker.
+            new_p_write.write_all(seed_line.as_bytes()).await.unwrap();
+            new_p_write.flush().await.unwrap();
+            old_p_write.write_all(b"DRAIN\n").await.unwrap();
+            old_p_write.flush().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), upg_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+
+            // 2. Old worker transfers more bytes during drain and emits final METRICS_DELTA.
+            old_metrics.tuic.bytes_rx.add(4096);
+            let stop = tokio_util::sync::CancellationToken::new();
+            stop.cancel();
+            old_bridge
+                .run_drain_telemetry_loop(Arc::clone(&old_metrics), stop)
+                .await;
+
+            let mut delta_line = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                old_p_reader.read_line(&mut delta_line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(delta_line.starts_with("METRICS_DELTA "));
+
+            new_p_write.write_all(delta_line.as_bytes()).await.unwrap();
+            new_p_write.flush().await.unwrap();
+
+            // Wait briefly for new worker's async IPC reader to apply seed + delta.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let s = new_metrics.snapshot();
+                    if s.total_bytes_tx == 1024 && s.total_bytes_rx == 6144 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("new worker should reflect exact seed + drain delta totals");
         }
     }
 }

@@ -29,12 +29,15 @@ document.body.removeChild(ta); return Promise.resolve(); }; const hasTableSelect
 if (!sel || sel.isCollapsed || !sel.rangeCount) return false; const table = $('conn-table'); if (!table) return false;
 const inTable = (n) => n && (n === table || table.contains(n.nodeType === 1 ? n : n.parentNode)); return inTable(sel.anchorNode) || inTable(sel.focusNode); };
 const updateHoldIndicator = () => { const held = !paused && hasTableSelection(); $('hold-pill').classList.toggle('visible', held); }; const statePill = (st) => {
-const low = String(st || '').toLowerCase(); let cls = 'pill-info'; if (low === 'active' || low === 'relaying' || low === 'closed' || low === 'authenticated') cls = 'pill-ok';
+const low = String(st || '').toLowerCase(); let cls = 'pill-info'; if ((low === 'active' || low === 'relaying' || low === 'closed' || low === 'authenticated') && !low.includes('draining')) cls = 'pill-ok';
 else if (low.includes('fail') || low.includes('timeout')) cls = 'pill-err';
-else if (low.includes('probe') || low.includes('fallback') || low.includes('block') || low.includes('limit') || low.includes('connect') || low.includes('handshak') || low.includes('auth')) cls = 'pill-warn';
+else if (low.includes('draining') || low.includes('probe') || low.includes('fallback') || low.includes('block') || low.includes('limit') || low.includes('connect') || low.includes('handshak') || low.includes('auth')) cls = 'pill-warn';
 return `<span class="pill ${cls}">${esc(st)}</span>`;
-}; const updateTabCounts = (s) => { if (!s) return; $('cnt-incoming').textContent = (s.incoming_connections || []).length;
-$('cnt-outgoing').textContent = (s.outgoing_connections || []).length; $('cnt-closed').textContent = (s.recent_closed || []).length;
+}; const updateTabCounts = (s) => { if (!s) return; const inLen = (s.incoming_connections || []).length; const inTot = s.total_active_connections || 0;
+$('cnt-incoming').textContent = inTot > inLen ? `${inLen}/${inTot}` : inLen;
+const outLen = (s.outgoing_connections || []).length; const outTot = (s.total_active_relays || 0) + (s.total_active_udp_sessions || 0);
+$('cnt-outgoing').textContent = outTot > outLen ? `${outLen}/${outTot}` : outLen;
+$('cnt-closed').textContent = (s.recent_closed || []).length;
 $('cnt-clients').textContent = (s.clients || []).length; if ($('cnt-users')) $('cnt-users').textContent = (s.users || []).length; $('cnt-events').textContent = (s.recent_client_events || []).length; }; const extractIp = (addr) => {
 const s = String(addr || '').trim(); let ip = s; if (s.startsWith('[')) { const end = s.indexOf(']'); ip = end > 1 ? s.slice(1, end) : s; } else { const lastColon = s.lastIndexOf(':');
 if (lastColon > 0 && s.indexOf(':') === lastColon) ip = s.slice(0, lastColon); } return ip.toLowerCase().startsWith('::ffff:') && ip.includes('.') ? ip.slice(7) : ip; }; const cmpVal = (a, b) => {
@@ -256,12 +259,13 @@ if (secs < 3600) return `${Math.round(secs / 60)}m bucket`;
 return `${Math.round(secs / 3600)}h bucket`;
 }; const syncRangeControls = () => { document.querySelectorAll('.range-btn').forEach((btn) => { btn.classList.toggle('active', btn.dataset.range === activeRange); });
 $('bw-range-lbl').textContent = activeRange; $('conn-range-lbl').textContent = activeRange; $('chart-res').textContent = fmtBucketLabel(activeBucketSecs); }; syncRangeControls();
-const loadHistory = (range) => { const seq = ++historyReqSeq; activeRange = range; syncRangeControls();
+const loadHistory = (range, attempt = 0) => { const seq = ++historyReqSeq; activeRange = range; syncRangeControls();
 fetch(`/api/history?range=${encodeURIComponent(range)}`, { cache: 'no-store', credentials: 'same-origin' })
 .then((res) => (res.ok ? res.json() : null))
-.then((payload) => { if (!payload || seq !== historyReqSeq) return; activeRange = payload.range || range; activeWindowSecs = payload.window_secs || 3600;
+.then((payload) => { if (seq !== historyReqSeq) return; if (!payload) { if (attempt < 3) setTimeout(() => { if (seq === historyReqSeq) loadHistory(range, attempt + 1); }, 1500); return; }
+activeRange = payload.range || range; activeWindowSecs = payload.window_secs || 3600;
 activeBucketSecs = payload.bucket_secs || 1; history = Array.isArray(payload.points) ? payload.points : []; syncRangeControls(); redrawCharts(); })
-.catch(() => {}); }; document.querySelectorAll('.range-btn').forEach((btn) => { btn.addEventListener('click', () => { const next = btn.dataset.range;
+.catch(() => { if (seq === historyReqSeq && attempt < 3) setTimeout(() => { if (seq === historyReqSeq) loadHistory(range, attempt + 1); }, 1500); }); }; document.querySelectorAll('.range-btn').forEach((btn) => { btn.addEventListener('click', () => { const next = btn.dataset.range;
 if (!VALID_RANGES.has(next)) return; try { localStorage.setItem('iway-monitor-range', next); } catch (_) {} loadHistory(next); }); }); const renderChart = (cfg) => {
 const { key, svgId, seriesA, seriesB, colorA, colorB, peakId, curAId, curBId, fmtVal, integerScale } = cfg; const svg = $(svgId); const len = seriesA.length;
 let rawMax = 0; for (let i = 0; i < len; i++) { if (seriesA[i] > rawMax) rawMax = seriesA[i]; if (seriesB[i] > rawMax) rawMax = seriesB[i]; } let maxVal = Math.max(1, rawMax); if (integerScale && maxVal > 1 && maxVal % 2 === 1) maxVal += 1;
@@ -494,17 +498,21 @@ integerScale: false, }); renderChart({ key: 'conn', svgId: 'chart-conn', seriesA
 labelA: 'Conns', labelB: 'Relays', colorA: txColor, colorB: relayColor, peakId: 'chart-conn-peak', curAId: 'chart-conn-cur-a', curBId: 'chart-conn-cur-b', fmtVal: (v) => String(v),
 integerScale: true, }); updateChartIndicators(); if (latestSnap) updateMicroViz(latestSnap); }; const pushLiveHistoryPoint = (snap) => { const pt = { timestamp_secs: Math.floor(Date.now() / 1000),
 uptime_secs: snap.uptime_secs, active_connections: snap.total_active_connections, active_relays: snap.total_active_relays, active_udp_sessions: snap.total_active_udp_sessions,
-tx_bps: snap.tx_bps, rx_bps: snap.rx_bps, samples: 1, _n: 1, _txSum: snap.tx_bps, _rxSum: snap.rx_bps, }; const bucket = Math.max(1, activeBucketSecs);
-if (bucket > 1 && history.length > 0) { const last = history[history.length - 1]; if (Math.floor(last.uptime_secs / bucket) === Math.floor(pt.uptime_secs / bucket)) {
+tx_bps: snap.tx_bps, rx_bps: snap.rx_bps, samples: 1, _n: 1, _txSum: snap.tx_bps, _rxSum: snap.rx_bps, };
+if (history.length > 0 && pt.uptime_secs + 1 < history[history.length - 1].uptime_secs) {
+history = [pt]; loadHistory(activeRange); return;
+}
+const bucket = Math.max(1, activeBucketSecs);
+if (history.length > 0) { const last = history[history.length - 1]; if (Math.floor(last.uptime_secs / bucket) === Math.floor(pt.uptime_secs / bucket)) {
 const baseN = last._n ?? Math.max(1, Number(last.samples) || 1); const n = baseN + 1; const txSum = (last._txSum ?? (last.tx_bps * baseN)) + pt.tx_bps; const rxSum = (last._rxSum ?? (last.rx_bps * baseN)) + pt.rx_bps;
 last.timestamp_secs = pt.timestamp_secs; last.uptime_secs = pt.uptime_secs; last.active_connections = Math.max(last.active_connections, pt.active_connections);
 last.active_relays = Math.max(last.active_relays, pt.active_relays); last.active_udp_sessions = Math.max(last.active_udp_sessions, pt.active_udp_sessions);
 last.tx_bps = Math.round(txSum / n); last.rx_bps = Math.round(rxSum / n); last.samples = n; last._n = n; last._txSum = txSum; last._rxSum = rxSum; } else { history.push(pt); } } else {
 history.push(pt); } const cutoff = pt.uptime_secs - activeWindowSecs; while (history.length > 1 && history[0].uptime_secs < cutoff) { history.shift(); }
-if (history.length > 1000 && activeWindowSecs > 900) { loadHistory(activeRange); }
+if ((history.length > 1000 && activeWindowSecs > 900) || (activeWindowSecs > 900 && activeBucketSecs === 1 && history.length >= 130 && history.length % 30 === 0)) { loadHistory(activeRange); }
 if (history.length > 1200) { history.splice(0, history.length - 1200); } };
 const themeSelect = $('theme-select'); const densityBtn = $('density-btn'); const updateBtn = $('update-btn');
-let updateInfo = null; let updatePollTimer = null; let loadedVersion = ($('version')?.textContent || '').replace(/^v/, '');
+let updateInfo = null; let updatePollTimer = null; let loadedVersion = ($('version')?.textContent || '').replace(/^v/, ''); let loadedCommit = ($('commit')?.textContent || '').trim();
 const syncUpdateBtn = (st) => {
   if (!updateBtn || !st) return;
   updateInfo = st;
@@ -542,6 +550,12 @@ const startUpdatePoll = () => {
         showToast(st.message || 'Update failed', 'err');
       } else if (st.phase === 'idle') {
         stopUpdatePoll();
+        if (st.current_version && loadedVersion && st.current_version !== loadedVersion) {
+          loadedVersion = st.current_version;
+          if ($('version')) $('version').textContent = `v${st.current_version}`;
+          showToast(`Updated to v${st.current_version}`, 'ok');
+          loadHistory(activeRange);
+        }
       }
     } catch (_) {}
   }, 1000);
@@ -606,18 +620,23 @@ themeSelect.addEventListener('change', () => { const next = themeSelect.value; d
 try { localStorage.setItem('iway-monitor-theme', next); } catch (_) {} redrawCharts(); }); densityBtn.addEventListener('click', () => {
 const isCompact = document.documentElement.getAttribute('data-density') === 'compact'; const next = isCompact ? 'comfortable' : 'compact';
 document.documentElement.setAttribute('data-density', next); try { localStorage.setItem('iway-monitor-density', next); } catch (_) {} syncThemeControls(); });
-const es = new EventSource('/api/events'); es.addEventListener('init', (ev) => { const payload = JSON.parse(ev.data); if (!history.length && Array.isArray(payload.history)) {
-history = payload.history; } applySnapshot(payload.snapshot); redrawCharts(); loadHistory(activeRange);
-if (payload.snapshot && payload.snapshot.version && loadedVersion && payload.snapshot.version !== loadedVersion) {
-  loadedVersion = payload.snapshot.version;
-  stopUpdatePoll();
-  if ($('version')) $('version').textContent = `v${payload.snapshot.version}`;
-  if ($('commit') && payload.snapshot.git_commit) {
-    $('commit').textContent = payload.snapshot.git_commit;
-    if (payload.snapshot.git_commit_full) $('commit').title = payload.snapshot.git_commit_full;
+const es = new EventSource('/api/events'); es.addEventListener('init', (ev) => { const payload = JSON.parse(ev.data); if (Array.isArray(payload.history)) {
+history = payload.history; activeBucketSecs = 1; } applySnapshot(payload.snapshot); redrawCharts(); loadHistory(activeRange);
+if (payload.snapshot) {
+  const versionChanged = payload.snapshot.version && loadedVersion && payload.snapshot.version !== loadedVersion;
+  const commitChanged = payload.snapshot.git_commit && loadedCommit && payload.snapshot.git_commit !== loadedCommit;
+  if (versionChanged || commitChanged) {
+    if (payload.snapshot.version) loadedVersion = payload.snapshot.version;
+    if (payload.snapshot.git_commit) loadedCommit = payload.snapshot.git_commit;
+    stopUpdatePoll();
+    if ($('version') && payload.snapshot.version) $('version').textContent = `v${payload.snapshot.version}`;
+    if ($('commit') && payload.snapshot.git_commit) {
+      $('commit').textContent = payload.snapshot.git_commit;
+      if (payload.snapshot.git_commit_full) $('commit').title = payload.snapshot.git_commit_full;
+    }
+    showToast(`Updated to v${payload.snapshot.version}`, 'ok');
+    fetch('/api/update/status', { cache: 'no-store', credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : null)).then((st) => { if (st) syncUpdateBtn(st); }).catch(() => {});
   }
-  showToast(`Updated to v${payload.snapshot.version}`, 'ok');
-  fetch('/api/update/status', { cache: 'no-store', credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : null)).then((st) => { if (st) syncUpdateBtn(st); }).catch(() => {});
 }
 }); es.addEventListener('tick', (ev) => {
 const snap = JSON.parse(ev.data); pushLiveHistoryPoint(snap); applySnapshot(snap); redrawCharts(); }); es.onopen = () => { $('sse-state').classList.remove('reconnecting');

@@ -1,11 +1,15 @@
 mod clients;
 mod connections;
+#[cfg(feature = "monitor")]
+pub mod handoff;
 mod history;
 mod process;
 mod protocol;
 mod stream;
 mod users;
 
+#[cfg(feature = "monitor")]
+use std::collections::HashMap;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -144,6 +148,7 @@ pub struct ServerMetrics {
     detailed_tracking: AtomicBool,
     started_at: Instant,
     pub(super) started_coarse_ns: u64,
+    uptime_offset_secs: AtomicU64,
     wall_clock_anchor_unix_secs: AtomicU64,
     wall_clock_anchor_coarse_ns: AtomicU64,
     worker_threads: AtomicUsize,
@@ -169,6 +174,10 @@ pub struct ServerMetrics {
     pub tuic: TuicMetrics,
     users: UserRegistry,
     history: RwLock<HistoryState>,
+    #[cfg(feature = "monitor")]
+    drain_overlays: RwLock<HashMap<u32, handoff::DrainGaugeOverlay, FxBuildHasher>>,
+    #[cfg(feature = "monitor")]
+    drain_overlay_count: AtomicUsize,
 }
 
 static NEXT_METRICS_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -192,6 +201,7 @@ impl ServerMetrics {
             detailed_tracking: AtomicBool::new(true),
             started_at: now,
             started_coarse_ns,
+            uptime_offset_secs: AtomicU64::new(0),
             wall_clock_anchor_unix_secs: AtomicU64::new(started_unix_secs),
             wall_clock_anchor_coarse_ns: AtomicU64::new(started_coarse_ns),
             worker_threads: AtomicUsize::new(default_workers),
@@ -219,6 +229,10 @@ impl ServerMetrics {
             tuic: TuicMetrics::default(),
             users: UserRegistry::new(),
             history: RwLock::new(HistoryState::new(now)),
+            #[cfg(feature = "monitor")]
+            drain_overlays: RwLock::new(HashMap::with_hasher(FxBuildHasher)),
+            #[cfg(feature = "monitor")]
+            drain_overlay_count: AtomicUsize::new(0),
         }
     }
 
@@ -331,6 +345,7 @@ impl ServerMetrics {
     /// monitor clients are subscribed to SSE broadcasts.
     pub fn record_history_sample(&self) -> (u64, u64) {
         let now = Instant::now();
+        let now_ns = coarse_now_ns();
         let total_tx = self
             .trojan
             .bytes_tx
@@ -341,13 +356,26 @@ impl ServerMetrics {
             .bytes_rx
             .load()
             .saturating_add(self.tuic.bytes_rx.load());
+        #[cfg(feature = "monitor")]
+        let drain = self.drain_gauge_totals();
+        #[cfg(not(feature = "monitor"))]
+        let (d_conns, d_relays, d_udp) = (0usize, 0usize, 0usize);
+        #[cfg(feature = "monitor")]
+        let (d_conns, d_relays, d_udp) = (
+            drain.trojan_active_conns + drain.tuic_active_conns,
+            drain.trojan_active_tcp_relays + drain.tuic_active_tcp_relays,
+            drain.trojan_active_udp_sessions + drain.tuic_active_udp_sessions,
+        );
         let total_active_connections = self.trojan.active_connections.load(Ordering::Relaxed)
-            + self.tuic.active_connections.load(Ordering::Relaxed);
+            + self.tuic.active_connections.load(Ordering::Relaxed)
+            + d_conns;
         let total_active_relays = self.trojan.active_tcp_relays.load(Ordering::Relaxed)
-            + self.tuic.active_tcp_relays.load(Ordering::Relaxed);
+            + self.tuic.active_tcp_relays.load(Ordering::Relaxed)
+            + d_relays;
         let total_active_udp_sessions = self.trojan.active_udp_sessions.load(Ordering::Relaxed)
-            + self.tuic.active_udp_sessions.load(Ordering::Relaxed);
-        let uptime_secs = now.saturating_duration_since(self.started_at).as_secs();
+            + self.tuic.active_udp_sessions.load(Ordering::Relaxed)
+            + d_udp;
+        let uptime_secs = self.uptime_secs_at(now_ns);
 
         let (tx_bps, rx_bps) = self.history.write().record_sample(
             now,
@@ -362,6 +390,13 @@ impl ServerMetrics {
         self.last_tx_bps.store(tx_bps, Ordering::Relaxed);
         self.last_rx_bps.store(rx_bps, Ordering::Relaxed);
         (tx_bps, rx_bps)
+    }
+
+    #[inline(always)]
+    pub(super) fn uptime_secs_at(&self, now_ns: u64) -> u64 {
+        self.uptime_offset_secs
+            .load(Ordering::Relaxed)
+            .saturating_add(coarse_elapsed_secs(self.started_coarse_ns, now_ns))
     }
 
     /// Samples current counters, updates rolling throughput (`tx_bps` / `rx_bps`),
@@ -384,8 +419,25 @@ impl ServerMetrics {
     #[inline]
     pub fn prometheus_snapshot(&self) -> PrometheusSnapshot {
         let now_ns = coarse_now_ns();
-        let uptime_secs = coarse_elapsed_secs(self.started_coarse_ns, now_ns);
+        let uptime_secs = self.uptime_secs_at(now_ns);
         let now_secs = self.recalibrate_wall_clock(now_ns);
+        #[allow(unused_mut)]
+        let mut trojan = self.trojan.snapshot();
+        #[allow(unused_mut)]
+        let mut tuic = self.tuic.snapshot();
+        #[allow(unused_mut)]
+        let mut users = self.users.snapshots();
+        #[cfg(feature = "monitor")]
+        {
+            let drain = self.drain_gauge_totals();
+            trojan.common.active_connections += drain.trojan_active_conns;
+            trojan.common.active_tcp_relays += drain.trojan_active_tcp_relays;
+            trojan.common.active_udp_sessions += drain.trojan_active_udp_sessions;
+            tuic.common.active_connections += drain.tuic_active_conns;
+            tuic.common.active_tcp_relays += drain.tuic_active_tcp_relays;
+            tuic.common.active_udp_sessions += drain.tuic_active_udp_sessions;
+            self.apply_drain_overlays_to_users(&mut users);
+        }
         PrometheusSnapshot {
             version: crate::VERSION,
             git_commit: crate::GIT_COMMIT,
@@ -394,29 +446,51 @@ impl ServerMetrics {
             servers: self.snapshot_servers(),
             tx_bps: self.last_tx_bps.load(Ordering::Relaxed),
             rx_bps: self.last_rx_bps.load(Ordering::Relaxed),
-            trojan: self.trojan.snapshot(),
-            tuic: self.tuic.snapshot(),
+            trojan,
+            tuic,
             process: self.process_health.snapshot_coarse(now_ns),
             certificates: self.snapshot_certificates(now_secs),
-            users: self.users.snapshots(),
+            users,
         }
     }
 
     pub fn snapshot_with(&self, dns: DnsCacheStats) -> MetricsSnapshot {
         let now_ns = coarse_now_ns();
-        let uptime_secs = coarse_elapsed_secs(self.started_coarse_ns, now_ns);
+        let uptime_secs = self.uptime_secs_at(now_ns);
         let now_secs = self.recalibrate_wall_clock(now_ns);
-        let trojan = self.trojan.snapshot();
-        let tuic = self.tuic.snapshot();
+        #[allow(unused_mut)]
+        let mut trojan = self.trojan.snapshot();
+        #[allow(unused_mut)]
+        let mut tuic = self.tuic.snapshot();
         let tx_bps = self.last_tx_bps.load(Ordering::Relaxed);
         let rx_bps = self.last_rx_bps.load(Ordering::Relaxed);
         let connections::ConnectionsSnapshot {
-            incoming: incoming_connections,
-            outgoing: outgoing_connections,
+            #[allow(unused_mut)]
+            mut incoming,
+            #[allow(unused_mut)]
+            mut outgoing,
             recent_closed,
             active_bytes_by_ip,
         } = self.snapshot_connections(now_ns);
         let (clients, recent_client_events) = self.snapshot_clients(&active_bytes_by_ip);
+        #[allow(unused_mut)]
+        let mut users = self.users.snapshots();
+        #[cfg(feature = "monitor")]
+        {
+            let drain = self.drain_gauge_totals();
+            trojan.common.active_connections += drain.trojan_active_conns;
+            trojan.common.active_tcp_relays += drain.trojan_active_tcp_relays;
+            trojan.common.active_udp_sessions += drain.trojan_active_udp_sessions;
+            tuic.common.active_connections += drain.tuic_active_conns;
+            tuic.common.active_tcp_relays += drain.tuic_active_tcp_relays;
+            tuic.common.active_udp_sessions += drain.tuic_active_udp_sessions;
+            self.apply_drain_overlays_to_users(&mut users);
+            self.append_drain_overlay_connections(
+                &mut incoming,
+                &mut outgoing,
+                MAX_SNAPSHOT_CONNECTIONS,
+            );
+        }
         MetricsSnapshot {
             version: crate::VERSION,
             git_commit: crate::GIT_COMMIT,
@@ -436,11 +510,11 @@ impl ServerMetrics {
             rx_bps,
             trojan,
             tuic,
-            incoming_connections,
-            outgoing_connections,
+            incoming_connections: incoming,
+            outgoing_connections: outgoing,
             recent_closed,
             clients,
-            users: self.users.snapshots(),
+            users,
             recent_client_events,
         }
     }
@@ -464,7 +538,7 @@ impl ServerMetrics {
     }
 
     pub fn uptime_secs(&self) -> u64 {
-        coarse_elapsed_secs(self.started_coarse_ns, coarse_now_ns())
+        self.uptime_secs_at(coarse_now_ns())
     }
 
     pub fn all_servers_running(&self) -> bool {

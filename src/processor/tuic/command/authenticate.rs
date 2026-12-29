@@ -97,7 +97,7 @@ impl AuthenticateProcessor {
         if let Some((_, is_admin)) = auth_entry
             && matches!(verified, Ok(true))
         {
-            if !context.claim_auth_success() {
+            if context.is_auth_resolved() || !context.claim_auth_success() {
                 return Ok(());
             }
             let mut uuid_buf = [0u8; 36];

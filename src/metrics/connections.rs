@@ -196,7 +196,7 @@ pub struct ClosedConnectionSnapshot {
 
 #[derive(Clone)]
 pub(super) struct ClosedConnectionRecord {
-    id: u64,
+    pub(super) id: u64,
     incoming_id: Option<u64>,
     protocol: &'static str,
     client_addr: Arc<str>,
@@ -210,6 +210,40 @@ pub(super) struct ClosedConnectionRecord {
 }
 
 impl ClosedConnectionRecord {
+    #[cfg(feature = "monitor")]
+    pub(super) fn to_handoff(&self) -> super::handoff::ClosedConnHandoff {
+        super::handoff::ClosedConnHandoff {
+            id: self.id,
+            incoming_id: self.incoming_id,
+            protocol: self.protocol.to_string(),
+            client_addr: self.client_addr.to_string(),
+            target: self.target.clone().into_owned(),
+            resolved_addr: self.resolved_addr,
+            failure_reason: self.failure_reason.clone(),
+            bytes_tx: self.bytes_tx,
+            bytes_rx: self.bytes_rx,
+            duration_ms: self.duration_ms,
+            closed_uptime_secs: self.closed_uptime_secs,
+        }
+    }
+
+    #[cfg(feature = "monitor")]
+    pub(super) fn from_handoff(h: super::handoff::ClosedConnHandoff) -> Self {
+        Self {
+            id: h.id,
+            incoming_id: h.incoming_id,
+            protocol: super::handoff::intern_protocol(&h.protocol),
+            client_addr: Arc::from(h.client_addr),
+            target: Cow::Owned(h.target),
+            resolved_addr: h.resolved_addr,
+            failure_reason: h.failure_reason,
+            bytes_tx: h.bytes_tx,
+            bytes_rx: h.bytes_rx,
+            duration_ms: h.duration_ms,
+            closed_uptime_secs: h.closed_uptime_secs,
+        }
+    }
+
     fn to_snapshot(&self) -> ClosedConnectionSnapshot {
         let outcome = match self.failure_reason.as_deref() {
             Some(reason) => Cow::Owned(format!("Failed: {reason}")),

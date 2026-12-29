@@ -96,7 +96,7 @@ impl TuicConnectionProcessor {
         });
         let auth_probe_slots = Arc::new(tokio::sync::Semaphore::new(4));
         let mut command_tasks = TaskGroup::new("TUIC unidirectional command");
-        let mut cached_session: Option<(u16, UdpSession)> = None;
+        let mut cached_session: Option<(u16, session::UdpSessionWeak)> = None;
         let conn_closed = connection.closed();
         tokio::pin!(conn_closed);
         loop {
@@ -229,7 +229,7 @@ impl TuicConnectionProcessor {
         let conn_task_slots = context.task_slots();
         let connection_tasks = Arc::clone(&self.connection_tasks);
         let mut command_tasks = TaskGroup::new("TUIC datagram command");
-        let mut cached_session: Option<(u16, UdpSession)> = None;
+        let mut cached_session: Option<(u16, session::UdpSessionWeak)> = None;
         let mut burst: Vec<Bytes> = Vec::with_capacity(UDP_BATCH_SIZE);
         let mut send_batch: Vec<(SocketAddr, Bytes)> = Vec::with_capacity(UDP_BATCH_SIZE);
         let mut send_meta: Vec<TuicUdpBatchMeta> = Vec::with_capacity(UDP_BATCH_SIZE);
@@ -335,23 +335,25 @@ impl TuicConnectionProcessor {
                         }
                     };
                     if let Some(remote_addr) = remote_addr {
-                        let session_ok = match &cached_session {
-                            Some((id, s)) if *id == fast.assoc_id && !s.is_closed() => true,
-                            _ => match context.get_session(fast.assoc_id) {
+                        let resolved_session = match &cached_session {
+                            Some((id, weak)) if *id == fast.assoc_id => {
+                                weak.upgrade().filter(|s| !s.is_closed())
+                            }
+                            _ => None,
+                        };
+                        let session = match resolved_session {
+                            Some(s) => s,
+                            None => match context.get_session(fast.assoc_id) {
                                 Ok(s) => {
-                                    cached_session = Some((fast.assoc_id, s));
-                                    true
+                                    cached_session = Some((fast.assoc_id, s.downgrade()));
+                                    s
                                 }
                                 Err(error) => {
                                     debug!("Dropped TUIC fast-path UDP datagram: {}", error);
-                                    false
+                                    continue;
                                 }
                             },
                         };
-                        if !session_ok {
-                            continue;
-                        }
-                        let session = &cached_session.as_ref().expect("populated above").1;
                         // Skip inline burst coalescing for rate-limited users so per-user GCRA
                         // sleeps never head-of-line block `process_datagram` (heartbeats,
                         // dissociations, and sibling UDP associations).
@@ -383,7 +385,7 @@ impl TuicConnectionProcessor {
                             });
                             if batch_session.is_none() {
                                 batch_session =
-                                    Some((fast.assoc_id, session.clone(), remote_addr, send_is_v6));
+                                    Some((fast.assoc_id, session, remote_addr, send_is_v6));
                             } else if let Some((_, _, last_remote, last_send_v6)) =
                                 &mut batch_session
                             {
@@ -471,7 +473,7 @@ impl TuicConnectionProcessor {
         bytes: Bytes,
         context: &Arc<RuntimeContext>,
         connection: &Arc<Connection>,
-        cached_session: &mut Option<(u16, UdpSession)>,
+        cached_session: &mut Option<(u16, session::UdpSessionWeak)>,
         datagram_slots: &Arc<tokio::sync::Semaphore>,
         conn_task_slots: &Arc<tokio::sync::Semaphore>,
         connection_tasks: &Arc<tokio::sync::Semaphore>,
@@ -541,7 +543,7 @@ impl TuicConnectionProcessor {
         bytes: &[u8],
         context: &RuntimeContext,
         connection: &Connection,
-        cached_session: &mut Option<(u16, UdpSession)>,
+        cached_session: &mut Option<(u16, session::UdpSessionWeak)>,
     ) -> bool {
         let Some(fast) = parse_fast_datagram_packet(bytes) else {
             return false;
@@ -561,16 +563,32 @@ impl TuicConnectionProcessor {
             }
             CachedUdpTarget::Uncached => return false,
         };
-        let session_ref: &UdpSession = match cached_session {
-            Some((id, session)) if *id == fast.assoc_id && !session.is_closed() => session,
+        let session = match cached_session {
+            Some((id, weak)) if *id == fast.assoc_id => match weak.upgrade() {
+                Some(s) if !s.is_closed() => s,
+                _ => match context.get_session(fast.assoc_id) {
+                    Ok(s) => {
+                        *cached_session = Some((fast.assoc_id, s.downgrade()));
+                        s
+                    }
+                    Err(error) => {
+                        debug!("Dropped TUIC fast-path UDP datagram: {}", error);
+                        return true;
+                    }
+                },
+            },
             slot => match context.get_session(fast.assoc_id) {
-                Ok(session) => &slot.insert((fast.assoc_id, session)).1,
+                Ok(s) => {
+                    *slot = Some((fast.assoc_id, s.downgrade()));
+                    s
+                }
                 Err(error) => {
                     debug!("Dropped TUIC fast-path UDP datagram: {}", error);
                     return true;
                 }
             },
         };
+        let session_ref = &session;
         session_ref.set_last_target_if_changed(remote_addr, || fast.target.to_string());
         match session_ref.try_send_packet_fast(remote_addr, fast.payload) {
             Ok(true) => true,
@@ -800,11 +818,40 @@ async fn flush_tuic_udp_batch(
         return;
     };
     let batch_pkts = send_meta.len() as u64;
-    let send_res = if use_io_uring {
-        send_udp_batch_owned_with(sock, send_batch, true).await
+    if use_io_uring {
+        match send_udp_batch_owned_with(sock, send_batch, true).await {
+            Ok(sent) => {
+                let sent_u64 = sent as u64;
+                session.record_tx_batch(last_remote, batch_pkts, sent_u64);
+                session.pace_tx_or_closed(sent_u64, connection).await;
+            }
+            Err(err) if is_udp_unreachable_io_error(&err) => {
+                debug!(
+                    "TUIC batched UDP send unreachable ({err}); retrying per-packet with IPv4 fallback"
+                );
+                for &meta in send_meta.iter() {
+                    let payload = &burst[meta.burst_idx][meta.payload_start..meta.payload_end];
+                    send_single_tuic_udp_with_fallback(
+                        assoc_id,
+                        session,
+                        burst,
+                        meta,
+                        payload,
+                        connection,
+                        app,
+                        allow_local,
+                    )
+                    .await;
+                }
+            }
+            Err(err) => {
+                debug!("TUIC batched UDP send failed: {}", err);
+            }
+        }
     } else {
         // Default `sendmmsg` path: pass zero-copy borrowed slices directly from `burst`
-        // without per-packet `Bytes` atomic refcount RMWs.
+        // without per-packet `Bytes` atomic refcount RMWs, and track exact partial sends so
+        // an error mid-batch neither loses counts nor double-sends already-transmitted packets.
         let mut slices = [(last_remote, &[][..]); UDP_BATCH_SIZE];
         let count = send_meta.len().min(UDP_BATCH_SIZE);
         for (slot, meta) in slices[..count].iter_mut().zip(send_meta.iter()) {
@@ -813,36 +860,35 @@ async fn flush_tuic_udp_batch(
                 &burst[meta.burst_idx][meta.payload_start..meta.payload_end],
             );
         }
-        crate::net::udp_batch::send_batch(sock, &slices[..count]).await
-    };
-    match send_res {
-        Ok(sent) => {
-            let sent_u64 = sent as u64;
-            session.record_tx_batch(last_remote, batch_pkts, sent_u64);
+        let outcome = crate::net::udp_batch::send_batch_partial(sock, &slices[..count]).await;
+        if outcome.packets_sent > 0 {
+            let sent_u64 = outcome.bytes_sent as u64;
+            session.record_tx_batch(last_remote, outcome.packets_sent as u64, sent_u64);
             session.pace_tx_or_closed(sent_u64, connection).await;
         }
-        Err(err) if is_udp_unreachable_io_error(&err) => {
-            // Replay individually with lazy IPv4 fallback (promoting IPv4 in DNS on failure).
-            debug!(
-                "TUIC batched UDP send unreachable ({err}); retrying per-packet with IPv4 fallback"
-            );
-            for &meta in send_meta.iter() {
-                let payload = &burst[meta.burst_idx][meta.payload_start..meta.payload_end];
-                send_single_tuic_udp_with_fallback(
-                    assoc_id,
-                    session,
-                    burst,
-                    meta,
-                    payload,
-                    connection,
-                    app,
-                    allow_local,
-                )
-                .await;
+        if let Some(err) = outcome.error {
+            if is_udp_unreachable_io_error(&err) {
+                debug!(
+                    "TUIC batched UDP send unreachable ({err}); retrying remaining {} packet(s) with alternate-family fallback",
+                    count.saturating_sub(outcome.packets_sent)
+                );
+                for &meta in send_meta[outcome.packets_sent..count].iter() {
+                    let payload = &burst[meta.burst_idx][meta.payload_start..meta.payload_end];
+                    send_single_tuic_udp_with_fallback(
+                        assoc_id,
+                        session,
+                        burst,
+                        meta,
+                        payload,
+                        connection,
+                        app,
+                        allow_local,
+                    )
+                    .await;
+                }
+            } else {
+                debug!("TUIC batched UDP send failed: {}", err);
             }
-        }
-        Err(err) => {
-            debug!("TUIC batched UDP send failed: {}", err);
         }
     }
     send_batch.clear();

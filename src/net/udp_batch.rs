@@ -651,12 +651,20 @@ impl UdpRecvBatch {
     }
 }
 
+/// Outcome of [`send_batch_partial`], preserving exact counts of packets and bytes transmitted
+/// prior to any kernel error so callers never lose or double-count partial batch sends.
+pub struct BatchSendOutcome {
+    pub packets_sent: usize,
+    pub bytes_sent: usize,
+    pub error: Option<std::io::Error>,
+}
+
 /// Async helper that sends a batch of datagrams, waiting for socket writability only
-/// if the kernel send buffer is momentarily full.
-pub async fn send_batch<P: AsRef<[u8]>>(
+/// if the kernel send buffer is momentarily full, and reports exact progress on partial error.
+pub async fn send_batch_partial<P: AsRef<[u8]>>(
     socket: &UdpSocket,
     packets: &[(SocketAddr, P)],
-) -> std::io::Result<usize> {
+) -> BatchSendOutcome {
     let mut offset = 0usize;
     let mut total_bytes = 0usize;
     while offset < packets.len() {
@@ -670,12 +678,41 @@ pub async fn send_batch<P: AsRef<[u8]>>(
                 offset += sent;
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                socket.writable().await?;
+                if let Err(wait_err) = socket.writable().await {
+                    return BatchSendOutcome {
+                        packets_sent: offset,
+                        bytes_sent: total_bytes,
+                        error: Some(wait_err),
+                    };
+                }
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                return BatchSendOutcome {
+                    packets_sent: offset,
+                    bytes_sent: total_bytes,
+                    error: Some(err),
+                };
+            }
         }
     }
-    Ok(total_bytes)
+    BatchSendOutcome {
+        packets_sent: offset,
+        bytes_sent: total_bytes,
+        error: None,
+    }
+}
+
+/// Async helper that sends a batch of datagrams, waiting for socket writability only
+/// if the kernel send buffer is momentarily full.
+pub async fn send_batch<P: AsRef<[u8]>>(
+    socket: &UdpSocket,
+    packets: &[(SocketAddr, P)],
+) -> std::io::Result<usize> {
+    let outcome = send_batch_partial(socket, packets).await;
+    match outcome.error {
+        None => Ok(outcome.bytes_sent),
+        Some(err) => Err(err),
+    }
 }
 
 #[cfg(test)]

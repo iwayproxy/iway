@@ -545,7 +545,7 @@ async fn async_main(
     let start_time = Instant::now();
 
     #[cfg(all(unix, feature = "monitor"))]
-    let supervisor_bridge = iway::updater::supervisor::WorkerSupervisorBridge::from_env()?;
+    let mut supervisor_bridge = iway::updater::supervisor::WorkerSupervisorBridge::from_env()?;
 
     #[cfg(all(windows, feature = "monitor"))]
     let (windows_relaunch, windows_upgrade_stop) = {
@@ -609,6 +609,10 @@ async fn async_main(
         options,
     )?);
     server_manager.metrics().set_worker_threads(worker_threads);
+    #[cfg(all(unix, feature = "monitor"))]
+    if let Some(bridge) = supervisor_bridge.as_ref() {
+        bridge.attach_metrics(server_manager.metrics());
+    }
 
     server_manager.init().await?;
     info!(
@@ -635,10 +639,12 @@ async fn async_main(
                 start_time.elapsed()
             );
             #[cfg(all(unix, feature = "monitor"))]
-            let (drain_rx, solo_rx) = if let Some(bridge) = supervisor_bridge {
+            let (drain_rx, solo_rx) = if let Some(bridge) = supervisor_bridge.as_mut() {
                 bridge.notify_ready().await?;
-                let (drain, solo) = bridge.into_receivers();
-                (Some(drain), Some(solo))
+                match bridge.take_receivers() {
+                    Some((drain, solo)) => (Some(drain), Some(solo)),
+                    None => (None, None),
+                }
             } else {
                 (None, None)
             };
@@ -703,7 +709,23 @@ async fn async_main(
                     _ = hard_shutdown.cancelled() => {}
                 }
             });
+            let drain_telemetry_stop = CancellationToken::new();
+            let drain_telemetry_task = supervisor_bridge.take().map(|bridge| {
+                let metrics = server_manager.metrics();
+                let stop = drain_telemetry_stop.clone();
+                tokio::spawn(async move {
+                    bridge.run_drain_telemetry_loop(metrics, stop).await;
+                })
+            });
             let res = server_manager.drain_for_upgrade(drain_timeout).await;
+            drain_telemetry_stop.cancel();
+            if let Some(mut task) = drain_telemetry_task
+                && tokio::time::timeout(Duration::from_secs(2), &mut task)
+                    .await
+                    .is_err()
+            {
+                task.abort();
+            }
             let _ = shutdown_tx.send(());
             server_manager.shutdown_token().cancel();
             sig_guard.abort();

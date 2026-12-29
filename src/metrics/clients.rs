@@ -1,14 +1,15 @@
 use std::borrow::Cow;
 use std::cell::UnsafeCell;
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
 use parking_lot::RwLock;
 use serde::Serialize;
 
-use crate::common::{evict_batch_by_key, truncate_detail, unix_now_secs};
+use crate::common::{FxBuildHasher, truncate_detail, unix_now_secs};
 
 use super::connections::ActiveBytesByIp;
 
@@ -100,7 +101,7 @@ fn decode_client_event_code(code: u8) -> Option<&'static str> {
 
 pub(super) struct ClientProfile {
     pub(super) ip_str: Arc<str>,
-    protocols_mask: AtomicU8,
+    pub(super) protocols_mask: AtomicU8,
     pub(super) first_seen_secs: u64,
     pub(super) last_seen_secs: AtomicU64,
     pub(super) total_connections: AtomicU64,
@@ -110,8 +111,9 @@ pub(super) struct ClientProfile {
     pub(super) fallbacks: AtomicU64,
     pub(super) closed_bytes_tx: AtomicU64,
     pub(super) closed_bytes_rx: AtomicU64,
-    last_event_code: AtomicU8,
-    last_event_custom: RwLock<Cow<'static, str>>,
+    pub(super) last_event_code: AtomicU8,
+    pub(super) last_event_custom: RwLock<Cow<'static, str>>,
+    pub(super) evicted: AtomicBool,
 }
 
 impl ClientProfile {
@@ -152,6 +154,7 @@ impl ClientProfile {
             closed_bytes_rx: AtomicU64::new(0),
             last_event_code: AtomicU8::new(code),
             last_event_custom: RwLock::new(custom),
+            evicted: AtomicBool::new(false),
         }
     }
 
@@ -251,6 +254,7 @@ enum ClientOp {
         protocol: &'static str,
     },
     ClosedBytes {
+        now_secs: u64,
         protocol: &'static str,
         tx: u64,
         rx: u64,
@@ -299,11 +303,44 @@ impl ServerMetrics {
         if self.clients.len() < MAX_TRACKED_CLIENTS {
             return;
         }
-        // Amortized O(1) batch eviction: remove the oldest ~5% (at least 1) so sustained
-        // unique-IP churn does not scan all 1,024 entries on every single insert.
-        let evicted = evict_batch_by_key(&self.clients, MAX_TRACKED_CLIENTS, |profile| {
-            profile.last_seen_secs.load(Ordering::Relaxed)
-        });
+        // Amortized O(1) batch eviction: remove the oldest ~5% (at least 1) idle clients,
+        // NEVER evicting an IP that currently has an active connection in `incoming_connections`.
+        let active_ips: HashSet<IpAddr, FxBuildHasher> = self
+            .incoming_connections
+            .iter()
+            .map(|e| e.value().peer_ip)
+            .collect();
+        let evict_target = (MAX_TRACKED_CLIENTS / 20).max(1);
+        let mut candidates: Vec<(u64, IpAddr)> = self
+            .clients
+            .iter()
+            .filter_map(|e| {
+                let candidate_ip = *e.key();
+                if active_ips.contains(&candidate_ip) {
+                    return None;
+                }
+                Some((
+                    e.value().last_seen_secs.load(Ordering::Relaxed),
+                    candidate_ip,
+                ))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        if candidates.len() > evict_target {
+            candidates.select_nth_unstable_by_key(evict_target, |(k, _)| *k);
+            candidates.truncate(evict_target);
+        }
+        let mut evicted = 0usize;
+        for (_, candidate_ip) in candidates {
+            if let Some((_, removed)) = self.clients.remove(&candidate_ip) {
+                // Mark evicted immediately so any worker holding a cached `Arc<ClientProfile>`
+                // in `TLS_CLIENT_CACHE` notices and falls through to re-insert cleanly.
+                removed.evicted.store(true, Ordering::Release);
+                evicted += 1;
+            }
+        }
         if evicted > 0 {
             self.clients_gen.fetch_add(1, Ordering::Release);
         }
@@ -357,8 +394,16 @@ impl ServerMetrics {
                         .store(CLIENT_EVENT_AUTHENTICATED, Ordering::Release);
                 }
             }
-            ClientOp::ClosedBytes { protocol, tx, rx } => {
+            ClientOp::ClosedBytes {
+                now_secs,
+                protocol,
+                tx,
+                rx,
+            } => {
                 entry.mark_protocol(protocol);
+                if entry.last_seen_secs.load(Ordering::Relaxed) < now_secs {
+                    entry.last_seen_secs.fetch_max(now_secs, Ordering::Relaxed);
+                }
                 entry.closed_bytes_tx.fetch_add(tx, Ordering::Relaxed);
                 entry.closed_bytes_rx.fetch_add(rx, Ordering::Relaxed);
             }
@@ -412,6 +457,7 @@ impl ServerMetrics {
                         && slot.instance_id == instance_id
                         && slot.ip == ip
                         && slot.generation == cur_gen
+                        && !slot.profile.evicted.load(Ordering::Acquire)
                     {
                         if let Some(op) = op_slot.take() {
                             Self::apply_client_op(&slot.profile, op);
@@ -446,14 +492,20 @@ impl ServerMetrics {
         if let Some(entry) = self.clients.get(&ip) {
             let profile = Arc::clone(entry.value());
             drop(entry);
-            Self::apply_client_op(&profile, op);
-            self.cache_tls_client(ip, &profile, cur_gen);
-            return;
+            if !profile.evicted.load(Ordering::Acquire) {
+                Self::apply_client_op(&profile, op);
+                self.cache_tls_client(ip, &profile, cur_gen);
+                return;
+            }
         }
         self.ensure_client_capacity(ip);
         // Under a multi-core unique-IP flood while another thread is actively evicting, shed
-        // new untracked IP inserts above the hard burst ceiling so `clients` stays bounded.
-        if self.clients.len() >= MAX_TRACKED_CLIENTS + 128 && !self.clients.contains_key(&ip) {
+        // new untracked IP connection probes above the hard burst ceiling, but NEVER drop
+        // `ClosedBytes` accounting for a client whose real session just finished.
+        if !matches!(op, ClientOp::ClosedBytes { .. })
+            && self.clients.len() >= MAX_TRACKED_CLIENTS + 128
+            && !self.clients.contains_key(&ip)
+        {
             return;
         }
         let gen_after = self.clients_gen.load(Ordering::Acquire);
@@ -481,7 +533,12 @@ impl ServerMetrics {
             now_secs,
             protocol,
             Cow::Borrowed("Closed"),
-            ClientOp::ClosedBytes { protocol, tx, rx },
+            ClientOp::ClosedBytes {
+                now_secs,
+                protocol,
+                tx,
+                rx,
+            },
         );
     }
 
@@ -579,15 +636,28 @@ impl ServerMetrics {
 
         let has_active_bytes = !active_bytes_by_ip.is_empty();
         let mut ranked: Vec<RankedClient> = Vec::with_capacity(MAX_SNAPSHOT_CONNECTIONS + 64);
+        let mut seen_active: HashSet<IpAddr, FxBuildHasher> = if has_active_bytes {
+            HashSet::with_capacity_and_hasher(active_bytes_by_ip.len(), FxBuildHasher)
+        } else {
+            HashSet::with_hasher(FxBuildHasher)
+        };
         for entry in self.clients.iter() {
             let ip = *entry.key();
             let profile = Arc::clone(entry.value());
+            let is_active = has_active_bytes && active_bytes_by_ip.contains_key(&ip);
+            if is_active {
+                seen_active.insert(ip);
+            }
             let last_seen = profile.last_seen_secs.load(Ordering::Relaxed);
             let failures = profile
                 .auth_failures
                 .load(Ordering::Relaxed)
                 .saturating_add(profile.handshake_failures.load(Ordering::Relaxed));
-            let sort_key = ((last_seen & 0x7FFF_FFFF_FFFF) << 17) | failures.min(0x1_FFFF);
+            // Always rank clients with live active traffic ahead of idle/scanner IPs so
+            // long-lived sessions never drop off the top-200 snapshot behind recent probes.
+            let active_bit = if is_active { 1u64 << 63 } else { 0 };
+            let sort_key =
+                active_bit | ((last_seen & 0x3FFF_FFFF_FFFF) << 17) | failures.min(0x1_FFFF);
             ranked.push(RankedClient {
                 sort_key,
                 profile,
@@ -603,7 +673,7 @@ impl ServerMetrics {
         }
         ranked.sort_unstable_by_key(|c| std::cmp::Reverse(c.sort_key));
 
-        let clients: Vec<ClientProfileSnapshot> = ranked
+        let mut clients: Vec<ClientProfileSnapshot> = ranked
             .into_iter()
             .map(|c| {
                 let (active_tx, active_rx) = if has_active_bytes {
@@ -614,6 +684,31 @@ impl ServerMetrics {
                 c.profile.snapshot(active_tx, active_rx)
             })
             .collect();
+
+        // Synthesize snapshots for any active IP that was not in `self.clients` (e.g. during
+        // brief concurrent eviction or draining-worker overlay) so live bytes never disappear.
+        if has_active_bytes && seen_active.len() < active_bytes_by_ip.len() {
+            let now_secs = self.fast_unix_secs();
+            for (&ip, &(tx, rx)) in active_bytes_by_ip {
+                if seen_active.contains(&ip) || clients.len() >= MAX_SNAPSHOT_CONNECTIONS {
+                    continue;
+                }
+                clients.push(ClientProfileSnapshot {
+                    ip: Arc::from(ip.to_string()),
+                    protocols: &[],
+                    first_seen_secs: now_secs,
+                    last_seen_secs: now_secs,
+                    total_connections: 1,
+                    auth_successes: 0,
+                    auth_failures: 0,
+                    handshake_failures: 0,
+                    fallbacks: 0,
+                    bytes_tx: tx,
+                    bytes_rx: rx,
+                    last_event: Cow::Borrowed("Active"),
+                });
+            }
+        }
 
         let recent_client_events = if self.recent_events_count.load(Ordering::Acquire) == 0 {
             Vec::new()
@@ -694,5 +789,47 @@ mod tests {
             .unwrap();
         assert_eq!(cli.bytes_tx, 1500);
         assert_eq!(cli.bytes_rx, 3200);
+    }
+
+    #[test]
+    fn active_client_survives_scanner_flood_eviction_and_ranks_first() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let active_peer: SocketAddr = "198.51.100.99:55555".parse().unwrap();
+        metrics.record_client_connection(active_peer.ip(), "TUIC v5");
+        let guard = metrics.track_incoming("TUIC v5", active_peer, "Active");
+        guard.entry().add_tx(4096);
+        guard.entry().add_rx(8192);
+
+        // Age the active client's `last_seen_secs` artificially so it would be the #1 eviction
+        // target if active-connection protection were missing.
+        metrics
+            .clients
+            .get(&active_peer.ip())
+            .unwrap()
+            .last_seen_secs
+            .store(1, Ordering::Relaxed);
+
+        // Flood with 1,200 unique scanner IPs exceeding `MAX_TRACKED_CLIENTS` (1,024).
+        for i in 0..1200u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                10,
+                ((i >> 16) & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            metrics.record_client_connection(ip, "Trojan");
+        }
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.clients.len(), MAX_SNAPSHOT_CONNECTIONS);
+        // Active client must survive eviction AND appear in the top-200 snapshot with exact bytes.
+        let cli = snap
+            .clients
+            .iter()
+            .find(|c| &*c.ip == "198.51.100.99")
+            .expect("active client must not be evicted or hidden behind scanner probes");
+        assert_eq!(cli.bytes_tx, 4096);
+        assert_eq!(cli.bytes_rx, 8192);
+        drop(guard);
     }
 }

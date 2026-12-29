@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const HISTORY_CAPACITY: usize = 900;
 pub const HISTORY_10S_CAPACITY: usize = 360;
@@ -74,6 +74,19 @@ pub struct HistoryPayload {
     pub points: Vec<HistoryPoint>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct RollupBucketSnapshot {
+    pub bucket_id: u64,
+    pub timestamp_secs: u64,
+    pub uptime_secs: u64,
+    pub samples: u64,
+    pub tx_bps_sum: u128,
+    pub rx_bps_sum: u128,
+    pub max_connections: usize,
+    pub max_relays: usize,
+    pub max_udp_sessions: usize,
+}
+
 #[derive(Clone, Copy)]
 struct RollupBucket {
     bucket_id: u64,
@@ -85,6 +98,38 @@ struct RollupBucket {
     max_connections: usize,
     max_relays: usize,
     max_udp_sessions: usize,
+}
+
+impl From<RollupBucket> for RollupBucketSnapshot {
+    fn from(b: RollupBucket) -> Self {
+        Self {
+            bucket_id: b.bucket_id,
+            timestamp_secs: b.timestamp_secs,
+            uptime_secs: b.uptime_secs,
+            samples: b.samples,
+            tx_bps_sum: b.tx_bps_sum,
+            rx_bps_sum: b.rx_bps_sum,
+            max_connections: b.max_connections,
+            max_relays: b.max_relays,
+            max_udp_sessions: b.max_udp_sessions,
+        }
+    }
+}
+
+impl From<RollupBucketSnapshot> for RollupBucket {
+    fn from(b: RollupBucketSnapshot) -> Self {
+        Self {
+            bucket_id: b.bucket_id,
+            timestamp_secs: b.timestamp_secs,
+            uptime_secs: b.uptime_secs,
+            samples: b.samples.max(1),
+            tx_bps_sum: b.tx_bps_sum,
+            rx_bps_sum: b.rx_bps_sum,
+            max_connections: b.max_connections,
+            max_relays: b.max_relays,
+            max_udp_sessions: b.max_udp_sessions,
+        }
+    }
 }
 
 impl RollupBucket {
@@ -162,6 +207,41 @@ impl RollupRing {
         self.buckets.push_back(RollupBucket::new(bucket_id, pt));
     }
 
+    #[cfg(feature = "monitor")]
+    fn export_buckets(&self) -> Vec<RollupBucketSnapshot> {
+        self.buckets.iter().copied().map(Into::into).collect()
+    }
+
+    #[cfg(feature = "monitor")]
+    fn import_buckets(&mut self, incoming: Vec<RollupBucketSnapshot>) {
+        if incoming.is_empty() {
+            return;
+        }
+        let existing: Vec<RollupBucket> = self.buckets.drain(..).collect();
+        for b in incoming {
+            if self.buckets.len() == self.capacity {
+                self.buckets.pop_front();
+            }
+            self.buckets.push_back(b.into());
+        }
+        for b in existing {
+            if let Some(last) = self.buckets.back_mut()
+                && last.bucket_id == b.bucket_id
+            {
+                last.merge_bucket(&b);
+            } else if self
+                .buckets
+                .back()
+                .is_none_or(|last| b.bucket_id > last.bucket_id)
+            {
+                if self.buckets.len() == self.capacity {
+                    self.buckets.pop_front();
+                }
+                self.buckets.push_back(b);
+            }
+        }
+    }
+
     fn len(&self) -> usize {
         self.buckets.len()
     }
@@ -237,6 +317,38 @@ impl HistoryState {
         }
     }
 
+    #[cfg(feature = "monitor")]
+    pub(super) fn export_handoff(&self) -> super::handoff::HistoryHandoff {
+        super::handoff::HistoryHandoff {
+            rollup_1s: self.rollup_1s.export_buckets(),
+            rollup_10s: self.rollup_10s.export_buckets(),
+            rollup_1m: self.rollup_1m.export_buckets(),
+            rollup_15m: self.rollup_15m.export_buckets(),
+            last_tx_bps: self.last_tx_bps,
+            last_rx_bps: self.last_rx_bps,
+        }
+    }
+
+    #[cfg(feature = "monitor")]
+    pub(super) fn import_handoff(
+        &mut self,
+        handoff: super::handoff::HistoryHandoff,
+        post_import_total_tx: u64,
+        post_import_total_rx: u64,
+    ) {
+        self.rollup_1s.import_buckets(handoff.rollup_1s);
+        self.rollup_10s.import_buckets(handoff.rollup_10s);
+        self.rollup_1m.import_buckets(handoff.rollup_1m);
+        self.rollup_15m.import_buckets(handoff.rollup_15m);
+        // Anchor baseline totals to post-import counters so the next sample computes real
+        // incremental throughput rather than a fake spike equal to historical lifetime bytes.
+        self.last_tx = post_import_total_tx;
+        self.last_rx = post_import_total_rx;
+        self.last_tx_bps = handoff.last_tx_bps;
+        self.last_rx_bps = handoff.last_rx_bps;
+        self.last_sampled = Instant::now();
+    }
+
     pub(super) fn points_vec(&self) -> Vec<HistoryPoint> {
         self.rollup_1s
             .buckets
@@ -299,7 +411,7 @@ impl HistoryState {
     }
 
     fn select_short_or_10s(&self, window_secs: u64) -> (u64, Vec<HistoryPoint>) {
-        if self.rollup_10s.len() < 12 && self.rollup_1s.len() > self.rollup_10s.len() {
+        if self.rollup_10s.len() < 12 && self.rollup_1s.len() >= self.rollup_10s.len() {
             (1, self.collect_raw_window(window_secs))
         } else {
             self.rollup_10s.collect_window(window_secs, 1)

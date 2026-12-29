@@ -45,6 +45,21 @@ pub struct UdpSession {
     inner: Arc<UdpSessionInner>,
 }
 
+/// Non-owning handle stored in per-loop session caches (`process_uni`/`process_datagram`)
+/// so idle-expired or dissociated UDP sessions drop their `ActiveGuard`, `OutgoingConnGuard`,
+/// and OS sockets immediately rather than staying pinned until the QUIC connection closes.
+#[derive(Clone)]
+pub struct UdpSessionWeak {
+    inner: Weak<UdpSessionInner>,
+}
+
+impl UdpSessionWeak {
+    #[inline]
+    pub fn upgrade(&self) -> Option<UdpSession> {
+        self.inner.upgrade().map(|inner| UdpSession { inner })
+    }
+}
+
 struct UdpSessionInner {
     fragments: Mutex<FragmentStore>,
     max_reassembly_bytes: usize,
@@ -175,6 +190,12 @@ impl UdpSession {
     }
 
     #[inline]
+    pub fn downgrade(&self) -> UdpSessionWeak {
+        UdpSessionWeak {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::Acquire)
     }
@@ -516,6 +537,11 @@ async fn init_persistent_sockets(
     Ok(sockets)
 }
 
+struct NativeForwardOutcome {
+    sent: bool,
+    fatal: bool,
+}
+
 fn forward_native_udp_datagram(
     connection: &Connection,
     assoc_id: u16,
@@ -524,7 +550,7 @@ fn forward_native_udp_datagram(
     payload: &[u8],
     max_datagram_size: Option<usize>,
     encode_slab: &mut BytesMut,
-) -> bool {
+) -> NativeForwardOutcome {
     let mut send_error: Option<anyhow::Error> = None;
     if let Err(error) = Packet::encode_socket_packets_into(
         payload,
@@ -550,26 +576,34 @@ fn forward_native_udp_datagram(
         debug!(
             "Failed to forward TUIC UDP response for assoc_id={assoc_id} from {unmapped_src}: {error}"
         );
-        return connection.close_reason().is_some();
+        return NativeForwardOutcome {
+            sent: false,
+            fatal: connection.close_reason().is_some(),
+        };
     }
-    false
+    NativeForwardOutcome {
+        sent: true,
+        fatal: false,
+    }
 }
 
 async fn flush_quic_udp_frames(
-    quic_frames: &mut Vec<Bytes>,
+    quic_frames: &mut Vec<(Bytes, usize)>,
     session: &UdpSession,
     connection: &Connection,
     mut cancel: std::pin::Pin<&mut tokio_util::sync::WaitForCancellationFuture<'_>>,
     mut conn_closed: std::pin::Pin<&mut impl std::future::Future<Output = quinn::ConnectionError>>,
     mut write_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
-) -> bool {
+) -> (u64, u64, bool) {
     let assoc_id = session.inner.assoc_id;
     let idle_timeout = session.inner.reassembly_timeout;
     let mut deadline_armed = false;
+    let mut sent_packets = 0u64;
+    let mut sent_bytes = 0u64;
 
-    for encoded in quic_frames.drain(..) {
+    for (encoded, payload_bytes) in quic_frames.drain(..) {
         if session.is_closed() {
-            return true;
+            return (sent_packets, sent_bytes, true);
         }
         // `SendStream::drop` unconditionally calls `finish()` under `conn.state.lock()`, so
         // omitting a separate `stream.finish()?` before drop eliminates 1 lock + wake per frame.
@@ -597,27 +631,33 @@ async fn flush_quic_udp_frames(
                 }
                 tokio::select! {
                     biased;
-                    _ = cancel.as_mut() => return true,
-                    _ = conn_closed.as_mut() => return true,
+                    _ = cancel.as_mut() => return (sent_packets, sent_bytes, true),
+                    _ = conn_closed.as_mut() => return (sent_packets, sent_bytes, true),
                     _ = write_sleep.as_mut() => {
                         debug!(
                             "Timed out writing TUIC QUIC UDP stream for assoc_id={assoc_id} after {:?}",
                             idle_timeout
                         );
-                        return true;
+                        return (sent_packets, sent_bytes, true);
                     }
                     res = write_fut.as_mut() => res,
                 }
             }
         };
-        if let Err(error) = res {
-            debug!("Failed to write TUIC QUIC UDP stream for assoc_id={assoc_id}: {error}");
-            if connection.close_reason().is_some() {
-                return true;
+        match res {
+            Ok(()) => {
+                sent_packets += 1;
+                sent_bytes += payload_bytes as u64;
+            }
+            Err(error) => {
+                debug!("Failed to write TUIC QUIC UDP stream for assoc_id={assoc_id}: {error}");
+                if connection.close_reason().is_some() {
+                    return (sent_packets, sent_bytes, true);
+                }
             }
         }
     }
-    false
+    (sent_packets, sent_bytes, false)
 }
 
 async fn run_udp_recv_loop(
@@ -696,14 +736,12 @@ async fn run_udp_recv_loop(
         let native_max_datagram_size = cached_max_dgram;
 
         let drain_res = UdpRecvBatch::drain_batches(&socket, max_batches, |src, payload| {
-            burst_packets += 1;
-            burst_bytes += payload.len() as u64;
             let unmapped_src = unmap_ipv4_mapped(src);
             let pkt_id = session.inner.next_pkt_id.fetch_add(1, Ordering::Relaxed);
 
             match relay_mode {
                 UdpRelayMode::Native => {
-                    if forward_native_udp_datagram(
+                    let outcome = forward_native_udp_datagram(
                         &connection,
                         assoc_id,
                         pkt_id,
@@ -711,12 +749,19 @@ async fn run_udp_recv_loop(
                         payload,
                         native_max_datagram_size,
                         &mut encode_slab,
-                    ) {
+                    );
+                    if outcome.sent {
+                        burst_packets += 1;
+                        burst_bytes += payload.len() as u64;
+                    }
+                    if outcome.fatal {
                         fatal = true;
                         return RecvBatchControl::Stop;
                     }
                 }
                 UdpRelayMode::Quic => {
+                    let payload_len = payload.len();
+                    let mut remaining = payload_len;
                     if let Err(error) = Packet::encode_socket_packets_into(
                         payload,
                         assoc_id,
@@ -724,7 +769,12 @@ async fn run_udp_recv_loop(
                         unmapped_src,
                         None,
                         &mut encode_slab,
-                        |encoded| quic_frames.push(encoded),
+                        |encoded| {
+                            // Attribute `payload_len` once to the first (and in QUIC mode, only)
+                            // frame so `flush_quic_udp_frames` accounts exact delivered bytes.
+                            let bytes_attr = std::mem::take(&mut remaining);
+                            quic_frames.push((encoded, bytes_attr));
+                        },
                     ) {
                         debug!(
                             "Failed to encode TUIC QUIC UDP response for assoc_id={assoc_id} from {unmapped_src}: {error}"
@@ -754,9 +804,8 @@ async fn run_udp_recv_loop(
             }
         }
 
-        if relay_mode == UdpRelayMode::Quic
-            && !quic_frames.is_empty()
-            && flush_quic_udp_frames(
+        if relay_mode == UdpRelayMode::Quic && !quic_frames.is_empty() {
+            let (sent_pkts, sent_bytes, quic_fatal) = flush_quic_udp_frames(
                 &mut quic_frames,
                 &session,
                 &connection,
@@ -764,9 +813,12 @@ async fn run_udp_recv_loop(
                 conn_closed.as_mut(),
                 quic_write_sleep.as_mut(),
             )
-            .await
-        {
-            fatal = true;
+            .await;
+            burst_packets += sent_pkts;
+            burst_bytes += sent_bytes;
+            if quic_fatal {
+                fatal = true;
+            }
         }
 
         if burst_packets > 0 {

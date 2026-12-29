@@ -466,6 +466,103 @@ impl UserRegistry {
         stats.try_acquire(protocol, now_secs)
     }
 
+    #[cfg(feature = "monitor")]
+    pub(super) fn export_handoff_with_active(&self) -> Vec<(super::handoff::UserHandoff, usize)> {
+        self.users
+            .iter()
+            .map(|entry| {
+                let s = entry.value();
+                (
+                    super::handoff::UserHandoff {
+                        uuid: s.uuid.to_string(),
+                        protocols: s.protocols.load(Ordering::Relaxed),
+                        total_connections: s.total_connections.load(Ordering::Relaxed),
+                        bytes_tx: s.bytes_tx.load(),
+                        bytes_rx: s.bytes_rx.load(),
+                        last_seen_secs: s.last_seen_secs.load(Ordering::Relaxed),
+                    },
+                    s.active_connections.load(Ordering::Relaxed),
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "monitor")]
+    pub(super) fn import_handoff_user(&self, u: super::handoff::UserHandoff) {
+        let stats = if let Some(existing) = self.users.get(u.uuid.as_str()) {
+            Arc::clone(existing.value())
+        } else {
+            let key: Arc<str> = Arc::from(u.uuid.as_str());
+            Arc::clone(
+                self.users
+                    .entry(Arc::clone(&key))
+                    .or_insert_with(|| {
+                        Arc::new(UserStats::new(
+                            key,
+                            UserLimits::default(),
+                            Some(Arc::downgrade(&self.users)),
+                        ))
+                    })
+                    .value(),
+            )
+        };
+        if u.protocols != 0 {
+            stats.protocols.fetch_or(u.protocols, Ordering::Relaxed);
+        }
+        if u.total_connections > 0 {
+            stats
+                .total_connections
+                .fetch_add(u.total_connections, Ordering::Relaxed);
+        }
+        if u.bytes_tx > 0 {
+            stats.bytes_tx.add(u.bytes_tx);
+        }
+        if u.bytes_rx > 0 {
+            stats.bytes_rx.add(u.bytes_rx);
+        }
+        stats
+            .last_seen_secs
+            .fetch_max(u.last_seen_secs, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "monitor")]
+    pub(super) fn apply_drain_user_delta(&self, d: super::handoff::UserDelta) {
+        let stats = if let Some(existing) = self.users.get(d.uuid.as_str()) {
+            Arc::clone(existing.value())
+        } else {
+            let key: Arc<str> = Arc::from(d.uuid.as_str());
+            Arc::clone(
+                self.users
+                    .entry(Arc::clone(&key))
+                    .or_insert_with(|| {
+                        Arc::new(UserStats::new(
+                            key,
+                            UserLimits::default(),
+                            Some(Arc::downgrade(&self.users)),
+                        ))
+                    })
+                    .value(),
+            )
+        };
+        if d.protocols != 0 {
+            stats.protocols.fetch_or(d.protocols, Ordering::Relaxed);
+        }
+        if d.delta_total_connections > 0 {
+            stats
+                .total_connections
+                .fetch_add(d.delta_total_connections, Ordering::Relaxed);
+        }
+        if d.delta_bytes_tx > 0 {
+            stats.bytes_tx.add(d.delta_bytes_tx);
+        }
+        if d.delta_bytes_rx > 0 {
+            stats.bytes_rx.add(d.delta_bytes_rx);
+        }
+        stats
+            .last_seen_secs
+            .fetch_max(d.last_seen_secs, Ordering::Relaxed);
+    }
+
     pub fn snapshots(&self) -> Vec<UserSnapshot> {
         let mut out: Vec<UserSnapshot> = self
             .users

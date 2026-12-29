@@ -309,20 +309,20 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                         }
                                     }
                                     if count >= 2 {
-                                        match crate::net::udp_batch::send_batch(
+                                        let outcome = crate::net::udp_batch::send_batch_partial(
                                             batch_sock,
                                             &slices[..count],
                                         )
-                                        .await
-                                        {
-                                            Ok(sent) => {
-                                                ctx.record_and_pace_sent(count as u64, sent).await;
-                                            }
-                                            Err(err)
-                                                if crate::net::util::is_udp_unreachable_io_error(
-                                                    &err,
-                                                ) =>
-                                            {
+                                        .await;
+                                        if outcome.packets_sent > 0 {
+                                            ctx.record_and_pace_sent(
+                                                outcome.packets_sent as u64,
+                                                outcome.bytes_sent,
+                                            )
+                                            .await;
+                                        }
+                                        if let Some(err) = outcome.error {
+                                            if crate::net::util::is_udp_unreachable_io_error(&err) {
                                                 if let Some(alt) =
                                                     crate::processor::outbound::lookup_allowed_family_fallback(
                                                         raw_target,
@@ -333,7 +333,8 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                                 {
                                                     ctx.state.outgoing.set_resolved_addr(alt);
                                                     last_resolved = Some(alt);
-                                                    for (_, p) in &slices[..count] {
+                                                    for (_, p) in &slices[outcome.packets_sent..count]
+                                                    {
                                                         if let Ok(s) =
                                                             ctx.sockets.send_to(p, alt).await
                                                         {
@@ -341,8 +342,7 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                                         }
                                                     }
                                                 }
-                                            }
-                                            Err(err) => {
+                                            } else {
                                                 tracing::debug!(
                                                     "Failed batched Trojan UDP send to {}: {}",
                                                     target,
@@ -681,19 +681,13 @@ async fn run_udp_write_loop<W: AsyncWrite + Unpin>(
                     &first.frames
                 };
 
-                state
-                    .app
-                    .metrics()
-                    .trojan
-                    .record_udp_rx(rx_packets, total_rx, Some(&state.outgoing));
-                if let Some(u) = &state.user {
-                    u.add_rx(total_rx);
-                    if u.has_rate_limit() {
-                        tokio::select! {
-                            biased;
-                            _ = state.cancel.cancelled() => break,
-                            _ = u.pace(total_rx) => {}
-                        }
+                if let Some(u) = &state.user
+                    && u.has_rate_limit()
+                {
+                    tokio::select! {
+                        biased;
+                        _ = state.cancel.cancelled() => break,
+                        _ = u.pace(total_rx) => {}
                     }
                 }
                 // Fast path: attempt one non-blocking write+flush poll before arming `write_sleep`
@@ -722,7 +716,16 @@ async fn run_udp_write_loop<W: AsyncWrite + Unpin>(
                     }
                 };
                 match write_res {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        state.app.metrics().trojan.record_udp_rx(
+                            rx_packets,
+                            total_rx,
+                            Some(&state.outgoing),
+                        );
+                        if let Some(u) = &state.user {
+                            u.add_rx(total_rx);
+                        }
+                    }
                     Ok(Err(error)) => {
                         tracing::debug!("Failed to write UDP frame to TLS: {}", error);
                         state.client_aborted.store(true, Ordering::Release);
