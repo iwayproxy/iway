@@ -236,20 +236,25 @@ impl UserStats {
         }
     }
 
-    /// Asynchronously paces `bytes` in bounded increments until the exact GCRA deadline is
-    /// satisfied (preventing multi-stream or large-chunk `RATE_LIMIT_MAX_SLEEP` bypasses while
-    /// still reacting promptly to hot-reloaded rate removals); zero-cost when unlimited.
+    /// Sleeps in bounded increments until `deadline_ns` is reached or rate limiting is removed.
     #[inline]
-    pub async fn pace(&self, bytes: u64) {
-        let Some(deadline_ns) = self.consume_deadline_ns(bytes) else {
-            return;
-        };
+    pub async fn pace_until(&self, deadline_ns: u64) {
         loop {
             let delay = self.remaining_delay(deadline_ns);
             if delay.is_zero() {
                 break;
             }
             tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Asynchronously paces `bytes` in bounded increments until the exact GCRA deadline is
+    /// satisfied (preventing multi-stream or large-chunk `RATE_LIMIT_MAX_SLEEP` bypasses while
+    /// still reacting promptly to hot-reloaded rate removals); zero-cost when unlimited.
+    #[inline]
+    pub async fn pace(&self, bytes: u64) {
+        if let Some(deadline_ns) = self.consume_deadline_ns(bytes) {
+            self.pace_until(deadline_ns).await;
         }
     }
 

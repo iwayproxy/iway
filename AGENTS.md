@@ -158,6 +158,8 @@ For complex changes, explain the design and implementation plan before proceedin
 - Avoid shared mutable state unless necessary.
 - Make Send and Sync requirements explicit.
 - Handle shutdown and task lifecycle deliberately.
+- When driving line-delimited IPC or protocol readers with `libc::poll()`/`epoll` around a userspace `BufReader`, check `!reader.buffer().is_empty()` before blocking in `poll()` (or drain to `WouldBlock` on non-blocking sockets) so prefetched pipelined messages are never stranded in userspace buffers.
+- Never retain strong `Arc`/session handles that own active metric guards or concurrency permits in per-loop local caches across idle expiry or close signals; store `Weak` references so expired or dissociated sessions release gauges and FDs immediately.
 
 ## 6. Networking and Performance Standards
 
@@ -176,6 +178,8 @@ Pay particular attention to:
 - Prefer efficient buffer management.
 - When slicing reusable `BytesMut` slabs into read-only chunks, never use `split_off(0)` (it transfers all remaining spare capacity out of the slab); use `split().freeze()` or `split_to(len).freeze()` to preserve backing capacity and cover slab reuse with a regression test.
 - Avoid speculative fallback lookups or cache-mutating probes on steady-state packet hot paths; trigger fallback resolution lazily only on an actual send/connect error, and split mixed IPv4/IPv6 batches by address family.
+- Flush coalesced/batched byte counters (e.g. `BatchedByteCounter`) immediately before parking on async reads so idle or keep-alive streams do not leave buffered bytes unaccounted while keeping bulk bursts zero-overhead.
+- Account packet and byte counters only after send/write calls succeed, and return exact partial progress (`packets_sent`, `bytes_sent`, `error`) from batched sends so fallback retries never lose or double-count already-transmitted packets.
 - Preserve protocol correctness.
 
 ### Network Resource Management
@@ -187,7 +191,7 @@ Pay particular attention to:
 - Handle malformed and adversarial input safely.
 - Define UDP packet and stream lifecycle explicitly.
 - With edge-triggered readiness (`EPOLLET` / Tokio `try_io`), disambiguate `WouldBlock` before mutating readiness or stall state: never clear `READABLE` when a `splice` pipe is full, and never stall upstream reads when `buffered > 0` without first checking pipe write space (e.g. non-blocking `poll(POLLOUT, 0)`).
-- For kernel-offload data planes (`io_uring`, `kTLS`, `splice`), enforce explicit drop ordering (close ring/submissions before freeing referenced buffers), bounded submission queues, and explicit handling of protocol control records (e.g. TLS 1.3 `KeyUpdate`, `SOL_TLS` alerts).
+- For kernel-offload data planes (`io_uring`, `kTLS`, `splice`), enforce explicit drop ordering (close ring/submissions before freeing referenced buffers), bounded submission queues, explicit handling of protocol control records (e.g. TLS 1.3 `KeyUpdate`, `SOL_TLS` alerts), and verification of active offload state (e.g. `TCP_ULP` / kTLS active) before issuing TLS-only syscalls like `send_close_notify` or `splice`.
 - Custom direct-syscall fast paths wrapping a transport library (e.g. `FastQuicUdpSocket` over `quinn-udp`) must preserve protocol metadata (`ECN`, `src_ip`) and delegate unexpected syscall errors (such as `EIO`/`EINVAL` on GSO) back to the wrapped stack so automatic capability downgrade remains intact.
 - For thread-local buffer/FD pools, document per-thread memory/FD upper bounds and enforce minimum capacity thresholds on release so small buffers cannot pollute bulk pools.
 
@@ -197,6 +201,7 @@ Pay particular attention to:
 - Identify bottlenecks before optimizing.
 - Prefer benchmarks and profiling over intuition.
 - Do not compromise correctness for speculative performance gains.
+- When tuning congestion control, pacing, ACK cadence, or socket/datagram buffer sizes (e.g. QUIC BBR), evaluate throughput together with tail latency/jitter—never ship single-metric tuning that degrades jitter stability or stalls interactive traffic.
 - Document non-obvious performance trade-offs.
 
 ## 7. Security and Reliability
@@ -208,6 +213,10 @@ Pay particular attention to:
 - Avoid unbounded memory and task consumption.
 - Avoid accidental information disclosure in logs.
 - Protect sensitive data and credentials: wrap plaintext secrets and config buffers in `Zeroizing`, avoid unnecessary secret cloning during validation, and create generated config files with `create_new(true)` and `0600` permissions on Unix.
+- Scope authorization privileges (such as `admin` local/private-network access) per authenticating protocol rather than globally by bare user ID/UUID so shared identifiers across protocols cannot escalate privileges.
+- Keep access-control models minimal and explicit (avoid overlapping ad-hoc header/token/CIDR rules that lock out legitimate proxied Monitor access); when enforcing `deny_unknown_fields`, explicitly accept-and-warn on recently removed legacy config fields for a migration window instead of hard-failing existing deployments on upgrade.
+- In bounded observability/client tables, exempt entries with active connections from eviction and never flood-shed terminal byte accounting (`ClosedBytes`) so scanner floods cannot erase active client traffic.
+- For zero-downtime rolling upgrades where a long-lived parent supervisor outlives worker upgrades, keep IPC extensions backward-compatible with older supervisors (never block worker startup waiting for new supervisor messages), anchor transferred rate/history baselines to prevent fake throughput spikes, and advance monotonic ID counters past imported IDs so consecutive upgrades never collide.
 - Handle malformed packets and unexpected peer behavior.
 - Consider denial-of-service implications.
 - Ensure error paths do not leave resources or state inconsistent.
@@ -222,7 +231,8 @@ Pay particular attention to:
 - Avoid unrelated formatting or dependency changes.
 - Do not modify generated files unless required.
 - Treat `--no-default-features` (headless mode without `monitor`) as a first-class build target; optional observability features should not leave avoidable hot-path allocations, atomic updates, or locking when disabled or compiled out.
-- Gate items that depend on both a platform and an optional feature with the combined intersection (`#[cfg(all(target_os = "linux", feature = "monitor"))]`) so cross-OS headless builds never fail `-D dead-code` or `-D unused-imports`; in Linux errno `match` arms, never match both `libc::EAGAIN` and `libc::EWOULDBLOCK` (they share a value on Linux and fail `-D unreachable-patterns`).
+- Gate items that depend on both a platform and an optional feature with the combined intersection (`#[cfg(all(target_os = "linux", feature = "monitor"))]`) so cross-OS headless builds never fail `-D dead-code` or `-D unused-imports`; audit `#[cfg(unix)]` / `#[cfg(windows)]` imports in `tests/*.rs` with the same rigor as `src/`; in Linux errno `match` arms, never match both `libc::EAGAIN` and `libc::EWOULDBLOCK` (they share a value on Linux and fail `-D unreachable-patterns`).
+- Run security and maintenance audits (`cargo deny`, `cargo audit`) regularly and proactively upgrade or replace vulnerable or unmaintained dependencies rather than deferring advisories.
 - Keep `src/lib.rs` exports minimal; distinguish stable public APIs from crate-internal or test/bench-only helpers.
 - Keep `config.toml` and `README.md` aligned whenever configuration bounds, defaults, or operator-visible behavior change; in CI/release matrices where multiple targets share one runner OS, isolate cache keys, artifact names, and archive filenames by explicit target triple (`matrix.target`) rather than `runner.os` or `uname -m`, and avoid assuming emulation/Rosetta for non-native smoke tests.
 
@@ -255,10 +265,14 @@ Run applicable checks for this project's feature matrix, including:
 - `cargo test --all-targets`
 - `cargo test --no-default-features`
 - `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`
+- `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features`
 - `cargo run -- --check config.toml`
 - `cargo deny check licenses sources bans` (when `cargo-deny` is installed)
+- `cargo audit` (when `cargo-audit` is installed)
 
 Any new platform-specific data plane (e.g. `#[cfg(target_os = "linux")]`) or `unsafe` abstraction MUST include targeted unit or regression tests covering both normal and boundary/error paths.
+
+In HTTP/1.1 integration and E2E tests, do not prematurely half-close (`shutdown`) the client write half before reading the response—on Windows and stricter servers an early FIN can race with response writes and cause flaky empty responses.
 
 Do not blindly enable every Cargo feature if the project has incompatible feature combinations.
 
@@ -295,6 +309,9 @@ Check:
 13. Could thread teardown or graceful shutdown trigger thread-local `.with()` panics or leave detached background tasks?
 14. Are lock-free caches and concurrent tables immune to torn reads and stale-generation misses under concurrent refresh/eviction?
 15. When editing platform-specific (`#[cfg(target_os = ...)]`) or feature-gated code from a different host OS, have non-host imports, casts, `os × feature` `cfg` intersections, and Linux errno aliases been audited against `-D warnings`?
+16. Do rolling-upgrade IPC or config-schema changes remain backward-compatible with an already-running older supervisor and existing operator `config.toml` files?
+17. Do batched metrics, strong session caches, partial batch sends, or bounded-table evictions risk losing, double-counting, or leaking active gauges/bytes?
+18. Are integration test imports (`tests/*.rs`) and HTTP/1.1 socket half-close assumptions portable across Linux, macOS, and Windows?
 
 Fix identified problems before reporting completion.
 

@@ -394,11 +394,6 @@ mod imp {
     use tokio::net::TcpStream;
     use tracing::info;
 
-    const TCP_ULP: libc::c_int = 31;
-    const SOL_TLS: libc::c_int = 282;
-    const TLS_TX: libc::c_int = 1;
-    const TLS_RX: libc::c_int = 2;
-    const TLS_SET_RECORD_TYPE: libc::c_int = 1;
     const TLS_RECORD_TYPE_ALERT: u8 = 21;
     const ALERT_CLOSE_NOTIFY: [u8; 2] = [1, 0];
 
@@ -413,7 +408,7 @@ mod imp {
             libc::getsockopt(
                 fd,
                 libc::IPPROTO_TCP,
-                TCP_ULP,
+                libc::TCP_ULP,
                 ulp.as_mut_ptr().cast(),
                 &mut len,
             )
@@ -462,8 +457,8 @@ mod imp {
                 if cmsg.is_null() {
                     return Err(io::Error::other("missing CMSG_FIRSTHDR for kTLS alert"));
                 }
-                (*cmsg).cmsg_level = SOL_TLS;
-                (*cmsg).cmsg_type = TLS_SET_RECORD_TYPE;
+                (*cmsg).cmsg_level = libc::SOL_TLS;
+                (*cmsg).cmsg_type = libc::TLS_SET_RECORD_TYPE;
                 (*cmsg).cmsg_len = libc::CMSG_LEN(1) as _;
                 *libc::CMSG_DATA(cmsg) = TLS_RECORD_TYPE_ALERT;
             }
@@ -525,8 +520,8 @@ mod imp {
         };
         let fd = client.as_raw_fd();
         set_tcp_ulp_tls(fd).is_ok()
-            && set_tls_direction(fd, TLS_TX, info).is_ok()
-            && set_tls_direction(fd, TLS_RX, info).is_ok()
+            && set_tls_direction(fd, libc::TLS_TX, info).is_ok()
+            && set_tls_direction(fd, libc::TLS_RX, info).is_ok()
     }
 
     fn probe_kernel_ktls() -> bool {
@@ -544,7 +539,7 @@ mod imp {
     }
 
     fn set_tcp_ulp_tls(fd: std::os::fd::RawFd) -> io::Result<()> {
-        crate::net::util::setsockopt_bytes(fd, libc::SOL_TCP, TCP_ULP, b"tls\0")
+        crate::net::util::setsockopt_bytes(fd, libc::SOL_TCP, libc::TCP_ULP, b"tls\0")
     }
 
     fn set_tls_direction(
@@ -552,7 +547,7 @@ mod imp {
         dir: libc::c_int,
         info: &KernelCryptoInfo,
     ) -> io::Result<()> {
-        crate::net::util::setsockopt_bytes(fd, SOL_TLS, dir, info.as_bytes())
+        crate::net::util::setsockopt_bytes(fd, libc::SOL_TLS, dir, info.as_bytes())
     }
 
     pub struct KtlsAccepted {
@@ -578,8 +573,10 @@ mod imp {
 
         let fd = stream.as_raw_fd();
         set_tcp_ulp_tls(fd).context("Failed to attach Linux TCP_ULP=tls")?;
-        set_tls_direction(fd, TLS_TX, &tx_info).context("Failed to configure Linux kTLS TLS_TX")?;
-        set_tls_direction(fd, TLS_RX, &rx_info).context("Failed to configure Linux kTLS TLS_RX")?;
+        set_tls_direction(fd, libc::TLS_TX, &tx_info)
+            .context("Failed to configure Linux kTLS TLS_TX")?;
+        set_tls_direction(fd, libc::TLS_RX, &rx_info)
+            .context("Failed to configure Linux kTLS TLS_RX")?;
 
         #[cfg(feature = "monitor")]
         KTLS_OFFLOADED_CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -1038,4 +1038,24 @@ mod tests {
 
         assert!(error.to_string().contains("timed out"));
     }
+
+    #[test]
+    fn udp_session_weak_does_not_pin_active_metrics_after_drop() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let session = UdpSession::with_metrics(
+            DEFAULT_MAX_REASSEMBLY_BYTES_PER_SESSION,
+            DEFAULT_REASSEMBLY_TIMEOUT,
+            DEFAULT_SOCKET_TIMEOUT,
+            Some(Arc::clone(&metrics)),
+            42,
+            None,
+        );
+        let weak = session.downgrade();
+        assert_eq!(metrics.tuic.active_udp_sessions.load(Ordering::Relaxed), 1);
+        assert!(weak.upgrade().is_some());
+
+        drop(session);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(metrics.tuic.active_udp_sessions.load(Ordering::Relaxed), 0);
+    }
 }

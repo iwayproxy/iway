@@ -247,6 +247,10 @@ pub struct DrainGaugeOverlay {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsHandoff {
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub next_conn_id: u64,
+    #[serde(default)]
+    pub next_event_id: u64,
     pub trojan: ProtocolHandoff,
     pub tuic: ProtocolHandoff,
     pub history: HistoryHandoff,
@@ -714,6 +718,8 @@ impl ServerMetrics {
         };
         let handoff = MetricsHandoff {
             uptime_secs,
+            next_conn_id: self.next_conn_id.load(Ordering::Relaxed),
+            next_event_id: self.next_event_id.load(Ordering::Relaxed),
             trojan,
             tuic,
             history,
@@ -728,28 +734,32 @@ impl ServerMetrics {
     /// Merges a pre-upgrade `MetricsHandoff` into this worker's `ServerMetrics` (additive so
     /// any early connections handled by the new worker before `METRICS_SEED` arrived are preserved).
     pub fn import_handoff(&self, handoff: MetricsHandoff) {
-        self.uptime_offset_secs
-            .fetch_max(handoff.uptime_secs, Ordering::Relaxed);
-        self.add_trojan_totals(&handoff.trojan);
-        self.add_tuic_totals(&handoff.tuic);
+        // Hold `history.write()` across uptime/byte counter import + history baseline anchor
+        // so the 1-second sampler cannot observe post-import lifetime bytes against a zero
+        // `last_tx`/`last_rx` baseline and inject a permanent multi-GB/s spike.
+        {
+            let mut history = self.history.write();
+            self.uptime_offset_secs
+                .fetch_max(handoff.uptime_secs, Ordering::Relaxed);
+            self.add_trojan_totals(&handoff.trojan);
+            self.add_tuic_totals(&handoff.tuic);
 
-        let total_tx = self
-            .trojan
-            .bytes_tx
-            .load()
-            .saturating_add(self.tuic.bytes_tx.load());
-        let total_rx = self
-            .trojan
-            .bytes_rx
-            .load()
-            .saturating_add(self.tuic.bytes_rx.load());
-        self.last_tx_bps
-            .store(handoff.history.last_tx_bps, Ordering::Relaxed);
-        self.last_rx_bps
-            .store(handoff.history.last_rx_bps, Ordering::Relaxed);
-        self.history
-            .write()
-            .import_handoff(handoff.history, total_tx, total_rx);
+            let total_tx = self
+                .trojan
+                .bytes_tx
+                .load()
+                .saturating_add(self.tuic.bytes_tx.load());
+            let total_rx = self
+                .trojan
+                .bytes_rx
+                .load()
+                .saturating_add(self.tuic.bytes_rx.load());
+            self.last_tx_bps
+                .store(handoff.history.last_tx_bps, Ordering::Relaxed);
+            self.last_rx_bps
+                .store(handoff.history.last_rx_bps, Ordering::Relaxed);
+            history.import_handoff(handoff.history, total_tx, total_rx);
+        }
 
         for c in handoff.clients {
             let ip = c.ip.to_canonical();
@@ -799,17 +809,19 @@ impl ServerMetrics {
             self.users.import_handoff_user(u);
         }
 
-        if !handoff.recent_client_events.is_empty() {
-            let max_ev_id = handoff
+        let min_next_event_id = handoff.next_event_id.max(
+            handoff
                 .recent_client_events
                 .iter()
-                .map(|ev| ev.id)
+                .map(|ev| ev.id.saturating_add(1))
                 .max()
-                .unwrap_or(0);
-            if max_ev_id > 0 {
-                self.next_event_id
-                    .fetch_max(max_ev_id.saturating_add(1), Ordering::Relaxed);
-            }
+                .unwrap_or(0),
+        );
+        if min_next_event_id > 0 {
+            self.next_event_id
+                .fetch_max(min_next_event_id, Ordering::Relaxed);
+        }
+        if !handoff.recent_client_events.is_empty() {
             let mut ring = self.recent_client_events.lock();
             // `handoff.recent_client_events` is newest-first; push oldest-first behind any
             // newer events already captured on this worker.
@@ -823,17 +835,16 @@ impl ServerMetrics {
                 .store(ring.len(), Ordering::Release);
         }
 
-        if !handoff.recent_closed.is_empty() {
-            let max_closed_id = handoff
+        let min_next_conn_id = handoff.next_conn_id.max(
+            handoff
                 .recent_closed
                 .iter()
-                .map(|rec| rec.id)
+                .map(|rec| rec.id.saturating_add(1))
                 .max()
-                .unwrap_or(0);
-            if max_closed_id > 0 {
-                self.next_conn_id
-                    .fetch_max(max_closed_id.saturating_add(1), Ordering::Relaxed);
-            }
+                .unwrap_or(0),
+        );
+        self.advance_next_conn_id(min_next_conn_id);
+        if !handoff.recent_closed.is_empty() {
             let mut ring = self.recent_closed.lock();
             for rec in handoff.recent_closed {
                 if ring.len() >= RECENT_CLOSED_CAPACITY {
@@ -888,6 +899,19 @@ impl ServerMetrics {
 
         for u in delta.user_deltas {
             self.users.apply_drain_user_delta(u);
+        }
+
+        let mut max_seen_conn_id = delta.new_closed.iter().map(|rec| rec.id).max().unwrap_or(0);
+        if let Some(overlay) = delta.overlay.as_ref() {
+            for c in &overlay.incoming {
+                max_seen_conn_id = max_seen_conn_id.max(c.id);
+            }
+            for c in &overlay.outgoing {
+                max_seen_conn_id = max_seen_conn_id.max(c.id);
+            }
+        }
+        if max_seen_conn_id > 0 {
+            self.advance_next_conn_id(max_seen_conn_id.saturating_add(1));
         }
 
         if !delta.new_closed.is_empty() {
@@ -1105,5 +1129,99 @@ mod tests {
         assert_eq!(snap2.users[0].active_connections, 0);
         assert!(snap2.incoming_connections.is_empty());
         assert_eq!(snap2.recent_closed.len(), 1);
+    }
+
+    #[test]
+    fn consecutive_rolling_upgrades_preserve_monotonic_ids_and_uptime() {
+        use crate::metrics::ClientEventKind;
+
+        let peer: SocketAddr = "198.51.100.30:55555".parse().unwrap();
+
+        // Worker 1 creates several connections and events, with one long-lived connection still
+        // active when upgrade #1 starts.
+        let w1 = Arc::new(ServerMetrics::new());
+        w1.uptime_offset_secs.store(3600, Ordering::Relaxed);
+        let c1 = w1.track_incoming("TUIC v5", peer, "Active");
+        let o1 = w1.track_outgoing(
+            "TUIC TCP",
+            Arc::clone(&c1.entry().peer_addr),
+            "first.example:443",
+            "Relaying",
+            Some(c1.entry()),
+        );
+        drop(o1);
+        let o2_long = w1.track_outgoing(
+            "TUIC TCP",
+            Arc::clone(&c1.entry().peer_addr),
+            "long.example:443",
+            "Relaying",
+            Some(c1.entry()),
+        );
+        w1.record_client_event("TUIC v5", ClientEventKind::AuthFailed, peer, "bad token");
+        let w1_max_id = o2_long.entry_opt().unwrap().id;
+
+        let (seed1, mut tracker1) = w1.export_handoff();
+        assert!(seed1.next_conn_id > w1_max_id);
+
+        // Worker 2 accepts an early connection BEFORE `METRICS_SEED` arrives (warming up
+        // `TLS_CONN_ID_BATCH` on this thread), then imports `seed1`.
+        let w2 = Arc::new(ServerMetrics::new());
+        let early = w2.track_incoming("TUIC v5", peer, "Active");
+        let early_id = early.entry().id;
+        drop(early);
+
+        let decoded1: MetricsHandoff =
+            serde_json::from_str(&serde_json::to_string(&seed1).unwrap()).unwrap();
+        w2.import_handoff(decoded1);
+
+        // New connections on Worker 2 must invalidate the stale TLS batch and get IDs > w1_max_id.
+        let c2 = w2.track_incoming("TUIC v5", peer, "Active");
+        let o2 = w2.track_outgoing(
+            "TUIC TCP",
+            Arc::clone(&c2.entry().peer_addr),
+            "second.example:443",
+            "Relaying",
+            Some(c2.entry()),
+        );
+        assert!(c2.entry().id > w1_max_id);
+        assert!(c2.entry().id > early_id);
+        assert!(o2.entry_opt().unwrap().id > c2.entry().id);
+
+        // Worker 1's long-lived connection closes during drain #1; Worker 2 imports the final delta.
+        drop(o2_long);
+        drop(c1);
+        w2.apply_drain_delta(tracker1.next_delta(&w1, 1001, true));
+
+        // Post-upgrade closed connections and client events on Worker 2 must preserve uptime offset.
+        w2.record_client_event("TUIC v5", ClientEventKind::RequestTimeout, peer, "timeout");
+        let snap_w2 = w2.snapshot();
+        assert!(
+            snap_w2.recent_client_events[0].uptime_secs >= 3600,
+            "post-upgrade client event uptime must include uptime_offset_secs"
+        );
+
+        // Consecutive upgrade #2: Worker 2 hands off to Worker 3 while `o2` is still active.
+        let (seed2, mut tracker2) = w2.export_handoff();
+        let w3 = Arc::new(ServerMetrics::new());
+        let decoded2: MetricsHandoff =
+            serde_json::from_str(&serde_json::to_string(&seed2).unwrap()).unwrap();
+        w3.import_handoff(decoded2);
+
+        // `o2` closes during drain #2; it must NOT be dropped by `export_closed_since`.
+        let o2_id = o2.entry_opt().unwrap().id;
+        drop(o2);
+        drop(c2);
+        w3.apply_drain_delta(tracker2.next_delta(&w2, 1002, true));
+
+        let snap_w3 = w3.snapshot();
+        let closed_o2 = snap_w3
+            .recent_closed
+            .iter()
+            .find(|rec| rec.id == o2_id)
+            .expect("worker 2 draining closed connection must survive consecutive upgrade #2");
+        assert!(
+            closed_o2.closed_uptime_secs >= 3600,
+            "post-upgrade closed_uptime_secs must include uptime_offset_secs"
+        );
     }
 }

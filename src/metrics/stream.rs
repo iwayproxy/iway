@@ -63,9 +63,16 @@ impl BatchedByteCounter {
     }
 
     #[inline(always)]
-    pub(crate) async fn pace_user(&self, bytes: u64) {
-        if let Some(u) = &self.user {
-            u.pace(bytes).await;
+    pub(crate) async fn pace_user(&mut self, bytes: u64) {
+        if let Some(deadline_ns) = self
+            .user
+            .as_ref()
+            .and_then(|u| u.consume_deadline_ns(bytes))
+        {
+            self.flush();
+            if let Some(u) = &self.user {
+                u.pace_until(deadline_ns).await;
+            }
         }
     }
 
@@ -353,6 +360,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
         if this.read_pace.is_some()
             && poll_pacing(&mut this.read_pace, this.read.user.as_ref(), cx).is_pending()
         {
+            this.read.flush();
             return Poll::Pending;
         }
         let (max_len, rate_limited) = this
@@ -405,6 +413,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         if this.write_pace.is_some()
             && poll_pacing(&mut this.write_pace, this.write.user.as_ref(), cx).is_pending()
         {
+            this.write.flush();
             return Poll::Pending;
         }
         let (max_len, rate_limited) = this.write.user.as_ref().map_or((buf.len(), false), |u| {
@@ -431,6 +440,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         if this.write_pace.is_some()
             && poll_pacing(&mut this.write_pace, this.write.user.as_ref(), cx).is_pending()
         {
+            this.write.flush();
             return Poll::Pending;
         }
         let rate_limited = this.write.user.as_ref().is_some_and(|u| u.has_rate_limit());

@@ -25,6 +25,9 @@ pub(super) struct FragmentStore {
     slab: BytesMut,
     packets: HashMap<u16, FragmentedPacket, FxBuildHasher>,
     bytes: usize,
+    /// Total speculative spare capacity (`capacity - len`) currently reserved across
+    /// `self.packets` so many small incomplete packets cannot amplify memory beyond cap.
+    spilled_reserved_slack: usize,
     total_fragments: usize,
     oldest_created_at_ns: Option<u64>,
 }
@@ -36,6 +39,7 @@ impl Default for FragmentStore {
             slab: BytesMut::new(),
             packets: HashMap::with_hasher(FxBuildHasher),
             bytes: 0,
+            spilled_reserved_slack: 0,
             total_fragments: 0,
             oldest_created_at_ns: None,
         }
@@ -171,10 +175,12 @@ impl FragmentStore {
     }
 
     /// Reserves a scratch slice of `self.slab` (reclaiming the existing allocation in place
-    /// whenever previously frozen `Bytes` have already been dropped) for a new `active` packet.
+    /// whenever previously frozen `Bytes` have already been dropped) for a new `active` packet,
+    /// bounded by `max_reassembly_bytes.min(REASSEMBLY_SLAB_CAP)`.
     #[inline]
-    fn acquire_slab(&mut self, needed: usize) -> BytesMut {
-        let reserve = needed.max(REASSEMBLY_SLAB_CAP);
+    fn acquire_slab(&mut self, needed: usize, max_reassembly_bytes: usize) -> BytesMut {
+        let cap_ceiling = max_reassembly_bytes.min(REASSEMBLY_SLAB_CAP);
+        let reserve = needed.max(cap_ceiling);
         if self.slab.capacity() < needed {
             self.slab.reserve(reserve);
         }
@@ -192,6 +198,13 @@ impl FragmentStore {
     }
 
     #[inline]
+    fn packet_slack(pkt: &FragmentedPacket) -> usize {
+        pkt.in_order_buf
+            .capacity()
+            .saturating_sub(pkt.in_order_buf.len())
+    }
+
+    #[inline]
     fn remove_packet(&mut self, packet_id: u16) -> Option<FragmentedPacket> {
         if self.active.as_ref().is_some_and(|(id, _)| *id == packet_id)
             && let Some((_, removed)) = self.active.take()
@@ -200,6 +213,9 @@ impl FragmentStore {
             return Some(removed);
         }
         let removed = self.packets.remove(&packet_id)?;
+        self.spilled_reserved_slack = self
+            .spilled_reserved_slack
+            .saturating_sub(Self::packet_slack(&removed));
         self.on_removed(&removed);
         Some(removed)
     }
@@ -371,7 +387,7 @@ impl FragmentStore {
                 max_reassembly_bytes.saturating_sub(self.bytes),
             );
             let in_order_buf = if initial_cap > 0 {
-                self.acquire_slab(initial_cap)
+                self.acquire_slab(initial_cap, max_reassembly_bytes)
             } else {
                 BytesMut::new()
             };
@@ -402,6 +418,7 @@ impl FragmentStore {
         match self.packets.entry(packet_id) {
             Entry::Occupied(mut occupied) => {
                 let existing = occupied.get_mut();
+                let old_slack = Self::packet_slack(existing);
                 match Self::accept_into_existing(
                     existing,
                     packet_id,
@@ -415,12 +432,19 @@ impl FragmentStore {
                 ) {
                     Ok(None) => Ok(existing.is_complete().then_some(packet_id)),
                     Ok(Some(completed)) => {
+                        let new_slack = Self::packet_slack(existing);
+                        self.spilled_reserved_slack = self
+                            .spilled_reserved_slack
+                            .saturating_sub(old_slack)
+                            .saturating_add(new_slack);
                         self.bytes += payload_size;
                         self.total_fragments += 1;
                         Ok(completed.then_some(packet_id))
                     }
                     Err(reason) => {
                         let removed = occupied.remove();
+                        self.spilled_reserved_slack =
+                            self.spilled_reserved_slack.saturating_sub(old_slack);
                         self.on_removed(&removed);
                         anyhow::bail!("{reason}");
                     }
@@ -437,11 +461,19 @@ impl FragmentStore {
                     anyhow::bail!("TUIC reassembly fragment count limit exceeded");
                 }
 
+                // Cap cumulative speculative pre-allocation slack across all HashMap-spilled
+                // incomplete packets so a flood of small `frag_id == 0` packets cannot amplify
+                // allocated buffer capacity beyond `max_reassembly_bytes`.
+                let max_spilled_slack = (max_reassembly_bytes / 4).min(32 * 1024);
+                let remaining_slack = max_spilled_slack.saturating_sub(self.spilled_reserved_slack);
+                let prealloc_budget = max_reassembly_bytes
+                    .saturating_sub(current_bytes)
+                    .min(payload_size.saturating_add(remaining_slack));
                 let initial_cap = initial_reassembly_cap(
                     packet.frag_id,
                     packet.frag_total,
                     payload_size,
-                    max_reassembly_bytes.saturating_sub(current_bytes),
+                    prealloc_budget,
                 );
                 let mut frag_pkt = FragmentedPacket {
                     fragment_count: packet.frag_total,
@@ -454,6 +486,9 @@ impl FragmentStore {
                     address: packet_address,
                 };
                 frag_pkt.insert_fragment(packet.frag_id, &packet.payload);
+                self.spilled_reserved_slack = self
+                    .spilled_reserved_slack
+                    .saturating_add(Self::packet_slack(&frag_pkt));
                 vacant.insert(frag_pkt);
                 self.bytes += payload_size;
                 self.total_fragments += 1;
@@ -503,9 +538,11 @@ impl FragmentStore {
                 oldest = Some(packet.created_at_ns);
             }
         }
+        let mut expired_spilled_slack = 0;
         self.packets.retain(|_, packet| {
             if now_ns.saturating_sub(packet.created_at_ns) >= timeout_ns {
                 expired_bytes += packet.received_bytes;
+                expired_spilled_slack += Self::packet_slack(packet);
                 expired_fragments += packet.received_bitmap.count_ones() as usize;
                 false
             } else {
@@ -517,6 +554,9 @@ impl FragmentStore {
             }
         });
         self.bytes -= expired_bytes;
+        self.spilled_reserved_slack = self
+            .spilled_reserved_slack
+            .saturating_sub(expired_spilled_slack);
         self.total_fragments = self.total_fragments.saturating_sub(expired_fragments);
         self.oldest_created_at_ns = oldest;
     }
@@ -755,11 +795,37 @@ mod tests {
                 .values()
                 .map(|p| p.in_order_buf.capacity())
                 .sum::<usize>();
-        // `self.active` reuses one 64 KiB scratch slab per session; all 63 HashMap entries stay
-        // capped at `initial_reassembly_cap` (2048 B each) instead of ~4 MiB total.
+        // `self.active` reuses one scratch slab (bounded by `max_reassembly_bytes.min(64 KiB)`);
+        // cumulative speculative slack across all 63 HashMap entries is bounded by
+        // `(max_reassembly_bytes / 4).min(32 KiB)`.
         assert!(
-            total_cap <= REASSEMBLY_SLAB_CAP + 63 * 2048,
+            total_cap <= REASSEMBLY_SLAB_CAP + 64 * 512 + (64 * 1024 / 4),
             "pre-allocated capacity {total_cap} exceeded bounded ceiling"
+        );
+        assert!(
+            store.spilled_reserved_slack <= 64 * 1024 / 4,
+            "spilled speculative slack {} exceeded 25% cap",
+            store.spilled_reserved_slack
+        );
+
+        // Small `max_reassembly_bytes` must NOT allocate a 64 KiB active slab.
+        let mut small_store = FragmentStore::default();
+        assert_eq!(
+            small_store
+                .accept(packet(1, 2, 0, &[0xAB; 256]), 4096, timeout)
+                .unwrap(),
+            None
+        );
+        let active_cap = small_store
+            .active
+            .as_ref()
+            .unwrap()
+            .1
+            .in_order_buf
+            .capacity();
+        assert!(
+            active_cap <= 8192,
+            "small-cap active slab over-allocated to {active_cap} bytes"
         );
     }
 }

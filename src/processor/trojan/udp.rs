@@ -547,44 +547,54 @@ impl UdpSendContext {
             self.client_addr,
             self.state.allow_local(),
         );
-        let batch_pkts = send_batch.len() as u64;
         let use_io_uring = self.state.app.io_uring_enabled();
-        match send_udp_batch_owned_with(batch_sock, send_batch, use_io_uring).await {
-            Ok(sent) => self.record_and_pace_sent(batch_pkts, sent).await,
-            Err(error)
-                if is_udp_unreachable_io_error(&error)
-                    && let Some(dst) = last_dst
-                    && let Some(alt_addr) =
-                        crate::processor::outbound::lookup_allowed_family_fallback(
-                            OutboundTarget::from_trojan(dst),
-                            target,
-                            Some(&self.state.app),
-                            self.state.allow_local(),
-                        )
-                    && let Some((alt_sock, alt_dest)) =
-                        self.sockets.resolve_send_target(alt_addr) =>
+        let outcome = send_udp_batch_owned_with(batch_sock, send_batch, use_io_uring).await;
+        if outcome.packets_sent > 0 {
+            self.record_and_pace_sent(outcome.packets_sent as u64, outcome.bytes_sent)
+                .await;
+        }
+        if let Some(error) = outcome.error {
+            if is_udp_unreachable_io_error(&error)
+                && !outcome.failed_indices.is_empty()
+                && let Some(dst) = last_dst
+                && let Some(alt_addr) = crate::processor::outbound::lookup_allowed_family_fallback(
+                    OutboundTarget::from_trojan(dst),
+                    target,
+                    Some(&self.state.app),
+                    self.state.allow_local(),
+                )
+                && let Some((alt_sock, alt_dest)) = self.sockets.resolve_send_target(alt_addr)
             {
-                for (dest, _) in send_batch.iter_mut() {
-                    if *dest == destination {
-                        *dest = alt_dest;
-                    }
+                let retry_batch: Vec<(SocketAddr, Bytes)> = outcome
+                    .failed_indices
+                    .iter()
+                    .filter_map(|&idx| send_batch.get(idx))
+                    .map(|(dest, payload)| {
+                        let next_dest = if *dest == destination {
+                            alt_dest
+                        } else {
+                            *dest
+                        };
+                        (next_dest, payload.clone())
+                    })
+                    .collect();
+                let fb = send_udp_batch_owned_with(alt_sock, &retry_batch, use_io_uring).await;
+                if fb.packets_sent > 0 {
+                    self.state.outgoing.set_resolved_addr(alt_addr);
+                    *last_resolved = Some(alt_addr);
+                    self.record_and_pace_sent(fb.packets_sent as u64, fb.bytes_sent)
+                        .await;
                 }
-                match send_udp_batch_owned_with(alt_sock, send_batch, use_io_uring).await {
-                    Ok(sent) => {
-                        self.state.outgoing.set_resolved_addr(alt_addr);
-                        *last_resolved = Some(alt_addr);
-                        self.record_and_pace_sent(batch_pkts, sent).await;
-                    }
-                    Err(fallback_err) => {
-                        tracing::debug!(
-                            "Failed to send UDP batch (alternate-family fallback {}): {}",
-                            alt_dest,
-                            fallback_err
-                        );
-                    }
+                if let Some(fallback_err) = fb.error {
+                    tracing::debug!(
+                        "Failed to send UDP batch (alternate-family fallback {}): {}",
+                        alt_dest,
+                        fallback_err
+                    );
                 }
+            } else {
+                tracing::debug!("Failed to send UDP batch: {}", error);
             }
-            Err(error) => tracing::debug!("Failed to send UDP batch: {}", error),
         }
     }
 

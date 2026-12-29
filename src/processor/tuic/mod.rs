@@ -817,34 +817,36 @@ async fn flush_tuic_udp_batch(
         send_meta.clear();
         return;
     };
-    let batch_pkts = send_meta.len() as u64;
     if use_io_uring {
-        match send_udp_batch_owned_with(sock, send_batch, true).await {
-            Ok(sent) => {
-                let sent_u64 = sent as u64;
-                session.record_tx_batch(last_remote, batch_pkts, sent_u64);
-                session.pace_tx_or_closed(sent_u64, connection).await;
-            }
-            Err(err) if is_udp_unreachable_io_error(&err) => {
+        let outcome = send_udp_batch_owned_with(sock, send_batch, true).await;
+        if outcome.packets_sent > 0 {
+            let sent_u64 = outcome.bytes_sent as u64;
+            session.record_tx_batch(last_remote, outcome.packets_sent as u64, sent_u64);
+            session.pace_tx_or_closed(sent_u64, connection).await;
+        }
+        if let Some(err) = outcome.error {
+            if is_udp_unreachable_io_error(&err) {
                 debug!(
-                    "TUIC batched UDP send unreachable ({err}); retrying per-packet with IPv4 fallback"
+                    "TUIC batched UDP send unreachable ({err}); retrying {} unsent packet(s) with IPv4 fallback",
+                    outcome.failed_indices.len()
                 );
-                for &meta in send_meta.iter() {
-                    let payload = &burst[meta.burst_idx][meta.payload_start..meta.payload_end];
-                    send_single_tuic_udp_with_fallback(
-                        assoc_id,
-                        session,
-                        burst,
-                        meta,
-                        payload,
-                        connection,
-                        app,
-                        allow_local,
-                    )
-                    .await;
+                for idx in outcome.failed_indices {
+                    if let Some(&meta) = send_meta.get(idx) {
+                        let payload = &burst[meta.burst_idx][meta.payload_start..meta.payload_end];
+                        send_single_tuic_udp_with_fallback(
+                            assoc_id,
+                            session,
+                            burst,
+                            meta,
+                            payload,
+                            connection,
+                            app,
+                            allow_local,
+                        )
+                        .await;
+                    }
                 }
-            }
-            Err(err) => {
+            } else {
                 debug!("TUIC batched UDP send failed: {}", err);
             }
         }

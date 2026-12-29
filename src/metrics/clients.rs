@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::time::Instant;
 
 use parking_lot::RwLock;
 use serde::Serialize;
@@ -583,9 +582,8 @@ impl ServerMetrics {
         if !self.detailed_tracking_enabled() {
             return;
         }
-        let now = Instant::now();
         let now_secs = unix_now_secs();
-        let uptime_secs = now.saturating_duration_since(self.started_at).as_secs();
+        let uptime_secs = self.uptime_secs();
         let detail = truncate_detail(detail.into(), 140);
         let event_type = kind.as_str();
         let ip = peer_addr.ip().to_canonical();

@@ -929,14 +929,13 @@ impl TuicServer {
     /// predecessor worker has exited (or a failed upgrade rolled back).
     pub(super) fn reattach_solo_cbpf(&mut self) {
         #[cfg(target_os = "linux")]
-        if self.cbpf_active
-            && let Some(ctrl) = &self.cbpf_control_sock
-        {
+        if let Some(ctrl) = &self.cbpf_control_sock {
             use std::os::fd::AsRawFd;
             let shards = self.eps.len().max(1) as u32;
             let prog = crate::net::quic_bpf::build_single_gen_filter(shards);
             match crate::net::quic_bpf::attach_reuseport_cbpf(ctrl.as_raw_fd(), &prog) {
                 Ok(()) => {
+                    self.cbpf_active = true;
                     self.quic_dual_gen_upgrade = false;
                     info!(
                         "[TUIC v5] Switched SO_ATTACH_REUSEPORT_CBPF to steady-state single-generation filter (shards={}, gen={})",

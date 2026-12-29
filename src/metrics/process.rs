@@ -170,45 +170,24 @@ fn collect_process_health() -> ProcessHealthSnapshot {
     {
         // Direct Mach `task_info(MACH_TASK_BASIC_INFO)` + `getrlimit(RLIMIT_NOFILE)` avoids
         // fork/exec of `ps` on a Tokio async worker thread (~1 µs vs ~5 ms).
-        #[repr(C)]
-        struct MachTaskBasicInfo {
-            virtual_size: u64,
-            resident_size: u64,
-            resident_size_max: u64,
-            user_time: [i32; 2],
-            system_time: [i32; 2],
-            policy: i32,
-            suspend_count: i32,
-        }
-        const MACH_TASK_BASIC_INFO: i32 = 20;
-
-        unsafe extern "C" {
-            fn task_info(
-                target_task: u32,
-                flavor: i32,
-                task_info_out: *mut i32,
-                task_info_out_cnt: *mut u32,
-            ) -> i32;
-        }
-
         let rss_bytes = {
-            let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
-            let mut count =
-                (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
-            // SAFETY: `info` matches XNU `mach_task_basic_info` (48 bytes = 12 `natural_t` words)
-            // and `libc::mach_task_self()` returns the current process's Mach task port.
+            let mut info = std::mem::MaybeUninit::<libc::mach_task_basic_info>::zeroed();
+            let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+            // SAFETY: `info` has exact layout of `libc::mach_task_basic_info` (`count` natural_t
+            // words) and `libc::mach_task_self()` returns the current process's Mach task port.
             #[allow(deprecated)]
             let kr = unsafe {
-                task_info(
+                libc::task_info(
                     libc::mach_task_self(),
-                    MACH_TASK_BASIC_INFO,
-                    info.as_mut_ptr().cast::<i32>(),
+                    libc::MACH_TASK_BASIC_INFO,
+                    info.as_mut_ptr().cast::<libc::integer_t>(),
                     &mut count,
                 )
             };
-            if kr == 0 {
-                // SAFETY: `task_info` returned `KERN_SUCCESS (0)` and initialized `info`.
-                Some(unsafe { info.assume_init() }.resident_size)
+            if kr == libc::KERN_SUCCESS {
+                // SAFETY: `task_info` returned `KERN_SUCCESS` and initialized `info`.
+                let info = unsafe { info.assume_init() };
+                Some(info.resident_size)
             } else {
                 None
             }

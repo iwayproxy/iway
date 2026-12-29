@@ -261,8 +261,8 @@ impl DnsResolver {
         let now_ns = coarse_now_ns();
 
         let tls_hit = TLS_DNS_CACHE.with(|cell| {
-            // SAFETY: Leaf thread-local read; `project` only inspects `slot.ips_slice()` and
-            // cannot re-enter `TLS_DNS_CACHE`.
+            // SAFETY: Leaf thread-local read; `TlsDnsSlot` IP fields are copied out before any
+            // user-supplied callback (`project`) is invoked, so `&TlsDnsState` never spans a callback.
             let state = unsafe { &*cell.get() };
             let slot = &state.slots[slot_idx];
             if slot.instance_id == instance_id
@@ -271,12 +271,14 @@ impl DnsResolver {
                 && now_ns < slot.fresh_until_ns
                 && slot.key_matches(host)
             {
-                project(slot.ips_slice()).map(|val| (val, state.counter_shard))
+                Some((slot.ips_inline, slot.ips_len as usize, state.counter_shard))
             } else {
                 None
             }
         });
-        if let Some((val, shard)) = tls_hit {
+        if let Some((ips_inline, ips_len, shard)) = tls_hit
+            && let Some(val) = project(&ips_inline[..ips_len])
+        {
             self.tls_hits.add_at_shard(shard, 1);
             return Some(val);
         }
@@ -418,11 +420,6 @@ impl TlsDnsSlot {
         let host_bytes = host.as_bytes();
         let stored = &self.key_inline[..len];
         stored == host_bytes || stored.eq_ignore_ascii_case(host_bytes)
-    }
-
-    #[inline(always)]
-    fn ips_slice(&self) -> &[IpAddr] {
-        &self.ips_inline[..self.ips_len as usize]
     }
 }
 

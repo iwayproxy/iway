@@ -17,11 +17,32 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tokio::net::UdpSocket;
 
+/// Outcome of [`send_udp_batch_owned_with`], preserving exact transmitted packet/byte counts
+/// and the indices of any unsent/failed datagrams so callers never lose accounting or
+/// double-send already-transmitted packets during alternate-family fallback.
+pub struct OwnedBatchSendOutcome {
+    pub packets_sent: usize,
+    pub bytes_sent: usize,
+    pub failed_indices: Vec<usize>,
+    pub error: Option<io::Error>,
+}
+
 async fn send_owned_via_udp_batch(
     socket: &UdpSocket,
     packets: &[(SocketAddr, Bytes)],
-) -> io::Result<usize> {
-    crate::net::udp_batch::send_batch(socket, packets).await
+) -> OwnedBatchSendOutcome {
+    let outcome = crate::net::udp_batch::send_batch_partial(socket, packets).await;
+    let failed_indices = if outcome.error.is_some() {
+        (outcome.packets_sent..packets.len()).collect()
+    } else {
+        Vec::new()
+    };
+    OwnedBatchSendOutcome {
+        packets_sent: outcome.packets_sent,
+        bytes_sent: outcome.bytes_sent,
+        failed_indices,
+        error: outcome.error,
+    }
 }
 
 #[cfg(feature = "monitor")]
@@ -36,7 +57,7 @@ pub struct IoUringStats {
 mod imp {
     #[cfg(feature = "monitor")]
     use super::IoUringStats;
-    use super::send_owned_via_udp_batch;
+    use super::{OwnedBatchSendOutcome, send_owned_via_udp_batch};
     use crate::common::FxBuildHasher;
     use crate::net::udp_batch::socket_addr_to_sockaddr;
     use bytes::Bytes;
@@ -58,7 +79,7 @@ mod imp {
 
     const RING_ENTRIES: u32 = 1024;
     /// Hard upper bound on queued batches awaiting SQ submission; callers cleanly fall back to
-    /// `udp_batch::send_batch` (`sendmmsg` + async writability backpressure) when saturated.
+    /// `udp_batch::send_batch_partial` (`sendmmsg` + async writability backpressure) when saturated.
     const MAX_QUEUED_BATCHES: usize = 512;
     const WAKE_TOKEN: u64 = 0;
 
@@ -78,13 +99,16 @@ mod imp {
     }
 
     struct BatchOutcome {
+        packets_sent: usize,
         bytes_sent: usize,
         transient_failed_indices: Vec<usize>,
+        permanent_failed_indices: Vec<usize>,
         first_permanent_errno: Option<i32>,
     }
 
     struct BatchState {
         transient_failed_indices: Vec<usize>,
+        permanent_failed_indices: Vec<usize>,
         first_permanent_errno: Option<i32>,
         tx: Option<oneshot::Sender<BatchOutcome>>,
     }
@@ -105,6 +129,7 @@ mod imp {
         len: usize,
         fd: RawFd,
         remaining: AtomicUsize,
+        packets_sent: AtomicUsize,
         bytes_sent: AtomicUsize,
         state: Mutex<BatchState>,
     }
@@ -175,9 +200,11 @@ mod imp {
                     len,
                     fd,
                     remaining: AtomicUsize::new(len),
+                    packets_sent: AtomicUsize::new(0),
                     bytes_sent: AtomicUsize::new(0),
                     state: Mutex::new(BatchState {
                         transient_failed_indices: Vec::new(),
+                        permanent_failed_indices: Vec::new(),
                         first_permanent_errno: None,
                         tx: Some(tx),
                     }),
@@ -195,23 +222,31 @@ mod imp {
 
         fn complete_one(&self, res: i32, idx: usize) {
             if res >= 0 {
+                self.packets_sent.fetch_add(1, Ordering::Relaxed);
                 self.bytes_sent.fetch_add(res as usize, Ordering::Relaxed);
             } else {
                 let errno = res.saturating_neg();
                 let mut state = self.state.lock();
                 if is_transient_sendmsg_errno(errno) {
                     state.transient_failed_indices.push(idx);
-                } else if state.first_permanent_errno.is_none() {
-                    state.first_permanent_errno = Some(errno);
+                } else {
+                    state.permanent_failed_indices.push(idx);
+                    if state.first_permanent_errno.is_none() {
+                        state.first_permanent_errno = Some(errno);
+                    }
                 }
             }
             if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                 let mut state = self.state.lock();
                 if let Some(tx) = state.tx.take() {
                     let outcome = BatchOutcome {
+                        packets_sent: self.packets_sent.load(Ordering::Relaxed),
                         bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
                         transient_failed_indices: std::mem::take(
                             &mut state.transient_failed_indices,
+                        ),
+                        permanent_failed_indices: std::mem::take(
+                            &mut state.permanent_failed_indices,
                         ),
                         first_permanent_errno: state.first_permanent_errno,
                     };
@@ -536,42 +571,52 @@ mod imp {
     }
 
     /// Sends a batch of UDP datagrams using the `io_uring` `IORING_OP_SENDMSG` engine when
-    /// enabled for this instance and batch size >= 2, retrying only any unsent datagrams via `sendmmsg(2)`.
+    /// enabled for this instance and batch size >= 2, retrying only transient failures via
+    /// `sendmmsg(2)` and reporting exact partial progress for accounting and fallback retries.
     pub async fn send_udp_batch_owned_with(
         socket: &Arc<UdpSocket>,
         packets: &[(SocketAddr, Bytes)],
         use_io_uring: bool,
-    ) -> io::Result<usize> {
+    ) -> OwnedBatchSendOutcome {
         if use_io_uring
             && packets.len() >= 2
             && let Some(Some(engine)) = ENGINE.get()
             && let Ok(outcome) = engine.send_batch(socket, packets).await
         {
-            if outcome.transient_failed_indices.is_empty() {
-                if outcome.bytes_sent == 0
-                    && let Some(errno) = outcome.first_permanent_errno
-                {
-                    return Err(io::Error::from_raw_os_error(errno));
+            let mut packets_sent = outcome.packets_sent;
+            let mut bytes_sent = outcome.bytes_sent;
+            let mut failed_indices = outcome.permanent_failed_indices;
+            let mut error = outcome
+                .first_permanent_errno
+                .map(io::Error::from_raw_os_error);
+
+            if !outcome.transient_failed_indices.is_empty() {
+                let mut retry_indices = Vec::with_capacity(outcome.transient_failed_indices.len());
+                let mut retry_slices = Vec::with_capacity(outcome.transient_failed_indices.len());
+                for idx in outcome.transient_failed_indices {
+                    if let Some((addr, payload)) = packets.get(idx) {
+                        retry_indices.push(idx);
+                        retry_slices.push((*addr, payload.as_ref()));
+                    }
                 }
-                return Ok(outcome.bytes_sent);
-            }
-            let retry_slices: Vec<(SocketAddr, &[u8])> = outcome
-                .transient_failed_indices
-                .into_iter()
-                .filter_map(|i| packets.get(i).map(|(a, b)| (*a, b.as_ref())))
-                .collect();
-            if retry_slices.is_empty() {
-                if outcome.bytes_sent == 0
-                    && let Some(errno) = outcome.first_permanent_errno
-                {
-                    return Err(io::Error::from_raw_os_error(errno));
+                if !retry_slices.is_empty() {
+                    let retry =
+                        crate::net::udp_batch::send_batch_partial(socket, &retry_slices).await;
+                    packets_sent += retry.packets_sent;
+                    bytes_sent += retry.bytes_sent;
+                    if let Some(retry_err) = retry.error {
+                        failed_indices.extend_from_slice(&retry_indices[retry.packets_sent..]);
+                        if error.is_none() {
+                            error = Some(retry_err);
+                        }
+                    }
                 }
-                return Ok(outcome.bytes_sent);
             }
-            return match crate::net::udp_batch::send_batch(socket, &retry_slices).await {
-                Ok(retried) => Ok(outcome.bytes_sent + retried),
-                Err(_) if outcome.bytes_sent > 0 => Ok(outcome.bytes_sent),
-                Err(err) => Err(err),
+            return OwnedBatchSendOutcome {
+                packets_sent,
+                bytes_sent,
+                failed_indices,
+                error,
             };
         }
         send_owned_via_udp_batch(socket, packets).await
@@ -582,9 +627,8 @@ mod imp {
 mod imp {
     #[cfg(feature = "monitor")]
     use super::IoUringStats;
-    use super::send_owned_via_udp_batch;
+    use super::{OwnedBatchSendOutcome, send_owned_via_udp_batch};
     use bytes::Bytes;
-    use std::io;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use tokio::net::UdpSocket;
@@ -604,7 +648,7 @@ mod imp {
         socket: &Arc<UdpSocket>,
         packets: &[(SocketAddr, Bytes)],
         _use_io_uring: bool,
-    ) -> io::Result<usize> {
+    ) -> OwnedBatchSendOutcome {
         send_owned_via_udp_batch(socket, packets).await
     }
 }
@@ -627,7 +671,7 @@ pub async fn send_udp_batch_owned_with(
     socket: &Arc<UdpSocket>,
     packets: &[(SocketAddr, Bytes)],
     use_io_uring: bool,
-) -> io::Result<usize> {
+) -> OwnedBatchSendOutcome {
     imp::send_udp_batch_owned_with(socket, packets, use_io_uring).await
 }
 
@@ -646,10 +690,11 @@ mod tests {
             .map(|i| (recv_addr, Bytes::from(vec![0x40 + i; 32])))
             .collect();
 
-        let sent = send_udp_batch_owned_with(&sender, &packets, enabled)
-            .await
-            .unwrap();
-        assert_eq!(sent, 8 * 32);
+        let outcome = send_udp_batch_owned_with(&sender, &packets, enabled).await;
+        assert!(outcome.error.is_none());
+        assert!(outcome.failed_indices.is_empty());
+        assert_eq!(outcome.packets_sent, 8);
+        assert_eq!(outcome.bytes_sent, 8 * 32);
 
         let mut buf = [0u8; 64];
         let mut received = 0usize;

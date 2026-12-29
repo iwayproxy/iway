@@ -146,13 +146,15 @@ pub struct StatusPayload {
 pub struct ServerMetrics {
     pub(super) instance_id: u64,
     detailed_tracking: AtomicBool,
-    started_at: Instant,
     pub(super) started_coarse_ns: u64,
     uptime_offset_secs: AtomicU64,
     wall_clock_anchor_unix_secs: AtomicU64,
     wall_clock_anchor_coarse_ns: AtomicU64,
     worker_threads: AtomicUsize,
     next_conn_id: crate::common::CachePadded<AtomicU64>,
+    conn_id_gen: AtomicU64,
+    #[cfg(feature = "monitor")]
+    conn_id_floor: AtomicU64,
     next_event_id: AtomicU64,
     servers: RwLock<BTreeMap<String, ServerStateInfo>>,
     servers_count: AtomicUsize,
@@ -199,13 +201,15 @@ impl ServerMetrics {
         Self {
             instance_id: NEXT_METRICS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             detailed_tracking: AtomicBool::new(true),
-            started_at: now,
             started_coarse_ns,
             uptime_offset_secs: AtomicU64::new(0),
             wall_clock_anchor_unix_secs: AtomicU64::new(started_unix_secs),
             wall_clock_anchor_coarse_ns: AtomicU64::new(started_coarse_ns),
             worker_threads: AtomicUsize::new(default_workers),
             next_conn_id: crate::common::CachePadded::new(AtomicU64::new(1)),
+            conn_id_gen: AtomicU64::new(1),
+            #[cfg(feature = "monitor")]
+            conn_id_floor: AtomicU64::new(0),
             next_event_id: AtomicU64::new(1),
             servers: RwLock::new(BTreeMap::new()),
             servers_count: AtomicUsize::new(0),
@@ -256,6 +260,19 @@ impl ServerMetrics {
     #[inline(always)]
     pub fn detailed_tracking_enabled(&self) -> bool {
         self.detailed_tracking.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "monitor")]
+    pub(super) fn advance_next_conn_id(&self, min_next: u64) {
+        if min_next > 0 {
+            self.next_conn_id.fetch_max(min_next, Ordering::Relaxed);
+            // Bump `conn_id_gen` whenever the imported floor rises, even if `next_conn_id` was
+            // already >= `min_next` due to an earlier worker thread reserving a 64-ID TLS stride
+            // containing unissued IDs below `min_next`.
+            if self.conn_id_floor.fetch_max(min_next, Ordering::Relaxed) < min_next {
+                self.conn_id_gen.fetch_add(1, Ordering::Release);
+            }
+        }
     }
 
     #[inline(always)]

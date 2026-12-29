@@ -668,7 +668,7 @@ impl Drop for OutgoingConnGuard {
                     bytes_tx: owned.bytes_tx.into_inner(),
                     bytes_rx: owned.bytes_rx.into_inner(),
                     duration_ms: coarse_elapsed_ms(owned.started_coarse_ns, now_ns),
-                    closed_uptime_secs: coarse_elapsed_secs(metrics.started_coarse_ns, now_ns),
+                    closed_uptime_secs: metrics.uptime_secs_at(now_ns),
                 }
             }
             Err(shared) => {
@@ -700,7 +700,7 @@ impl Drop for OutgoingConnGuard {
                     bytes_tx: shared.bytes_tx.load(Ordering::Relaxed),
                     bytes_rx: shared.bytes_rx.load(Ordering::Relaxed),
                     duration_ms: coarse_elapsed_ms(shared.started_coarse_ns, now_ns),
-                    closed_uptime_secs: coarse_elapsed_secs(metrics.started_coarse_ns, now_ns),
+                    closed_uptime_secs: metrics.uptime_secs_at(now_ns),
                 }
             }
         };
@@ -792,6 +792,7 @@ const CONN_ID_BATCH_STRIDE: u64 = 64;
 #[derive(Clone, Copy)]
 struct TlsConnIdBatch {
     instance_id: u64,
+    id_gen: u64,
     next: u64,
     end: u64,
 }
@@ -800,6 +801,7 @@ thread_local! {
     static TLS_CONN_ID_BATCH: std::cell::Cell<TlsConnIdBatch> = const {
         std::cell::Cell::new(TlsConnIdBatch {
             instance_id: 0,
+            id_gen: 0,
             next: 0,
             end: 0,
         })
@@ -812,15 +814,20 @@ impl ServerMetrics {
     #[inline]
     fn alloc_conn_id(&self) -> u64 {
         let instance_id = self.instance_id;
+        let cur_gen = self.conn_id_gen.load(Ordering::Acquire);
         TLS_CONN_ID_BATCH
             .try_with(|cell| {
                 let mut batch = cell.get();
-                if batch.instance_id != instance_id || batch.next >= batch.end {
+                if batch.instance_id != instance_id
+                    || batch.id_gen != cur_gen
+                    || batch.next >= batch.end
+                {
                     let base = self
                         .next_conn_id
                         .fetch_add(CONN_ID_BATCH_STRIDE, Ordering::Relaxed);
                     batch = TlsConnIdBatch {
                         instance_id,
+                        id_gen: cur_gen,
                         next: base + 1,
                         end: base + CONN_ID_BATCH_STRIDE,
                     };

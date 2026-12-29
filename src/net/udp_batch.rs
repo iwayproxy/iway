@@ -702,19 +702,6 @@ pub async fn send_batch_partial<P: AsRef<[u8]>>(
     }
 }
 
-/// Async helper that sends a batch of datagrams, waiting for socket writability only
-/// if the kernel send buffer is momentarily full.
-pub async fn send_batch<P: AsRef<[u8]>>(
-    socket: &UdpSocket,
-    packets: &[(SocketAddr, P)],
-) -> std::io::Result<usize> {
-    let outcome = send_batch_partial(socket, packets).await;
-    match outcome.error {
-        None => Ok(outcome.bytes_sent),
-        Some(err) => Err(err),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,8 +718,10 @@ mod tests {
             (recv_addr, b"pkt-two"),
             (recv_addr, b"pkt-three"),
         ];
-        let sent_bytes = send_batch(&sender, &packets).await.unwrap();
-        assert_eq!(sent_bytes, 7 + 7 + 9);
+        let outcome = send_batch_partial(&sender, &packets).await;
+        assert!(outcome.error.is_none());
+        assert_eq!(outcome.packets_sent, 3);
+        assert_eq!(outcome.bytes_sent, 7 + 7 + 9);
 
         let mut got = Vec::new();
         while got.len() < 3 {
@@ -758,6 +747,31 @@ mod tests {
                 b"pkt-three".to_vec()
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn send_batch_partial_reports_exact_prefix_on_mid_batch_error() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let recv_addr = receiver.local_addr().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let invalid_v6_on_v4: SocketAddr = "[::1]:9".parse().unwrap();
+
+        let packets: Vec<(SocketAddr, &[u8])> = vec![
+            (recv_addr, b"pkt-one"),
+            (invalid_v6_on_v4, b"pkt-bad"),
+            (recv_addr, b"pkt-three"),
+        ];
+        let outcome = send_batch_partial(&sender, &packets).await;
+        assert_eq!(outcome.packets_sent, 1);
+        assert_eq!(outcome.bytes_sent, 7);
+        assert!(outcome.error.is_some());
+
+        let mut buf = [0u8; 32];
+        let (n, _) = timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"pkt-one");
     }
 
     #[cfg(not(target_os = "linux"))]

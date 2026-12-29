@@ -13,6 +13,7 @@ pub const QUIC_GEN_ENV: &str = "IWAY_QUIC_GEN";
 pub const QUIC_UPGRADE_ENV: &str = "IWAY_QUIC_UPGRADE";
 pub const QUIC_OLD_SHARDS_ENV: &str = "IWAY_QUIC_OLD_SHARDS";
 pub const EXE_PATH_ENV: &str = "IWAY_EXE_PATH";
+pub const SUPERVISOR_METRICS_IPC_ENV: &str = "IWAY_SUPERVISOR_METRICS_IPC";
 
 /// Returns `true` when this process is running as a worker spawned by the iWay supervisor.
 pub fn is_supervised_worker() -> bool {
@@ -36,7 +37,7 @@ pub fn worker_quic_generation_from_env() -> (u8, bool) {
 mod unix_imp {
     use super::{
         EXE_PATH_ENV, QUIC_GEN_ENV, QUIC_OLD_SHARDS_ENV, QUIC_UPGRADE_ENV, SUPERVISED_MODE_ENV,
-        SUPERVISOR_FD_ENV,
+        SUPERVISOR_FD_ENV, SUPERVISOR_METRICS_IPC_ENV,
     };
     use crate::updater::{UpgradeHandoffFn, cleanup_stale_update_files, rollback_executable};
     use anyhow::{Context, Result, anyhow, bail};
@@ -61,7 +62,7 @@ mod unix_imp {
         pid: u32,
         child: Child,
         ipc_reader: Option<BufReader<StdUnixStream>>,
-        partial_line: String,
+        partial_line: Vec<u8>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,9 +75,10 @@ mod unix_imp {
     static SUPERVISOR_FD_ADOPTED: AtomicBool = AtomicBool::new(false);
 
     #[inline]
-    unsafe fn errno_ptr() -> *mut libc::c_int {
+    fn errno_ptr() -> *mut libc::c_int {
         #[cfg(target_os = "linux")]
         {
+            // SAFETY: `__errno_location` returns the valid thread-local `errno` pointer.
             unsafe { libc::__errno_location() }
         }
         #[cfg(any(
@@ -86,10 +88,12 @@ mod unix_imp {
             target_os = "dragonfly"
         ))]
         {
+            // SAFETY: `__error` returns the valid thread-local `errno` pointer.
             unsafe { libc::__error() }
         }
         #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
         {
+            // SAFETY: `__errno` returns the valid thread-local `errno` pointer.
             unsafe { libc::__errno() }
         }
     }
@@ -286,6 +290,7 @@ mod unix_imp {
             cmd.env_remove(QUIC_UPGRADE_ENV);
             cmd.env_remove(QUIC_OLD_SHARDS_ENV);
         }
+        cmd.env(SUPERVISOR_METRICS_IPC_ENV, "1");
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
@@ -427,30 +432,39 @@ mod unix_imp {
         };
         let mut active = active;
         loop {
-            match reader.read_line(&mut worker.partial_line) {
+            match reader.read_until(b'\n', &mut worker.partial_line) {
                 Ok(0) => {
                     worker.ipc_reader = None;
                     worker.partial_line.clear();
                     break;
                 }
                 Ok(_) => {
-                    if !worker.partial_line.ends_with('\n') {
+                    if !worker.partial_line.ends_with(b"\n") {
                         if worker.partial_line.len() > MAX_METRICS_IPC_LINE_BYTES {
                             worker.partial_line.clear();
                             worker.ipc_reader = None;
                         }
                         break;
                     }
-                    let trimmed = worker.partial_line.trim();
-                    if trimmed.starts_with("METRICS_DELTA ")
-                        && trimmed.len() <= MAX_METRICS_IPC_LINE_BYTES
-                        && let Some(act) = active.as_deref_mut()
+                    if worker.partial_line.len() <= MAX_METRICS_IPC_LINE_BYTES
+                        && let Ok(line) = std::str::from_utf8(&worker.partial_line)
                     {
-                        let _ = act.send_line(trimmed);
+                        let trimmed = line.trim();
+                        if trimmed.starts_with("METRICS_DELTA ")
+                            && let Some(act) = active.as_deref_mut()
+                        {
+                            let _ = act.send_line(trimmed);
+                        }
                     }
                     worker.partial_line.clear();
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if worker.partial_line.len() > MAX_METRICS_IPC_LINE_BYTES {
+                        worker.partial_line.clear();
+                        worker.ipc_reader = None;
+                    }
+                    break;
+                }
                 Err(_) => {
                     worker.ipc_reader = None;
                     worker.partial_line.clear();
@@ -772,7 +786,7 @@ mod unix_imp {
                                                 pid: old_pid,
                                                 child: old.child,
                                                 ipc_reader: old_reader,
-                                                partial_line: String::new(),
+                                                partial_line: Vec::new(),
                                             });
                                             pending_solo_notify = true;
                                             if pending_sighup {
@@ -848,6 +862,7 @@ mod unix_imp {
         writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
         pending_reply: Arc<Mutex<Option<oneshot::Sender<Result<()>>>>>,
         metrics_state: Arc<parking_lot::Mutex<MetricsBridgeState>>,
+        metrics_ipc_supported: bool,
         drain_rx: Option<oneshot::Receiver<()>>,
         solo_rx: Option<tokio::sync::mpsc::Receiver<()>>,
     }
@@ -880,10 +895,13 @@ mod unix_imp {
             // our parent supervisor and adopted at most once via `SUPERVISOR_FD_ADOPTED`.
             let owned = unsafe { OwnedFd::from_raw_fd(fd) };
             let std_stream = StdUnixStream::from(owned);
-            Self::from_std_stream(std_stream).map(Some)
+            let metrics_ipc_supported = std::env::var(SUPERVISOR_METRICS_IPC_ENV)
+                .ok()
+                .is_some_and(|v| v.trim() == "1");
+            Self::from_std_stream(std_stream, metrics_ipc_supported).map(Some)
         }
 
-        fn from_std_stream(std_stream: StdUnixStream) -> Result<Self> {
+        fn from_std_stream(std_stream: StdUnixStream, metrics_ipc_supported: bool) -> Result<Self> {
             set_nonblocking(std_stream.as_raw_fd())?;
             let tokio_stream = TokioUnixStream::from_std(std_stream)
                 .context("Failed to register supervisor IPC socket with Tokio")?;
@@ -969,6 +987,7 @@ mod unix_imp {
                 writer: Arc::new(Mutex::new(write_half)),
                 pending_reply,
                 metrics_state,
+                metrics_ipc_supported,
                 drain_rx: Some(drain_rx),
                 solo_rx: Some(solo_rx),
             })
@@ -1001,6 +1020,7 @@ mod unix_imp {
             let writer = Arc::clone(&self.writer);
             let pending = Arc::clone(&self.pending_reply);
             let metrics_state = Arc::clone(&self.metrics_state);
+            let metrics_ipc_supported = self.metrics_ipc_supported;
             Arc::new(move |_exe_path, backup_path| {
                 let writer = Arc::clone(&writer);
                 let pending = Arc::clone(&pending);
@@ -1014,10 +1034,11 @@ mod unix_imp {
                         }
                         *slot = Some(tx);
                     }
-                    // Export in-memory Monitor metrics seed and initialize `DrainDeltaTracker`
-                    // anchored at the exact same counter baseline before triggering `UPGRADE`.
-                    // Older (`<= v4.11.0`) parent supervisors ignore `METRICS_SEED` harmlessly.
-                    let seed_line = {
+                    // Only emit `METRICS_SEED` when the parent supervisor advertised metrics IPC
+                    // support (`IWAY_SUPERVISOR_METRICS_IPC=1`). Older (`<= v4.11.0`) supervisors
+                    // poll without checking `BufReader::buffer().is_empty()`, so pipelining
+                    // `METRICS_SEED` ahead of `UPGRADE` would strand `UPGRADE` in userspace.
+                    let seed_line = if metrics_ipc_supported {
                         let metrics = metrics_state.lock().metrics.as_ref().map(Arc::clone);
                         metrics.and_then(|m| {
                             let (seed, tracker) = m.export_handoff();
@@ -1027,6 +1048,8 @@ mod unix_imp {
                                 .filter(|s| s.len() + 14 <= MAX_METRICS_IPC_LINE_BYTES)
                                 .map(|json| format!("METRICS_SEED {json}\n"))
                         })
+                    } else {
+                        None
                     };
                     // Keep sending the backup path argument for backward compatibility with
                     // long-lived `<= v4.7.3` parent supervisors (which never restart during
@@ -1082,6 +1105,9 @@ mod unix_imp {
             metrics: Arc<crate::metrics::ServerMetrics>,
             stop: tokio_util::sync::CancellationToken,
         ) {
+            if !self.metrics_ipc_supported {
+                return;
+            }
             let mut tracker = self
                 .metrics_state
                 .lock()
@@ -1153,7 +1179,7 @@ mod unix_imp {
             let mut parent_reader = tokio::io::BufReader::new(parent_read_half);
 
             let child_stream = StdUnixStream::from(child_fd);
-            let bridge = WorkerSupervisorBridge::from_std_stream(child_stream).unwrap();
+            let bridge = WorkerSupervisorBridge::from_std_stream(child_stream, false).unwrap();
             let handoff = bridge.handoff_callback();
 
             // 1. Worker sends READY\n.
@@ -1238,12 +1264,14 @@ mod unix_imp {
             old_metrics.tuic.bytes_tx.add(1024);
             old_metrics.tuic.bytes_rx.add(2048);
             let old_bridge =
-                WorkerSupervisorBridge::from_std_stream(StdUnixStream::from(old_child_fd)).unwrap();
+                WorkerSupervisorBridge::from_std_stream(StdUnixStream::from(old_child_fd), true)
+                    .unwrap();
             old_bridge.attach_metrics(Arc::clone(&old_metrics));
 
             let new_metrics = Arc::new(crate::metrics::ServerMetrics::new());
             let new_bridge =
-                WorkerSupervisorBridge::from_std_stream(StdUnixStream::from(new_child_fd)).unwrap();
+                WorkerSupervisorBridge::from_std_stream(StdUnixStream::from(new_child_fd), true)
+                    .unwrap();
             new_bridge.attach_metrics(Arc::clone(&new_metrics));
 
             // 1. Old worker initiates upgrade -> sends METRICS_SEED then UPGRADE.
@@ -1316,6 +1344,126 @@ mod unix_imp {
             })
             .await
             .expect("new worker should reflect exact seed + drain delta totals");
+        }
+
+        #[tokio::test]
+        async fn legacy_supervisor_bridge_skips_metrics_seed_and_drain_deltas() {
+            let (parent_stream, child_fd) = create_ipc_socketpair().unwrap();
+            set_nonblocking(parent_stream.as_raw_fd()).unwrap();
+            let (p_read, mut p_write) = TokioUnixStream::from_std(parent_stream)
+                .unwrap()
+                .into_split();
+            let mut p_reader = tokio::io::BufReader::new(p_read);
+
+            let metrics = Arc::new(crate::metrics::ServerMetrics::new());
+            metrics.tuic.bytes_rx.add(4096);
+            let bridge =
+                WorkerSupervisorBridge::from_std_stream(StdUnixStream::from(child_fd), false)
+                    .unwrap();
+            bridge.attach_metrics(Arc::clone(&metrics));
+
+            let handoff = bridge.handoff_callback();
+            let upg_task = tokio::spawn(async move {
+                handoff(PathBuf::from("/tmp/iway"), PathBuf::from("/tmp/.iway.bak")).await
+            });
+
+            // First and only line sent to an older (`<= v4.11.0`) supervisor must be `UPGRADE ...`
+            // so `UPGRADE` can never be stranded behind `METRICS_SEED` in the old `BufReader`.
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), p_reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                line.starts_with("UPGRADE "),
+                "expected UPGRADE directly without METRICS_SEED, got: {line:?}"
+            );
+
+            p_write.write_all(b"DRAIN\n").await.unwrap();
+            p_write.flush().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), upg_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+
+            // `run_drain_telemetry_loop` must return immediately without writing `METRICS_DELTA`.
+            let stop = tokio_util::sync::CancellationToken::new();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                bridge.run_drain_telemetry_loop(metrics, stop),
+            )
+            .await
+            .expect("legacy supervisor bridge should skip drain telemetry loop immediately");
+        }
+
+        #[test]
+        fn sync_bufreader_and_nonblocking_drain_pump_handle_pipelined_and_split_utf8() {
+            // 1. Verify sync `BufReader<StdUnixStream>` detects pipelined `UPGRADE` after
+            //    `METRICS_SEED` via `!reader.buffer().is_empty()`.
+            let (parent_stream, child_fd) = create_ipc_socketpair().unwrap();
+            let mut child_writer = StdUnixStream::from(child_fd);
+            child_writer
+                .write_all(b"METRICS_SEED {\"ok\":true}\nUPGRADE /tmp/.iway.bak\n")
+                .unwrap();
+            child_writer.flush().unwrap();
+
+            let mut reader = BufReader::new(parent_stream);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            assert_eq!(first.trim(), "METRICS_SEED {\"ok\":true}");
+            assert!(
+                !reader.buffer().is_empty(),
+                "second pipelined line should sit in BufReader's userspace buffer"
+            );
+            let mut second = String::new();
+            reader.read_line(&mut second).unwrap();
+            assert_eq!(second.trim(), "UPGRADE /tmp/.iway.bak");
+
+            // 2. Verify `pump_draining_worker_ipc` handles a `METRICS_DELTA` line containing
+            //    multi-byte UTF-8 split mid-codepoint across `WouldBlock`.
+            let (drain_parent, drain_child_fd) = create_ipc_socketpair().unwrap();
+            set_nonblocking(drain_parent.as_raw_fd()).unwrap();
+            let mut drain_writer = StdUnixStream::from(drain_child_fd);
+
+            let (active_parent, active_child_fd) = create_ipc_socketpair().unwrap();
+            let mut active_child_reader = BufReader::new(StdUnixStream::from(active_child_fd));
+            let active_writer = active_parent.try_clone().unwrap();
+            let mut active = ManagedWorker {
+                child: Command::new("true").spawn().unwrap(),
+                ipc_reader: BufReader::new(active_parent),
+                ipc_writer: active_writer,
+            };
+            let mut draining = DrainingWorker {
+                pid: 9999,
+                child: Command::new("true").spawn().unwrap(),
+                ipc_reader: Some(BufReader::new(drain_parent)),
+                partial_line: Vec::new(),
+            };
+
+            // '中' is 3 UTF-8 bytes `[0xE4, 0xB8, 0xAD]`; split right after the first byte.
+            let full_line = "METRICS_DELTA {\"detail\":\"中文连接\"}\n".as_bytes();
+            let split_at = full_line
+                .iter()
+                .position(|&b| b == 0xE4)
+                .expect("UTF-8 lead byte")
+                + 1;
+            drain_writer.write_all(&full_line[..split_at]).unwrap();
+            drain_writer.flush().unwrap();
+            pump_draining_worker_ipc(&mut draining, Some(&mut active));
+            assert_eq!(draining.partial_line.len(), split_at);
+
+            drain_writer.write_all(&full_line[split_at..]).unwrap();
+            drain_writer.flush().unwrap();
+            pump_draining_worker_ipc(&mut draining, Some(&mut active));
+            assert!(draining.partial_line.is_empty());
+
+            let mut forwarded = String::new();
+            active_child_reader.read_line(&mut forwarded).unwrap();
+            assert_eq!(forwarded, "METRICS_DELTA {\"detail\":\"中文连接\"}\n");
+
+            let _ = active.child.wait();
+            let _ = draining.child.wait();
         }
     }
 }

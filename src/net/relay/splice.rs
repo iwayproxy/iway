@@ -17,8 +17,6 @@ mod splice_imp {
     const PIPE_POOL_MAX_PER_THREAD: usize = 16;
     const SPLICE_COOP_BUDGET: u8 = 32;
     const MAX_CONSECUTIVE_NON_DATA_RECORDS: u8 = 64;
-    const SOL_TLS: libc::c_int = 282;
-    const TLS_GET_RECORD_TYPE: libc::c_int = 1;
     const TLS_RECORD_TYPE_ALERT: u8 = 21;
     const TLS_RECORD_TYPE_HANDSHAKE: u8 = 22;
     const TLS_RECORD_TYPE_DATA: u8 = 23;
@@ -80,8 +78,8 @@ mod splice_imp {
         unsafe {
             let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
             while !cmsg.is_null() {
-                if (*cmsg).cmsg_level == SOL_TLS
-                    && (*cmsg).cmsg_type == TLS_GET_RECORD_TYPE
+                if (*cmsg).cmsg_level == libc::SOL_TLS
+                    && (*cmsg).cmsg_type == libc::TLS_GET_RECORD_TYPE
                     && ((*cmsg).cmsg_len as usize) >= (libc::CMSG_LEN(1) as usize)
                 {
                     record_type = Some(*libc::CMSG_DATA(cmsg));
@@ -881,5 +879,15 @@ mod tests {
         relay_task.await.unwrap().unwrap();
         assert_eq!(received.len(), expected_total);
         assert!(received.iter().all(|&b| b == 0xA5));
+    }
+
+    #[test]
+    fn ktls_libc_record_type_constants_match_linux_uapi() {
+        assert_eq!(libc::SOL_TLS, 282);
+        assert_eq!(libc::TLS_SET_RECORD_TYPE, 1);
+        assert_eq!(libc::TLS_GET_RECORD_TYPE, 2);
+        assert_eq!(libc::TCP_ULP, 31);
+        assert_eq!(libc::TLS_TX, 1);
+        assert_eq!(libc::TLS_RX, 2);
     }
 }

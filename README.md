@@ -93,6 +93,7 @@ src/
 │   ├── mod.rs                   # ServerMetrics facade and snapshots
 │   ├── clients.rs               # Per-client profiles (MRU TLS cache) & recent event ring
 │   ├── connections.rs           # Active & deferred-format recent closed connection tracking
+│   ├── handoff.rs               # Rolling-upgrade in-memory metrics handoff & drain telemetry
 │   ├── history.rs               # Multi-tier throughput ring buffers
 │   ├── process.rs               # Process RSS & open-FD sampling (coarse-clock cached)
 │   ├── protocol.rs              # Per-protocol counters & RAII active-count guards

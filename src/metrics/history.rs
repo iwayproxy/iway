@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+#[cfg(feature = "monitor")]
+use serde::Deserialize;
+use serde::Serialize;
 
 pub const HISTORY_CAPACITY: usize = 900;
 pub const HISTORY_10S_CAPACITY: usize = 360;
@@ -74,6 +76,7 @@ pub struct HistoryPayload {
     pub points: Vec<HistoryPoint>,
 }
 
+#[cfg(feature = "monitor")]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct RollupBucketSnapshot {
     pub bucket_id: u64,
@@ -100,6 +103,7 @@ struct RollupBucket {
     max_udp_sessions: usize,
 }
 
+#[cfg(feature = "monitor")]
 impl From<RollupBucket> for RollupBucketSnapshot {
     fn from(b: RollupBucket) -> Self {
         Self {
@@ -116,6 +120,7 @@ impl From<RollupBucket> for RollupBucketSnapshot {
     }
 }
 
+#[cfg(feature = "monitor")]
 impl From<RollupBucketSnapshot> for RollupBucket {
     fn from(b: RollupBucketSnapshot) -> Self {
         Self {
