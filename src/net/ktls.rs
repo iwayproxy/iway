@@ -497,7 +497,7 @@ mod imp {
         let ok = *PROBED.get_or_init(probe_kernel_ktls);
         if ok {
             info!(
-                "[kTLS] Enabled: Linux kernel TLS 1.3 offload active (SOL_TLS TX+RX + zero-copy splice)"
+                "[kTLS] Enabled: Linux kernel TLS 1.3 offload active (SOL_TLS TX+RX + zero-copy splice; note: without a hardware kTLS NIC this runs kernel software tls_sw, which is typically slower with higher jitter than userspace FastTlsStream)"
             );
         } else {
             info!(
@@ -577,6 +577,16 @@ mod imp {
             .context("Failed to configure Linux kTLS TLS_TX")?;
         set_tls_direction(fd, libc::TLS_RX, &rx_info)
             .context("Failed to configure Linux kTLS TLS_RX")?;
+        // Cap unsent kernel TCP write-queue depth to 128 KiB so `tls_sw` cannot accumulate
+        // multi-megabyte unsent encrypted TLS records (cuts loaded WAN jitter without limiting
+        // in-flight BDP/cwnd).
+        let notsent_lowat: libc::c_int = 128 * 1024;
+        let _ = crate::net::util::setsockopt_val(
+            fd,
+            libc::SOL_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            &notsent_lowat,
+        );
 
         #[cfg(feature = "monitor")]
         KTLS_OFFLOADED_CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

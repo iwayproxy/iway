@@ -11,10 +11,14 @@ mod splice_imp {
     use tokio::io::{AsyncWriteExt, Interest};
 
     const SPLICE_COUNTER_FLUSH_BYTES: u64 = 256 * 1024;
-    const PIPE_MIN_FREE_BYTES: usize = 32 * 1024;
+    const PIPE_MIN_FREE_BYTES: usize = 16 * 1024;
     const PIPE_DEFAULT_CAP_BYTES: usize = 64 * 1024;
-    const PIPE_TARGET_SIZES: [libc::c_int; 2] = [256 * 1024, 128 * 1024];
+    const PIPE_TARGET_SIZES: [libc::c_int; 2] = [128 * 1024, 64 * 1024];
     const PIPE_POOL_MAX_PER_THREAD: usize = 16;
+    const KTLS_RECORD_BYTES: usize = 16 * 1024;
+    const KTLS_TX_MAX_SPLICE_BYTES: usize = 64 * 1024;
+    const KTLS_RX_COALESCE_BYTES: usize = 64 * 1024;
+    const BACKPRESSURED_PIPE_HIGH_WATER: usize = 64 * 1024;
     const SPLICE_COOP_BUDGET: u8 = 32;
     const MAX_CONSECUTIVE_NON_DATA_RECORDS: u8 = 64;
     const TLS_RECORD_TYPE_ALERT: u8 = 21;
@@ -29,7 +33,7 @@ mod splice_imp {
 
     /// Cached upper bound for `F_SETPIPE_SZ` learned on `EPERM` so restricted containers do
     /// not repeat failed `fcntl` syscalls on every pipe allocation.
-    static MAX_ALLOWED_PIPE_SZ: AtomicUsize = AtomicUsize::new(256 * 1024);
+    static MAX_ALLOWED_PIPE_SZ: AtomicUsize = AtomicUsize::new(128 * 1024);
 
     thread_local! {
         static SPLICE_PIPE_POOL: std::cell::RefCell<Vec<KernelPipe>> =
@@ -452,6 +456,7 @@ mod splice_imp {
         let mut coop_steps: u8 = 0;
         let mut consecutive_non_data: u8 = 0;
         let mut consecutive_full_ktls_reads: u8 = 0;
+        let mut just_woke_from_idle = true;
         let mut pending_splice_bytes: u64 = 0;
 
         let flush_splice_bytes = |pending: &mut u64| {
@@ -466,20 +471,29 @@ mod splice_imp {
 
         loop {
             // 1. Pull available bytes from `reader` into the kernel pipe.
-            //    - When `writer` is NOT backpressured, break after the first successful splice
-            //      and drain immediately to `writer` (2 syscalls/burst instead of 5).
-            //    - When `writer` IS backpressured on WAN ACKs, keep filling the 256 KiB pipe
-            //      so upstream `rwnd` stays open and kTLS TX packs full 16 KiB TLS records.
+            //    - When `writer` is NOT backpressured, drain promptly (coalescing only
+            //      immediately-ready bulk fragments up to 16 KiB on kTLS TX downloads or 64 KiB
+            //      on kTLS RX uploads so `tls_sw` packs full 16 KiB TLS records without delaying
+            //      single interactive frames).
+            //    - When `writer` IS backpressured on WAN ACKs, cap pre-buffering at 64 KiB
+            //      (4 full 16 KiB TLS records) to avoid pipe bufferbloat and jitter.
+            let read_high_water = if write_blocked {
+                pipe_cap.min(BACKPRESSURED_PIPE_HIGH_WATER)
+            } else {
+                pipe_cap
+            };
             if !eof && !defer_probe && !read_blocked && !pipe_read_stalled {
                 let r_sock = reader.as_ref();
-                while buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= pipe_cap {
-                    let base_pull = pipe_cap.saturating_sub(buffered).max(16 * 1024);
+                while buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= read_high_water {
+                    let base_pull = read_high_water
+                        .saturating_sub(buffered)
+                        .max(KTLS_RECORD_BYTES);
                     let max_pull = user_pace.map_or(base_pull, |u| u.max_paced_chunk(base_pull));
                     // Only call `r_sock.try_io(Interest::READABLE, ...)` when the pipe is empty
                     // (`buffered == 0`). When `buffered > 0`, Linux pipe page slots can be full
-                    // from many small TCP packets while `buffered < pipe_cap - 32 KiB`; passing
-                    // that `EAGAIN` through `try_io` would falsely clear `r_sock`'s `EPOLLET`
-                    // READABLE readiness bit and deadlock after the pipe drains.
+                    // from many small TCP packets while `buffered < read_high_water - 16 KiB`;
+                    // passing that `EAGAIN` through `try_io` would falsely clear `r_sock`'s
+                    // `EPOLLET` READABLE readiness bit and deadlock after the pipe drains.
                     let splice_res = if buffered == 0 {
                         r_sock.try_io(Interest::READABLE, || {
                             splice_nonblocking(
@@ -504,19 +518,34 @@ mod splice_imp {
                         }
                         Ok(n) => {
                             consecutive_non_data = 0;
+                            let was_idle = just_woke_from_idle;
+                            just_woke_from_idle = false;
                             buffered += n;
                             pipe.is_empty = false;
                             progress.store(true, Ordering::Relaxed);
                             if !write_blocked {
-                                // On Linux kTLS uploads (`!send_ktls_close_notify`), `tls_sw_splice_read`
-                                // yields at most 16 KiB (one TLS record) per syscall. After >= 2
-                                // consecutive full 16 KiB records, coalesce up to 128 KiB in the pipe
-                                // before draining so upstream receives large TSO bursts with fewer
-                                // syscalls, while single/small interactive frames drain immediately.
-                                if !send_ktls_close_notify && n == 16 * 1024 {
+                                if send_ktls_close_notify {
+                                    // Download into kTLS TX: when streaming bulk chunks (either
+                                    // already active or a multi-MSS read >= 2800 B), pull any
+                                    // immediately-queued upstream bytes up to 16 KiB so `tls_sw`
+                                    // encrypts full 16 KiB records instead of tiny fragments,
+                                    // while single small interactive frames drain immediately.
+                                    if n < KTLS_RECORD_BYTES
+                                        && buffered < KTLS_RECORD_BYTES
+                                        && (!was_idle || n >= 2800)
+                                    {
+                                        continue;
+                                    }
+                                } else if n == KTLS_RECORD_BYTES {
+                                    // Upload from kTLS RX: `tls_sw_splice_read` yields at most
+                                    // 16 KiB (one TLS record) per syscall. After >= 2 consecutive
+                                    // full 16 KiB records, coalesce up to 64 KiB (4 records)
+                                    // before draining for full upstream TSO bursts with low jitter.
                                     consecutive_full_ktls_reads =
                                         consecutive_full_ktls_reads.saturating_add(1);
-                                    if consecutive_full_ktls_reads >= 2 && buffered < 128 * 1024 {
+                                    if consecutive_full_ktls_reads >= 2
+                                        && buffered < KTLS_RX_COALESCE_BYTES
+                                    {
                                         continue;
                                     }
                                 } else {
@@ -664,11 +693,19 @@ mod splice_imp {
                 // `0..N-2` so `tls_sw` packs full 16 KiB TLS records automatically.
                 let splice_flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
                 while buffered > 0 {
+                    // On kTLS TX, cap each single `splice(2)` burst to 64 KiB (4 full 16 KiB TLS
+                    // records) so Linux `tls_sw` releases `lock_sock(sk)` promptly between bursts
+                    // and incoming TCP ACKs are not stalled in `sk_backlog`.
+                    let write_chunk = if send_ktls_close_notify {
+                        buffered.min(KTLS_TX_MAX_SPLICE_BYTES)
+                    } else {
+                        buffered
+                    };
                     match w_sock.try_io(Interest::WRITABLE, || {
                         splice_nonblocking(
                             pipe.read_fd(),
                             w_sock.as_raw_fd(),
-                            buffered,
+                            write_chunk,
                             splice_flags,
                         )
                     }) {
@@ -745,8 +782,13 @@ mod splice_imp {
                 return Ok(());
             }
 
-            let room_to_read =
-                !pipe_read_stalled && (buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= pipe_cap);
+            let next_read_high_water = if write_blocked {
+                pipe_cap.min(BACKPRESSURED_PIPE_HIGH_WATER)
+            } else {
+                pipe_cap
+            };
+            let room_to_read = !pipe_read_stalled
+                && (buffered == 0 || buffered + PIPE_MIN_FREE_BYTES <= next_read_high_water);
             let can_read_now = !eof && !defer_probe && !read_blocked && room_to_read;
             let can_write_now = buffered > 0 && !write_blocked;
             if can_read_now || can_write_now {
@@ -769,6 +811,7 @@ mod splice_imp {
                 (true, false) => {
                     r_sock.readable().await?;
                     read_blocked = false;
+                    just_woke_from_idle = true;
                 }
                 (false, true) => {
                     w_sock.writable().await?;
@@ -887,6 +930,7 @@ mod tests {
         assert_eq!(libc::TLS_SET_RECORD_TYPE, 1);
         assert_eq!(libc::TLS_GET_RECORD_TYPE, 2);
         assert_eq!(libc::TCP_ULP, 31);
+        assert_eq!(libc::TCP_NOTSENT_LOWAT, 25);
         assert_eq!(libc::TLS_TX, 1);
         assert_eq!(libc::TLS_RX, 2);
     }
