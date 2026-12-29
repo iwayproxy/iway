@@ -1,6 +1,6 @@
 [package]
 name = "iway"
-version = "4.12.1"
+version = "4.12.2"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
