@@ -292,8 +292,10 @@ mod imp {
         ) -> io::Result<BatchOutcome> {
             if packets.is_empty() {
                 return Ok(BatchOutcome {
+                    packets_sent: 0,
                     bytes_sent: 0,
                     transient_failed_indices: Vec::new(),
+                    permanent_failed_indices: Vec::new(),
                     first_permanent_errno: None,
                 });
             }
