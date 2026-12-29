@@ -237,42 +237,95 @@ async fn setup_connect_upstream<F>(
     mut send_stopped: Pin<&mut F>,
     recv: &mut RecvStream,
     cfg: &ConnectStreamConfig,
-) -> Result<Option<(TcpStream, OutgoingConnGuard)>>
+) -> Result<Option<(TcpStream, OutgoingConnGuard, Bytes)>>
 where
     F: Future<Output = std::result::Result<Option<quinn::VarInt>, quinn::StoppedError>>,
 {
+    use crate::protocol::tuic::address::Address as TuicAddress;
+    use crate::protocol::tuic::command::CommandType;
+
     let remote = cfg.connection.remote_address();
-    // Poll `Command::read_from` first (biased) so buffered Connect headers complete without
-    // touching `send_stopped` at all; only when waiting for client bytes does `send_stopped`
-    // register once to wake on `STOP_SENDING` or connection close.
-    let connect_read = tokio::select! {
+    // Single-chunk fast path: read the entire buffered Connect header (plus any pipelined
+    // inner TLS ClientHello) in ONE `conn.state.lock()` instead of 4-5 per-field `AsyncRead`s.
+    let first_chunk = tokio::select! {
         biased;
-        res = tokio::time::timeout(cfg.connect_timeout, Command::read_from(recv)) => res,
+        res = tokio::time::timeout(cfg.connect_timeout, recv.read_chunk(usize::MAX, true)) => res,
         stopped = send_stopped.as_mut() => {
             debug!("TUIC client {remote} aborted stream before Connect header completed: {stopped:?}");
             return Ok(None);
         }
     };
-    let connect = match connect_read {
-        Ok(Ok(Command::Connect(connect))) => connect,
-        Ok(Ok(command)) => {
-            bail!("Expected Connect command from client {remote} but received {command}");
+    let (connect_addr, initial_payload) = match first_chunk {
+        Ok(Ok(Some(chunk))) => {
+            let bytes = chunk.bytes;
+            if bytes.len() >= 3
+                && bytes[0] == 0x05
+                && bytes[1] == CommandType::Connect as u8
+                && let Ok((addr, addr_len)) = TuicAddress::parse_slice(&bytes[2..])
+            {
+                let initial = bytes.slice(2 + addr_len..);
+                (addr, initial)
+            } else {
+                // Header was fragmented across packets or non-Connect command: parse seamlessly
+                // from `Cursor(bytes).chain(recv)` using the full async reader.
+                let mut chained =
+                    tokio::io::AsyncReadExt::chain(std::io::Cursor::new(bytes), &mut *recv);
+                let connect_read = tokio::select! {
+                    biased;
+                    res = tokio::time::timeout(cfg.connect_timeout, Command::read_from(&mut chained)) => res,
+                    stopped = send_stopped.as_mut() => {
+                        debug!("TUIC client {remote} aborted stream before Connect header completed: {stopped:?}");
+                        return Ok(None);
+                    }
+                };
+                match connect_read {
+                    Ok(Ok(Command::Connect(connect))) => {
+                        let (cursor, _) = chained.into_inner();
+                        let pos = cursor.position() as usize;
+                        let inner = cursor.into_inner();
+                        let initial = if pos < inner.len() {
+                            inner.slice(pos..)
+                        } else {
+                            Bytes::new()
+                        };
+                        (connect.address().clone(), initial)
+                    }
+                    Ok(Ok(command)) => {
+                        bail!(
+                            "Expected Connect command from client {remote} but received {command}"
+                        );
+                    }
+                    Ok(Err(error)) => {
+                        let is_client_reset = crate::net::relay::is_peer_abort_error(&error)
+                            || error.chain().any(|cause| {
+                                cause.downcast_ref::<quinn::ReadError>().is_some()
+                                    || cause.downcast_ref::<quinn::ReadExactError>().is_some()
+                            });
+                        if is_client_reset || cfg.connection.close_reason().is_some() {
+                            debug!(
+                                "TUIC client {remote} aborted stream while reading Connect command: {error}"
+                            );
+                            return Ok(None);
+                        }
+                        return Err(error)
+                            .context(format!("Failed to parse Connect command from {remote}"));
+                    }
+                    Err(_) => {
+                        bail!(
+                            "Timed out reading Connect command from {remote} after {:?}",
+                            cfg.connect_timeout
+                        );
+                    }
+                }
+            }
+        }
+        Ok(Ok(None)) => {
+            debug!("TUIC client {remote} closed stream before sending Connect command");
+            return Ok(None);
         }
         Ok(Err(error)) => {
-            // If the client reset the stream (`RESET_STREAM`) or closed the connection while
-            // sending the Connect header, treat as a benign client abort.
-            let is_client_reset = crate::net::relay::is_peer_abort_error(&error)
-                || error.chain().any(|cause| {
-                    cause.downcast_ref::<quinn::ReadError>().is_some()
-                        || cause.downcast_ref::<quinn::ReadExactError>().is_some()
-                });
-            if is_client_reset || cfg.connection.close_reason().is_some() {
-                debug!(
-                    "TUIC client {remote} aborted stream while reading Connect command: {error}"
-                );
-                return Ok(None);
-            }
-            return Err(error).context(format!("Failed to parse Connect command from {remote}"));
+            debug!("TUIC client {remote} aborted stream while reading Connect command: {error}");
+            return Ok(None);
         }
         Err(_) => {
             bail!(
@@ -287,10 +340,10 @@ where
         .metrics()
         .track_outgoing_with("TUIC TCP", cfg.incoming.clone(), || {
             let client_addr = outgoing_client_addr(cfg.incoming.as_ref(), remote);
-            (client_addr, connect.address().to_string(), "Connecting")
+            (client_addr, connect_addr.to_string(), "Connecting")
         });
 
-    let Some(target) = OutboundTarget::from_tuic(connect.address()) else {
+    let Some(target) = OutboundTarget::from_tuic(&connect_addr) else {
         cfg.app
             .metrics()
             .tuic
@@ -322,7 +375,7 @@ where
         }
     };
     match dial_res {
-        Ok(Some(stream)) => Ok(Some((stream, outgoing))),
+        Ok(Some(stream)) => Ok(Some((stream, outgoing, initial_payload))),
         Ok(None) => Ok(None),
         Err(error) => {
             debug!("Failed to connect to {}, error:{:#}", target, error);
@@ -342,9 +395,9 @@ async fn handle_connect_stream(
     let send_stopped = GuardedStopped::new(send.stopped());
     tokio::pin!(send_stopped);
 
-    let (tcp_stream, outgoing) =
+    let (tcp_stream, outgoing, initial_payload) =
         match setup_connect_upstream(send_stopped.as_mut(), &mut recv, &cfg).await {
-            Ok(Some(pair)) => pair,
+            Ok(Some(triple)) => triple,
             Ok(None) => {
                 reset_quic_stream_pair(&mut send, &mut recv);
                 return Ok(());
@@ -359,6 +412,7 @@ async fn handle_connect_stream(
     relay_quic_tcp(
         send,
         recv,
+        initial_payload,
         send_stopped,
         tcp_stream,
         cfg.app.metrics(),
@@ -369,9 +423,11 @@ async fn handle_connect_stream(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_quic_tcp<F>(
     mut quic_send: SendStream,
     mut quic_recv: RecvStream,
+    initial_payload: Bytes,
     mut send_stopped: Pin<&mut F>,
     mut tcp_stream: TcpStream,
     metrics: &ServerMetrics,
@@ -395,6 +451,7 @@ async fn relay_quic_tcp<F>(
 
     let mut quic_to_tcp = Box::pin(copy_quic_to_tcp_counted(
         &mut quic_recv,
+        initial_payload,
         &mut tcp_write,
         tx_counters,
         &quic_to_tcp_progress,
@@ -570,6 +627,7 @@ impl Drop for PooledCoalesceBuf {
 
 async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
     quic_recv: &mut RecvStream,
+    initial_payload: Bytes,
     tcp_write: &mut W,
     mut counters: BatchedByteCounter,
     progress: &AtomicBool,
@@ -580,6 +638,15 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
     let mut chunks = [const { Bytes::new() }; QUIC_READ_CHUNK_BATCH];
     let mut coalesce = PooledCoalesceBuf(Vec::new());
     let mut total = 0u64;
+
+    if !initial_payload.is_empty() {
+        tcp_write.write_all(&initial_payload).await?;
+        progress.store(true, Ordering::Relaxed);
+        let delta = initial_payload.len() as u64;
+        counters.record_bulk(delta);
+        counters.pace_user(delta).await;
+        total += delta;
+    }
 
     loop {
         let max_chunks = if counters.has_user_rate_limit() {
@@ -694,9 +761,10 @@ async fn copy_tcp_to_quic_counted(
 
     const START_SLAB_CAPACITY: usize = 64 * 1024;
     const BULK_SLAB_CAPACITY: usize = 256 * 1024;
-    const MAX_SLAB_CAPACITY: usize = 512 * 1024;
+    const MAX_SLAB_CAPACITY: usize = 1024 * 1024;
     const MIN_READ_CAP: usize = 64 * 1024;
-    const MAX_READ_CAP: usize = 128 * 1024;
+    const MAX_READ_CAP: usize = 256 * 1024;
+    const COALESCE_THRESHOLD_BYTES: u64 = 256 * 1024;
 
     let mut pooled = PooledBytesMut::acquire(START_SLAB_CAPACITY);
     let buf = &mut pooled.0;
@@ -721,17 +789,47 @@ async fn copy_tcp_to_quic_counted(
         if n == 0 {
             break;
         }
-        if n >= read_cap {
+        let mut read_total = n;
+        let mut hit_eof = false;
+        // On sustained bulk downloads, opportunistically coalesce additional already-buffered
+        // kernel TCP bytes into the same `Bytes` chunk via non-blocking `try_read_buf` (zero
+        // added wait latency). Larger chunks sharply reduce Quinn's `O(N)` `SendBuffer::get()`
+        // scan depth and `write_chunk` mutex acquisitions on high-BDP links.
+        if total >= COALESCE_THRESHOLD_BYTES
+            && read_total < capped_read
+            && !counters.has_user_rate_limit()
+        {
+            while read_total < capped_read {
+                match tcp_read
+                    .as_ref()
+                    .try_read_buf(&mut buf.limit(capped_read - read_total))
+                {
+                    Ok(0) => {
+                        hit_eof = true;
+                        break;
+                    }
+                    Ok(more) => {
+                        read_total += more;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        if read_total >= read_cap {
             slab_capacity = (slab_capacity * 2).clamp(BULK_SLAB_CAPACITY, MAX_SLAB_CAPACITY);
             read_cap = MAX_READ_CAP;
         }
         let chunk = buf.split().freeze();
         quic_send.write_chunk(chunk).await?;
         progress.store(true, Ordering::Relaxed);
-        let delta = n as u64;
+        let delta = read_total as u64;
         counters.record_bulk(delta);
         counters.pace_user(delta).await;
         total += delta;
+        if hit_eof {
+            break;
+        }
     }
 
     counters.flush();

@@ -7,6 +7,75 @@ use tokio::task::JoinSet;
 /// Default TCP listen backlog sized to absorb connection bursts cleanly.
 pub const DEFAULT_TCP_LISTEN_BACKLOG: i32 = 1024;
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BbrMode {
+    AlreadyDefault,
+    ExplicitSet,
+    Unavailable,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_BBR_MODE: std::sync::OnceLock<BbrMode> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn probe_linux_bbr(fd: libc::c_int) -> BbrMode {
+    let mut name = [0u8; 32];
+    let mut len = name.len() as libc::socklen_t;
+    // SAFETY: `name` is an initialized 32-byte buffer and `len` holds its exact capacity.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_TCP,
+            libc::TCP_CONGESTION,
+            name.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        let valid = (len as usize).min(name.len());
+        let nul = name[..valid].iter().position(|&b| b == 0).unwrap_or(valid);
+        if &name[..nul] == b"bbr" {
+            return BbrMode::AlreadyDefault;
+        }
+    }
+    if crate::net::util::setsockopt_bytes(fd, libc::SOL_TCP, libc::TCP_CONGESTION, b"bbr").is_ok() {
+        BbrMode::ExplicitSet
+    } else {
+        BbrMode::Unavailable
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn apply_linux_bbr(fd: libc::c_int) {
+    let mut probed = false;
+    let &mode = LINUX_BBR_MODE.get_or_init(|| {
+        probed = true;
+        probe_linux_bbr(fd)
+    });
+    if !probed && mode == BbrMode::ExplicitSet {
+        let _ = crate::net::util::setsockopt_bytes(fd, libc::SOL_TCP, libc::TCP_CONGESTION, b"bbr");
+    }
+}
+
+#[inline]
+fn default_tcp_keepalive() -> socket2::TcpKeepalive {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "ios",
+    ))]
+    let keepalive = keepalive.with_retries(4);
+    keepalive
+}
+
 /// Binds a non-blocking TCP listener with `SO_REUSEADDR`, dual-stack `IPV6_V6ONLY = false`,
 /// a tuned listen backlog, and optional `SO_REUSEPORT` (Unix) for multi-acceptor sharding.
 pub fn bind_tcp_listener_with_reuse_port(
@@ -33,13 +102,24 @@ pub fn bind_tcp_listener_with_reuse_port(
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
+        // Pre-configure listener options that Linux automatically inherits to accepted sockets
+        // via `inet_csk_clone_lock`, cutting per-accept `setsockopt` syscalls from 8 down to 1.
+        let _ = socket.set_tcp_nodelay(true);
+        let _ = socket.set_tcp_keepalive(&default_tcp_keepalive());
         let fd = socket.as_raw_fd();
+        let user_timeout_ms: libc::c_uint = 60_000;
+        let _ = crate::net::util::setsockopt_val(
+            fd,
+            libc::SOL_TCP,
+            libc::TCP_USER_TIMEOUT,
+            &user_timeout_ms,
+        );
         // Best-effort TCP Fast Open (queue depth 256) so TFO-capable Trojan clients save 1 RTT.
         let qlen: libc::c_int = 256;
         let _ = crate::net::util::setsockopt_val(fd, libc::SOL_TCP, libc::TCP_FASTOPEN, &qlen);
         // Set TCP BBR on the listener before `listen()` so accepted connections inherit BBR
         // pacing and initial window right from the SYN-ACK handshake.
-        let _ = crate::net::util::setsockopt_bytes(fd, libc::SOL_TCP, libc::TCP_CONGESTION, b"bbr");
+        apply_linux_bbr(fd);
     }
     socket.listen(backlog.max(128))?;
     socket.set_nonblocking(true)?;
@@ -191,17 +271,13 @@ pub async fn connect_any_with_bind(
         return connect_single(first, deadline, timeout, bind).await;
     };
 
-    let ordered = interleave_addrs([first, second].into_iter().chain(iter));
-    if ordered.len() == 1 {
-        return connect_single(ordered[0], deadline, timeout, bind).await;
-    }
-
-    let mut remaining = ordered.into_iter();
-    let first_addr = remaining.next().expect("ordered.len() >= 2");
+    // Fast path: `interleave_addrs` always places `first` at index 0, so poll `first` inline
+    // for `HAPPY_EYEBALLS_DELAY` (150ms) BEFORE allocating `primary`/`secondary`/`ordered`
+    // `Vec<SocketAddr>`s, `Arc<OutboundBindConfig>`, `JoinSet`, or spawning any task.
     let first_fut = async {
-        connect_with_bind(first_addr, bind)
+        connect_with_bind(first, bind)
             .await
-            .map_err(|e| e.context(format!("Failed to connect to {first_addr}")))
+            .map_err(|e| e.context(format!("Failed to connect to {first}")))
     };
     tokio::pin!(first_fut);
 
@@ -209,8 +285,6 @@ pub async fn connect_any_with_bind(
     let first_stagger = (tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY).min(deadline);
     let mut first_pending = true;
 
-    // Fast path: poll the leading address inline for `HAPPY_EYEBALLS_DELAY` (150ms) so the
-    // common case avoids `Arc::new(bind.clone())`, `JoinSet`, and `tokio::spawn` entirely.
     tokio::select! {
         biased;
         res = &mut first_fut => {
@@ -229,6 +303,27 @@ pub async fn connect_any_with_bind(
                 anyhow::anyhow!("TCP connection attempts timed out after {timeout:?}")
             })
             .context("Failed to connect to any resolved address"));
+    }
+
+    // Slow path: `first` either failed or exceeded 150ms; build the exact RFC 8305
+    // interleaved & deduplicated failover sequence and skip index 0 (`first`).
+    let ordered = interleave_addrs([first, second].into_iter().chain(iter));
+    let mut remaining = ordered.into_iter();
+    let _ = remaining.next();
+    if remaining.len() == 0 {
+        if !first_pending {
+            return Err(last_error
+                .unwrap_or_else(|| anyhow::anyhow!("Failed to connect to {first}"))
+                .context("Failed to connect to any resolved address"));
+        }
+        return match tokio::time::timeout_at(deadline, first_fut).await {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(error)) => Err(error.context("Failed to connect to any resolved address")),
+            Err(error) => Err(anyhow::anyhow!(
+                "TCP connection attempts timed out after {timeout:?}: {error}"
+            )
+            .context("Failed to connect to any resolved address")),
+        };
     }
 
     let shared_bind = Arc::new(bind.clone());
@@ -307,34 +402,43 @@ pub async fn connect_any_with_bind(
     }
 }
 
+/// Lightweight post-accept tuning for TCP sockets accepted from a listener created by
+/// [`bind_tcp_listener_with_reuse_port`]. On Linux, `TCP_NODELAY`, `SO_KEEPALIVE`,
+/// `TCP_USER_TIMEOUT`, and `TCP_CONGESTION` are already inherited from the listening socket,
+/// so only `TCP_QUICKACK` needs a syscall (1 syscall instead of 8).
+pub fn configure_accepted_tcp_stream(stream: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let quickack: libc::c_int = 1;
+        let _ = crate::net::util::setsockopt_val(
+            stream.as_raw_fd(),
+            libc::SOL_TCP,
+            libc::TCP_QUICKACK,
+            &quickack,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        configure_tcp_stream(stream);
+    }
+}
+
 /// Disable Nagle's algorithm, enable TCP keepalive, and (on Linux) configure
 /// `TCP_USER_TIMEOUT` so dead NAT/cellular sessions with unacknowledged outbound data
 /// abort within 60 seconds instead of stalling for ~15 minutes (`tcp_retries2`).
 pub fn configure_tcp_stream(stream: &TcpStream) {
     // Best-effort configuration; ignore errors
     let _ = stream.set_nodelay(true);
-
-    let keepalive = socket2::TcpKeepalive::new()
-        .with_time(Duration::from_secs(60))
-        .with_interval(Duration::from_secs(15));
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "windows",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "ios",
-    ))]
-    let keepalive = keepalive.with_retries(4);
-    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&default_tcp_keepalive());
 
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
         let fd = stream.as_raw_fd();
-        // Best-effort Linux TCP BBR congestion control on servers where `tcp_bbr` is available
-        // (avoids CUBIC loss collapse on high-RTT/lossy WANs; silently falls back if unavailable).
-        let _ = crate::net::util::setsockopt_bytes(fd, libc::SOL_TCP, libc::TCP_CONGESTION, b"bbr");
+        // Best-effort Linux TCP BBR congestion control (probed once per process so hosts where
+        // BBR is already default or unavailable avoid repeated kernel lookups/module probes).
+        apply_linux_bbr(fd);
         // Disable initial 40ms delayed-ACK timer so handshake & slow-start flights ramp immediately.
         let quickack: libc::c_int = 1;
         let _ = crate::net::util::setsockopt_val(fd, libc::SOL_TCP, libc::TCP_QUICKACK, &quickack);

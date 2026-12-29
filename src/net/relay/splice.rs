@@ -14,7 +14,7 @@ mod splice_imp {
     const PIPE_MIN_FREE_BYTES: usize = 32 * 1024;
     const PIPE_DEFAULT_CAP_BYTES: usize = 64 * 1024;
     const PIPE_TARGET_SIZES: [libc::c_int; 2] = [256 * 1024, 128 * 1024];
-    const PIPE_POOL_MAX_PER_THREAD: usize = 4;
+    const PIPE_POOL_MAX_PER_THREAD: usize = 16;
     const SPLICE_COOP_BUDGET: u8 = 32;
     const MAX_CONSECUTIVE_NON_DATA_RECORDS: u8 = 64;
     const SOL_TLS: libc::c_int = 282;
@@ -453,6 +453,7 @@ mod splice_imp {
         let mut defer_probe = false;
         let mut coop_steps: u8 = 0;
         let mut consecutive_non_data: u8 = 0;
+        let mut consecutive_full_ktls_reads: u8 = 0;
         let mut pending_splice_bytes: u64 = 0;
 
         let flush_splice_bytes = |pending: &mut u64| {
@@ -509,6 +510,20 @@ mod splice_imp {
                             pipe.is_empty = false;
                             progress.store(true, Ordering::Relaxed);
                             if !write_blocked {
+                                // On Linux kTLS uploads (`!send_ktls_close_notify`), `tls_sw_splice_read`
+                                // yields at most 16 KiB (one TLS record) per syscall. After >= 2
+                                // consecutive full 16 KiB records, coalesce up to 128 KiB in the pipe
+                                // before draining so upstream receives large TSO bursts with fewer
+                                // syscalls, while single/small interactive frames drain immediately.
+                                if !send_ktls_close_notify && n == 16 * 1024 {
+                                    consecutive_full_ktls_reads =
+                                        consecutive_full_ktls_reads.saturating_add(1);
+                                    if consecutive_full_ktls_reads >= 2 && buffered < 128 * 1024 {
+                                        continue;
+                                    }
+                                } else {
+                                    consecutive_full_ktls_reads = 0;
+                                }
                                 break;
                             }
                         }

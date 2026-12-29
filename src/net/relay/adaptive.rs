@@ -86,9 +86,15 @@ impl AdaptiveCopyBuf {
 
     /// Variant backed by pre-initialized pooled upload slabs (`TLS_UPLOAD_SLAB_POOL`) so
     /// out-of-place AEAD decryption writes directly into `&mut buf[cap..max_cap]` with zero
-    /// `memcpy` and zero `memset` on pool hit.
+    /// `memcpy` and zero `memset` on pool hit. Reserves +64 B scratch tail so the 1-byte TLS 1.3
+    /// inner content-type byte on the final 16 KiB record fits without clipping at 15 records.
     pub(crate) fn new_pre_init_upload(max_cap: usize) -> Self {
-        Self::with_pool(max_cap, CopyBufPool::TlsUploadPreInit)
+        let padded = if max_cap >= TLS_RECORD_MAX_PLAINTEXT {
+            max_cap.saturating_add(64)
+        } else {
+            max_cap
+        };
+        Self::with_pool(padded, CopyBufPool::TlsUploadPreInit)
     }
 
     fn with_pool(max_cap: usize, pool: CopyBufPool) -> Self {

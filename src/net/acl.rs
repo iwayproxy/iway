@@ -2,33 +2,51 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{Result, bail};
 
-#[inline]
+/// 256-bit mask of IPv4 first-octet values that *may* belong to a private/reserved range
+/// (`0, 10, 100, 127, 169, 172, 192, 198, 203`). All octets `>= 224` (multicast + reserved)
+/// are also blocked in one comparison, letting ~85% of public IPv4 addresses exit in 2 ops.
+const V4_MAYBE_RESERVED_FIRST_OCTET: [u64; 4] = [
+    (1u64 << 0) | (1u64 << 10),
+    (1u64 << (100 - 64)) | (1u64 << (127 - 64)),
+    (1u64 << (169 - 128)) | (1u64 << (172 - 128)),
+    1u64 | (1u64 << (198 - 192)) | (1u64 << (203 - 192)),
+];
+
+#[inline(always)]
 fn is_private_or_reserved_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
-    // RFC 1122 / 6890 "This network": 0.0.0.0/8 (includes 0.0.0.0)
-    o[0] == 0
-        || ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        // RFC 6598 Shared Address Space (CGNAT): 100.64.0.0/10
-        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
-        // RFC 6890 IETF Protocol Assignments: 192.0.0.0/24
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-        // RFC 2544 Benchmarking: 198.18.0.0/15
-        || (o[0] == 198 && (o[1] & 0b1111_1110) == 18)
-        // Reserved / Future use: 240.0.0.0/4
-        || o[0] >= 240
+    let b0 = o[0];
+    if b0 >= 224 {
+        // Multicast (224.0.0.0/4) + Reserved/Broadcast (240.0.0.0/4, including 255.255.255.255)
+        return true;
+    }
+    if ((V4_MAYBE_RESERVED_FIRST_OCTET[(b0 >> 6) as usize] >> (b0 & 63)) & 1) == 0 {
+        return false;
+    }
+    match b0 {
+        // RFC 1122 / 6890 "This network" (0.0.0.0/8), RFC 1918 (10.0.0.0/8), Loopback (127.0.0.0/8)
+        0 | 10 | 127 => true,
+        // RFC 6598 Shared Address Space / CGNAT (100.64.0.0/10)
+        100 => (o[1] & 0b1100_0000) == 64,
+        // Link-local / Cloud IMDS (169.254.0.0/16)
+        169 => o[1] == 254,
+        // RFC 1918 Private (172.16.0.0/12)
+        172 => (o[1] & 0b1111_0000) == 16,
+        // RFC 1918 (192.168.0.0/16), RFC 6890 IETF Protocol (192.0.0.0/24), TEST-NET-1 (192.0.2.0/24)
+        192 => o[1] == 168 || (o[1] == 0 && (o[2] == 0 || o[2] == 2)),
+        // RFC 2544 Benchmarking (198.18.0.0/15), TEST-NET-2 (198.51.100.0/24)
+        198 => (o[1] & 0b1111_1110) == 18 || (o[1] == 51 && o[2] == 100),
+        // TEST-NET-3 (203.0.113.0/24)
+        203 => o[1] == 0 && o[2] == 113,
+        _ => false,
+    }
 }
 
 /// Extracts an embedded IPv4 address from NAT64 Well-Known Prefix (`64:ff9b::/96`, RFC 6052)
 /// or 6to4 (`2002::/16`, RFC 3056) so private/loopback/local-host destinations cannot bypass
 /// non-admin SSRF isolation on dual-stack or NAT64 hosts.
-#[inline]
-fn embedded_transition_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
-    let seg = ip.segments();
+#[inline(always)]
+fn embedded_transition_v4_from_segments(seg: [u16; 8]) -> Option<Ipv4Addr> {
     if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0; 4] {
         return Some(Ipv4Addr::new(
             (seg[6] >> 8) as u8,
@@ -48,49 +66,54 @@ fn embedded_transition_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     None
 }
 
-#[inline]
-fn is_private_or_reserved_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_private_or_reserved_v4(v4);
-    }
-    if let Some(v4) = embedded_transition_v4(ip) {
-        return is_private_or_reserved_v4(v4);
-    }
+/// Checks private/reserved ranges on an already-canonicalized IPv6 address (caller already
+/// ran `IpAddr::to_canonical()`, so IPv4-mapped `::ffff:0:0/96` was already converted to V4).
+#[inline(always)]
+fn is_private_or_reserved_canonical_v6(ip: Ipv6Addr) -> bool {
     let seg = ip.segments();
     let seg0 = seg[0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // Deprecated IPv4-compatible addresses (::/96, RFC 4291)
-        || seg[0..6] == [0; 6]
-        // IPv4-translated SIIT (::ffff:0:0:0/96, RFC 2765)
-        || (seg[0..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0)
-        // Local-Use NAT64 (64:ff9b:1::/48, RFC 8215)
-        || (seg0 == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+    // Fast path: public global unicast in `2003::..=3fef::` has zero reserved prefixes.
+    if seg0.wrapping_sub(0x2003) < (0x3ff0 - 0x2003) {
+        return false;
+    }
+    if seg0 >= 0xfc00 {
+        // Multicast (ff00::/8), Unique Local (fc00::/7), Link-Local (fe80::/10), Site-Local (fec0::/10)
+        return (seg0 & 0xff00) == 0xff00
+            || (seg0 & 0xfe00) == 0xfc00
+            || (seg0 & 0xffc0) == 0xfe80
+            || (seg0 & 0xffc0) == 0xfec0;
+    }
+    match seg0 {
+        // Unspecified (::), Loopback (::1), IPv4-compatible (::/96), SIIT (::ffff:0:0:0/96)
+        0x0000 => seg[0..6] == [0; 6] || (seg[0..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0),
+        // NAT64 Well-Known (64:ff9b::/96) & Local-Use NAT64 (64:ff9b:1::/48)
+        0x0064 => {
+            (seg[1] == 0xff9b && seg[2] == 0x0001)
+                || embedded_transition_v4_from_segments(seg).is_some_and(is_private_or_reserved_v4)
+        }
         // Discard-Only Address Block (100::/64, RFC 6666)
-        || (seg0 == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
-        // Teredo tunneling (2001::/32, RFC 4380)
-        || (seg0 == 0x2001 && seg[1] == 0x0000)
-        // Benchmarking (2001:2::/48, RFC 5180)
-        || (seg0 == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
-        // ORCHID / ORCHIDv2 (2001:10::/28, 2001:20::/28)
-        || (seg0 == 0x2001 && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020))
-        // Documentation (2001:db8::/32, RFC 3849; 3fff::/20, RFC 9637)
-        || (seg0 == 0x2001 && seg[1] == 0x0db8)
-        || (seg0 & 0xfff0) == 0x3ff0
-        // Unique Local Addresses (fc00::/7)
-        || (seg0 & 0xfe00) == 0xfc00
-        // Link-Local Unicast (fe80::/10)
-        || (seg0 & 0xffc0) == 0xfe80
-        // Deprecated Site-Local (fec0::/10)
-        || (seg0 & 0xffc0) == 0xfec0
+        0x0100 => seg[1] == 0 && seg[2] == 0 && seg[3] == 0,
+        // Teredo (2001::/32), Benchmarking (2001:2::/48), ORCHID (2001:10/20::/28), Doc (2001:db8::/32)
+        0x2001 => {
+            seg[1] == 0x0000
+                || (seg[1] == 0x0002 && seg[2] == 0)
+                || (seg[1] & 0xfff0) == 0x0010
+                || (seg[1] & 0xfff0) == 0x0020
+                || seg[1] == 0x0db8
+        }
+        // 6to4 (2002::/16, RFC 3056)
+        0x2002 => embedded_transition_v4_from_segments(seg).is_some_and(is_private_or_reserved_v4),
+        // Documentation (3fff::/20, RFC 9637)
+        s if (s & 0xfff0) == 0x3ff0 => true,
+        _ => false,
+    }
 }
 
-#[inline]
+#[inline(always)]
 fn is_private_or_reserved_canonical(canonical: IpAddr) -> bool {
     match canonical {
         IpAddr::V4(v4) => is_private_or_reserved_v4(v4),
-        IpAddr::V6(v6) => is_private_or_reserved_v6(v6),
+        IpAddr::V6(v6) => is_private_or_reserved_canonical_v6(v6),
     }
 }
 
@@ -123,11 +146,14 @@ pub fn allow_and_normalize_outbound(addr: SocketAddr, allow_local: bool) -> Opti
     {
         return None;
     }
-    if let IpAddr::V6(v6) = canonical
-        && let Some(embedded_v4) = embedded_transition_v4(v6)
-        && crate::net::local_ip::is_local_canonical_ip(IpAddr::V4(embedded_v4))
-    {
-        return None;
+    if let IpAddr::V6(v6) = canonical {
+        let seg = v6.segments();
+        if (seg[0] == 0x0064 || seg[0] == 0x2002)
+            && let Some(embedded_v4) = embedded_transition_v4_from_segments(seg)
+            && crate::net::local_ip::is_local_canonical_ip(IpAddr::V4(embedded_v4))
+        {
+            return None;
+        }
     }
     Some(addr)
 }

@@ -166,6 +166,12 @@ impl RuntimeContext {
         &self,
         connection: &quinn::Connection,
     ) -> Option<AuthWaitResult> {
+        // Fast path: authentication can only succeed after `wait_for_handshake()` completes,
+        // so already-authenticated connections skip `connection.closed()` (2 `conn.state.lock()`
+        // acquisitions) and `watch::Receiver::clone()`.
+        if self.is_authenticated() {
+            return Some(AuthWaitResult::Authenticated);
+        }
         let handshake_ok = tokio::select! {
             biased;
             _ = connection.closed() => return None,

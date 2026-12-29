@@ -559,45 +559,61 @@ async fn flush_quic_udp_frames(
     quic_frames: &mut Vec<Bytes>,
     session: &UdpSession,
     connection: &Connection,
-    assoc_id: u16,
-    idle_timeout: Duration,
+    mut cancel: std::pin::Pin<&mut tokio_util::sync::WaitForCancellationFuture<'_>>,
+    mut conn_closed: std::pin::Pin<&mut impl std::future::Future<Output = quinn::ConnectionError>>,
+    mut write_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> bool {
-    let conn_closed = connection.closed();
-    let cancel = session.inner.cancel.cancelled();
-    let batch_deadline = tokio::time::sleep(idle_timeout);
-    tokio::pin!(conn_closed);
-    tokio::pin!(cancel);
-    tokio::pin!(batch_deadline);
+    let assoc_id = session.inner.assoc_id;
+    let idle_timeout = session.inner.reassembly_timeout;
+    let mut deadline_armed = false;
 
     for encoded in quic_frames.drain(..) {
         if session.is_closed() {
             return true;
         }
+        // `SendStream::drop` unconditionally calls `finish()` under `conn.state.lock()`, so
+        // omitting a separate `stream.finish()?` before drop eliminates 1 lock + wake per frame.
         let write_fut = async {
             let mut stream = connection.open_uni().await?;
             stream.write_chunk(encoded).await?;
-            stream.finish()?;
             Ok::<_, anyhow::Error>(())
         };
-        tokio::select! {
-            biased;
-            _ = &mut cancel => return true,
-            _ = &mut conn_closed => return true,
-            _ = &mut batch_deadline => {
-                debug!(
-                    "Timed out writing TUIC QUIC UDP stream for assoc_id={assoc_id} after {:?}",
-                    idle_timeout
-                );
-                return true;
-            }
-            res = write_fut => match res {
-                Ok(()) => {}
-                Err(error) => {
-                    debug!("Failed to write TUIC QUIC UDP stream for assoc_id={assoc_id}: {error}");
-                    if connection.close_reason().is_some() {
+        tokio::pin!(write_fut);
+
+        // Fast path: when the QUIC send window has space, `open_uni` + `write_chunk` complete
+        // on the first poll without touching the Tokio timer wheel (`Instant::now()` + `reset`).
+        let quick_res = {
+            let mut quick_cx = std::task::Context::from_waker(std::task::Waker::noop());
+            std::future::Future::poll(write_fut.as_mut(), &mut quick_cx)
+        };
+        let res = match quick_res {
+            std::task::Poll::Ready(res) => res,
+            std::task::Poll::Pending => {
+                if !deadline_armed {
+                    write_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + idle_timeout);
+                    deadline_armed = true;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.as_mut() => return true,
+                    _ = conn_closed.as_mut() => return true,
+                    _ = write_sleep.as_mut() => {
+                        debug!(
+                            "Timed out writing TUIC QUIC UDP stream for assoc_id={assoc_id} after {:?}",
+                            idle_timeout
+                        );
                         return true;
                     }
+                    res = write_fut.as_mut() => res,
                 }
+            }
+        };
+        if let Err(error) = res {
+            debug!("Failed to write TUIC QUIC UDP stream for assoc_id={assoc_id}: {error}");
+            if connection.close_reason().is_some() {
+                return true;
             }
         }
     }
@@ -619,9 +635,11 @@ async fn run_udp_recv_loop(
     let mut quic_frames = Vec::new();
     let idle_timeout = session.inner.reassembly_timeout;
     let idle_sleep = tokio::time::sleep(idle_timeout);
+    let quic_write_sleep = tokio::time::sleep(idle_timeout);
     let cancel = session.inner.cancel.cancelled();
     let conn_closed = connection.closed();
     tokio::pin!(idle_sleep);
+    tokio::pin!(quic_write_sleep);
     tokio::pin!(cancel);
     tokio::pin!(conn_closed);
 
@@ -630,6 +648,7 @@ async fn run_udp_recv_loop(
     let mut cached_max_dgram = (relay_mode == UdpRelayMode::Native)
         .then(|| connection.max_datagram_size().unwrap_or(1200));
     let mut wake_count: u64 = 0;
+    let mut last_mtu_refresh_ns: u64 = crate::common::coarse_now_ns();
 
     loop {
         tokio::select! {
@@ -666,8 +685,13 @@ async fn run_udp_recv_loop(
             1
         };
         wake_count = wake_count.wrapping_add(1);
-        if relay_mode == UdpRelayMode::Native && (wake_count & 63) == 0 {
-            cached_max_dgram = Some(connection.max_datagram_size().unwrap_or(1200));
+        if relay_mode == UdpRelayMode::Native {
+            let now_ns = crate::common::coarse_now_ns();
+            if (wake_count & 63) == 0 || now_ns.saturating_sub(last_mtu_refresh_ns) >= 1_000_000_000
+            {
+                cached_max_dgram = Some(connection.max_datagram_size().unwrap_or(1200));
+                last_mtu_refresh_ns = now_ns;
+            }
         }
         let native_max_datagram_size = cached_max_dgram;
 
@@ -736,8 +760,9 @@ async fn run_udp_recv_loop(
                 &mut quic_frames,
                 &session,
                 &connection,
-                assoc_id,
-                idle_timeout,
+                cancel.as_mut(),
+                conn_closed.as_mut(),
+                quic_write_sleep.as_mut(),
             )
             .await
         {

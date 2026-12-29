@@ -47,6 +47,39 @@ pub struct UserSnapshot {
 
 type UserMap = DashMap<Arc<str>, Arc<UserStats>, FxBuildHasher>;
 
+const USER_BYTE_COUNTER_SHARDS: usize = 16;
+
+/// Compact 16-shard cache-line-isolated byte counter (~1 KiB) for per-user traffic telemetry
+/// so multi-core flows belonging to the same user do not bounce a single shared `AtomicU64`
+/// cache line.
+struct UserByteCounter {
+    shards: [CachePadded<AtomicU64>; USER_BYTE_COUNTER_SHARDS],
+}
+
+impl UserByteCounter {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| CachePadded::new(AtomicU64::new(0))),
+        }
+    }
+
+    #[inline(always)]
+    fn add(&self, bytes: u64) {
+        if bytes > 0 {
+            let idx = crate::common::current_counter_shard() & (USER_BYTE_COUNTER_SHARDS - 1);
+            self.shards[idx].fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn load(&self) -> u64 {
+        let mut total = 0u64;
+        for shard in &self.shards {
+            total = total.wrapping_add(shard.load(Ordering::Relaxed));
+        }
+        total
+    }
+}
+
 /// Per-user runtime telemetry, connection-limit gate, and lock-free GCRA bandwidth limiter.
 ///
 /// Read-mostly limits (`max_connections`, `max_bytes_per_sec`) are isolated on separate cache
@@ -62,8 +95,8 @@ pub struct UserStats {
     active_connections: CachePadded<AtomicUsize>,
     total_connections: AtomicU64,
     last_seen_secs: AtomicU64,
-    bytes_tx: CachePadded<AtomicU64>,
-    bytes_rx: CachePadded<AtomicU64>,
+    bytes_tx: UserByteCounter,
+    bytes_rx: UserByteCounter,
     next_allowed_ns: CachePadded<AtomicU64>,
     registry: Option<Weak<UserMap>>,
 }
@@ -80,8 +113,8 @@ impl UserStats {
             active_connections: CachePadded::new(AtomicUsize::new(0)),
             total_connections: AtomicU64::new(0),
             last_seen_secs: AtomicU64::new(0),
-            bytes_tx: CachePadded::new(AtomicU64::new(0)),
-            bytes_rx: CachePadded::new(AtomicU64::new(0)),
+            bytes_tx: UserByteCounter::new(),
+            bytes_rx: UserByteCounter::new(),
             next_allowed_ns: CachePadded::new(AtomicU64::new(0)),
             registry,
         }
@@ -117,16 +150,12 @@ impl UserStats {
 
     #[inline(always)]
     pub fn add_tx(&self, bytes: u64) {
-        if bytes > 0 {
-            self.bytes_tx.fetch_add(bytes, Ordering::Relaxed);
-        }
+        self.bytes_tx.add(bytes);
     }
 
     #[inline(always)]
     pub fn add_rx(&self, bytes: u64) {
-        if bytes > 0 {
-            self.bytes_rx.fetch_add(bytes, Ordering::Relaxed);
-        }
+        self.bytes_rx.add(bytes);
     }
 
     #[inline(always)]
@@ -134,15 +163,22 @@ impl UserStats {
         self.max_bytes_per_sec.load(Ordering::Relaxed) != 0
     }
 
+    /// Returns `(chunk_cap, is_rate_limited)` in a single `max_bytes_per_sec` load so
+    /// `CountingStream` skips redundant pacing checks on unlimited users.
+    #[inline(always)]
+    pub fn max_paced_chunk_with_flag(&self, default_max: usize) -> (usize, bool) {
+        let rate = self.max_bytes_per_sec.load(Ordering::Relaxed);
+        if rate == 0 {
+            return (default_max, false);
+        }
+        ((rate / 4).max(1024).min(default_max as u64) as usize, true)
+    }
+
     /// Returns a pacing-friendly per-I/O chunk cap (~250ms of quota, floored at 1 KiB when
     /// `default_max >= 1024`) when rate-limited, or `default_max` unchanged when unlimited.
     #[inline(always)]
     pub fn max_paced_chunk(&self, default_max: usize) -> usize {
-        let rate = self.max_bytes_per_sec.load(Ordering::Relaxed);
-        if rate == 0 {
-            return default_max;
-        }
-        (rate / 4).max(1024).min(default_max as u64) as usize
+        self.max_paced_chunk_with_flag(default_max).0
     }
 
     /// Advances this user's lock-free GCRA token bucket by `bytes` and returns the exact
@@ -217,7 +253,7 @@ impl UserStats {
         }
     }
 
-    fn try_acquire(self: &Arc<Self>, protocol: &str, now_secs: u64) -> Option<UserConnGuard> {
+    fn try_acquire(self: Arc<Self>, protocol: &str, now_secs: u64) -> Option<UserConnGuard> {
         let limit = self.max_connections.load(Ordering::Acquire);
         if limit > 0 {
             let mut cur = self.active_connections.load(Ordering::Relaxed);
@@ -240,7 +276,9 @@ impl UserStats {
         }
 
         self.total_connections.fetch_add(1, Ordering::Relaxed);
-        self.last_seen_secs.store(now_secs, Ordering::Relaxed);
+        if self.last_seen_secs.load(Ordering::Relaxed) < now_secs {
+            self.last_seen_secs.store(now_secs, Ordering::Relaxed);
+        }
         let bit = match protocol {
             "TUIC v5" => PROTO_TUIC,
             "Trojan" => PROTO_TROJAN,
@@ -250,9 +288,7 @@ impl UserStats {
             self.protocols.fetch_or(bit, Ordering::Relaxed);
         }
 
-        Some(UserConnGuard {
-            stats: Arc::clone(self),
-        })
+        Some(UserConnGuard { stats: self })
     }
 
     fn snapshot(&self) -> UserSnapshot {
@@ -280,8 +316,8 @@ impl UserStats {
             protocols,
             active_connections: self.active_connections.load(Ordering::Relaxed),
             total_connections: self.total_connections.load(Ordering::Relaxed),
-            bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
-            bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
+            bytes_tx: self.bytes_tx.load(),
+            bytes_rx: self.bytes_rx.load(),
             max_connections: (max_conns > 0).then_some(max_conns),
             max_bytes_per_sec: (max_bps > 0).then_some(max_bps),
             last_seen_secs: self.last_seen_secs.load(Ordering::Relaxed),

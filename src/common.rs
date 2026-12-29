@@ -273,6 +273,7 @@ impl BuildHasher for FxBuildHasher {
 #[derive(Debug)]
 pub struct ActivityTracker {
     epoch: Instant,
+    epoch_ns: u64,
     last_active_nanos: AtomicU64,
 }
 
@@ -289,6 +290,7 @@ impl ActivityTracker {
     pub fn new() -> Self {
         Self {
             epoch: Instant::now(),
+            epoch_ns: coarse_now_ns(),
             last_active_nanos: AtomicU64::new(0),
         }
     }
@@ -320,11 +322,18 @@ impl ActivityTracker {
         (now_ns, age)
     }
 
-    /// Coalesced hot-path activity update that avoids atomic RMW traffic on bursts
-    /// while remaining accurate within `min(idle_timeout / 4, 100ms)`.
+    #[inline]
+    fn coarse_age_nanos(&self) -> (u64, u64) {
+        let now_ns = coarse_now_ns().saturating_sub(self.epoch_ns);
+        let age = now_ns.saturating_sub(self.last_active_nanos.load(Ordering::Relaxed));
+        (now_ns, age)
+    }
+
+    /// Coalesced hot-path activity update using `coarse_now_ns()` (~2 ns) to avoid per-packet
+    /// `Instant::now()` overhead while remaining accurate within `min(idle_timeout / 4, 100ms)`.
     #[inline]
     pub fn touch_coalesced(&self, idle_timeout: Duration) {
-        let (now_ns, age) = self.age_nanos(Instant::now());
+        let (now_ns, age) = self.coarse_age_nanos();
         if age >= Self::coalesce_nanos(idle_timeout) {
             self.last_active_nanos.fetch_max(now_ns, Ordering::Relaxed);
         }
@@ -332,7 +341,7 @@ impl ActivityTracker {
 
     #[inline]
     pub fn remaining(&self, idle_timeout: Duration) -> Option<Duration> {
-        let (_, age) = self.age_nanos(Instant::now());
+        let (_, age) = self.coarse_age_nanos();
         idle_timeout
             .checked_sub(Duration::from_nanos(age))
             .filter(|d| !d.is_zero())

@@ -50,7 +50,7 @@ pub(super) enum CacheLookup<T> {
 type InFlightOutcome = Option<std::result::Result<Arc<[IpAddr]>, String>>;
 
 pub(super) struct DnsCache {
-    pub(super) generation: AtomicU64,
+    pub(super) generation: crate::common::CachePadded<AtomicU64>,
     pub(super) entries: DashMap<String, CacheEntry, FxBuildHasher>,
     entry_count: AtomicUsize,
     negative_entries: DashMap<String, NegativeEntry, FxBuildHasher>,
@@ -174,7 +174,7 @@ impl DnsCache {
         max_negative_entries: usize,
     ) -> Self {
         Self {
-            generation: AtomicU64::new(1),
+            generation: crate::common::CachePadded::new(AtomicU64::new(1)),
             entries: DashMap::with_hasher(FxBuildHasher),
             entry_count: AtomicUsize::new(0),
             negative_entries: DashMap::with_hasher(FxBuildHasher),

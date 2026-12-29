@@ -476,7 +476,7 @@ async fn accept_loop(listener: TcpListener, ctx: Arc<TrojanAcceptContext>) -> Re
             drop(tcp_stream);
             continue;
         };
-        crate::net::tcp::configure_tcp_stream(&tcp_stream);
+        crate::net::tcp::configure_accepted_tcp_stream(&tcp_stream);
 
         debug!("[Trojan] Accepted connection from {}", peer_addr);
         let conn_ctx = Arc::clone(&ctx);
@@ -1040,7 +1040,7 @@ password = "updated-password"
         // Wait until the server has cleaned up the connection task.
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if metrics.trojan.total_connections.load(Ordering::Relaxed) >= 1
+                if metrics.trojan.total_connections.load() >= 1
                     && metrics.trojan.active_connections.load(Ordering::Relaxed) == 0
                 {
                     break;

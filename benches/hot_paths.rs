@@ -1,5 +1,8 @@
 #![allow(linker_messages)]
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::hint::black_box;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

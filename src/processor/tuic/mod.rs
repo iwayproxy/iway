@@ -96,6 +96,7 @@ impl TuicConnectionProcessor {
         });
         let auth_probe_slots = Arc::new(tokio::sync::Semaphore::new(4));
         let mut command_tasks = TaskGroup::new("TUIC unidirectional command");
+        let mut cached_session: Option<(u16, UdpSession)> = None;
         let conn_closed = connection.closed();
         tokio::pin!(conn_closed);
         loop {
@@ -107,7 +108,7 @@ impl TuicConnectionProcessor {
                     command_tasks.log_result(result);
                 }
                 accepted = connection.accept_uni() => {
-                    let recv_stream = match accepted {
+                    let mut recv_stream = match accepted {
                         Ok(recv_stream) => recv_stream,
                         Err(quinn::ConnectionError::ApplicationClosed(_)
                             | quinn::ConnectionError::ConnectionClosed(_)) => break,
@@ -120,7 +121,48 @@ impl TuicConnectionProcessor {
                     // slots per connection) so unauthenticated peers can NEVER exhaust global
                     // `connection_tasks` or allocate 64 KiB packet buffers before auth succeeds,
                     // while valid `Authenticate` commands remain immune to global saturation.
-                    let (conn_permit, global_permit, pre_auth) = if context.is_authenticated() {
+                    let authenticated = context.is_authenticated();
+                    let prefetched = if authenticated {
+                        // Zero-spawn inline fast path for single-packet QUIC-mode UDP datagrams:
+                        // a single `read_chunks` acquires `conn.state.lock()` once (and marks
+                        // `all_data_read = true` on FIN so `RecvStream::drop` takes 0 locks).
+                        let mut chunks = [const { Bytes::new() }; 2];
+                        match try_read_uni_chunks_nowait(&mut recv_stream, &mut chunks) {
+                            Some(Ok(Some(1))) => {
+                                let chunk = std::mem::take(&mut chunks[0]);
+                                if self.try_handle_fast_datagram(
+                                    &chunk,
+                                    &context,
+                                    &connection,
+                                    &mut cached_session,
+                                ) {
+                                    continue;
+                                }
+                                Some(chunk)
+                            }
+                            Some(Ok(Some(2))) => {
+                                let mut combined =
+                                    bytes::BytesMut::with_capacity(chunks[0].len() + chunks[1].len());
+                                combined.extend_from_slice(&chunks[0]);
+                                combined.extend_from_slice(&chunks[1]);
+                                let combined = combined.freeze();
+                                if self.try_handle_fast_datagram(
+                                    &combined,
+                                    &context,
+                                    &connection,
+                                    &mut cached_session,
+                                ) {
+                                    continue;
+                                }
+                                Some(combined)
+                            }
+                            Some(Ok(Some(_))) | Some(Ok(None)) | Some(Err(_)) => continue,
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let (conn_permit, global_permit, pre_auth) = if authenticated {
                         let Some((cp, gp)) = command_tasks
                             .acquire_connection_permits(
                                 &connection,
@@ -143,6 +185,7 @@ impl TuicConnectionProcessor {
                     };
                     command_tasks.spawn(handle_uni_stream(
                         recv_stream,
+                        prefetched,
                         conn_permit,
                         global_permit,
                         pre_auth,
@@ -254,28 +297,42 @@ impl TuicConnectionProcessor {
 
             // Burst path (2..=64 datagrams): coalesce fast-path packets targeting the same
             // initialized dual-stack session and address family into a single `sendmmsg`/`io_uring`
-            // submission using zero-copy `Bytes::slice_ref`.
+            // submission. On the default `sendmmsg` path, forward borrowed slices directly from
+            // `burst` to avoid per-packet `Bytes` refcount atomics.
             let use_io_uring = self.app.io_uring_enabled();
             let allow_local = context.allow_local();
             let mut batch_session: Option<(u16, UdpSession, SocketAddr, bool)> = None;
+            let mut last_ip_allowed: Option<(SocketAddr, SocketAddr)> = None;
             send_batch.clear();
             send_meta.clear();
 
             for (burst_idx, bytes) in burst.iter().enumerate() {
                 if let Some(fast) = parse_fast_datagram_packet(bytes) {
-                    let remote_addr = match resolve_cached_udp_target(
-                        fast.target,
-                        "TUIC v5",
-                        connection.remote_address(),
-                        &self.app,
-                        allow_local,
-                    ) {
-                        CachedUdpTarget::Allowed(addr) => Some(addr),
-                        CachedUdpTarget::Blocked => {
-                            debug!("Blocked TUIC fast-path UDP destination {}", fast.target);
-                            continue;
+                    let remote_addr = if let OutboundTarget::Socket(raw_ip) = fast.target
+                        && let Some((cached_raw, cached_allowed)) = last_ip_allowed
+                        && cached_raw == raw_ip
+                    {
+                        Some(cached_allowed)
+                    } else {
+                        match resolve_cached_udp_target(
+                            fast.target,
+                            "TUIC v5",
+                            || connection.remote_address(),
+                            &self.app,
+                            allow_local,
+                        ) {
+                            CachedUdpTarget::Allowed(addr) => {
+                                if let OutboundTarget::Socket(raw_ip) = fast.target {
+                                    last_ip_allowed = Some((raw_ip, addr));
+                                }
+                                Some(addr)
+                            }
+                            CachedUdpTarget::Blocked => {
+                                debug!("Blocked TUIC fast-path UDP destination {}", fast.target);
+                                continue;
+                            }
+                            CachedUdpTarget::Uncached => None,
                         }
-                        CachedUdpTarget::Uncached => None,
                     };
                     if let Some(remote_addr) = remote_addr {
                         let session_ok = match &cached_session {
@@ -333,10 +390,18 @@ impl TuicConnectionProcessor {
                                 *last_remote = remote_addr;
                                 *last_send_v6 = send_is_v6;
                             }
-                            send_batch.push((send_addr, bytes.slice_ref(fast.payload)));
+                            let payload_start =
+                                fast.payload.as_ptr() as usize - bytes.as_ptr() as usize;
+                            let payload_end = payload_start + fast.payload.len();
+                            if use_io_uring {
+                                send_batch.push((send_addr, bytes.slice_ref(fast.payload)));
+                            }
                             send_meta.push(TuicUdpBatchMeta {
+                                send_addr,
                                 orig_remote: remote_addr,
                                 burst_idx,
+                                payload_start,
+                                payload_end,
                             });
                             continue;
                         }
@@ -485,7 +550,7 @@ impl TuicConnectionProcessor {
         let remote_addr = match resolve_cached_udp_target(
             fast.target,
             "TUIC v5",
-            connection.remote_address(),
+            || connection.remote_address(),
             &self.app,
             allow_local,
         ) {
@@ -568,6 +633,20 @@ impl TuicConnectionProcessor {
 /// Polls `connection.read_datagram()` once with a zero-cost noop waker to drain
 /// already-queued QUIC datagrams without re-entering `tokio::select!`.
 #[inline]
+fn try_read_uni_chunks_nowait(
+    recv_stream: &mut quinn::RecvStream,
+    bufs: &mut [Bytes],
+) -> Option<std::result::Result<Option<usize>, quinn::ReadError>> {
+    let mut fut = std::pin::pin!(recv_stream.read_chunks(bufs));
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    match std::future::Future::poll(fut.as_mut(), &mut cx) {
+        std::task::Poll::Ready(res) => Some(res),
+        std::task::Poll::Pending => None,
+    }
+}
+
+#[inline]
 fn try_read_datagram_nowait(
     connection: &Connection,
 ) -> Option<std::result::Result<Bytes, quinn::ConnectionError>> {
@@ -582,8 +661,11 @@ fn try_read_datagram_nowait(
 
 #[derive(Clone, Copy)]
 struct TuicUdpBatchMeta {
+    send_addr: SocketAddr,
     orig_remote: SocketAddr,
     burst_idx: usize,
+    payload_start: usize,
+    payload_end: usize,
 }
 
 /// Lazily resolves an alternate-family (IPv6→IPv4 or IPv4→IPv6) fallback ONLY after a UDP
@@ -690,13 +772,13 @@ async fn flush_tuic_udp_batch(
     use_io_uring: bool,
     allow_local: bool,
 ) {
-    if send_batch.is_empty() {
-        send_meta.clear();
+    if send_meta.is_empty() {
+        send_batch.clear();
         return;
     }
-    if send_batch.len() == 1 {
-        let (_, payload) = &send_batch[0];
+    if send_meta.len() == 1 {
         let meta = send_meta[0];
+        let payload = &burst[meta.burst_idx][meta.payload_start..meta.payload_end];
         send_single_tuic_udp_with_fallback(
             assoc_id,
             session,
@@ -717,8 +799,23 @@ async fn flush_tuic_udp_batch(
         send_meta.clear();
         return;
     };
-    let batch_pkts = send_batch.len() as u64;
-    match send_udp_batch_owned_with(sock, send_batch, use_io_uring).await {
+    let batch_pkts = send_meta.len() as u64;
+    let send_res = if use_io_uring {
+        send_udp_batch_owned_with(sock, send_batch, true).await
+    } else {
+        // Default `sendmmsg` path: pass zero-copy borrowed slices directly from `burst`
+        // without per-packet `Bytes` atomic refcount RMWs.
+        let mut slices = [(last_remote, &[][..]); UDP_BATCH_SIZE];
+        let count = send_meta.len().min(UDP_BATCH_SIZE);
+        for (slot, meta) in slices[..count].iter_mut().zip(send_meta.iter()) {
+            *slot = (
+                meta.send_addr,
+                &burst[meta.burst_idx][meta.payload_start..meta.payload_end],
+            );
+        }
+        crate::net::udp_batch::send_batch(sock, &slices[..count]).await
+    };
+    match send_res {
         Ok(sent) => {
             let sent_u64 = sent as u64;
             session.record_tx_batch(last_remote, batch_pkts, sent_u64);
@@ -729,7 +826,8 @@ async fn flush_tuic_udp_batch(
             debug!(
                 "TUIC batched UDP send unreachable ({err}); retrying per-packet with IPv4 fallback"
             );
-            for ((_, payload), &meta) in send_batch.iter().zip(send_meta.iter()) {
+            for &meta in send_meta.iter() {
+                let payload = &burst[meta.burst_idx][meta.payload_start..meta.payload_end];
                 send_single_tuic_udp_with_fallback(
                     assoc_id,
                     session,
@@ -783,14 +881,18 @@ struct UniStreamContext {
 }
 
 async fn handle_uni_stream(
-    mut recv_stream: quinn::RecvStream,
+    recv_stream: quinn::RecvStream,
+    prefetched: Option<Bytes>,
     conn_permit: tokio::sync::OwnedSemaphorePermit,
     global_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     pre_auth: bool,
     uni_ctx: Arc<UniStreamContext>,
 ) -> Result<()> {
+    use tokio::io::AsyncReadExt as _;
+
     let mut _conn_permit = conn_permit;
     let mut _global_permit = global_permit;
+    let mut reader = std::io::Cursor::new(prefetched.unwrap_or_default()).chain(recv_stream);
 
     let Some(header) = read_uni_with_timeout(
         uni_ctx.command_read_timeout,
@@ -798,7 +900,7 @@ async fn handle_uni_stream(
         &uni_ctx.context,
         &uni_ctx.connection,
         &uni_ctx.app,
-        Header::read_from(&mut recv_stream),
+        Header::read_from(&mut reader),
     )
     .await
     else {
@@ -846,7 +948,7 @@ async fn handle_uni_stream(
         &uni_ctx.context,
         &uni_ctx.connection,
         &uni_ctx.app,
-        Command::read_body_from(header, &mut recv_stream),
+        Command::read_body_from(header, &mut reader),
     )
     .await
     else {
@@ -856,11 +958,11 @@ async fn handle_uni_stream(
     // `quinn::RecvStream::drop` sees `all_data_read == true` and does not queue a spurious
     // `STOP_SENDING(0)` wire frame on every TUIC QUIC-mode UDP packet / Authenticate stream.
     {
+        let (_, recv_stream) = reader.get_mut();
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let mut eof_buf = [0u8; 1];
         let mut rb = tokio::io::ReadBuf::new(&mut eof_buf);
-        let _ =
-            tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut recv_stream), &mut cx, &mut rb);
+        let _ = tokio::io::AsyncRead::poll_read(std::pin::Pin::new(recv_stream), &mut cx, &mut rb);
     }
     uni_ctx
         .command_processor

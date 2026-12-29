@@ -177,7 +177,7 @@ impl ZeroizingHashTable {
     }
 
     #[inline(always)]
-    fn lookup_user_words(&self, candidate: &[u64; 7]) -> Option<(Arc<str>, bool)> {
+    fn find_slot_words(&self, candidate: &[u64; 7]) -> Option<(usize, bool)> {
         if self.user_count == 0 {
             return None;
         }
@@ -199,18 +199,20 @@ impl ZeroizingHashTable {
             matched |= eq;
             idx = (idx + 1) & self.mask;
         }
-        if bool::from(matched) {
-            self.user_ids
-                .get(matched_idx)
-                .map(|id| (Arc::clone(id), matched_admin))
-        } else {
-            None
-        }
+        bool::from(matched).then_some((matched_idx, matched_admin))
+    }
+
+    #[inline(always)]
+    fn lookup_user_words(&self, candidate: &[u64; 7]) -> Option<(Arc<str>, bool)> {
+        let (matched_idx, matched_admin) = self.find_slot_words(candidate)?;
+        self.user_ids
+            .get(matched_idx)
+            .map(|id| (Arc::clone(id), matched_admin))
     }
 
     #[inline(always)]
     fn contains_words(&self, candidate: &[u64; 7]) -> bool {
-        self.lookup_user_words(candidate).is_some()
+        self.find_slot_words(candidate).is_some()
     }
 }
 

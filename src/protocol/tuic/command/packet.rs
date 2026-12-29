@@ -30,11 +30,13 @@ const FIXED_HEADER_LEN: usize = 10;
 fn max_payload_for_mtu(addr_len: usize, max_datagram_size: Option<usize>) -> Result<usize> {
     let base_overhead = FIXED_HEADER_LEN + addr_len;
     match max_datagram_size {
-        Some(mtu) if mtu > base_overhead => Ok((mtu - base_overhead).min(MAX_PAYLOAD_PER_PACKET)),
+        Some(mtu) if mtu > base_overhead => Ok((mtu - base_overhead).min(MAX_UDP_PACKET_SIZE)),
         Some(mtu) => anyhow::bail!(
             "QUIC max datagram size ({mtu}) is too small for TUIC packet header ({base_overhead})"
         ),
-        None => Ok(MAX_PAYLOAD_PER_PACKET),
+        // QUIC stream mode (`None`) carries packets over a reliable uni-stream with no datagram
+        // MTU ceiling, so encode up to `MAX_UDP_PACKET_SIZE` in a single TUIC frame/stream.
+        None => Ok(MAX_UDP_PACKET_SIZE),
     }
 }
 
@@ -618,5 +620,37 @@ mod tests {
             "expected multi-fragment encode to preserve slab tail capacity, got {}",
             slab.capacity()
         );
+    }
+
+    #[test]
+    fn encode_uses_full_pmtud_mtu_and_single_frame_for_quic_stream_mode() {
+        let src: SocketAddr = "198.51.100.12:4433".parse().unwrap();
+        let mut slab = BytesMut::with_capacity(64 * 1024);
+
+        // 1380 B UDP payload under 1420 B QUIC datagram MTU must fit in 1 frame (not split at 1200 B).
+        let payload_1380 = [0x55u8; 1380];
+        let mut frames = Vec::new();
+        Packet::encode_socket_packets_into(&payload_1380, 1, 10, src, Some(1420), &mut slab, |f| {
+            frames.push(f)
+        })
+        .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].len() <= 1420);
+
+        // QUIC stream mode (`None`) encodes a 4096 B UDP reply as a single TUIC Packet frame.
+        let payload_4096 = [0x77u8; 4096];
+        frames.clear();
+        Packet::encode_socket_packets_into(&payload_4096, 1, 11, src, None, &mut slab, |f| {
+            frames.push(f)
+        })
+        .unwrap();
+        assert_eq!(frames.len(), 1);
+        let crate::protocol::tuic::command::Command::Packet(pkt) =
+            crate::protocol::tuic::command::Command::parse_bytes(frames.pop().unwrap()).unwrap()
+        else {
+            panic!("expected Packet command");
+        };
+        assert_eq!(pkt.frag_total, 1);
+        assert_eq!(pkt.payload.len(), 4096);
     }
 }

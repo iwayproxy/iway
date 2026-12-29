@@ -10,8 +10,8 @@ use crate::common::ShardedCounter;
 use crate::metrics::{IncomingConnEntry, OutgoingConnEntry, OutgoingConnGuard, UserStats};
 
 const COUNTER_FLUSH_THRESHOLD: u64 = 256 * 1024;
-const INTERACTIVE_CHUNK_THRESHOLD: u64 = 8 * 1024;
-const BULK_INTERACTIVE_THRESHOLD: u64 = 1400;
+const INTERACTIVE_CHUNK_THRESHOLD: u64 = 512;
+const BULK_INTERACTIVE_THRESHOLD: u64 = 512;
 
 #[derive(Default)]
 enum PrimaryCounter {
@@ -309,10 +309,13 @@ fn poll_pacing(
             .map(|u| u.remaining_delay(*deadline_ns))
             .unwrap_or(std::time::Duration::ZERO);
         if next_delay.is_zero() {
+            // Keep the allocated `Sleep` timer boxed? No — release when idle, reset while active.
             *sleep_slot = None;
             return Poll::Ready(());
         }
-        *sleep = Box::pin(tokio::time::sleep(next_delay));
+        sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + next_delay);
     }
 }
 
@@ -323,7 +326,13 @@ fn arm_pacing(sleep_slot: &mut PacingState, user: Option<&Arc<UserStats>>, delta
     {
         let delay = u.remaining_delay(deadline_ns);
         if !delay.is_zero() {
-            *sleep_slot = Some((deadline_ns, Box::pin(tokio::time::sleep(delay))));
+            let target = tokio::time::Instant::now() + delay;
+            if let Some((slot_deadline, sleep)) = sleep_slot.as_mut() {
+                *slot_deadline = deadline_ns;
+                sleep.as_mut().reset(target);
+            } else {
+                *sleep_slot = Some((deadline_ns, Box::pin(tokio::time::sleep_until(target))));
+            }
         }
     }
 }
@@ -341,11 +350,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
         {
             return Poll::Pending;
         }
-        let max_len = this
+        let (max_len, rate_limited) = this
             .read
             .user
             .as_ref()
-            .map_or(buf.remaining(), |u| u.max_paced_chunk(buf.remaining()));
+            .map_or((buf.remaining(), false), |u| {
+                u.max_paced_chunk_with_flag(buf.remaining())
+            });
         let before = buf.filled().len();
         let res = if max_len < buf.remaining() {
             let mut capped = buf.take(max_len);
@@ -365,7 +376,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
                 let delta = buf.filled().len().saturating_sub(before) as u64;
                 if delta > 0 {
                     this.read.record(delta);
-                    arm_pacing(&mut this.read_pace, this.read.user.as_ref(), delta);
+                    if rate_limited {
+                        arm_pacing(&mut this.read_pace, this.read.user.as_ref(), delta);
+                    }
                 } else {
                     this.read.flush();
                 }
@@ -389,14 +402,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         {
             return Poll::Pending;
         }
-        let max_len = this
-            .write
-            .user
-            .as_ref()
-            .map_or(buf.len(), |u| u.max_paced_chunk(buf.len()));
+        let (max_len, rate_limited) = this.write.user.as_ref().map_or((buf.len(), false), |u| {
+            u.max_paced_chunk_with_flag(buf.len())
+        });
         let res = Pin::new(&mut this.inner).poll_write(cx, &buf[..max_len]);
         this.write.record_write_poll(&res);
-        if let Poll::Ready(Ok(n)) = &res
+        if rate_limited
+            && let Poll::Ready(Ok(n)) = &res
             && *n > 0
         {
             arm_pacing(&mut this.write_pace, this.write.user.as_ref(), *n as u64);
@@ -416,7 +428,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         {
             return Poll::Pending;
         }
-        let res = if this.write.user.as_ref().is_some_and(|u| u.has_rate_limit()) {
+        let rate_limited = this.write.user.as_ref().is_some_and(|u| u.has_rate_limit());
+        let res = if rate_limited {
             // Fall back to capped single-slice write when rate-limited so oversized vectored
             // writes cannot bypass `max_paced_chunk`.
             let first = bufs.iter().find(|s| !s.is_empty()).map_or(&[][..], |s| s);
@@ -430,7 +443,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
             Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
         };
         this.write.record_write_poll(&res);
-        if let Poll::Ready(Ok(n)) = &res
+        if rate_limited
+            && let Poll::Ready(Ok(n)) = &res
             && *n > 0
         {
             arm_pacing(&mut this.write_pace, this.write.user.as_ref(), *n as u64);

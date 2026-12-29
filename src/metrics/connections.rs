@@ -289,7 +289,7 @@ impl IncomingConnEntry {
 }
 
 pub struct IncomingConnGuard {
-    pub(super) metrics: Arc<ServerMetrics>,
+    pub(super) metrics: Option<Arc<ServerMetrics>>,
     pub(super) entry: Option<Arc<IncomingConnEntry>>,
 }
 
@@ -321,17 +321,16 @@ impl IncomingConnGuard {
 
 impl Drop for IncomingConnGuard {
     fn drop(&mut self) {
-        let Some(entry) = self.entry.take() else {
+        let (Some(entry), Some(metrics)) = (self.entry.take(), self.metrics.as_ref()) else {
             return;
         };
         // Remove from `incoming_connections` BEFORE transferring totals into `closed_bytes_*`
         // so concurrent `snapshot_clients()` never double-counts the connection's bytes.
-        self.metrics.incoming_connections.remove(&entry.id);
+        metrics.incoming_connections.remove(&entry.id);
         let tx = entry.bytes_tx.load(Ordering::Relaxed);
         let rx = entry.bytes_rx.load(Ordering::Relaxed);
         if tx > 0 || rx > 0 {
-            self.metrics
-                .add_client_closed_bytes(entry.peer_ip, entry.protocol, tx, rx);
+            metrics.add_client_closed_bytes(entry.peer_ip, entry.protocol, tx, rx);
         }
     }
 }
@@ -754,7 +753,54 @@ pub(super) struct ConnectionsSnapshot {
     pub(super) active_bytes_by_ip: ActiveBytesByIp,
 }
 
+const CONN_ID_BATCH_STRIDE: u64 = 64;
+
+#[derive(Clone, Copy)]
+struct TlsConnIdBatch {
+    instance_id: u64,
+    next: u64,
+    end: u64,
+}
+
+thread_local! {
+    static TLS_CONN_ID_BATCH: std::cell::Cell<TlsConnIdBatch> = const {
+        std::cell::Cell::new(TlsConnIdBatch {
+            instance_id: 0,
+            next: 0,
+            end: 0,
+        })
+    };
+}
+
 impl ServerMetrics {
+    /// Allocates a unique connection ID with 64x lower global atomic contention via a
+    /// thread-local batch stride (while remaining strictly sequential on single-threaded runs).
+    #[inline]
+    fn alloc_conn_id(&self) -> u64 {
+        let instance_id = self.instance_id;
+        TLS_CONN_ID_BATCH
+            .try_with(|cell| {
+                let mut batch = cell.get();
+                if batch.instance_id != instance_id || batch.next >= batch.end {
+                    let base = self
+                        .next_conn_id
+                        .fetch_add(CONN_ID_BATCH_STRIDE, Ordering::Relaxed);
+                    batch = TlsConnIdBatch {
+                        instance_id,
+                        next: base + 1,
+                        end: base + CONN_ID_BATCH_STRIDE,
+                    };
+                    cell.set(batch);
+                    return base;
+                }
+                let id = batch.next;
+                batch.next += 1;
+                cell.set(batch);
+                id
+            })
+            .unwrap_or_else(|_| self.next_conn_id.fetch_add(1, Ordering::Relaxed))
+    }
+
     pub fn track_incoming(
         self: &Arc<Self>,
         protocol: &'static str,
@@ -763,11 +809,11 @@ impl ServerMetrics {
     ) -> IncomingConnGuard {
         if !self.detailed_tracking_enabled() {
             return IncomingConnGuard {
-                metrics: Arc::clone(self),
+                metrics: None,
                 entry: None,
             };
         }
-        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.alloc_conn_id();
         let canonical_ip = peer_addr.ip().to_canonical();
         let canonical_addr = SocketAddr::new(canonical_ip, peer_addr.port());
         let state = initial_state.into();
@@ -791,7 +837,7 @@ impl ServerMetrics {
         });
         self.incoming_connections.insert(id, Arc::clone(&entry));
         IncomingConnGuard {
-            metrics: Arc::clone(self),
+            metrics: Some(Arc::clone(self)),
             entry: Some(entry),
         }
     }
@@ -839,7 +885,7 @@ impl ServerMetrics {
                 parent: None,
             };
         }
-        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.alloc_conn_id();
         let incoming_id = parent.as_ref().map(|p| {
             p.active_streams.fetch_add(1, Ordering::Relaxed);
             p.id
@@ -887,8 +933,10 @@ impl ServerMetrics {
         let evicted = {
             let mut ring = self.recent_closed.lock();
             let ev = push_bounded_front(&mut ring, RECENT_CLOSED_CAPACITY, record);
-            self.recent_closed_count
-                .store(ring.len(), Ordering::Release);
+            let len = ring.len();
+            if self.recent_closed_count.load(Ordering::Relaxed) != len {
+                self.recent_closed_count.store(len, Ordering::Release);
+            }
             ev
         };
         drop(evicted);

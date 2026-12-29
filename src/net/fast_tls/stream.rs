@@ -260,15 +260,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
         }
 
         if self.tx_pos < self.tx_filled {
+            const TX_BACKPRESSURE_LOW_WATER: usize = 64 * 1024;
             match self.poll_flush_tx(cx) {
                 Poll::Ready(Ok(())) => Poll::Ready(Ok(false)),
                 Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
                 Poll::Pending => {
+                    let rem = self.tx_filled - self.tx_pos;
+                    // Under socket backpressure, avoid compacting/re-filling a nearly-full
+                    // 320 KiB slab on every partial `EPOLLOUT` (which causes 3.8x–8.7x `memmove`
+                    // write amplification and unnecessary userspace bufferbloat). Wait until
+                    // pending ciphertext drains below the 64 KiB low-water mark; `poll_flush_tx`
+                    // already registered the WRITABLE waker on `self.io`.
+                    if rem >= TX_BACKPRESSURE_LOW_WATER {
+                        return Poll::Pending;
+                    }
                     if self.tx_pos > 0
                         && (self.tx_cipher.len() - self.tx_filled < TLS_RECORD_MAX_WIRE * 4
                             || self.tx_pos >= self.tx_filled / 2)
                     {
-                        let rem = self.tx_filled - self.tx_pos;
                         self.tx_cipher.copy_within(self.tx_pos..self.tx_filled, 0);
                         self.tx_pos = 0;
                         self.tx_filled = rem;

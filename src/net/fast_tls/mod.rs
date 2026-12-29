@@ -32,7 +32,9 @@ pub(super) const HANDSHAKE_RX_CAP: usize = 20 * 1024;
 pub(super) const HANDSHAKE_TX_CAP: usize = 16 * 1024;
 pub(crate) const MAX_HANDSHAKE_BUF: usize = 64 * 1024;
 
-pub(super) const BULK_RX_CIPHER_CAP: usize = 256 * 1024;
+// Sized to hold 16 complete 16 KiB TLS 1.3 records (`16 * 16,406 = 262,496 B`) in a single
+// `read(2)` without clipping the 16th record by 352 bytes.
+pub(super) const BULK_RX_CIPHER_CAP: usize = 264 * 1024;
 pub(super) const BULK_TX_CIPHER_CAP: usize = 320 * 1024;
 pub(super) const TLS_RECORD_MAX_PLAINTEXT: usize = 16 * 1024;
 pub(super) const TLS_RECORD_OVERHEAD: usize = 22; // 5B header + 1B inner content type + 16B AEAD tag

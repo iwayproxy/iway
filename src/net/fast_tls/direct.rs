@@ -718,6 +718,42 @@ impl DirectTlsEngine {
             }
             let nonce = self.rx.next_nonce()?;
             let body_start = *rx_pos + TLS_HEADER_LEN;
+            // Zero-copy fast path for callers with pre-initialized `ReadBuf`s (e.g. `BufReader`
+            // in Trojan UDP and `AdaptiveCopyBuf` in TLS fallback): decrypt directly into `buf`'s
+            // initialized tail via `open_separate_gather` with zero `memset` and zero `memcpy`.
+            let init_unfilled = buf.initialized().len() - buf.filled().len();
+            if init_unfilled >= ct_len {
+                let ct = &rx_cipher[body_start..body_start + ct_len];
+                let tag = &rx_cipher[body_start + ct_len..body_start + rec_len];
+                let out_slot = buf.initialize_unfilled_to(ct_len);
+                self.rx
+                    .key
+                    .open_separate_gather(nonce, Aad::from(hdr), ct, tag, out_slot)
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "TLS 1.3 record decryption failed",
+                        )
+                    })?;
+                let (inner_type, plain_len) = Self::strip_inner_plaintext(out_slot)?;
+                *rx_pos += TLS_HEADER_LEN + rec_len;
+
+                if inner_type == CONTENT_TYPE_APPLICATION_DATA {
+                    self.check_app_data_record(plain_len)?;
+                    buf.advance(plain_len);
+                    written += plain_len;
+                } else {
+                    self.handle_in_place_control(
+                        inner_type,
+                        &out_slot[..plain_len],
+                        tx_cipher,
+                        tx_pos,
+                        tx_filled,
+                        peer_closed,
+                    )?;
+                }
+                continue;
+            }
             let decrypted = self
                 .rx
                 .key

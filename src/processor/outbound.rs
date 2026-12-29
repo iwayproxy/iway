@@ -144,11 +144,13 @@ pub(crate) enum CachedUdpTarget {
 }
 
 /// Synchronously resolves cached IP(s), enforces admin-only local access, and records blocked
-/// attempts on `app`.
+/// attempts on `app`. `client_addr` is evaluated lazily only on the cold ACL-block branch so
+/// QUIC callers avoid acquiring `Connection::state.lock()` on every datagram.
+#[inline]
 pub(crate) fn resolve_cached_udp_target(
     target: OutboundTarget<'_>,
     protocol_label: &'static str,
-    client_addr: SocketAddr,
+    client_addr: impl FnOnce() -> SocketAddr,
     app: &AppContext,
     allow_local: bool,
 ) -> CachedUdpTarget {
@@ -171,7 +173,7 @@ pub(crate) fn resolve_cached_udp_target(
     }
     app.record_local_access_block(
         protocol_label,
-        client_addr,
+        client_addr(),
         format!("Blocked non-admin UDP target {cached}"),
     );
     CachedUdpTarget::Blocked
@@ -183,12 +185,23 @@ pub(crate) async fn resolve_udp_target(
     target: OutboundTarget<'_>,
     resolve_timeout: Duration,
     protocol_label: &'static str,
-    client_addr: SocketAddr,
+    client_addr: impl FnOnce() -> SocketAddr,
     app: Option<&AppContext>,
     allow_local: bool,
 ) -> Result<SocketAddr> {
+    let mut client_addr = Some(client_addr);
     if let Some(ctx) = app {
-        match resolve_cached_udp_target(target, protocol_label, client_addr, ctx, allow_local) {
+        match resolve_cached_udp_target(
+            target,
+            protocol_label,
+            || {
+                client_addr
+                    .take()
+                    .expect("client_addr evaluated at most once")()
+            },
+            ctx,
+            allow_local,
+        ) {
             CachedUdpTarget::Allowed(addr) => return Ok(addr),
             CachedUdpTarget::Blocked => {
                 return Err(anyhow!(
@@ -226,9 +239,12 @@ pub(crate) async fn resolve_udp_target(
         }
     }
     if let Some(ctx) = app {
+        let peer = client_addr
+            .take()
+            .expect("client_addr evaluated at most once")();
         ctx.record_local_access_block(
             protocol_label,
-            client_addr,
+            peer,
             format!("Blocked non-admin UDP target {first}"),
         );
     }
@@ -530,7 +546,7 @@ mod tests {
                 OutboundTarget::Socket(addr),
                 Duration::from_secs(2),
                 "Test",
-                client_addr,
+                || client_addr,
                 Some(app.as_ref()),
                 false,
             )
@@ -552,7 +568,7 @@ mod tests {
             OutboundTarget::Socket(addr),
             Duration::from_secs(2),
             "Test",
-            client_addr,
+            || client_addr,
             Some(app.as_ref()),
             true,
         )
@@ -576,7 +592,7 @@ mod tests {
                 domain_target,
                 Duration::from_secs(2),
                 "Test",
-                client_addr,
+                || client_addr,
                 Some(app.as_ref()),
                 false,
             )
@@ -587,7 +603,7 @@ mod tests {
             resolve_cached_udp_target(
                 OutboundTarget::Domain("internal.local.test", addr.port()),
                 "Test",
-                client_addr,
+                || client_addr,
                 &app,
                 false,
             ),
@@ -604,7 +620,7 @@ mod tests {
                 domain_target,
                 Duration::from_secs(2),
                 "Test",
-                client_addr,
+                || client_addr,
                 Some(app.as_ref()),
                 true,
             )

@@ -306,10 +306,20 @@ impl DnsResolver {
                     .saturating_duration_since(now)
                     .as_nanos()
                     .min(u64::MAX as u128) as u64;
-                (
-                    CacheLookup::Fresh(projected),
-                    Some((Arc::clone(&entry.ips), now_ns.saturating_add(rem_ns))),
-                )
+                // Copy up to `TLS_DNS_INLINE_IPS` onto the stack inside the read guard so
+                // populating L1 avoids `Arc::clone` + `Arc::drop` atomic RMWs.
+                let inline_ips = if key.len() <= TLS_DNS_INLINE_KEY_LEN
+                    && !entry.ips.is_empty()
+                    && entry.ips.len() <= TLS_DNS_INLINE_IPS
+                {
+                    let mut buf = [EMPTY_IP; TLS_DNS_INLINE_IPS];
+                    let len = entry.ips.len();
+                    buf[..len].copy_from_slice(&entry.ips);
+                    Some((buf, len, now_ns.saturating_add(rem_ns)))
+                } else {
+                    None
+                };
+                (CacheLookup::Fresh(projected), inline_ips)
             } else if now < entry.stale_until {
                 let projected = project(&entry.ips)?;
                 self.cache.stale_hits.inc();
@@ -325,12 +335,12 @@ impl DnsResolver {
                 return None;
             }
         };
-        if let Some((ips, fresh_until_ns)) = populate {
+        if let Some((ips_buf, ips_len, fresh_until_ns)) = populate {
             tls_dns_insert(
                 self.instance_id,
                 hash,
                 key.as_ref(),
-                &ips,
+                &ips_buf[..ips_len],
                 fresh_until_ns,
                 cur_gen,
             );
@@ -370,7 +380,7 @@ impl DnsResolver {
     }
 }
 
-const TLS_DNS_SLOTS: usize = 32;
+const TLS_DNS_SLOTS: usize = 64;
 const TLS_DNS_INLINE_KEY_LEN: usize = 64;
 const TLS_DNS_INLINE_IPS: usize = 8;
 const EMPTY_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);

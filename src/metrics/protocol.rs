@@ -4,17 +4,17 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde::Serialize;
 
-use crate::common::ShardedCounter;
+use crate::common::{CachePadded, ShardedCounter};
 use crate::metrics::OutgoingConnGuard;
 
 /// RAII guard that increments an active counter on creation and decrements on drop,
 /// preventing drift on early returns, cancellations, or panics.
 pub struct ActiveGuard {
-    counter: Arc<AtomicUsize>,
+    counter: Arc<CachePadded<AtomicUsize>>,
 }
 
 impl ActiveGuard {
-    pub fn new(counter: &Arc<AtomicUsize>) -> Self {
+    pub fn new(counter: &Arc<CachePadded<AtomicUsize>>) -> Self {
         counter.fetch_add(1, Ordering::Relaxed);
         Self {
             counter: Arc::clone(counter),
@@ -31,15 +31,15 @@ impl Drop for ActiveGuard {
 /// Shared connection, relay, UDP, and byte counters common to every proxy protocol.
 #[derive(Default)]
 pub struct ProtocolMetrics {
-    pub active_connections: Arc<AtomicUsize>,
-    pub total_connections: AtomicU64,
+    pub active_connections: Arc<CachePadded<AtomicUsize>>,
+    pub total_connections: ShardedCounter,
     pub max_connections: AtomicUsize,
-    pub auth_successes: AtomicU64,
-    pub active_tcp_relays: Arc<AtomicUsize>,
-    pub total_tcp_relays: AtomicU64,
+    pub auth_successes: ShardedCounter,
+    pub active_tcp_relays: Arc<CachePadded<AtomicUsize>>,
+    pub total_tcp_relays: ShardedCounter,
     pub tcp_dial_failures: AtomicU64,
-    pub active_udp_sessions: Arc<AtomicUsize>,
-    pub total_udp_sessions: AtomicU64,
+    pub active_udp_sessions: Arc<CachePadded<AtomicUsize>>,
+    pub total_udp_sessions: ShardedCounter,
     pub udp_packets_tx: ShardedCounter,
     pub udp_packets_rx: ShardedCounter,
     pub bytes_tx: Arc<ShardedCounter>,
@@ -48,17 +48,17 @@ pub struct ProtocolMetrics {
 
 impl ProtocolMetrics {
     pub fn track_connection(&self) -> ActiveGuard {
-        self.total_connections.fetch_add(1, Ordering::Relaxed);
+        self.total_connections.inc();
         ActiveGuard::new(&self.active_connections)
     }
 
     pub fn track_tcp_relay(&self) -> ActiveGuard {
-        self.total_tcp_relays.fetch_add(1, Ordering::Relaxed);
+        self.total_tcp_relays.inc();
         ActiveGuard::new(&self.active_tcp_relays)
     }
 
     pub fn track_udp_session(&self) -> ActiveGuard {
-        self.total_udp_sessions.fetch_add(1, Ordering::Relaxed);
+        self.total_udp_sessions.inc();
         ActiveGuard::new(&self.active_udp_sessions)
     }
 
@@ -93,14 +93,14 @@ impl ProtocolMetrics {
     pub fn snapshot(&self) -> ProtocolSnapshot {
         ProtocolSnapshot {
             active_connections: self.active_connections.load(Ordering::Relaxed),
-            total_connections: self.total_connections.load(Ordering::Relaxed),
+            total_connections: self.total_connections.load(),
             max_connections: self.max_connections.load(Ordering::Relaxed),
-            auth_successes: self.auth_successes.load(Ordering::Relaxed),
+            auth_successes: self.auth_successes.load(),
             active_tcp_relays: self.active_tcp_relays.load(Ordering::Relaxed),
-            total_tcp_relays: self.total_tcp_relays.load(Ordering::Relaxed),
+            total_tcp_relays: self.total_tcp_relays.load(),
             tcp_dial_failures: self.tcp_dial_failures.load(Ordering::Relaxed),
             active_udp_sessions: self.active_udp_sessions.load(Ordering::Relaxed),
-            total_udp_sessions: self.total_udp_sessions.load(Ordering::Relaxed),
+            total_udp_sessions: self.total_udp_sessions.load(),
             udp_packets_tx: self.udp_packets_tx.load(),
             udp_packets_rx: self.udp_packets_rx.load(),
             bytes_tx: self.bytes_tx.load(),
@@ -227,9 +227,9 @@ mod tests {
             let _g1 = tuic.track_connection();
             let _g2 = tuic.track_connection();
             assert_eq!(tuic.active_connections.load(Ordering::Relaxed), 2);
-            assert_eq!(tuic.total_connections.load(Ordering::Relaxed), 2);
+            assert_eq!(tuic.total_connections.load(), 2);
         }
         assert_eq!(tuic.active_connections.load(Ordering::Relaxed), 0);
-        assert_eq!(tuic.total_connections.load(Ordering::Relaxed), 2);
+        assert_eq!(tuic.total_connections.load(), 2);
     }
 }

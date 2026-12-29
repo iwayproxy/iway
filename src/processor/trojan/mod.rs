@@ -398,11 +398,7 @@ impl TrojanConnectionProcessor {
                 } else {
                     (None, false)
                 };
-                self.app
-                    .metrics()
-                    .trojan
-                    .auth_successes
-                    .fetch_add(1, Ordering::Relaxed);
+                self.app.metrics().trojan.auth_successes.inc();
                 self.app
                     .record_auth_success(context.client_addr.ip(), "Trojan");
                 if let Some(incoming) = &context.incoming {

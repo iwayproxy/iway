@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use anyhow::{Result, bail};
 use quinn::Connection;
@@ -101,11 +100,15 @@ impl AuthenticateProcessor {
             if !context.claim_auth_success() {
                 return Ok(());
             }
-            let uuid_str = authenticate.uuid().to_string();
+            let mut uuid_buf = [0u8; 36];
+            let uuid_str = authenticate
+                .uuid()
+                .as_hyphenated()
+                .encode_lower(&mut uuid_buf);
             let Some(user_guard) = self
                 .app
                 .metrics()
-                .try_acquire_user_connection(&uuid_str, "TUIC v5")
+                .try_acquire_user_connection(uuid_str, "TUIC v5")
             else {
                 context
                     .fail_auth_once(
@@ -123,11 +126,7 @@ impl AuthenticateProcessor {
             context.set_user_guard(user_guard);
             if context.auth_done(true).await {
                 if context.mark_auth_recorded() {
-                    self.app
-                        .metrics()
-                        .tuic
-                        .auth_successes
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.app.metrics().tuic.auth_successes.inc();
                     self.app.record_auth_success(peer_addr.ip(), "TUIC v5");
                 }
                 if let Some(incoming) = context.incoming() {
