@@ -57,25 +57,23 @@ impl TrojanConfig {
             .transpose()
     }
 
-    pub fn parse_passwords(&self) -> Result<Vec<Zeroizing<String>>> {
-        let mut passwords = Vec::with_capacity(self.users.len());
-        for user in &self.users {
-            if user.password().is_empty() {
-                bail!("Trojan user passwords must not be empty");
-            }
-            user.validate_limits("trojan")?;
-            passwords.push(Zeroizing::new(user.password().to_string()));
-        }
-        Ok(passwords)
-    }
-
     /// Canonicalizes a Trojan user identifier so valid UUIDs (with or without hyphens, any case)
     /// match TUIC's canonical hyphenated lowercase UUID form in `UserRegistry`, while preserving
-    /// original casing for non-UUID custom Trojan user labels.
-    pub fn canonicalize_user_id(raw_uuid: &str, idx: usize) -> String {
+    /// original casing for non-UUID custom Trojan user labels. When `raw_uuid` is empty, derives
+    /// a stable, non-positional ID from the password's SHA-224 digest so `SIGHUP` removals never
+    /// shift later users' `UserStats` slots.
+    pub fn canonicalize_user_id(raw_uuid: &str, password: &str) -> String {
         let trimmed = raw_uuid.trim();
         if trimmed.is_empty() {
-            format!("trojan-user-{idx}")
+            use sha2::{Digest, Sha224};
+            use std::fmt::Write as _;
+            let digest = Sha224::digest(password.as_bytes());
+            let mut id = String::with_capacity("trojan-user-".len() + 16);
+            id.push_str("trojan-user-");
+            for &b in &digest[..8] {
+                let _ = write!(id, "{b:02x}");
+            }
+            id
         } else if let Ok(parsed) = uuid::Uuid::parse_str(trimmed) {
             parsed.to_string()
         } else {
@@ -84,13 +82,17 @@ impl TrojanConfig {
     }
 
     pub fn parse_user_secrets(&self) -> Result<Vec<(String, Zeroizing<String>, bool)>> {
+        let mut seen_ids = std::collections::HashSet::with_capacity(self.users.len());
         let mut out = Vec::with_capacity(self.users.len());
-        for (idx, user) in self.users.iter().enumerate() {
+        for user in &self.users {
             if user.password().is_empty() {
                 bail!("Trojan user passwords must not be empty");
             }
             user.validate_limits("trojan")?;
-            let id = Self::canonicalize_user_id(user.uuid(), idx);
+            let id = Self::canonicalize_user_id(user.uuid(), user.password());
+            if !seen_ids.insert(id.clone()) {
+                bail!("Duplicate user uuid/id in [trojan.users]: {id}");
+            }
             out.push((
                 id,
                 Zeroizing::new(user.password().to_string()),
@@ -119,12 +121,17 @@ impl TrojanConfig {
         let fallback_addr = self.parse_fallback_addr()?;
         validate_fallback_not_self(listen_addr, fallback_addr)?;
         let mut seen_passwords = std::collections::HashSet::with_capacity(self.users.len());
+        let mut seen_ids = std::collections::HashSet::with_capacity(self.users.len());
         for user in &self.users {
             if user.password().is_empty() {
                 bail!("Trojan user passwords must not be empty");
             }
             if !seen_passwords.insert(user.password()) {
                 bail!("Duplicate password in [trojan.users]");
+            }
+            let id = Self::canonicalize_user_id(user.uuid(), user.password());
+            if !seen_ids.insert(id.clone()) {
+                bail!("Duplicate user uuid/id in [trojan.users]: {id}");
             }
             user.validate_limits("trojan")?;
         }

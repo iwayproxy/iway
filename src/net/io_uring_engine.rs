@@ -48,7 +48,9 @@ mod imp {
     use std::net::SocketAddr;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::ptr::{NonNull, addr_of_mut};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    #[cfg(feature = "monitor")]
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
     use tokio::net::UdpSocket;
     use tokio::sync::oneshot;
@@ -60,6 +62,7 @@ mod imp {
     const MAX_QUEUED_BATCHES: usize = 512;
     const WAKE_TOKEN: u64 = 0;
 
+    #[cfg(feature = "monitor")]
     static IO_URING_OPS: AtomicU64 = AtomicU64::new(0);
     static ENGINE: OnceLock<Option<IoUringHandle>> = OnceLock::new();
     static INIT_LOCK: Mutex<()> = Mutex::new(());
@@ -322,6 +325,7 @@ mod imp {
         in_flight: &mut HashMap<u64, InFlightSend, FxBuildHasher>,
         next_token: &mut u64,
     ) -> bool {
+        #[cfg(feature = "monitor")]
         let mut submitted = 0u64;
         // Bound in-flight operations by ring capacity so CQEs are always reaped promptly
         // and CQ overflow cannot deadlock `submit_and_wait`.
@@ -339,6 +343,7 @@ mod imp {
 
             while let Some(front) = local_queue.front_mut() {
                 if in_flight.len() >= RING_ENTRIES as usize || ring.submission().is_full() {
+                    #[cfg(feature = "monitor")]
                     if submitted > 0 {
                         IO_URING_OPS.fetch_add(submitted, Ordering::Relaxed);
                     }
@@ -379,15 +384,20 @@ mod imp {
                         && let Some(failed) = in_flight.remove(&token)
                     {
                         failed.batch.complete_one(-libc::EAGAIN, failed.idx);
+                        #[cfg(feature = "monitor")]
                         if submitted > 0 {
                             IO_URING_OPS.fetch_add(submitted, Ordering::Relaxed);
                         }
                         return !local_queue.is_empty() || !queue.lock().is_empty();
                     }
                 }
-                submitted += 1;
+                #[cfg(feature = "monitor")]
+                {
+                    submitted += 1;
+                }
             }
         };
+        #[cfg(feature = "monitor")]
         if submitted > 0 {
             IO_URING_OPS.fetch_add(submitted, Ordering::Relaxed);
         }

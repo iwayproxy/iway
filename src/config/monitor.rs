@@ -85,9 +85,15 @@ impl MonitorConfig {
         if !self.enabled {
             return Ok(());
         }
-        self.listen_addr
-            .parse::<SocketAddr>()
+        let listen: SocketAddr = self
+            .listen_addr
+            .parse()
             .context("Invalid [monitor].listen_addr")?;
+        if self.auth_token.is_some() && !listen.ip().is_loopback() {
+            bail!(
+                "[monitor].auth_token was removed in v4.10 and [monitor].listen_addr ({listen}) is non-loopback; refusing to expose Monitor without authentication. Bind listen_addr to 127.0.0.1:9090 (access via an admin = true user) and remove auth_token"
+            );
+        }
         ensure_nonzero("[monitor].max_clients", self.max_clients as u64)?;
         if self.max_clients > MAX_MONITOR_CLIENTS {
             bail!("[monitor].max_clients must be <= {MAX_MONITOR_CLIENTS}");

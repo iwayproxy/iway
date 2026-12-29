@@ -545,6 +545,7 @@ admin = {tuic_admin}
     #[cfg(feature = "monitor")]
     let monitor_addr = bound_addr_for(&manager, "Monitor");
     let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
+    let (udp_echo_addr, udp_echo_task) = spawn_udp_echo_server().await;
     let connector = tokio_rustls::TlsConnector::from(build_pq_tls_client_config(vec![]));
     let hash = sha224_hex(trojan_password);
 
@@ -620,7 +621,7 @@ admin = {tuic_admin}
     }
 
     // 2b. Cross-protocol isolation with identical UUID: granting admin ONLY to Trojan
-    //     must allow Trojan loopback access while STILL blocking TUIC on the same UUID!
+    //     must allow Trojan TCP & UDP loopback access while STILL blocking TUIC TCP & UDP!
     let trojan_only_cfg: Config = toml::from_str(&build_toml(true, false)).unwrap();
     manager.reload_config(&trojan_only_cfg).await.unwrap();
     {
@@ -639,6 +640,43 @@ admin = {tuic_admin}
             .unwrap();
         assert_eq!(&echoed, b"local-echo-data");
     }
+    // Trojan UDP_ASSOCIATE stays open across a hot-reload to verify live `is_trojan_admin()` revocation!
+    let mut trojan_udp_tls = {
+        let tcp = TcpStream::connect(trojan_addr).await.unwrap();
+        let mut tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let mut udp_req = BytesMut::new();
+        udp_req.put_slice(hash.as_bytes());
+        udp_req.put_slice(b"\r\n");
+        udp_req.put_u8(TrojanCommandType::UdpAssociate as u8);
+        TrojanAddress::Socket(udp_echo_addr)
+            .write_to_buf(&mut udp_req)
+            .unwrap();
+        udp_req.put_slice(b"\r\n");
+        TrojanAddress::Socket(udp_echo_addr)
+            .write_to_buf(&mut udp_req)
+            .unwrap();
+        udp_req.put_u16(13);
+        udp_req.put_slice(b"\r\nadmin-udp-ok!");
+        tls.write_all(&udp_req).await.unwrap();
+        tls.flush().await.unwrap();
+
+        let resp_addr =
+            tokio::time::timeout(Duration::from_secs(3), TrojanAddress::read_from(&mut tls))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(resp_addr, TrojanAddress::Socket(udp_echo_addr));
+        let mut hdr = [0u8; 4];
+        tls.read_exact(&mut hdr).await.unwrap();
+        let len = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
+        let mut payload = vec![0u8; len];
+        tls.read_exact(&mut payload).await.unwrap();
+        assert_eq!(payload, b"admin-udp-ok!");
+        tls
+    };
     {
         let (mut s, mut r) = conn.open_bi().await.unwrap();
         let mut connect_buf = BytesMut::new();
@@ -655,11 +693,50 @@ admin = {tuic_admin}
             "Trojan admin = true must NOT leak admin to TUIC sharing the same UUID"
         );
     }
+    // TUIC native UDP datagram to loopback must also be dropped while `tuic_admin = false`.
+    {
+        let mut dgram = BytesMut::new();
+        TuicHeader::new(TuicCommandType::Packet).write_to(&mut dgram);
+        dgram.put_u16(10);
+        dgram.put_u16(1);
+        dgram.put_u8(1);
+        dgram.put_u8(0);
+        dgram.put_u16(7);
+        TuicAddress::Socket(udp_echo_addr).write_to_buf(&mut dgram);
+        dgram.put_slice(b"blocked");
+        conn.send_datagram(dgram.freeze()).unwrap();
+        let reply = tokio::time::timeout(Duration::from_millis(200), conn.read_datagram()).await;
+        assert!(
+            reply.is_err(),
+            "non-admin TUIC native UDP to loopback must be blocked"
+        );
+    }
 
-    // 3. Hot-reload `tuic_admin = true, trojan_admin = false`: the EXISTING live TUIC connection
-    //    now succeeds, while Trojan is blocked (proving reverse isolation too)!
+    // 3. Hot-reload `tuic_admin = true, trojan_admin = false`:
+    //    - Existing live Trojan UDP association immediately blocks loopback!
+    //    - New Trojan TCP is blocked!
+    //    - Existing live TUIC TCP & native UDP succeed!
     let tuic_only_cfg: Config = toml::from_str(&build_toml(false, true)).unwrap();
     manager.reload_config(&tuic_only_cfg).await.unwrap();
+
+    {
+        let mut frame = BytesMut::new();
+        TrojanAddress::Socket(udp_echo_addr)
+            .write_to_buf(&mut frame)
+            .unwrap();
+        frame.put_u16(11);
+        frame.put_slice(b"\r\nrevoked-udp");
+        trojan_udp_tls.write_all(&frame).await.unwrap();
+        trojan_udp_tls.flush().await.unwrap();
+        let mut probe = [0u8; 32];
+        let res =
+            tokio::time::timeout(Duration::from_millis(200), trojan_udp_tls.read(&mut probe)).await;
+        assert!(
+            res.is_err(),
+            "live Trojan UDP association must immediately block loopback after trojan_admin=false"
+        );
+        let _ = trojan_udp_tls.shutdown().await;
+    }
 
     {
         let tcp = TcpStream::connect(trojan_addr).await.unwrap();
@@ -676,6 +753,28 @@ admin = {tuic_admin}
             reply.is_empty(),
             "TUIC admin = true must NOT leak admin to Trojan sharing the same UUID"
         );
+    }
+
+    // TUIC native UDP to loopback now succeeds on the existing live connection!
+    {
+        let mut dgram = BytesMut::new();
+        TuicHeader::new(TuicCommandType::Packet).write_to(&mut dgram);
+        dgram.put_u16(10);
+        dgram.put_u16(2);
+        dgram.put_u8(1);
+        dgram.put_u8(0);
+        dgram.put_u16(12);
+        TuicAddress::Socket(udp_echo_addr).write_to_buf(&mut dgram);
+        dgram.put_slice(b"tuic-udp-ok!");
+        conn.send_datagram(dgram.freeze()).unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let TuicCommand::Packet(pkt) = TuicCommand::parse_bytes(reply).unwrap() else {
+            panic!("expected TUIC UDP reply");
+        };
+        assert_eq!(pkt.payload.as_ref(), b"tuic-udp-ok!");
     }
 
     {
@@ -739,6 +838,7 @@ admin = {tuic_admin}
     endpoint.wait_idle().await;
     manager.stop().await.unwrap();
     tcp_echo_task.abort();
+    udp_echo_task.abort();
 }
 
 #[cfg(feature = "monitor")]

@@ -9,7 +9,7 @@
 #   sudo cp deploy/iway.service /etc/systemd/system/iway.service
 #   sudo systemctl daemon-reload && sudo systemctl enable --now iway
 #
-# Hot-reload users, TLS certs, fallback_addr, ACL/routing, and monitor settings:
+# Hot-reload users (including admin role & limits), TLS certs, fallback_addr, [outbound] bindings, and monitor settings:
 #   sudo systemctl reload iway
 
 [Unit]

@@ -120,6 +120,12 @@ jobs:
       - name: Smoke-test container binary
         run: docker run --rm iway:ci --version
 
+      - name: Build headless Docker image
+        run: docker build --build-arg CARGO_ARGS="--no-default-features" --build-arg IWAY_GIT_COMMIT=${{ github.sha }} -t iway:ci-headless .
+
+      - name: Smoke-test headless container binary
+        run: docker run --rm iway:ci-headless --version
+
   audit:
     name: Security & License Audit
     runs-on: ubuntu-latest

@@ -832,27 +832,40 @@ impl TuicServer {
         if let Some(ctrl) = control_sock {
             use std::os::fd::AsRawFd;
             let shards = eps.len() as u32;
-            let prog = if self.quic_dual_gen_upgrade {
-                let old_gen = self.quic_generation ^ 1;
-                crate::net::quic_bpf::build_dual_gen_filter(shards, old_gen)
+            let shard_mismatch = self.quic_dual_gen_upgrade
+                && std::env::var("IWAY_QUIC_OLD_SHARDS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .is_some_and(|old| old != shards);
+            if shard_mismatch {
+                warn!(
+                    "[TUIC v5] [tuic].udp_endpoints changed across rolling upgrade (new shards={shards}); deferring cBPF filter attachment until old worker finishes draining"
+                );
+                self.cbpf_active = false;
+                self.cbpf_control_sock = Some(ctrl);
             } else {
-                crate::net::quic_bpf::build_single_gen_filter(shards)
-            };
-            match crate::net::quic_bpf::attach_reuseport_cbpf(ctrl.as_raw_fd(), &prog) {
-                Ok(()) => {
-                    self.cbpf_active = true;
-                    self.cbpf_control_sock = Some(ctrl);
-                    info!(
-                        "[TUIC v5] Attached unprivileged Linux SO_ATTACH_REUSEPORT_CBPF DCID filter (shards={}, gen={}, dual_gen={})",
-                        shards, self.quic_generation, self.quic_dual_gen_upgrade
-                    );
-                }
-                Err(err) => {
-                    self.cbpf_active = false;
-                    self.cbpf_control_sock = None;
-                    debug!(
-                        "[TUIC v5] SO_ATTACH_REUSEPORT_CBPF unavailable ({err}); using standard SO_REUSEPORT"
-                    );
+                let prog = if self.quic_dual_gen_upgrade {
+                    let old_gen = self.quic_generation ^ 1;
+                    crate::net::quic_bpf::build_dual_gen_filter(shards, old_gen)
+                } else {
+                    crate::net::quic_bpf::build_single_gen_filter(shards)
+                };
+                match crate::net::quic_bpf::attach_reuseport_cbpf(ctrl.as_raw_fd(), &prog) {
+                    Ok(()) => {
+                        self.cbpf_active = true;
+                        self.cbpf_control_sock = Some(ctrl);
+                        info!(
+                            "[TUIC v5] Attached unprivileged Linux SO_ATTACH_REUSEPORT_CBPF DCID filter (shards={}, gen={}, dual_gen={})",
+                            shards, self.quic_generation, self.quic_dual_gen_upgrade
+                        );
+                    }
+                    Err(err) => {
+                        self.cbpf_active = false;
+                        self.cbpf_control_sock = None;
+                        debug!(
+                            "[TUIC v5] SO_ATTACH_REUSEPORT_CBPF unavailable ({err}); using standard SO_REUSEPORT"
+                        );
+                    }
                 }
             }
         }

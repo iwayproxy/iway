@@ -111,7 +111,7 @@ impl AuthenticateProcessor {
                     .fail_auth_once(
                         &connection,
                         &self.app,
-                        ClientEventKind::AclBlocked,
+                        ClientEventKind::ConnectionLimited,
                         false,
                         format!("User {uuid_str} reached max_connections limit"),
                         b"connection limit exceeded",

@@ -1,7 +1,7 @@
 //! High-throughput bidirectional stream relay and half-close idle-drain helpers.
 
 mod adaptive;
-mod splice;
+pub(crate) mod splice;
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};

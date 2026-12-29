@@ -16,6 +16,7 @@ mod splice_imp {
     const PIPE_TARGET_SIZES: [libc::c_int; 2] = [256 * 1024, 128 * 1024];
     const PIPE_POOL_MAX_PER_THREAD: usize = 4;
     const SPLICE_COOP_BUDGET: u8 = 32;
+    const MAX_CONSECUTIVE_NON_DATA_RECORDS: u8 = 64;
     const SOL_TLS: libc::c_int = 282;
     const TLS_GET_RECORD_TYPE: libc::c_int = 1;
     const TLS_RECORD_TYPE_ALERT: u8 = 21;
@@ -37,7 +38,7 @@ mod splice_imp {
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    enum KtlsReadOutcome {
+    pub(crate) enum KtlsReadOutcome {
         Eof,
         Data(usize),
         NonKtls(usize),
@@ -46,7 +47,10 @@ mod splice_imp {
     /// Probes a socket after `splice()` returns `EINVAL` using `recvmsg(2)` with a `SOL_TLS`
     /// control-message buffer so kTLS control records (such as TLS `close_notify` alerts) are
     /// handled as clean half-close EOFs rather than returning `-EIO` from plain `read(2)`.
-    fn recv_ktls_or_plain(fd: RawFd, buf: &mut [MaybeUninit<u8>]) -> io::Result<KtlsReadOutcome> {
+    pub(crate) fn recv_ktls_or_plain(
+        fd: RawFd,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> io::Result<KtlsReadOutcome> {
         #[repr(C, align(8))]
         struct CmsgBuf([u8; 64]);
 
@@ -361,6 +365,7 @@ mod splice_imp {
     {
         let mut pooled = PooledRelayBuf::acquire(256 * 1024);
         let r_sock = reader.as_ref();
+        let mut consecutive_non_data: u8 = 0;
         loop {
             pooled.0.clear();
             let cap = pooled.0.capacity();
@@ -381,8 +386,19 @@ mod splice_imp {
                     shutdown_writer(writer, send_ktls_close_notify).await;
                     return Ok(());
                 }
-                KtlsReadOutcome::Data(0) => continue,
+                KtlsReadOutcome::Data(0) => {
+                    consecutive_non_data = consecutive_non_data.saturating_add(1);
+                    if consecutive_non_data > MAX_CONSECUTIVE_NON_DATA_RECORDS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "too many consecutive kTLS non-data records",
+                        ));
+                    }
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 KtlsReadOutcome::Data(n) | KtlsReadOutcome::NonKtls(n) => {
+                    consecutive_non_data = 0;
                     // SAFETY: `recv_ktls_or_plain` initialized the first `n` bytes.
                     unsafe { pooled.0.set_len(n) };
                     progress.store(true, Ordering::Relaxed);
@@ -436,6 +452,7 @@ mod splice_imp {
         let mut write_blocked = false;
         let mut defer_probe = false;
         let mut coop_steps: u8 = 0;
+        let mut consecutive_non_data: u8 = 0;
         let mut pending_splice_bytes: u64 = 0;
 
         let flush_splice_bytes = |pending: &mut u64| {
@@ -487,6 +504,7 @@ mod splice_imp {
                             break;
                         }
                         Ok(n) => {
+                            consecutive_non_data = 0;
                             buffered += n;
                             pipe.is_empty = false;
                             progress.store(true, Ordering::Relaxed);
@@ -562,6 +580,7 @@ mod splice_imp {
                                     // SAFETY: `recvmsg` initialized the first `n` bytes.
                                     unsafe { probe_buf.0.set_len(n) };
                                     if n > 0 {
+                                        consecutive_non_data = 0;
                                         writer.write_all(&probe_buf.0[..n]).await?;
                                         progress.store(true, Ordering::Relaxed);
                                         let delta = n as u64;
@@ -569,6 +588,19 @@ mod splice_imp {
                                         if let Some(u) = user_pace {
                                             u.pace(delta).await;
                                         }
+                                    } else {
+                                        consecutive_non_data =
+                                            consecutive_non_data.saturating_add(1);
+                                        if consecutive_non_data > MAX_CONSECUTIVE_NON_DATA_RECORDS {
+                                            return Err(io::Error::new(
+                                                io::ErrorKind::InvalidData,
+                                                "too many consecutive kTLS non-data records",
+                                            ));
+                                        }
+                                        // Exit the inner splice loop so the outer coop budget
+                                        // yields cleanly under repeated TLS 1.3 `user_canceled`
+                                        // alerts.
+                                        break;
                                     }
                                 }
                                 Ok(KtlsReadOutcome::NonKtls(n)) => {
@@ -774,6 +806,8 @@ mod splice_imp {
 pub(super) use splice_imp::relay_one_way;
 #[cfg(all(target_os = "linux", feature = "monitor"))]
 pub(super) use splice_imp::total_bytes;
+#[cfg(target_os = "linux")]
+pub(crate) use splice_imp::{KtlsReadOutcome, recv_ktls_or_plain};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

@@ -551,7 +551,9 @@ impl TuicBbrController {
                 if is_round_start {
                     self.drain_rounds = self.drain_rounds.saturating_add(1);
                 }
-                if in_flight <= self.target_cwnd(1.0) || self.drain_rounds >= 1 {
+                // Wait up to 2 rounds for Startup's ~1.89*BDP standing queue to drain down to
+                // 1.0*BDP before entering ProbeBw cruising (exiting immediately once drained).
+                if in_flight <= self.target_cwnd(1.0) || self.drain_rounds >= 2 {
                     self.enter_probe_bw(now);
                 }
             }
@@ -728,7 +730,7 @@ fn bytes_in_duration(bytes_per_sec: u64, dur: Duration) -> u64 {
 
 #[inline]
 fn calc_min_cwnd(mtu: u64) -> u64 {
-    (16 * mtu).max(128 * 1024)
+    (16 * mtu).max(32 * 1024)
 }
 
 impl Controller for TuicBbrController {
@@ -1447,7 +1449,7 @@ mod tests {
         // previously `idle_gap (> 1.5 * min_rtt = 7.5 ms)` cleared `bw_window_acked` on every
         // small (<64 KiB) ACK batch and starved `btl_bw` at 0.
         let mut sim = SimLink::new(5);
-        let chunk = 30 * 1452u64; // 43.5 KiB < min_cwnd / 2
+        let chunk = 8 * 1452u64; // 11.6 KiB < min_cwnd / 2
         for _ in 0..10 {
             let sent_at = sim.now;
             sim.pn += 1;

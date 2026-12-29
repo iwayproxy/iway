@@ -30,8 +30,8 @@ if (!sel || sel.isCollapsed || !sel.rangeCount) return false; const table = $('c
 const inTable = (n) => n && (n === table || table.contains(n.nodeType === 1 ? n : n.parentNode)); return inTable(sel.anchorNode) || inTable(sel.focusNode); };
 const updateHoldIndicator = () => { const held = !paused && hasTableSelection(); $('hold-pill').classList.toggle('visible', held); }; const statePill = (st) => {
 const low = String(st || '').toLowerCase(); let cls = 'pill-info'; if (low === 'active' || low === 'relaying' || low === 'closed' || low === 'authenticated') cls = 'pill-ok';
-else if (low.includes('fail') || low.includes('timeout') || low.includes('ban')) cls = 'pill-err';
-else if (low.includes('probe') || low.includes('fallback') || low.includes('block') || low.includes('connect') || low.includes('handshak') || low.includes('auth')) cls = 'pill-warn';
+else if (low.includes('fail') || low.includes('timeout')) cls = 'pill-err';
+else if (low.includes('probe') || low.includes('fallback') || low.includes('block') || low.includes('limit') || low.includes('connect') || low.includes('handshak') || low.includes('auth')) cls = 'pill-warn';
 return `<span class="pill ${cls}">${esc(st)}</span>`;
 }; const updateTabCounts = (s) => { if (!s) return; $('cnt-incoming').textContent = (s.incoming_connections || []).length;
 $('cnt-outgoing').textContent = (s.outgoing_connections || []).length; $('cnt-closed').textContent = (s.recent_closed || []).length;
@@ -565,7 +565,7 @@ if (updateBtn) {
       updateBtn.disabled = true;
       updateBtn.textContent = 'Starting…';
       try {
-        const res = await fetch('/api/update/apply', { method: 'POST', credentials: 'same-origin' });
+        const res = await fetch('/api/update/apply', { method: 'POST', credentials: 'same-origin', headers: { 'X-Iway-Monitor': '1' } });
         const data = await res.json().catch(() => null);
         if (data && data.status) syncUpdateBtn(data.status);
         if (!res.ok) {
@@ -583,7 +583,7 @@ if (updateBtn) {
     updateBtn.disabled = true;
     updateBtn.textContent = 'Checking…';
     try {
-      const res = await fetch('/api/update/check', { method: 'POST', credentials: 'same-origin' });
+      const res = await fetch('/api/update/check', { method: 'POST', credentials: 'same-origin', headers: { 'X-Iway-Monitor': '1' } });
       const data = await res.json().catch(() => null);
       if (data && data.status) syncUpdateBtn(data.status);
       if (!res.ok) {

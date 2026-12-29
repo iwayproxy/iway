@@ -493,7 +493,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accept_task = tokio::spawn(async move {
-            let _ = listener.accept().await;
+            for _ in 0..2 {
+                let _ = listener.accept().await;
+            }
         });
 
         let app = Arc::new(AppContext::new());
@@ -558,6 +560,83 @@ mod tests {
         .unwrap();
         assert_eq!(udp_resolved, addr);
         drop(stream);
+
+        // Domain resolving to loopback (DNS rebinding / internal hostname) must be blocked for
+        // non-admin users across both TCP and UDP, and allowed for admin users.
+        app.dns()
+            .seed_cached_ips("internal.local.test", &[addr.ip()]);
+        let domain_target = OutboundTarget::Domain("internal.local.test", addr.port());
+        assert!(
+            dial_outbound_tcp(domain_target, &non_admin_ctx)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_udp_target(
+                domain_target,
+                Duration::from_secs(2),
+                "Test",
+                client_addr,
+                Some(app.as_ref()),
+                false,
+            )
+            .await
+            .is_err()
+        );
+        assert!(matches!(
+            resolve_cached_udp_target(
+                OutboundTarget::Domain("internal.local.test", addr.port()),
+                "Test",
+                client_addr,
+                &app,
+                false,
+            ),
+            CachedUdpTarget::Blocked
+        ));
+        let admin_domain_stream = dial_outbound_tcp(domain_target, &admin_ctx)
+            .await
+            .unwrap()
+            .expect("admin should connect to domain resolving to loopback");
+        assert_eq!(admin_domain_stream.peer_addr().unwrap(), addr);
+        drop(admin_domain_stream);
+        assert_eq!(
+            resolve_udp_target(
+                domain_target,
+                Duration::from_secs(2),
+                "Test",
+                client_addr,
+                Some(app.as_ref()),
+                true,
+            )
+            .await
+            .unwrap(),
+            addr
+        );
+
+        // Dual-stack domain with private IPv6 + public IPv4: `lookup_allowed_family_fallback`
+        // must only return the public IPv4 for non-admin users, and never fall back to loopback.
+        app.dns().seed_cached_ips(
+            "mixed.example.test",
+            &["::1".parse().unwrap(), "1.1.1.1".parse().unwrap()],
+        );
+        assert_eq!(
+            lookup_allowed_family_fallback(
+                OutboundTarget::Domain("mixed.example.test", 53),
+                "[::1]:53".parse().unwrap(),
+                Some(&app),
+                false,
+            ),
+            Some("1.1.1.1:53".parse().unwrap())
+        );
+        assert_eq!(
+            lookup_allowed_family_fallback(
+                OutboundTarget::Domain("mixed.example.test", 53),
+                "1.1.1.1:53".parse().unwrap(),
+                Some(&app),
+                false,
+            ),
+            None
+        );
         accept_task.await.unwrap();
     }
 }

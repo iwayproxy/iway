@@ -704,7 +704,7 @@ svg.spark {
   color: var(--text);
 }
 
-/* Right Sidebar: Listeners, Runtime & Security, TLS Certs */
+/* Right Sidebar: Listeners, Runtime, TLS Certs */
 .system-card {
   display: flex;
   flex-direction: column;

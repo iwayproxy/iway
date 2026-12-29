@@ -388,7 +388,7 @@ impl TrojanConnectionProcessor {
                     else {
                         self.app.record_client_event(
                             "Trojan",
-                            ClientEventKind::AclBlocked,
+                            ClientEventKind::ConnectionLimited,
                             context.client_addr,
                             format!("User {uid} reached max_connections limit"),
                         );
@@ -639,25 +639,42 @@ impl TrojanConnectionProcessor {
 }
 
 #[cfg(any(target_os = "linux", test))]
-struct PrefixedStream<S> {
+struct PrefixedStream {
     prefix: Vec<u8>,
     pos: usize,
     peer_closed: bool,
-    inner: S,
+    #[cfg(target_os = "linux")]
+    ktls: bool,
+    #[cfg(target_os = "linux")]
+    close_notify_sent: bool,
+    #[cfg(target_os = "linux")]
+    consecutive_non_data: u8,
+    inner: TcpStream,
 }
 
 #[cfg(any(target_os = "linux", test))]
-impl<S> PrefixedStream<S> {
-    fn new(prefix: Vec<u8>, inner: S, peer_closed: bool) -> Self {
+impl PrefixedStream {
+    fn new(prefix: Vec<u8>, inner: TcpStream, peer_closed: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        let ktls = {
+            use std::os::fd::AsRawFd;
+            crate::net::ktls::is_ktls_socket(inner.as_raw_fd())
+        };
         Self {
             prefix,
             pos: 0,
             peer_closed,
+            #[cfg(target_os = "linux")]
+            ktls,
+            #[cfg(target_os = "linux")]
+            close_notify_sent: false,
+            #[cfg(target_os = "linux")]
+            consecutive_non_data: 0,
             inner,
         }
     }
 
-    fn into_parts(self) -> (Vec<u8>, S) {
+    fn into_parts(self) -> (Vec<u8>, TcpStream) {
         let remaining = if self.pos < self.prefix.len() {
             self.prefix[self.pos..].to_vec()
         } else {
@@ -668,7 +685,7 @@ impl<S> PrefixedStream<S> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+impl AsyncRead for PrefixedStream {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -684,12 +701,66 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
         if self.peer_closed {
             return std::task::Poll::Ready(Ok(()));
         }
+        #[cfg(target_os = "linux")]
+        if self.ktls {
+            use crate::net::relay::splice::{KtlsReadOutcome, recv_ktls_or_plain};
+            use std::os::fd::AsRawFd;
+            use std::task::Poll;
+            use tokio::io::Interest;
+
+            const MAX_CONSECUTIVE_NON_DATA: u8 = 64;
+
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            loop {
+                match self.inner.poll_read_ready(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(())) => {}
+                }
+                let fd = self.inner.as_raw_fd();
+                // SAFETY: `recv_ktls_or_plain` only writes initialized bytes into the returned
+                // `n`-byte prefix, and we call `assume_init(n)` + `advance(n)` below.
+                let res = self.inner.try_io(Interest::READABLE, || {
+                    let spare = unsafe { buf.unfilled_mut() };
+                    recv_ktls_or_plain(fd, spare)
+                });
+                match res {
+                    Ok(KtlsReadOutcome::Eof) => {
+                        self.peer_closed = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Ok(KtlsReadOutcome::Data(0)) => {
+                        self.consecutive_non_data = self.consecutive_non_data.saturating_add(1);
+                        if self.consecutive_non_data > MAX_CONSECUTIVE_NON_DATA {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "too many consecutive kTLS non-data records",
+                            )));
+                        }
+                        continue;
+                    }
+                    Ok(KtlsReadOutcome::Data(n) | KtlsReadOutcome::NonKtls(n)) => {
+                        self.consecutive_non_data = 0;
+                        // SAFETY: `recv_ktls_or_plain` initialized the first `n` bytes.
+                        unsafe {
+                            buf.assume_init(n);
+                        }
+                        buf.advance(n);
+                        return Poll::Ready(Ok(()));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(err) => return Poll::Ready(Err(err)),
+                }
+            }
+        }
         std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
-impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+impl AsyncWrite for PrefixedStream {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -709,6 +780,31 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        #[cfg(target_os = "linux")]
+        if self.ktls && !self.close_notify_sent {
+            use std::task::Poll;
+            loop {
+                match self.inner.poll_write_ready(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(_)) => {
+                        self.close_notify_sent = true;
+                        break;
+                    }
+                    Poll::Ready(Ok(())) => {}
+                }
+                match crate::net::ktls::try_send_close_notify(&self.inner) {
+                    Ok(()) => {
+                        self.close_notify_sent = true;
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(_) => {
+                        self.close_notify_sent = true;
+                        break;
+                    }
+                }
+            }
+        }
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 

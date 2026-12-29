@@ -164,7 +164,7 @@ fn bench_auth_and_dns(c: &mut Criterion) {
         });
     });
 
-    // TUIC ArcSwap<HashMap> UUID lookup across 100 users.
+    // TUIC ArcSwap<FlatUuidTable> UUID lookup across 100 users.
     let mut uuids = Vec::with_capacity(100);
     let entries: Vec<(Uuid, Arc<SecretBytes>)> = (0..100)
         .map(|i| {
@@ -775,7 +775,7 @@ fn bench_quic_throughput(c: &mut Criterion) {
                 .unwrap()
                 .await
                 .unwrap();
-            // Prime PLPMTUD + CUBIC window once before measurement.
+            // Prime PLPMTUD + BBR window once before measurement.
             for _ in 0..4 {
                 let mut s = conn.open_uni().await.unwrap();
                 for _ in 0..8 {

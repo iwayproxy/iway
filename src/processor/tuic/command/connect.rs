@@ -638,7 +638,7 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
 }
 
 const TUIC_TX_SLAB_POOL_MAX: usize = 8;
-const TUIC_TX_SLAB_MIN_RETAIN: usize = 16 * 1024;
+const TUIC_TX_SLAB_MIN_RETAIN: usize = 64 * 1024;
 const TUIC_TX_SLAB_MAX_RETAIN: usize = 1024 * 1024;
 
 thread_local! {

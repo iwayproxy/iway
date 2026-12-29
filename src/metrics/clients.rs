@@ -25,6 +25,7 @@ pub enum ClientEventKind {
     TlsFallback,
     RequestTimeout,
     AclBlocked,
+    ConnectionLimited,
 }
 
 impl ClientEventKind {
@@ -36,6 +37,7 @@ impl ClientEventKind {
             ClientEventKind::TlsFallback => "TLS Fallback",
             ClientEventKind::RequestTimeout => "Request Timeout",
             ClientEventKind::AclBlocked => "Local Blocked",
+            ClientEventKind::ConnectionLimited => "Conn Limited",
         }
     }
 }
@@ -378,7 +380,7 @@ impl ServerMetrics {
                     ClientEventKind::PlaintextProbe | ClientEventKind::TlsFallback => {
                         entry.fallbacks.fetch_add(1, Ordering::Relaxed);
                     }
-                    ClientEventKind::AclBlocked => {}
+                    ClientEventKind::AclBlocked | ClientEventKind::ConnectionLimited => {}
                 }
                 entry.set_last_event(event_msg);
             }

@@ -18,7 +18,6 @@ ARG IWAY_GIT_COMMIT=""
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY benches ./benches
-COPY tests ./tests
 
 ENV IWAY_GIT_COMMIT=${IWAY_GIT_COMMIT}
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

@@ -1442,7 +1442,7 @@ mod tests {
         }
 
         let staged = dir.join("iway.exe.staged");
-        extract_binary_from_zip(&zip_path, &staged).unwrap();
+        extract_binary_from_archive(&zip_path, &staged).unwrap();
         assert_eq!(fs::read(&staged).unwrap(), b"MZ-valid-windows-binary");
 
         let live = dir.join("iway.exe");

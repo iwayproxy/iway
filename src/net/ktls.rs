@@ -14,10 +14,8 @@
 //! - On **non-Linux** platforms or kernels without the `tls` ULP module, probes cleanly to
 //!   `enabled = false` at startup and falls back transparently to userspace `tokio-rustls`.
 
-#[cfg(any(target_os = "linux", feature = "monitor"))]
-use std::sync::atomic::AtomicU64;
 #[cfg(feature = "monitor")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(any(target_os = "linux", test))]
 use rustls::ConnectionTrafficSecrets;
@@ -31,7 +29,7 @@ pub struct KtlsStats {
     pub offloaded_connections: u64,
 }
 
-#[cfg(any(target_os = "linux", feature = "monitor"))]
+#[cfg(feature = "monitor")]
 static KTLS_OFFLOADED_CONNS: AtomicU64 = AtomicU64::new(0);
 
 /// Linux `<linux/tls.h>` wire-format constants (identical across glibc and musl).
@@ -285,7 +283,7 @@ where
             }
             ConnectionState::PeerClosed => {
                 need_flush = true;
-                if conn.negotiated_cipher_suite().is_none() {
+                if conn.is_handshaking() {
                     bail!("Peer closed connection during TLS 1.3 handshake");
                 }
                 if peer_closed {
@@ -385,7 +383,9 @@ where
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{KTLS_OFFLOADED_CONNS, KernelCryptoInfo, handshake_and_extract_secrets};
+    #[cfg(feature = "monitor")]
+    use super::KTLS_OFFLOADED_CONNS;
+    use super::{KernelCryptoInfo, handshake_and_extract_secrets};
     use anyhow::{Context, Result};
     use std::io;
     use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
@@ -405,7 +405,7 @@ mod imp {
     /// Returns `true` if `fd` currently has the Linux `tls` ULP attached (`TCP_ULP == "tls"`).
     /// Guards `send_close_notify` so calling it on a plain non-kTLS TCP socket (e.g. in unit
     /// tests) never injects raw `[1, 0]` bytes because plain `tcp_sendmsg` ignores `SOL_TLS` cmsg.
-    fn is_ktls_socket(fd: std::os::fd::RawFd) -> bool {
+    pub(crate) fn is_ktls_socket(fd: std::os::fd::RawFd) -> bool {
         let mut ulp = [0u8; 16];
         let mut len = ulp.len() as libc::socklen_t;
         // SAFETY: `ulp` is an initialized 16-byte buffer and `len` holds its exact capacity.
@@ -426,15 +426,13 @@ mod imp {
         name == b"tls"
     }
 
-    /// Emits an encrypted TLS 1.3 `close_notify` warning alert (`[1, 0]`) over a Linux kTLS
-    /// TX socket using `sendmsg(2)` with `SOL_TLS` / `TLS_SET_RECORD_TYPE = 21`.
-    /// Linux kTLS does not automatically emit `close_notify` on `shutdown(SHUT_WR)`.
-    /// No-ops safely if the socket does not have the `tls` ULP attached.
-    pub async fn send_close_notify(writer: &mut tokio::net::tcp::WriteHalf<'_>) -> io::Result<()> {
+    /// Non-blocking single attempt to emit an encrypted TLS 1.3 `close_notify` warning alert
+    /// (`[1, 0]`) over a Linux kTLS TX socket using `sendmsg(2)` with `SOL_TLS` /
+    /// `TLS_SET_RECORD_TYPE = 21`. No-ops safely when the socket does not have the `tls` ULP.
+    pub(crate) fn try_send_close_notify(sock: &tokio::net::TcpStream) -> io::Result<()> {
         #[repr(C, align(8))]
         struct AlertCmsgBuf([u8; 32]);
 
-        let sock = writer.as_ref();
         let fd = sock.as_raw_fd();
         if !is_ktls_socket(fd) {
             return Ok(());
@@ -445,38 +443,47 @@ mod imp {
             return Err(io::Error::other("TLS_SET_RECORD_TYPE cmsg exceeds buffer"));
         }
 
-        loop {
-            let res = sock.try_io(tokio::io::Interest::WRITABLE, || {
-                let mut payload = ALERT_CLOSE_NOTIFY;
-                let mut iov = libc::iovec {
-                    iov_base: payload.as_mut_ptr().cast(),
-                    iov_len: payload.len(),
-                };
-                let mut cmsg_buf = AlertCmsgBuf([0u8; 32]);
-                // SAFETY: `msghdr` is a POD C struct; zeroing handles musl padding fields safely.
-                let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-                msg.msg_iov = &mut iov;
-                msg.msg_iovlen = 1 as _;
-                msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
-                msg.msg_controllen = cmsg_space as _;
-                // SAFETY: `cmsg_buf` is aligned and sized to hold `CMSG_SPACE(1)` bytes.
-                unsafe {
-                    let cmsg = libc::CMSG_FIRSTHDR(&msg);
-                    if cmsg.is_null() {
-                        return Err(io::Error::other("missing CMSG_FIRSTHDR for kTLS alert"));
-                    }
-                    (*cmsg).cmsg_level = SOL_TLS;
-                    (*cmsg).cmsg_type = TLS_SET_RECORD_TYPE;
-                    (*cmsg).cmsg_len = libc::CMSG_LEN(1) as _;
-                    *libc::CMSG_DATA(cmsg) = TLS_RECORD_TYPE_ALERT;
+        sock.try_io(tokio::io::Interest::WRITABLE, || {
+            let mut payload = ALERT_CLOSE_NOTIFY;
+            let mut iov = libc::iovec {
+                iov_base: payload.as_mut_ptr().cast(),
+                iov_len: payload.len(),
+            };
+            let mut cmsg_buf = AlertCmsgBuf([0u8; 32]);
+            // SAFETY: `msghdr` is a POD C struct; zeroing handles musl padding fields safely.
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1 as _;
+            msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+            msg.msg_controllen = cmsg_space as _;
+            // SAFETY: `cmsg_buf` is aligned and sized to hold `CMSG_SPACE(1)` bytes.
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                if cmsg.is_null() {
+                    return Err(io::Error::other("missing CMSG_FIRSTHDR for kTLS alert"));
                 }
-                crate::net::util::retry_eintr(|| {
-                    // SAFETY: `msg` references initialized stack buffers valid during `sendmsg`.
-                    unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) }
-                })
-            });
-            match res {
-                Ok(_) => return Ok(()),
+                (*cmsg).cmsg_level = SOL_TLS;
+                (*cmsg).cmsg_type = TLS_SET_RECORD_TYPE;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(1) as _;
+                *libc::CMSG_DATA(cmsg) = TLS_RECORD_TYPE_ALERT;
+            }
+            crate::net::util::retry_eintr(|| {
+                // SAFETY: `msg` references initialized stack buffers valid during `sendmsg`.
+                unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) }
+            })
+        })
+        .map(|_| ())
+    }
+
+    /// Emits an encrypted TLS 1.3 `close_notify` warning alert (`[1, 0]`) over a Linux kTLS
+    /// TX socket using `sendmsg(2)` with `SOL_TLS` / `TLS_SET_RECORD_TYPE = 21`.
+    /// Linux kTLS does not automatically emit `close_notify` on `shutdown(SHUT_WR)`.
+    /// No-ops safely if the socket does not have the `tls` ULP attached.
+    pub async fn send_close_notify(writer: &mut tokio::net::tcp::WriteHalf<'_>) -> io::Result<()> {
+        let sock = writer.as_ref();
+        loop {
+            match try_send_close_notify(sock) {
+                Ok(()) => return Ok(()),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     sock.writable().await?;
                 }
@@ -574,6 +581,7 @@ mod imp {
         set_tls_direction(fd, TLS_TX, &tx_info).context("Failed to configure Linux kTLS TLS_TX")?;
         set_tls_direction(fd, TLS_RX, &rx_info).context("Failed to configure Linux kTLS TLS_RX")?;
 
+        #[cfg(feature = "monitor")]
         KTLS_OFFLOADED_CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(KtlsAccepted {
             stream,
@@ -618,6 +626,8 @@ pub fn stats_for(enabled: bool) -> KtlsStats {
 
 #[cfg(target_os = "linux")]
 pub use imp::{accept_ktls, send_close_notify};
+#[cfg(target_os = "linux")]
+pub(crate) use imp::{is_ktls_socket, try_send_close_notify};
 
 #[cfg(test)]
 mod tests {

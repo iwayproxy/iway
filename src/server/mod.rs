@@ -25,11 +25,15 @@ use crate::server::tls::{TlsCertManager, cert_remaining_days};
 
 #[cfg(feature = "monitor")]
 mod monitor;
+#[doc(hidden)]
 pub mod resolver;
+#[doc(hidden)]
 pub mod tls;
 mod trojan;
 mod tuic;
+#[doc(hidden)]
 pub use crate::net::quic_udp::wrap_fast_quic_udp_socket;
+#[doc(hidden)]
 pub use tuic::{build_tuic_endpoint_config, build_tuic_transport_config};
 
 /// Resolves the active `SO_REUSEPORT` shard count: uses `requested.max(1)` on Linux where the
@@ -424,8 +428,9 @@ fn configure_user_limits(
         }
     }
     if running.trojan().enabled() {
-        for (idx, user) in config.trojan().users().iter().enumerate() {
-            let id = crate::config::TrojanConfig::canonicalize_user_id(user.uuid(), idx);
+        for user in config.trojan().users() {
+            let id =
+                crate::config::TrojanConfig::canonicalize_user_id(user.uuid(), user.password());
             entries.push((
                 id,
                 UserLimits {
@@ -660,6 +665,7 @@ impl ServerManager {
         if self.stopped.load(Ordering::Acquire) {
             bail!("Cannot reload configuration after server shutdown");
         }
+        crate::net::local_ip::refresh_if_due();
         config.validate().context("Invalid reload configuration")?;
 
         // Phase 1: Validate every candidate subsystem and stage all external resources
@@ -696,18 +702,21 @@ impl ServerManager {
             );
         }
 
-        // Phase 2: Infallibly commit validated changes atomically across all servers.
+        // Phase 2: Infallibly commit validated changes atomically across all servers FIRST so
+        // removed credentials cannot pass authentication after `configure_user_limits` prunes
+        // their `UserStats` entries.
         self.app.install_outbound_bind(outbound_bind);
-        configure_user_limits(self.app.metrics(), &self.startup_config, config);
         for (server, staged) in self.servers.iter().zip(staged_updates) {
             let mut server = server.lock().await;
             server.commit_reload(staged);
         }
+        configure_user_limits(self.app.metrics(), &self.startup_config, config);
         *self.active_config.write() = Arc::new(config.clone());
         Ok(())
     }
 
     pub async fn reload_certificates_if_changed(&self) {
+        crate::net::local_ip::refresh_if_due();
         let _control_guard = self.control_lock.lock().await;
         if self.stopped.load(Ordering::Acquire) {
             return;
@@ -1098,5 +1107,65 @@ key_path = "server.key"
 
         let err = manager.reload_config(&cfg).await.unwrap_err();
         assert!(err.to_string().contains("after server shutdown"));
+    }
+
+    #[test]
+    fn validate_config_and_certs_reports_deprecated_v49_fields_as_warning() {
+        let dir = std::env::temp_dir().join(format!(
+            "iway-check-deprecated-{}-{}",
+            std::process::id(),
+            crate::common::unix_now_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cert_path = manifest_dir
+            .join("server.crt")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let key_path = manifest_dir
+            .join("server.key")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let monitor_enabled = cfg!(feature = "monitor");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+[tuic]
+enabled = true
+server_addr = "127.0.0.1:0"
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[monitor]
+enabled = {monitor_enabled}
+listen_addr = "127.0.0.1:9090"
+auth_token = "legacy-secret"
+
+[security]
+auto_ban_enabled = true
+block_private_outbound = true
+
+[outbound]
+direct_cidrs = ["127.0.0.1/32"]
+"#
+            ),
+        )
+        .unwrap();
+
+        let lines = ServerManager::validate_config_and_certs(&path).unwrap();
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("WARNING: Deprecated config fields ignored")
+                    && l.contains("monitor.auth_token")
+                    && l.contains("security.auto_ban_enabled")
+                    && l.contains("outbound.direct_cidrs")
+            }),
+            "expected deprecated-fields warning in --check summary, got: {lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -29,6 +29,7 @@ struct MonitorState {
     sse_slots: Arc<Semaphore>,
     shutdown: CancellationToken,
     default_theme: Arc<ArcSwap<String>>,
+    local_port: u16,
 }
 
 pub struct MonitorServer {
@@ -158,6 +159,7 @@ impl MonitorServer {
             .take()
             .context("Monitor listener not initialized; call init() first")?;
 
+        let local_port = listener.local_addr().unwrap_or(self.listen_addr).port();
         let (tx, _rx) = broadcast::channel::<Arc<str>>(32);
         let state = MonitorState {
             app: Arc::clone(&self.app),
@@ -166,6 +168,7 @@ impl MonitorServer {
             sse_slots: Arc::new(Semaphore::new(self.max_clients.max(1))),
             shutdown: self.shutdown.clone(),
             default_theme: Arc::clone(&self.default_theme),
+            local_port,
         };
 
         // Prime the history buffer with an initial sample so the page renders populated immediately.
@@ -531,6 +534,7 @@ mod tests {
                 sse_slots: Arc::new(Semaphore::new(4)),
                 shutdown: shutdown.clone(),
                 default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
+                local_port: addr.port(),
             };
             let server_shutdown = shutdown.clone();
             let task = tokio::spawn(async move {
@@ -611,6 +615,25 @@ mod tests {
             "198.51.100.99:40002".parse().unwrap(),
             "TLS handshake timed out",
         );
+        metrics.users().configure_limits([(
+            "admin-user-1".to_string(),
+            crate::metrics::UserLimits {
+                tuic_admin: true,
+                trojan_admin: false,
+                max_connections: Some(8),
+                max_bytes_per_sec: None,
+            },
+        )]);
+        let _user_guard = metrics
+            .try_acquire_user_connection("admin-user-1", "TUIC v5")
+            .unwrap();
+        _user_guard.stats().add_tx(1024);
+        _user_guard.stats().add_rx(2048);
+        app.record_local_access_block(
+            "Trojan",
+            "198.51.100.99:40003".parse().unwrap(),
+            "Blocked 127.0.0.1:9090",
+        );
         let mon = TestMonitor::spawn(Arc::clone(&app)).await;
         let host = "Host: localhost\r\n";
 
@@ -629,6 +652,14 @@ mod tests {
         assert!(ok_resp.contains("198.51.100.99"));
         assert!(ok_resp.contains("Invalid authentication token"));
         assert!(ok_resp.contains("TLS handshake timed out"));
+        assert!(ok_resp.contains("\"admin_protocols\":[\"TUIC v5\"]"));
+        assert!(ok_resp.contains("\"Local Blocked\""));
+
+        let prom_resp = mon.get("/metrics", host).await;
+        assert!(prom_resp.starts_with("HTTP/1.1 200"));
+        assert!(prom_resp.contains("iway_user_active_connections{user=\"admin-user-1\"} 1"));
+        assert!(prom_resp.contains("iway_user_bytes_tx_total{user=\"admin-user-1\"} 1024"));
+        assert!(prom_resp.contains("iway_user_bytes_rx_total{user=\"admin-user-1\"} 2048"));
 
         let hist_resp = mon.get("/api/history?range=24h", host).await;
         assert!(hist_resp.starts_with("HTTP/1.1 200"));
@@ -648,6 +679,43 @@ mod tests {
 
         let apply_without_handoff = mon.post_json("/api/update/apply", host, "{}").await;
         assert!(apply_without_handoff.starts_with("HTTP/1.1 400"));
+
+        // Direct DNS rebinding Host (`evil.example:<local_port>`) is rejected with 403,
+        // while reverse-proxy Host (`monitor.example.com`) and loopback/IP hosts succeed.
+        let rebind_host = format!("Host: evil.example:{}\r\n", mon.addr.port());
+        let rebind_resp = mon.get("/api/status", &rebind_host).await;
+        assert!(
+            rebind_resp.starts_with("HTTP/1.1 403"),
+            "expected 403 for direct DNS rebind Host, got: {rebind_resp}"
+        );
+        let rp_resp = mon
+            .get("/api/status", "Host: monitor.example.com\r\n")
+            .await;
+        assert!(
+            rp_resp.starts_with("HTTP/1.1 200"),
+            "reverse-proxy Host must remain allowed, got: {rp_resp}"
+        );
+
+        // Cross-site POST and simple form POST (without X-Iway-Monitor or application/json) are blocked.
+        let xsite_post = mon
+            .post_json(
+                "/api/update/apply",
+                "Host: localhost\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n",
+                "{}",
+            )
+            .await;
+        assert!(xsite_post.starts_with("HTTP/1.1 403"));
+        let simple_form = mon
+            .send("POST /api/update/apply HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        assert!(simple_form.starts_with("HTTP/1.1 403"));
+        let hdr_post = mon
+            .send("POST /api/update/apply HTTP/1.1\r\nHost: localhost\r\nX-Iway-Monitor: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        assert!(
+            hdr_post.starts_with("HTTP/1.1 400"),
+            "same-origin X-Iway-Monitor POST should pass CSRF middleware and reach handler, got: {hdr_post}"
+        );
 
         mon.stop().await;
     }
@@ -742,6 +810,7 @@ theme = "nord"
             sse_slots: Arc::new(Semaphore::new(1)),
             shutdown: shutdown.clone(),
             default_theme: Arc::new(ArcSwap::from_pointee("midnight".to_string())),
+            local_port: addr.port(),
         };
         let server_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {

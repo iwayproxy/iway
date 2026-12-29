@@ -20,7 +20,7 @@ Note:
 - **TUIC v5** over QUIC:
   - TCP relay, native UDP datagrams, and QUIC-stream UDP relay with 0-RTT early data (`ServerSessionMemoryCache`) and ALPN `h3` / `h3-29` / `tuic`
   - Configurable congestion control (`[tuic].congestion_control`: `bbr` default | `cubic` | `new_reno`), defaulting to a custom **WAN-resilient BBRv2-style controller** (`TuicBbrController`):
-    - `512 KiB` initial window, `128 KiB` `min_cwnd`, `128 MiB` max cwnd, and `1.35× BDP` steady-state cruising (`1.65×` upward probes with `1.00×` drain, keeping Quinn's pacer fed across jittery WAN links while preventing multi-RTT bufferbloat)
+    - `512 KiB` initial window, `32 KiB` `min_cwnd`, `128 MiB` max cwnd, and `1.35× BDP` steady-state cruising (`1.65×` upward probes with `1.00×` drain, keeping Quinn's pacer fed across jittery WAN links while preventing multi-RTT bufferbloat)
     - Per-ACK-batch `sent`-timestamped delivery-rate estimation with exact pre-ACK in-flight app-limited detection so sparse/medium web-browsing bursts and idle gaps never dilute `BtlBw` or prematurely exit `Startup`
     - Tolerates up to `5%` steady-state (`8%` `Startup`) random WAN/ISP UDP loss without collapsing `cwnd`, floors `inflight_hi` at delivered BDP under heavy congestion, holds `1.65×` `ProbeBw` upward probes for 2 full RTTs with `Startup` re-entry on `>= 25%` bandwidth discovery, and triggers true post-drain `ProbeRtt` only when `srtt` stays elevated past 20 s (re-seeding `min_rtt` on genuine `>= 1.5×` path migrations without ratcheting on `ack_delay`)
   - `64 MiB` stream / `128 MiB` connection / `128 MiB` send flow-control windows, `1 MiB` TX / `2 MiB` RX QUIC datagram buffers (preventing multi-second UDP bufferbloat), `16 MiB` tuned UDP socket buffers (with automatic startup warning if OS buffers fall below `1 MiB`), `send_fairness = true` (prevents bulk streams from starving sibling TCP/UDP streams), `initial_rtt = 100ms`, RFC-safe `initial_mtu = 1200` / `min_mtu = 1200`, Internet-safe PLPMTUD (`upper_bound = 1452`, `600s` RFC 8899 re-probe interval), and RFC 9000 standard ACK cadence (`ack_frequency_config(None)`, `packet_threshold = 3`) for minimal ACK-induced jitter
@@ -260,7 +260,7 @@ benches/
    - `IWAY_LOG_DIR`: override daily rolling log directory (default: `logs/` next to executable, capped at 256 MiB/day; set `IWAY_LOG_DIR=none` to disable file logging in containers or systemd-journald)
    - `IWAY_NO_SUPERVISOR=1`: disable the Unix rolling-upgrade supervisor (default in Docker containers so `iway` runs directly as PID 1)
 
-   Configuration parsing enforces strict schema validation (`deny_unknown_fields`), so misspelled keys fail fast on startup, `--check`, and `SIGHUP`.
+   Configuration parsing enforces strict schema validation (`deny_unknown_fields`), so misspelled keys fail fast on startup, `--check`, and `SIGHUP` (removed `v4.9` keys under `[monitor]`/`[security]`/`[outbound]` are absorbed with a deprecation warning for smooth upgrades, except legacy `[monitor].auth_token` paired with a non-loopback `listen_addr`, which fails closed).
 
    On Unix, send `SIGHUP` to atomically hot-reload users (including `admin` role & limits), TLS certificates, Trojan `fallback_addr`, `[outbound]` bindings, `[security].cert_check_interval_secs`, and monitor theme/refresh interval from `config.toml` without restarting:
 
@@ -302,7 +302,7 @@ When `[monitor].enabled = true`, the HTTP server exposes:
 | `/api/update/check` | `POST` | Query GitHub Releases for a newer matching release binary |
 | `/api/update/apply` | `POST` | Download, SHA-256 verify, pre-flight check, and perform rolling upgrade |
 
-Monitor has no built-in token authentication; keep `[monitor].listen_addr = "127.0.0.1:9090"` and set `admin = true` on your own user under `[[tuic.users]]` / `[[trojan.users]]`, then open `http://127.0.0.1:9090` (or `http://<server-ip>:9090` via loopback hairpinning) through your proxy client. Non-admin users are always blocked from loopback and private targets.
+Monitor has no built-in token authentication (while still enforcing same-origin/CSRF checks on mutating `POST` routes and blocking direct DNS-rebinding `Host` headers); keep `[monitor].listen_addr = "127.0.0.1:9090"` and set `admin = true` on your own user under `[[tuic.users]]` / `[[trojan.users]]`, then open `http://127.0.0.1:9090` (or `http://<server-ip>:9090` via loopback hairpinning) through your proxy client. Non-admin users are always blocked from loopback and private targets.
 
 ### Dashboard Themes & Telemetry UI
 

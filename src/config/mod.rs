@@ -767,6 +767,52 @@ password = "same"
         .unwrap();
         assert!(dup_pw.validate().is_err());
 
+        let dup_uuid: Config = toml::from_str(
+            r#"
+[trojan]
+enabled = true
+server_addr = "127.0.0.1:443"
+[[trojan.users]]
+uuid = "e3f1c2b4a5d6478e9f0b1c2d3e4f5a6b"
+password = "pw1"
+admin = true
+[[trojan.users]]
+uuid = "E3F1C2B4-A5D6-478E-9F0B-1C2D3E4F5A6B"
+password = "pw2"
+admin = false
+"#,
+        )
+        .unwrap();
+        assert!(dup_uuid.validate().is_err());
+
+        // Legacy v4.9 auth_token + non-loopback monitor listen_addr must fail closed.
+        let exposed_legacy: Config = toml::from_str(
+            r#"
+[monitor]
+enabled = true
+listen_addr = "0.0.0.0:9090"
+auth_token = "old-secret"
+"#,
+        )
+        .unwrap();
+        assert!(exposed_legacy.validate().is_err());
+
+        // Loopback monitor + legacy auth_token upgrades smoothly with deprecation warning.
+        let loopback_legacy: Config = toml::from_str(
+            r#"
+[monitor]
+enabled = true
+listen_addr = "127.0.0.1:9090"
+auth_token = "old-secret"
+"#,
+        )
+        .unwrap();
+        assert!(loopback_legacy.validate().is_ok());
+        assert_eq!(
+            loopback_legacy.deprecated_fields(),
+            vec!["monitor.auth_token"]
+        );
+
         let self_fb: Config = toml::from_str(
             r#"
 [trojan]

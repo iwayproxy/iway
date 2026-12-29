@@ -523,6 +523,11 @@ impl OutgoingConnGuard {
             entry.resolved_v4.store(packed, Ordering::Release);
             return;
         }
+        // Fast read-only check avoids acquiring an exclusive `RwLock::write()` on every steady-state
+        // IPv6 UDP packet when the resolved target has not changed.
+        if self.resolved_addr_matches(addr) {
+            return;
+        }
         entry.with_detail_mut(|d| d.resolved_v6 = Some(addr));
         entry.resolved_v4.store(0, Ordering::Release);
     }

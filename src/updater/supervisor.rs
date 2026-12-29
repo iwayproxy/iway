@@ -11,6 +11,7 @@ pub const SUPERVISOR_FD_ENV: &str = "IWAY_SUPERVISOR_FD";
 pub const SUPERVISED_MODE_ENV: &str = "IWAY_SUPERVISED";
 pub const QUIC_GEN_ENV: &str = "IWAY_QUIC_GEN";
 pub const QUIC_UPGRADE_ENV: &str = "IWAY_QUIC_UPGRADE";
+pub const QUIC_OLD_SHARDS_ENV: &str = "IWAY_QUIC_OLD_SHARDS";
 pub const EXE_PATH_ENV: &str = "IWAY_EXE_PATH";
 
 /// Returns `true` when this process is running as a worker spawned by the iWay supervisor.
@@ -34,7 +35,8 @@ pub fn worker_quic_generation_from_env() -> (u8, bool) {
 #[cfg(unix)]
 mod unix_imp {
     use super::{
-        EXE_PATH_ENV, QUIC_GEN_ENV, QUIC_UPGRADE_ENV, SUPERVISED_MODE_ENV, SUPERVISOR_FD_ENV,
+        EXE_PATH_ENV, QUIC_GEN_ENV, QUIC_OLD_SHARDS_ENV, QUIC_UPGRADE_ENV, SUPERVISED_MODE_ENV,
+        SUPERVISOR_FD_ENV,
     };
     use crate::updater::{UpgradeHandoffFn, cleanup_stale_update_files, rollback_executable};
     use anyhow::{Context, Result, anyhow, bail};
@@ -255,6 +257,7 @@ mod unix_imp {
         config_path: &Path,
         quic_gen: u8,
         dual_gen_upgrade: bool,
+        old_quic_shards: Option<usize>,
     ) -> Result<ManagedWorker> {
         let (parent_stream, child_fd) = create_ipc_socketpair()?;
         let child_raw_fd = child_fd.as_raw_fd();
@@ -268,8 +271,12 @@ mod unix_imp {
             .env(QUIC_GEN_ENV, (quic_gen & 1).to_string());
         if dual_gen_upgrade {
             cmd.env(QUIC_UPGRADE_ENV, "1");
+            if let Some(old_shards) = old_quic_shards {
+                cmd.env(QUIC_OLD_SHARDS_ENV, old_shards.to_string());
+            }
         } else {
             cmd.env_remove(QUIC_UPGRADE_ENV);
+            cmd.env_remove(QUIC_OLD_SHARDS_ENV);
         }
         #[cfg(target_os = "linux")]
         {
@@ -506,7 +513,10 @@ mod unix_imp {
         }
 
         let mut active_quic_gen: u8 = 0;
-        let mut active = match spawn_worker(&exe_path, config_path, active_quic_gen, false) {
+        let mut active_quic_shards: usize = crate::config::Config::from_file(config_path)
+            .map(|c| c.tuic().udp_endpoints())
+            .unwrap_or(1);
+        let mut active = match spawn_worker(&exe_path, config_path, active_quic_gen, false, None) {
             Ok(w) => w,
             Err(err) => {
                 eprintln!("[Supervisor] Failed to start initial worker: {err:#}");
@@ -631,7 +641,13 @@ mod unix_imp {
                                 continue;
                             }
                             let next_gen = active_quic_gen ^ 1;
-                            match spawn_worker(&exe_path, config_path, next_gen, true) {
+                            match spawn_worker(
+                                &exe_path,
+                                config_path,
+                                next_gen,
+                                true,
+                                Some(active_quic_shards),
+                            ) {
                                 Ok(mut next_worker) => {
                                     match wait_for_worker_ready(
                                         &mut next_worker,
@@ -644,6 +660,10 @@ mod unix_imp {
                                             let _ = active.send_line("DRAIN");
                                             let old = std::mem::replace(&mut active, next_worker);
                                             active_quic_gen = next_gen;
+                                            active_quic_shards =
+                                                crate::config::Config::from_file(config_path)
+                                                    .map(|c| c.tuic().udp_endpoints())
+                                                    .unwrap_or(active_quic_shards);
                                             draining.push(old.child);
                                             pending_solo_notify = true;
                                             if pending_sighup {

@@ -1,10 +1,11 @@
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
@@ -33,11 +34,166 @@ pub(super) fn build_router(state: MonitorState) -> Router {
         .route("/metrics", get(prometheus_metrics))
         .route("/healthz", get(healthz))
         .layer(DefaultBodyLimit::max(8 * 1024))
-        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers_and_csrf,
+        ))
         .with_state(state)
 }
 
-async fn security_headers(req: Request, next: Next) -> Response {
+/// Splits an HTTP `Host` / authority header into `(lowercase_hostname, optional_port)`.
+fn split_authority(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let p = tail.strip_prefix(':')?.parse::<u16>().ok()?;
+            Some(p)
+        };
+        return Some((addr.to_ascii_lowercase(), port));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+    {
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host.to_ascii_lowercase(), Some(port)));
+    }
+    Some((trimmed.to_ascii_lowercase(), None))
+}
+
+fn origin_authority(raw: &str) -> Option<String> {
+    let rest = raw
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| raw.trim().strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    let (host, port) = split_authority(authority)?;
+    let default_port = if raw.trim().starts_with("https://") {
+        443
+    } else {
+        80
+    };
+    let effective_port = port.unwrap_or(default_port);
+    Some(format!("{host}:{effective_port}"))
+}
+
+fn host_matches_origin_or_referer(host_raw: &str, url_raw: &str) -> bool {
+    let Some(origin_auth) = origin_authority(url_raw) else {
+        return false;
+    };
+    let Some((h_host, h_port)) = split_authority(host_raw) else {
+        return false;
+    };
+    let default_port = if url_raw.trim().starts_with("https://") {
+        443
+    } else {
+        80
+    };
+    let host_auth = format!("{h_host}:{}", h_port.unwrap_or(default_port));
+    host_auth == origin_auth
+}
+
+/// Detects direct DNS-rebinding `Host` headers targeting Monitor's non-standard listen port
+/// (e.g. `Host: evil.example:9090`), while permitting:
+/// - `localhost` / `*.localhost` and any IPv4/IPv6 literal (`127.0.0.1:9090`, `<server-ip>:9090`),
+/// - reverse proxies forwarding a custom domain without Monitor's raw listen port (`monitor.example.com`).
+fn is_direct_dns_rebind_host(host_raw: &str, local_port: u16) -> bool {
+    let Some((host, port)) = split_authority(host_raw) else {
+        return true;
+    };
+    if local_port == 80 || local_port == 443 || port != Some(local_port) {
+        return false;
+    }
+    let is_local_name = host == "localhost" || host.ends_with(".localhost");
+    let is_ip = host.parse::<IpAddr>().is_ok();
+    !(is_local_name || is_ip)
+}
+
+fn forbidden_close(msg: &'static str) -> Response {
+    let mut res = (StatusCode::FORBIDDEN, msg).into_response();
+    res.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    res
+}
+
+async fn security_headers_and_csrf(
+    State(state): State<MonitorState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let host_header = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok());
+    if let Some(host) = host_header
+        && is_direct_dns_rebind_host(host, state.local_port)
+    {
+        return forbidden_close("Host header rejected (DNS rebinding protection)");
+    }
+
+    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        if let Some(sfs) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+        {
+            let sfs_low = sfs.trim().to_ascii_lowercase();
+            if sfs_low != "same-origin" && sfs_low != "none" {
+                return forbidden_close("Cross-site request blocked");
+            }
+        }
+        if let Some(origin) = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        {
+            let Some(host) = host_header else {
+                return forbidden_close("Missing Host header");
+            };
+            if !host_matches_origin_or_referer(host, origin) {
+                return forbidden_close("Cross-origin request blocked");
+            }
+        } else if let Some(referer) = req
+            .headers()
+            .get(header::REFERER)
+            .and_then(|v| v.to_str().ok())
+        {
+            let Some(host) = host_header else {
+                return forbidden_close("Missing Host header");
+            };
+            if !host_matches_origin_or_referer(host, referer) {
+                return forbidden_close("Cross-origin referer blocked");
+            }
+        }
+        // Require a non-simple header (`X-Iway-Monitor: 1` or `Content-Type: application/json`)
+        // so browser `<form>` / `sendBeacon` / `no-cors` simple POSTs cannot trigger mutations
+        // even without `Sec-Fetch-Site`.
+        let has_monitor_hdr = req
+            .headers()
+            .get("x-iway-monitor")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "1");
+        let is_json = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .is_some_and(|ct| ct.trim().eq_ignore_ascii_case("application/json"))
+            });
+        if !has_monitor_hdr && !is_json {
+            return forbidden_close(
+                "Missing required X-Iway-Monitor or application/json header on POST",
+            );
+        }
+    }
+
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
     headers.insert(

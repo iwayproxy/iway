@@ -420,6 +420,12 @@ fn run_server(config: Arc<config::Config>, config_path: PathBuf) -> Result<()> {
                 );
                 if let Err(rb_err) = iway::updater::rollback_executable(&exe_path, &backup_path) {
                     error!("Rollback failed: {rb_err:#}");
+                } else if let Err(spawn_err) = std::process::Command::new(&exe_path)
+                    .arg("--")
+                    .arg(&config_path)
+                    .spawn()
+                {
+                    error!("Failed to relaunch rolled-back binary: {spawn_err}");
                 }
                 return Err(err).with_context(|| {
                     format!("Failed to launch updated binary {}", exe_path.display())
@@ -544,6 +550,12 @@ async fn async_main(
     #[cfg(all(windows, feature = "monitor"))]
     let (windows_relaunch, windows_upgrade_stop) = {
         iway::updater::cleanup_stale_update_files();
+        // Retry once after 3s so `iway.exe.bak` is cleaned up once a parent process exits its
+        // 1.5s startup-watch window and releases the mapped executable image on Windows.
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = tokio::task::spawn_blocking(iway::updater::cleanup_stale_update_files).await;
+        });
         (
             Arc::new(parking_lot::Mutex::new(None::<(PathBuf, PathBuf)>)),
             CancellationToken::new(),

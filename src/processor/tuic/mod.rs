@@ -257,7 +257,7 @@ impl TuicConnectionProcessor {
             // submission using zero-copy `Bytes::slice_ref`.
             let use_io_uring = self.app.io_uring_enabled();
             let allow_local = context.allow_local();
-            let mut batch_session: Option<(u16, UdpSession, SocketAddr)> = None;
+            let mut batch_session: Option<(u16, UdpSession, SocketAddr, bool)> = None;
             send_batch.clear();
             send_meta.clear();
 
@@ -295,12 +295,17 @@ impl TuicConnectionProcessor {
                             continue;
                         }
                         let session = &cached_session.as_ref().expect("populated above").1;
-                        if let Some((_, send_addr)) = session.batch_socket_if_ready(remote_addr) {
-                            if let Some((cur_id, _, cur_remote)) = &batch_session
-                                && (*cur_id != fast.assoc_id
-                                    || cur_remote.is_ipv6() != remote_addr.is_ipv6())
+                        // Skip inline burst coalescing for rate-limited users so per-user GCRA
+                        // sleeps never head-of-line block `process_datagram` (heartbeats,
+                        // dissociations, and sibling UDP associations).
+                        if !session.has_tx_rate_limit()
+                            && let Some((_, send_addr)) = session.batch_socket_if_ready(remote_addr)
+                        {
+                            let send_is_v6 = send_addr.is_ipv6();
+                            if let Some((cur_id, _, _, cur_send_v6)) = &batch_session
+                                && (*cur_id != fast.assoc_id || *cur_send_v6 != send_is_v6)
                             {
-                                let (prev_assoc_id, prev_session, prev_remote) =
+                                let (prev_assoc_id, prev_session, prev_remote, _) =
                                     batch_session.take().expect("checked above");
                                 flush_tuic_udp_batch(
                                     prev_assoc_id,
@@ -320,9 +325,13 @@ impl TuicConnectionProcessor {
                                 fast.target.to_string()
                             });
                             if batch_session.is_none() {
-                                batch_session = Some((fast.assoc_id, session.clone(), remote_addr));
-                            } else if let Some((_, _, last_remote)) = &mut batch_session {
+                                batch_session =
+                                    Some((fast.assoc_id, session.clone(), remote_addr, send_is_v6));
+                            } else if let Some((_, _, last_remote, last_send_v6)) =
+                                &mut batch_session
+                            {
                                 *last_remote = remote_addr;
+                                *last_send_v6 = send_is_v6;
                             }
                             send_batch.push((send_addr, bytes.slice_ref(fast.payload)));
                             send_meta.push(TuicUdpBatchMeta {
@@ -336,7 +345,7 @@ impl TuicConnectionProcessor {
 
                 // Flush any pending fast-path batch before handling a slow/control datagram so
                 // packet ordering stays exact.
-                if let Some((prev_assoc_id, prev_session, prev_remote)) = batch_session.take() {
+                if let Some((prev_assoc_id, prev_session, prev_remote, _)) = batch_session.take() {
                     flush_tuic_udp_batch(
                         prev_assoc_id,
                         &prev_session,
@@ -366,7 +375,7 @@ impl TuicConnectionProcessor {
                 }
             }
 
-            if let Some((prev_assoc_id, prev_session, prev_remote)) = batch_session.take() {
+            if let Some((prev_assoc_id, prev_session, prev_remote, _)) = batch_session.take() {
                 flush_tuic_udp_batch(
                     prev_assoc_id,
                     &prev_session,
@@ -577,19 +586,16 @@ struct TuicUdpBatchMeta {
     burst_idx: usize,
 }
 
-/// Lazily resolves an IPv4 fallback ONLY after an IPv6 UDP send has actually returned an
-/// unreachable error; calling `lookup_allowed_v4_fallback` speculatively on the hot path
-/// would mutate the DNS cache (demoting working IPv6) and invalidate thread-local DNS caches.
+/// Lazily resolves an alternate-family (IPv6→IPv4 or IPv4→IPv6) fallback ONLY after a UDP
+/// send has actually returned an unreachable error; calling `lookup_allowed_family_fallback`
+/// speculatively on the hot path would mutate the DNS cache and invalidate thread-local caches.
 #[cold]
-fn resolve_lazy_v4_fallback(
+fn resolve_lazy_family_fallback(
     burst: &[Bytes],
     meta: TuicUdpBatchMeta,
     app: &AppContext,
     allow_local: bool,
 ) -> Option<SocketAddr> {
-    if !meta.orig_remote.is_ipv6() {
-        return None;
-    }
     let raw_frame = burst.get(meta.burst_idx)?;
     let fast = parse_fast_datagram_packet(raw_frame)?;
     lookup_allowed_family_fallback(fast.target, meta.orig_remote, Some(app), allow_local)
@@ -621,12 +627,12 @@ async fn send_single_tuic_udp_with_fallback(
                 .await
             {
                 if crate::net::util::is_udp_unreachable_error(&err)
-                    && let Some(v4) = resolve_lazy_v4_fallback(burst, meta, app, allow_local)
+                    && let Some(alt) = resolve_lazy_family_fallback(burst, meta, app, allow_local)
                 {
                     let _ = session
                         .send_packet(
                             assoc_id,
-                            v4,
+                            alt,
                             payload,
                             UdpRelayMode::Native,
                             Arc::clone(connection),
@@ -639,15 +645,15 @@ async fn send_single_tuic_udp_with_fallback(
         }
         Err(err) => {
             if crate::net::util::is_udp_unreachable_error(&err)
-                && let Some(v4) = resolve_lazy_v4_fallback(burst, meta, app, allow_local)
+                && let Some(alt) = resolve_lazy_family_fallback(burst, meta, app, allow_local)
             {
-                match session.try_send_packet_fast(v4, payload) {
+                match session.try_send_packet_fast(alt, payload) {
                     Ok(true) => {}
                     Ok(false) => {
                         let _ = session
                             .send_packet(
                                 assoc_id,
-                                v4,
+                                alt,
                                 payload,
                                 UdpRelayMode::Native,
                                 Arc::clone(connection),
@@ -655,7 +661,10 @@ async fn send_single_tuic_udp_with_fallback(
                             .await;
                     }
                     Err(fb_err) => {
-                        debug!("TUIC fast-path UDP IPv4 fallback send failed: {}", fb_err);
+                        debug!(
+                            "TUIC fast-path UDP alternate-family fallback send failed: {}",
+                            fb_err
+                        );
                     }
                 }
             } else {

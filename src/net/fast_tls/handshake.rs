@@ -265,16 +265,20 @@ impl FastTlsAcceptor {
                     bufs.rx.truncate(rem);
                     rx_pos = 0;
                 }
-                if bufs.rx.len() >= MAX_HANDSHAKE_BUF {
+                let max_read = MAX_HANDSHAKE_BUF.saturating_sub(bufs.rx.len());
+                if max_read == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "TLS handshake exceeded maximum buffer size",
                     ));
                 }
                 if bufs.rx.capacity() == bufs.rx.len() {
-                    bufs.rx.reserve(4096);
+                    bufs.rx.reserve_exact(max_read.min(4096));
                 }
-                let n = io.read_buf(&mut bufs.rx).await?;
+                let n = (&mut io)
+                    .take(max_read as u64)
+                    .read_buf(&mut bufs.rx)
+                    .await?;
                 if n == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
