@@ -802,11 +802,14 @@ admin = {tuic_admin}
         connect_buf
             .put_slice(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         s.write_all(&connect_buf).await.unwrap();
-        s.finish().unwrap();
+        // Do not half-close (`s.finish()`) before reading the HTTP/1.1 response: hyper's default
+        // `http1_half_close(false)` treats an early TCP FIN as a client disconnect and aborts the
+        // response without writing bytes (especially reproducible under Windows IOCP scheduling).
         let resp = tokio::time::timeout(Duration::from_secs(5), r.read_to_end(4096))
             .await
             .unwrap()
             .unwrap();
+        let _ = s.finish();
         let resp_str = String::from_utf8_lossy(&resp);
         assert!(
             resp_str.starts_with("HTTP/1.1 200") && resp_str.contains("\"status\":\"ok\""),
