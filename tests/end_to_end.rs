@@ -1725,6 +1725,7 @@ max_connections = 1
         .find(|u| u.uuid == "trojan-capped")
         .expect("trojan-capped user stats missing");
     assert_eq!(trojan_user.admin_protocols, vec!["Trojan"]);
+    #[cfg(feature = "monitor")]
     assert!(
         trojan_user.bytes_tx >= 9,
         "initial_payload must be accounted on UserStats::bytes_tx (got {})",

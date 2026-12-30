@@ -48,6 +48,19 @@ Preserve existing architectural decisions unless there is a concrete reason to c
 
 For complex changes, explain the design and implementation plan before proceeding.
 
+### Mandatory Pre-Edit Global Impact Analysis
+
+Before editing code, never patch only the local symptom. Trace the full impact graph across all 5 dimensions first:
+
+1. **Full Call Graph & Sibling Paths**: Search the entire repository for every caller, constructor/initializer, and symmetric sibling path (Trojan ↔ TUIC, TCP ↔ UDP, FastTLS ↔ kTLS, `sendmmsg` ↔ `io_uring`, default ↔ `--no-default-features`). If the same invariant is duplicated in two or more places, consolidate it into one type or function instead of patching each copy separately.
+2. **Concurrency, Lifecycle & Cancellation**: Trace what happens when the affected code is split across concurrent read/write tasks (`tokio::io::split`), interrupted by `SIGHUP` hot-reload, rolling-upgrade `drain`, or `CancellationToken`, or torn down on `Drop`/thread exit. Verify lock ordering, waker ownership, and permit/gauge release on every error and early-return branch.
+3. **Cross-Dimensional Side Effects (Correctness ↔ Security ↔ Performance ↔ Compatibility)**:
+   - Hot-path struct/function changes: check struct size growth, copies, allocations, locks/atomics, and syscalls before editing, and re-benchmark affected `hot_paths` groups afterward.
+   - Security/ACL/limit changes: trace legitimate operator topologies (proxied Monitor access, dual-stack addresses, existing `config.toml`, older-supervisor rolling upgrades) so hardening does not break valid traffic.
+   - Throughput/buffer/congestion tuning: evaluate queueing delay, jitter, and backpressure together with throughput.
+4. **Platform & Feature Matrix**: Audit every `#[cfg(target_os = "linux")]`, `#[cfg(windows)]`, `#[cfg(unix)]`, and `#[cfg(feature = "monitor")]` / `--no-default-features` branch in the touched files and their callers—not only the host OS.
+5. **Confirm Before High-Impact Edits**: For changes touching the data plane (`src/net/`, `src/processor/`, `src/protocol/`), concurrency state machines, or security/config semantics, present the global impact analysis and change plan to the user for confirmation before editing.
+
 ## 3. Clean Code Requirements
 
 ### Naming

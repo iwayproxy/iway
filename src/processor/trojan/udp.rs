@@ -139,6 +139,9 @@ where
             cancel.clone(),
         ));
     });
+    // Drop the template sender now so `udp_resp_rx.recv()` returns `None` immediately if
+    // every receive loop exits on a fatal socket error.
+    drop(udp_resp_tx);
 
     let state = Arc::new(UdpAssocState {
         idle_timeout: cfg.idle_timeout,
@@ -161,7 +164,6 @@ where
     run_udp_write_loop(&mut stream_writer, udp_resp_rx, &state).await;
 
     cancel.cancel();
-    drop(udp_resp_tx);
     assoc_tasks.abort_all();
     while assoc_tasks.join_next().await.is_some() {}
     // Only send a graceful TLS close_notify when the client stream is still healthy; when the
@@ -310,6 +312,17 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                     CachedUdpTarget::Allowed(first_target) => 'allowed: {
                         let Some(batch_target) = ctx.sockets.resolve_send_target(first_target)
                         else {
+                            // Missing local socket for this address family (e.g. IPv4-only host
+                            // with a cached IPv6-first dual-stack domain): fall back lazily
+                            // instead of silently black-holing subsequent cached packets.
+                            ctx.retry_alternate_family(
+                                first_raw,
+                                first_target,
+                                first_payload,
+                                allow_local,
+                                &mut last_resolved,
+                            )
+                            .await;
                             break 'allowed NextAction::Consumed(first_consumed);
                         };
                         let batch_sock = batch_target.socket;
@@ -909,6 +922,7 @@ async fn receive_udp_packets(
             result = socket.readable() => {
                 if let Err(error) = result {
                     tracing::error!("Failed to poll UDP response readiness: {}", error);
+                    cancel.cancel();
                     break;
                 }
             }
@@ -1000,6 +1014,7 @@ async fn receive_udp_packets(
                 }
             } else {
                 tracing::debug!("Failed to receive UDP response: {}", error);
+                cancel.cancel();
                 return;
             }
         }

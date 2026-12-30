@@ -1004,6 +1004,7 @@ impl TuicConnectionProcessor {
             authentication_manager,
             Arc::clone(&connection_tasks),
             tcp_connect_timeout,
+            command_read_timeout,
             Arc::clone(&app),
         ));
 
@@ -1281,22 +1282,41 @@ async fn flush_tuic_udp_batch(
             debug!("TUIC batched UDP send failed: {}", err);
         }
         for action in outcome.plan_retries(send_meta.len()) {
-            let (BatchRetryAction::RetryAlternateFamily(idx) | BatchRetryAction::RetryPrimary(idx)) =
-                action;
-            if let Some(&meta) = send_meta.get(idx) {
-                let payload = meta.payload(burst, assembled);
-                send_single_tuic_udp_with_fallback(
-                    assoc_id,
-                    session,
-                    burst,
-                    assembled,
-                    meta,
-                    payload,
-                    connection,
-                    app,
-                    allow_local,
-                )
-                .await;
+            match action {
+                BatchRetryAction::RetryAlternateFamily(idx) => {
+                    if let Some(&meta) = send_meta.get(idx)
+                        && let Some(alt) =
+                            resolve_lazy_family_fallback(burst, assembled, meta, app, allow_local)
+                    {
+                        let payload = meta.payload(burst, assembled);
+                        let _ = session
+                            .send_packet(
+                                assoc_id,
+                                alt,
+                                payload,
+                                UdpRelayMode::Native,
+                                Arc::clone(connection),
+                            )
+                            .await;
+                    }
+                }
+                BatchRetryAction::RetryPrimary(idx) => {
+                    if let Some(&meta) = send_meta.get(idx) {
+                        let payload = meta.payload(burst, assembled);
+                        send_single_tuic_udp_with_fallback(
+                            assoc_id,
+                            session,
+                            burst,
+                            assembled,
+                            meta,
+                            payload,
+                            connection,
+                            app,
+                            allow_local,
+                        )
+                        .await;
+                    }
+                }
             }
         }
     } else {
@@ -1320,22 +1340,41 @@ async fn flush_tuic_udp_batch(
             debug!("TUIC batched UDP send failed: {}", err);
         }
         for action in outcome.plan_retries(count) {
-            let (BatchRetryAction::RetryAlternateFamily(idx) | BatchRetryAction::RetryPrimary(idx)) =
-                action;
-            if let Some(&meta) = send_meta.get(idx) {
-                let payload = meta.payload(burst, assembled);
-                send_single_tuic_udp_with_fallback(
-                    assoc_id,
-                    session,
-                    burst,
-                    assembled,
-                    meta,
-                    payload,
-                    connection,
-                    app,
-                    allow_local,
-                )
-                .await;
+            match action {
+                BatchRetryAction::RetryAlternateFamily(idx) => {
+                    if let Some(&meta) = send_meta.get(idx)
+                        && let Some(alt) =
+                            resolve_lazy_family_fallback(burst, assembled, meta, app, allow_local)
+                    {
+                        let payload = meta.payload(burst, assembled);
+                        let _ = session
+                            .send_packet(
+                                assoc_id,
+                                alt,
+                                payload,
+                                UdpRelayMode::Native,
+                                Arc::clone(connection),
+                            )
+                            .await;
+                    }
+                }
+                BatchRetryAction::RetryPrimary(idx) => {
+                    if let Some(&meta) = send_meta.get(idx) {
+                        let payload = meta.payload(burst, assembled);
+                        send_single_tuic_udp_with_fallback(
+                            assoc_id,
+                            session,
+                            burst,
+                            assembled,
+                            meta,
+                            payload,
+                            connection,
+                            app,
+                            allow_local,
+                        )
+                        .await;
+                    }
+                }
             }
         }
     }
@@ -1345,6 +1384,7 @@ async fn flush_tuic_udp_batch(
 }
 
 async fn read_uni_with_timeout<T>(
+    deadline: tokio::time::Instant,
     timeout: Duration,
     label: &str,
     context: &RuntimeContext,
@@ -1352,7 +1392,7 @@ async fn read_uni_with_timeout<T>(
     app: &AppContext,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Option<T> {
-    match tokio::time::timeout(timeout, fut).await {
+    match tokio::time::timeout_at(deadline, fut).await {
         Ok(Ok(val)) => Some(val),
         Ok(Err(error)) => {
             handle_pre_auth_read_error(context, connection, app, error).await;
@@ -1389,7 +1429,9 @@ async fn handle_uni_stream(
     let mut _global_permit = global_permit;
     let mut reader = std::io::Cursor::new(prefetched.unwrap_or_default()).chain(recv_stream);
 
+    let read_deadline = tokio::time::Instant::now() + uni_ctx.command_read_timeout;
     let Some(header) = read_uni_with_timeout(
+        read_deadline,
         uni_ctx.command_read_timeout,
         "header",
         &uni_ctx.context,
@@ -1438,6 +1480,7 @@ async fn handle_uni_stream(
     }
 
     let Some(command) = read_uni_with_timeout(
+        read_deadline,
         uni_ctx.command_read_timeout,
         "command",
         &uni_ctx.context,

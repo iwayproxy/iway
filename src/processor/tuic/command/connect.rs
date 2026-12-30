@@ -111,6 +111,7 @@ impl<F: Future> Future for GuardedStopped<F> {
 pub struct ConnectProcessor {
     task_slots: Arc<tokio::sync::Semaphore>,
     connect_timeout: Duration,
+    command_read_timeout: Duration,
     app: Arc<AppContext>,
 }
 
@@ -118,11 +119,13 @@ impl ConnectProcessor {
     pub fn new(
         task_slots: Arc<tokio::sync::Semaphore>,
         connect_timeout: Duration,
+        command_read_timeout: Duration,
         app: Arc<AppContext>,
     ) -> Self {
         Self {
             task_slots,
             connect_timeout,
+            command_read_timeout,
             app,
         }
     }
@@ -207,6 +210,7 @@ impl ConnectProcessor {
             let cfg = ConnectStreamConfig {
                 connection: Arc::clone(&connection),
                 connect_timeout: self.connect_timeout,
+                command_read_timeout: self.command_read_timeout,
                 app: Arc::clone(&self.app),
                 incoming: incoming.clone(),
                 user: user_stats.clone(),
@@ -227,6 +231,7 @@ impl ConnectProcessor {
 struct ConnectStreamConfig {
     connection: Arc<Connection>,
     connect_timeout: Duration,
+    command_read_timeout: Duration,
     app: Arc<AppContext>,
     incoming: Option<Arc<IncomingConnEntry>>,
     user: Option<Arc<UserStats>>,
@@ -245,11 +250,14 @@ where
     use crate::protocol::tuic::command::CommandType;
 
     let remote = cfg.connection.remote_address();
+    // Single shared deadline across the fast-path chunk read and any fragmented fallback read
+    // so slowloris peers cannot double the command-read window holding task permits.
+    let read_deadline = tokio::time::Instant::now() + cfg.command_read_timeout;
     // Single-chunk fast path: read the entire buffered Connect header (plus any pipelined
     // inner TLS ClientHello) in ONE `conn.state.lock()` instead of 4-5 per-field `AsyncRead`s.
     let first_chunk = tokio::select! {
         biased;
-        res = tokio::time::timeout(cfg.connect_timeout, recv.read_chunk(usize::MAX, true)) => res,
+        res = tokio::time::timeout_at(read_deadline, recv.read_chunk(usize::MAX, true)) => res,
         stopped = send_stopped.as_mut() => {
             debug!("TUIC client {remote} aborted stream before Connect header completed: {stopped:?}");
             return Ok(None);
@@ -272,7 +280,7 @@ where
                     tokio::io::AsyncReadExt::chain(std::io::Cursor::new(bytes), &mut *recv);
                 let connect_read = tokio::select! {
                     biased;
-                    res = tokio::time::timeout(cfg.connect_timeout, Command::read_from(&mut chained)) => res,
+                    res = tokio::time::timeout_at(read_deadline, Command::read_from(&mut chained)) => res,
                     stopped = send_stopped.as_mut() => {
                         debug!("TUIC client {remote} aborted stream before Connect header completed: {stopped:?}");
                         return Ok(None);
@@ -1004,6 +1012,7 @@ mod tests {
             ConnectStreamConfig {
                 connection: Arc::clone(&server_conn),
                 connect_timeout: Duration::from_secs(5),
+                command_read_timeout: Duration::from_secs(5),
                 app: Arc::clone(&app),
                 incoming: None,
                 user: None,
@@ -1054,6 +1063,7 @@ mod tests {
             ConnectStreamConfig {
                 connection: Arc::clone(&server_conn),
                 connect_timeout: Duration::from_secs(5),
+                command_read_timeout: Duration::from_secs(5),
                 app: Arc::clone(&app),
                 incoming: None,
                 user: None,

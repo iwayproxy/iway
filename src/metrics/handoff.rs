@@ -868,7 +868,11 @@ impl ServerMetrics {
                 if ring.len() >= RECENT_CLOSED_CAPACITY {
                     break;
                 }
-                ring.push_back(ClosedConnectionRecord::from_handoff(rec));
+                let mut record = ClosedConnectionRecord::from_handoff(rec);
+                // Assign a local monotonic `close_seq` so subsequent rolling upgrades
+                // continue forwarding inherited closed-connection history.
+                record.close_seq = self.next_close_seq.fetch_add(1, Ordering::Relaxed);
+                ring.push_back(record);
             }
             self.recent_closed_count
                 .store(ring.len(), Ordering::Release);
@@ -935,11 +939,9 @@ impl ServerMetrics {
         if !delta.new_closed.is_empty() {
             let mut ring = self.recent_closed.lock();
             for rec in delta.new_closed.into_iter().rev() {
-                let _ = push_bounded_front(
-                    &mut ring,
-                    RECENT_CLOSED_CAPACITY,
-                    ClosedConnectionRecord::from_handoff(rec),
-                );
+                let mut record = ClosedConnectionRecord::from_handoff(rec);
+                record.close_seq = self.next_close_seq.fetch_add(1, Ordering::Relaxed);
+                let _ = push_bounded_front(&mut ring, RECENT_CLOSED_CAPACITY, record);
             }
             self.recent_closed_count
                 .store(ring.len(), Ordering::Release);
@@ -1232,6 +1234,20 @@ mod tests {
         w3.apply_drain_delta(tracker2.next_delta(&w2, 1002, true));
 
         let snap_w3 = w3.snapshot();
+        assert!(
+            snap_w3
+                .recent_closed
+                .iter()
+                .any(|rec| rec.target == "first.example:443"),
+            "closed connection inherited from worker 1 seed must survive upgrade #2"
+        );
+        assert!(
+            snap_w3
+                .recent_closed
+                .iter()
+                .any(|rec| rec.target == "long.example:443"),
+            "closed connection inherited from worker 1 drain delta must survive upgrade #2"
+        );
         let closed_o2 = snap_w3
             .recent_closed
             .iter()

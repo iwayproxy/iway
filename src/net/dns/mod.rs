@@ -773,16 +773,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_singleflight_leader_allows_waiter_to_recover() {
+    async fn singleflight_timeout_fails_waiter_fast_without_retry_stampede() {
         let cache = Arc::new(DnsCache::new(Duration::from_secs(30), 64));
         let started = Arc::new(tokio::sync::Notify::new());
+        let waiter_called = Arc::new(AtomicUsize::new(0));
 
         let leader_cache = Arc::clone(&cache);
         let leader_started = Arc::clone(&started);
         let leader = tokio::spawn(async move {
-            let _ = leader_cache
+            leader_cache
                 .resolve_blocking_dedup_with_timeout(
-                    "recover.example",
+                    "timeout.example",
                     443,
                     Duration::from_millis(60),
                     move || async move {
@@ -790,30 +791,40 @@ mod tests {
                         std::future::pending::<Result<Vec<IpAddr>>>().await
                     },
                 )
-                .await;
+                .await
         });
 
         started.notified().await;
 
         let waiter_cache = Arc::clone(&cache);
+        let waiter_called_bg = Arc::clone(&waiter_called);
         let waiter = tokio::spawn(async move {
             waiter_cache
-                .resolve_blocking_dedup("recover.example", 443, || async {
+                .resolve_blocking_dedup("timeout.example", 443, move || async move {
+                    waiter_called_bg.fetch_add(1, Ordering::SeqCst);
                     Ok(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))])
                 })
                 .await
-                .unwrap()
         });
 
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        leader.abort();
-        let _ = leader.await;
-
-        let ips = tokio::time::timeout(Duration::from_secs(2), waiter)
+        let leader_res = tokio::time::timeout(Duration::from_secs(2), leader)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(ips.as_ref(), &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
+        let waiter_res = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(leader_res.is_err(), "leader must time out");
+        assert!(
+            waiter_res.is_err(),
+            "coalesced waiter must fail fast on shared upstream timeout"
+        );
+        assert_eq!(
+            waiter_called.load(Ordering::SeqCst),
+            0,
+            "waiter must not trigger a retry stampede after upstream DNS timeout"
+        );
     }
 
     #[test]

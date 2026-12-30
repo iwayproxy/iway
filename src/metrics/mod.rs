@@ -226,14 +226,20 @@ impl ServerMetrics {
             process_health: Arc::new(ProcessHealthCache::new()),
             incoming_connections: DashMap::with_hasher(FxBuildHasher),
             outgoing_connections: DashMap::with_hasher(FxBuildHasher),
-            recent_closed: Mutex::new(VecDeque::with_capacity(RECENT_CLOSED_CAPACITY)),
+            recent_closed: Mutex::new(if cfg!(feature = "monitor") {
+                VecDeque::with_capacity(RECENT_CLOSED_CAPACITY)
+            } else {
+                VecDeque::new()
+            }),
             recent_closed_count: AtomicUsize::new(0),
             clients: DashMap::with_hasher(FxBuildHasher),
             clients_gen: AtomicU64::new(1),
             clients_evicting: AtomicBool::new(false),
-            recent_client_events: Mutex::new(VecDeque::with_capacity(
-                RECENT_CLIENT_EVENTS_CAPACITY,
-            )),
+            recent_client_events: Mutex::new(if cfg!(feature = "monitor") {
+                VecDeque::with_capacity(RECENT_CLIENT_EVENTS_CAPACITY)
+            } else {
+                VecDeque::new()
+            }),
             recent_events_count: AtomicUsize::new(0),
             trojan: TrojanMetrics::default(),
             tuic: TuicMetrics::default(),

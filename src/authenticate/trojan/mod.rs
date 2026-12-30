@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use sha2::{Digest, Sha224};
-use subtle::{Choice, ConstantTimeEq};
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, Zeroizing};
 
 const HEX_HASH_LEN: usize = 56;
@@ -183,8 +183,8 @@ impl ZeroizingHashTable {
         }
         let mut idx = hash_words_slot(self.seed, candidate) & self.mask;
         let mut matched = Choice::from(0u8);
-        let mut matched_idx = 0usize;
-        let mut matched_admin = false;
+        let mut matched_idx = 0u32;
+        let mut matched_admin = 0u8;
         loop {
             // SAFETY: `self.slots.len()` is a non-zero power of two and `self.mask = len - 1`.
             let slot = unsafe { self.slots.get_unchecked(idx) };
@@ -192,14 +192,12 @@ impl ZeroizingHashTable {
                 break;
             }
             let eq = Self::ct_eq_words(&slot.words, candidate);
-            if bool::from(eq) {
-                matched_idx = slot.user_idx as usize;
-                matched_admin = slot.admin != 0;
-            }
+            matched_idx = u32::conditional_select(&matched_idx, &slot.user_idx, eq);
+            matched_admin = u8::conditional_select(&matched_admin, &slot.admin, eq);
             matched |= eq;
             idx = (idx + 1) & self.mask;
         }
-        bool::from(matched).then_some((matched_idx, matched_admin))
+        bool::from(matched).then_some((matched_idx as usize, matched_admin != 0))
     }
 
     #[inline(always)]
@@ -250,31 +248,11 @@ impl TrojanAuthenticationManager {
         }
     }
 
-    pub fn from_secrets(passwords: Vec<Zeroizing<String>>) -> Self {
-        let table = ZeroizingHashTable::from_password_slice(&passwords);
-        Self {
-            valid_hashes: ArcSwap::from(Arc::new(table)),
-        }
-    }
-
     pub fn from_user_secrets(entries: Vec<(String, Zeroizing<String>, bool)>) -> Self {
         let table = ZeroizingHashTable::from_user_entries(&entries);
         Self {
             valid_hashes: ArcSwap::from(Arc::new(table)),
         }
-    }
-
-    pub fn update_passwords(&self, mut passwords: Vec<String>) {
-        let table = ZeroizingHashTable::from_password_slice(&passwords);
-        for pwd in &mut passwords {
-            pwd.zeroize();
-        }
-        self.valid_hashes.store(Arc::new(table));
-    }
-
-    pub fn update_secrets(&self, passwords: Vec<Zeroizing<String>>) {
-        let table = ZeroizingHashTable::from_password_slice(&passwords);
-        self.valid_hashes.store(Arc::new(table));
     }
 
     pub fn update_user_secrets(&self, entries: Vec<(String, Zeroizing<String>, bool)>) {

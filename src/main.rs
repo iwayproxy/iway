@@ -632,49 +632,62 @@ async fn async_main(
 
     let cert_watcher_stop = CancellationToken::new();
     let mut cert_watcher = None;
-    let run_result = match server_manager.start().await {
-        Ok(_) => {
-            info!(
-                "ServerManager: Servers started in {:?}",
-                start_time.elapsed()
-            );
-            #[cfg(all(unix, feature = "monitor"))]
-            let (drain_rx, solo_rx) = if let Some(bridge) = supervisor_bridge.as_mut() {
-                bridge.notify_ready().await?;
-                match bridge.take_receivers() {
-                    Some((drain, solo)) => (Some(drain), Some(solo)),
-                    None => (None, None),
-                }
-            } else {
-                (None, None)
-            };
-            let (cert_interval_tx, cert_interval_rx) =
-                watch::channel(config.security().cert_check_interval());
-            cert_watcher = Some(spawn_cert_watcher(
-                Arc::clone(&server_manager),
-                cert_interval_rx,
-                cert_watcher_stop.clone(),
-            ));
-            run_signal_loop(
-                &server_manager,
-                &config_path,
-                &cert_interval_tx,
-                #[cfg(unix)]
-                &mut sigterm,
-                #[cfg(unix)]
-                &mut sigint,
-                #[cfg(unix)]
-                &mut sighup,
+    #[cfg_attr(not(all(unix, feature = "monitor")), allow(unused_labels))]
+    let run_result = 'run: {
+        match server_manager.start().await {
+            Ok(_) => {
+                info!(
+                    "ServerManager: Servers started in {:?}",
+                    start_time.elapsed()
+                );
                 #[cfg(all(unix, feature = "monitor"))]
-                drain_rx,
+                let ready_res = if let Some(bridge) = supervisor_bridge.as_mut() {
+                    bridge
+                        .notify_ready()
+                        .await
+                        .map(|()| match bridge.take_receivers() {
+                            Some((drain, solo)) => (Some(drain), Some(solo)),
+                            None => (None, None),
+                        })
+                } else {
+                    Ok((None, None))
+                };
                 #[cfg(all(unix, feature = "monitor"))]
-                solo_rx,
-                #[cfg(all(windows, feature = "monitor"))]
-                windows_upgrade_stop,
-            )
-            .await
+                let (drain_rx, solo_rx) = match ready_res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        // Return through `run_result` so `server_manager.stop().await` still runs.
+                        break 'run Err(err);
+                    }
+                };
+                let (cert_interval_tx, cert_interval_rx) =
+                    watch::channel(config.security().cert_check_interval());
+                cert_watcher = Some(spawn_cert_watcher(
+                    Arc::clone(&server_manager),
+                    cert_interval_rx,
+                    cert_watcher_stop.clone(),
+                ));
+                run_signal_loop(
+                    &server_manager,
+                    &config_path,
+                    &cert_interval_tx,
+                    #[cfg(unix)]
+                    &mut sigterm,
+                    #[cfg(unix)]
+                    &mut sigint,
+                    #[cfg(unix)]
+                    &mut sighup,
+                    #[cfg(all(unix, feature = "monitor"))]
+                    drain_rx,
+                    #[cfg(all(unix, feature = "monitor"))]
+                    solo_rx,
+                    #[cfg(all(windows, feature = "monitor"))]
+                    windows_upgrade_stop,
+                )
+                .await
+            }
+            Err(err) => Err(err),
         }
-        Err(err) => Err(err),
     };
 
     let stop_time = Instant::now();

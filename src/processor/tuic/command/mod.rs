@@ -28,6 +28,7 @@ impl CommandUniprocessor {
         authentication_manager: Arc<TuicAuthenticationManager>,
         task_slots: Arc<tokio::sync::Semaphore>,
         connect_timeout: Duration,
+        command_read_timeout: Duration,
         app: Arc<AppContext>,
     ) -> Self {
         Self {
@@ -35,7 +36,12 @@ impl CommandUniprocessor {
                 authentication_manager,
                 Arc::clone(&app),
             ),
-            connect_processor: ConnectProcessor::new(task_slots, connect_timeout, app),
+            connect_processor: ConnectProcessor::new(
+                task_slots,
+                connect_timeout,
+                command_read_timeout,
+                app,
+            ),
             packet_processor: PacketProcessor::new(),
         }
     }

@@ -47,36 +47,49 @@ pub struct UserSnapshot {
 
 type UserMap = DashMap<Arc<str>, Arc<UserStats>, FxBuildHasher>;
 
+#[cfg(feature = "monitor")]
 const USER_BYTE_COUNTER_SHARDS: usize = 16;
 
 /// Compact 16-shard cache-line-isolated byte counter (~1 KiB) for per-user traffic telemetry
 /// so multi-core flows belonging to the same user do not bounce a single shared `AtomicU64`
-/// cache line.
+/// cache line. Collapses to a zero-sized no-op when `monitor` is disabled.
 struct UserByteCounter {
+    #[cfg(feature = "monitor")]
     shards: [CachePadded<AtomicU64>; USER_BYTE_COUNTER_SHARDS],
 }
 
 impl UserByteCounter {
     fn new() -> Self {
         Self {
+            #[cfg(feature = "monitor")]
             shards: std::array::from_fn(|_| CachePadded::new(AtomicU64::new(0))),
         }
     }
 
     #[inline(always)]
     fn add(&self, bytes: u64) {
+        #[cfg(feature = "monitor")]
         if bytes > 0 {
             let idx = crate::common::current_counter_shard() & (USER_BYTE_COUNTER_SHARDS - 1);
             self.shards[idx].fetch_add(bytes, Ordering::Relaxed);
         }
+        #[cfg(not(feature = "monitor"))]
+        let _ = bytes;
     }
 
     fn load(&self) -> u64 {
-        let mut total = 0u64;
-        for shard in &self.shards {
-            total = total.wrapping_add(shard.load(Ordering::Relaxed));
+        #[cfg(feature = "monitor")]
+        {
+            let mut total = 0u64;
+            for shard in &self.shards {
+                total = total.wrapping_add(shard.load(Ordering::Relaxed));
+            }
+            total
         }
-        total
+        #[cfg(not(feature = "monitor"))]
+        {
+            0
+        }
     }
 }
 
@@ -619,8 +632,16 @@ mod tests {
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].active_connections, 2);
         assert_eq!(snap[0].total_connections, 2);
-        assert_eq!(snap[0].bytes_tx, 1024);
-        assert_eq!(snap[0].bytes_rx, 2048);
+        #[cfg(feature = "monitor")]
+        {
+            assert_eq!(snap[0].bytes_tx, 1024);
+            assert_eq!(snap[0].bytes_rx, 2048);
+        }
+        #[cfg(not(feature = "monitor"))]
+        {
+            assert_eq!(snap[0].bytes_tx, 0);
+            assert_eq!(snap[0].bytes_rx, 0);
+        }
         assert_eq!(snap[0].protocols, vec!["TUIC v5", "Trojan"]);
 
         drop(g1);

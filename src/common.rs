@@ -226,6 +226,11 @@ impl ShardedCounter {
             for shard in &self.shards[..active] {
                 sum = sum.wrapping_add(shard.load(Ordering::Relaxed));
             }
+            // Thread-teardown fallback (`thread_counter_shard`) writes directly to
+            // `SHARED_OVERFLOW_SHARD` without bumping `COUNTER_SHARD_HIGH_WATER`.
+            if active < COUNTER_SHARDS {
+                sum = sum.wrapping_add(self.shards[SHARED_OVERFLOW_SHARD].load(Ordering::Relaxed));
+            }
             sum
         }
         #[cfg(not(feature = "monitor"))]

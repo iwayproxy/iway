@@ -17,40 +17,38 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tokio::net::UdpSocket;
 
-use crate::net::udp::is_udp_unreachable_io_error;
 use crate::net::udp_batch::BatchRetryAction;
 
-/// Outcome of [`send_udp_batch_owned_with`], preserving exact transmitted packet/byte counts
-/// and the indices of any unsent/failed datagrams so callers never lose accounting or
-/// double-send already-transmitted packets during alternate-family fallback.
+/// Outcome of [`send_udp_batch_owned_with`], preserving exact transmitted packet/byte counts,
+/// indices that already permanently failed with an unreachable error (eligible for alternate-family
+/// fallback only), and unattempted tail indices (eligible for primary retry).
 pub struct OwnedBatchSendOutcome {
     pub packets_sent: usize,
     pub bytes_sent: usize,
+    pub unreachable_indices: Vec<usize>,
     pub failed_indices: Vec<usize>,
     pub error: Option<io::Error>,
 }
 
 impl OwnedBatchSendOutcome {
-    /// Plans per-packet recovery actions for all failed/unattempted indices in a batch of
-    /// `total_len` using the exact same rules as [`crate::net::udp_batch::BatchSendOutcome::plan_retries`].
+    /// Plans per-packet recovery actions for `total_len` packets:
+    /// - `unreachable_indices`: already failed with an unreachable errno -> `RetryAlternateFamily`
+    /// - `failed_indices`: unattempted tail packets -> `RetryPrimary`
     #[inline]
     pub fn plan_retries(&self, total_len: usize) -> impl Iterator<Item = BatchRetryAction> + '_ {
-        let is_unreach = self.error.as_ref().is_some_and(is_udp_unreachable_io_error);
-        let has_error = self.error.is_some();
-        self.failed_indices
+        let alt = self
+            .unreachable_indices
             .iter()
             .copied()
-            .enumerate()
-            .filter_map(move |(pos, idx)| {
-                if !has_error || idx >= total_len {
-                    return None;
-                }
-                if pos == 0 {
-                    is_unreach.then_some(BatchRetryAction::RetryAlternateFamily(idx))
-                } else {
-                    Some(BatchRetryAction::RetryPrimary(idx))
-                }
-            })
+            .filter(move |&idx| idx < total_len)
+            .map(BatchRetryAction::RetryAlternateFamily);
+        let primary = self
+            .failed_indices
+            .iter()
+            .copied()
+            .filter(move |&idx| idx < total_len)
+            .map(BatchRetryAction::RetryPrimary);
+        alt.chain(primary)
     }
 }
 
@@ -59,14 +57,18 @@ async fn send_owned_via_udp_batch(
     packets: &[(SocketAddr, Bytes)],
 ) -> OwnedBatchSendOutcome {
     let outcome = crate::net::udp_batch::send_batch_partial(socket, packets).await;
-    let failed_indices = if outcome.error.is_some() {
-        (outcome.packets_sent..packets.len()).collect()
-    } else {
-        Vec::new()
-    };
+    let mut unreachable_indices = Vec::new();
+    let mut failed_indices = Vec::new();
+    for action in outcome.plan_retries(packets.len()) {
+        match action {
+            BatchRetryAction::RetryAlternateFamily(idx) => unreachable_indices.push(idx),
+            BatchRetryAction::RetryPrimary(idx) => failed_indices.push(idx),
+        }
+    }
     OwnedBatchSendOutcome {
         packets_sent: outcome.packets_sent,
         bytes_sent: outcome.bytes_sent,
+        unreachable_indices,
         failed_indices,
         error: outcome.error,
     }
@@ -82,10 +84,12 @@ pub struct IoUringStats {
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use super::BatchRetryAction;
     #[cfg(feature = "monitor")]
     use super::IoUringStats;
     use super::{OwnedBatchSendOutcome, send_owned_via_udp_batch};
     use crate::common::FxBuildHasher;
+    use crate::net::udp::is_udp_unreachable_io_error;
     use crate::net::udp_batch::socket_addr_to_sockaddr;
     use bytes::Bytes;
     use io_uring::{IoUring, Probe, opcode, types};
@@ -130,13 +134,13 @@ mod imp {
         packets_sent: usize,
         bytes_sent: usize,
         transient_failed_indices: Vec<usize>,
-        permanent_failed_indices: Vec<usize>,
+        permanent_unreachable_indices: Vec<usize>,
         first_permanent_errno: Option<i32>,
     }
 
     struct BatchState {
         transient_failed_indices: Vec<usize>,
-        permanent_failed_indices: Vec<usize>,
+        permanent_unreachable_indices: Vec<usize>,
         first_permanent_errno: Option<i32>,
         tx: Option<oneshot::Sender<BatchOutcome>>,
     }
@@ -232,7 +236,7 @@ mod imp {
                     bytes_sent: AtomicUsize::new(0),
                     state: Mutex::new(BatchState {
                         transient_failed_indices: Vec::new(),
-                        permanent_failed_indices: Vec::new(),
+                        permanent_unreachable_indices: Vec::new(),
                         first_permanent_errno: None,
                         tx: Some(tx),
                     }),
@@ -258,7 +262,9 @@ mod imp {
                 if is_transient_sendmsg_errno(errno) {
                     state.transient_failed_indices.push(idx);
                 } else {
-                    state.permanent_failed_indices.push(idx);
+                    if is_udp_unreachable_io_error(&io::Error::from_raw_os_error(errno)) {
+                        state.permanent_unreachable_indices.push(idx);
+                    }
                     if state.first_permanent_errno.is_none() {
                         state.first_permanent_errno = Some(errno);
                     }
@@ -273,8 +279,8 @@ mod imp {
                         transient_failed_indices: std::mem::take(
                             &mut state.transient_failed_indices,
                         ),
-                        permanent_failed_indices: std::mem::take(
-                            &mut state.permanent_failed_indices,
+                        permanent_unreachable_indices: std::mem::take(
+                            &mut state.permanent_unreachable_indices,
                         ),
                         first_permanent_errno: state.first_permanent_errno,
                     };
@@ -609,15 +615,21 @@ mod imp {
         {
             let mut packets_sent = outcome.packets_sent;
             let mut bytes_sent = outcome.bytes_sent;
-            let mut failed_indices = outcome.permanent_failed_indices;
+            let mut unreachable_indices = outcome.permanent_unreachable_indices;
+            unreachable_indices.sort_unstable();
+            let mut failed_indices = Vec::new();
             let mut error = outcome
                 .first_permanent_errno
                 .map(io::Error::from_raw_os_error);
 
             if !outcome.transient_failed_indices.is_empty() {
-                let mut retry_indices = Vec::with_capacity(outcome.transient_failed_indices.len());
-                let mut retry_slices = Vec::with_capacity(outcome.transient_failed_indices.len());
-                for idx in outcome.transient_failed_indices {
+                // Restore original submission order before retrying via `sendmmsg` so
+                // out-of-order concurrent CQEs cannot reorder datagrams.
+                let mut transient_indices = outcome.transient_failed_indices;
+                transient_indices.sort_unstable();
+                let mut retry_indices = Vec::with_capacity(transient_indices.len());
+                let mut retry_slices = Vec::with_capacity(transient_indices.len());
+                for idx in transient_indices {
                     if let Some((addr, payload)) = packets.get(idx) {
                         retry_indices.push(idx);
                         retry_slices.push((*addr, payload.as_ref()));
@@ -628,17 +640,27 @@ mod imp {
                         crate::net::udp_batch::send_batch_partial(socket, &retry_slices).await;
                     packets_sent += retry.packets_sent;
                     bytes_sent += retry.bytes_sent;
-                    if let Some(retry_err) = retry.error {
-                        failed_indices.extend_from_slice(&retry_indices[retry.packets_sent..]);
-                        if error.is_none() {
-                            error = Some(retry_err);
+                    for action in retry.plan_retries(retry_slices.len()) {
+                        match action {
+                            BatchRetryAction::RetryAlternateFamily(rel) => {
+                                unreachable_indices.push(retry_indices[rel]);
+                            }
+                            BatchRetryAction::RetryPrimary(rel) => {
+                                failed_indices.push(retry_indices[rel]);
+                            }
                         }
+                    }
+                    if let Some(retry_err) = retry.error
+                        && error.is_none()
+                    {
+                        error = Some(retry_err);
                     }
                 }
             }
             return OwnedBatchSendOutcome {
                 packets_sent,
                 bytes_sent,
+                unreachable_indices,
                 failed_indices,
                 error,
             };

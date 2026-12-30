@@ -428,7 +428,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
 
             if self.rx_pos >= self.rx_cipher.len() || self.rx_needs_more {
                 if self.tx_pos < self.tx_filled
-                    && let Poll::Ready(Err(err)) = self.poll_flush_tx(cx)
+                    && let Poll::Ready(Err(err)) = self.poll_flush_tx_from_read(cx)
                 {
                     return Poll::Ready(Err(err));
                 }
@@ -1021,7 +1021,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
             match &mut this.engine {
                 TlsEngine::Direct(direct) => {
                     reset_tx_if_empty(&mut this.tx_pos, &mut this.tx_filled);
-                    let _ = direct.encrypt_close_notify(&mut this.tx_cipher, &mut this.tx_filled);
+                    if let Err(err) =
+                        direct.encrypt_close_notify(&mut this.tx_cipher, &mut this.tx_filled)
+                    {
+                        return Poll::Ready(Err(err));
+                    }
                     this.close_notify_queued = true;
                 }
                 TlsEngine::Rustls(conn) => loop {

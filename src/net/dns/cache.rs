@@ -414,9 +414,16 @@ impl DnsCache {
         };
         let cache = Arc::clone(self);
         handle.spawn(async move {
-            let _swr_permit = swr_permit;
-            match tokio::time::timeout(BACKGROUND_REFRESH_TIMEOUT, lookup()).await {
-                Ok(Ok(raw_ips)) => {
+            // Keep `_swr_permit` alive until the underlying non-cancellable lookup future
+            // finishes (or completes via inner task) so timed-out lookups cannot exceed
+            // `MAX_CONCURRENT_SWR_REFRESHES` wedged blocking threads.
+            let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let _swr_permit = swr_permit;
+                let _ = res_tx.send(lookup().await);
+            });
+            match tokio::time::timeout(BACKGROUND_REFRESH_TIMEOUT, res_rx).await {
+                Ok(Ok(Ok(raw_ips))) => {
                     let cached = dedup_ips(raw_ips);
                     if !cached.is_empty() {
                         cache.insert(guard.key.clone(), Arc::clone(&cached), Instant::now());
@@ -426,9 +433,13 @@ impl DnsCache {
                         guard.complete(Err("background DNS refresh returned no addresses".into()));
                     }
                 }
-                Ok(Err(err)) => {
+                Ok(Ok(Err(err))) => {
                     cache.backoff_stale_refresh(&guard.key, Instant::now());
                     guard.complete(Err(err.to_string()));
+                }
+                Ok(Err(_)) => {
+                    cache.backoff_stale_refresh(&guard.key, Instant::now());
+                    guard.complete(Err("background DNS refresh task aborted".into()));
                 }
                 Err(_) => {
                     cache.backoff_stale_refresh(&guard.key, Instant::now());
@@ -497,9 +508,16 @@ impl DnsCache {
                     let cache = Arc::clone(self);
                     let host_owned = host.to_owned();
                     tokio::spawn(async move {
-                        let _fg_permit = fg_permit;
-                        match tokio::time::timeout(lookup_timeout, lookup_fn()).await {
-                            Ok(Ok(raw_ips)) => {
+                        // Hold `_fg_permit` inside an inner task tied to `lookup_fn()` completion
+                        // so a timed-out `getaddrinfo` cannot release its concurrency slot while
+                        // the blocking thread is still wedged.
+                        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+                        tokio::spawn(async move {
+                            let _fg_permit = fg_permit;
+                            let _ = res_tx.send(lookup_fn().await);
+                        });
+                        match tokio::time::timeout(lookup_timeout, res_rx).await {
+                            Ok(Ok(Ok(raw_ips))) => {
                                 let cached = dedup_ips(raw_ips);
                                 if cached.is_empty() {
                                     let msg = format!(
@@ -520,7 +538,7 @@ impl DnsCache {
                                     guard.complete(Ok(cached));
                                 }
                             }
-                            Ok(Err(err)) => {
+                            Ok(Ok(Err(err))) => {
                                 let msg = err.to_string();
                                 cache.insert_negative(
                                     guard.key.clone(),
@@ -529,10 +547,22 @@ impl DnsCache {
                                 );
                                 guard.complete(Err(msg));
                             }
-                            Err(_) => {
-                                // Drop `guard` without publishing `Some(...)` so waiting callers
-                                // wake up, retry, and elect a new leader instead of hanging.
+                            Ok(Err(_)) => {
+                                // Inner task panicked or runtime is shutting down; drop `guard`
+                                // without caching so waiters can recover or exit.
                                 drop(guard);
+                            }
+                            Err(_) => {
+                                // Upstream lookup timed out: publish the failure and negative-cache
+                                // briefly so coalesced waiters fail fast instead of triggering a
+                                // retry stampede of fresh blocking `getaddrinfo` threads.
+                                let msg = format!("DNS lookup timed out for {host_owned}:{port}");
+                                cache.insert_negative(
+                                    guard.key.clone(),
+                                    msg.clone(),
+                                    Instant::now(),
+                                );
+                                guard.complete(Err(msg));
                             }
                         }
                     });
