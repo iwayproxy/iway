@@ -1478,7 +1478,14 @@ mod tests {
         let mut echo_addrs = Vec::new();
         let mut echo_tasks = Vec::new();
         for _ in 0..4 {
-            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sock = UdpSocket::from_std(
+                crate::net::util::bind_tuned_udp_socket(
+                    "127.0.0.1:0".parse().unwrap(),
+                    UDP_PROXY_SOCKET_BUF_BYTES,
+                )
+                .unwrap(),
+            )
+            .unwrap();
             echo_addrs.push(sock.local_addr().unwrap());
             echo_tasks.push(tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
@@ -1550,7 +1557,16 @@ mod tests {
 
     #[tokio::test]
     async fn frame_straddling_read_buffer_boundary_relays_intact() {
-        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Tune the echo socket's kernel buffers well above the ~155 KiB burst so Windows'
+        // 64 KiB default UDP SO_RCVBUF cannot drop datagrams under tight synchronous blasts.
+        let echo = UdpSocket::from_std(
+            crate::net::util::bind_tuned_udp_socket(
+                "127.0.0.1:0".parse().unwrap(),
+                UDP_PROXY_SOCKET_BUF_BYTES,
+            )
+            .unwrap(),
+        )
+        .unwrap();
         let echo_addr = echo.local_addr().unwrap();
         let echo_task = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
