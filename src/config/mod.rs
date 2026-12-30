@@ -488,12 +488,77 @@ mod tests {
     fn repo_config_template_parses_and_validates() {
         let template_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml");
         let config = Config::from_file(&template_path).expect("config.toml should parse cleanly");
+        assert!(
+            config.deprecated_fields().is_empty(),
+            "repo config.toml must not reference deprecated fields: {:?}",
+            config.deprecated_fields()
+        );
         assert!(config.tuic().enabled());
         assert_eq!(config.tuic().udp_endpoints(), 1);
         assert_eq!(
             config.security().cert_check_interval(),
             Duration::from_secs(DEFAULT_CERT_CHECK_INTERVAL_SECS)
         );
+    }
+
+    #[test]
+    fn repo_config_template_and_readme_stay_synced_with_schema() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let config_text =
+            std::fs::read_to_string(root.join("config.toml")).expect("read config.toml");
+        let readme_text = std::fs::read_to_string(root.join("README.md")).expect("read README.md");
+
+        // Every theme in VALID_MONITOR_THEMES must be documented as a distinct token inside
+        // `[monitor]` in `config.toml` and backticked in `README.md`.
+        let monitor_section = config_text
+            .split("[monitor]")
+            .nth(1)
+            .and_then(|s| s.split("\n[").next())
+            .expect("config.toml must contain a [monitor] section");
+        for &theme in monitor::VALID_MONITOR_THEMES {
+            let has_theme_token = monitor_section
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .any(|tok| tok == theme);
+            assert!(
+                has_theme_token,
+                "config.toml [monitor] section is missing theme `{theme}` from VALID_MONITOR_THEMES"
+            );
+            assert!(
+                readme_text.contains(&format!("`{theme}`")),
+                "README.md is missing [monitor].theme `` `{theme}` `` from VALID_MONITOR_THEMES"
+            );
+        }
+
+        // Every top-level section and default-serialized key of `Config::default()` must appear
+        // (either active or `# key =` commented) in `config.toml`.
+        let default_toml = toml::Value::try_from(Config::default()).expect("serialize defaults");
+        let table = default_toml.as_table().expect("root config is a table");
+        for (section, value) in table {
+            assert!(
+                config_text.contains(&format!("[{section}]")),
+                "config.toml is missing top-level section `[{section}]` from Config::default()"
+            );
+            if let Some(sub) = value.as_table() {
+                for key in sub.keys() {
+                    if key == "users" {
+                        assert!(
+                            config_text.contains(&format!("[[{section}.users]]")),
+                            "config.toml is missing `[[{section}.users]]`"
+                        );
+                        continue;
+                    }
+                    let has_key = config_text.lines().any(|line| {
+                        let trimmed = line.trim().trim_start_matches('#').trim_start();
+                        trimmed.starts_with(&format!("{key} ="))
+                            || trimmed.starts_with(&format!("{key}="))
+                    });
+                    assert!(
+                        has_key,
+                        "config.toml is missing field `{key}` under `[{section}]` (set or commented)"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
