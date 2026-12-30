@@ -176,10 +176,9 @@ Pay particular attention to:
 - Avoid excessive abstraction and dynamic dispatch in performance-critical paths.
 - Avoid unnecessary locking.
 - Prefer efficient buffer management.
-- When slicing reusable `BytesMut` slabs into read-only chunks, never use `split_off(0)` (it transfers all remaining spare capacity out of the slab); use `split().freeze()` or `split_to(len).freeze()` to preserve backing capacity and cover slab reuse with a regression test.
-- Avoid speculative fallback lookups or cache-mutating probes on steady-state packet hot paths; trigger fallback resolution lazily only on an actual send/connect error, and split mixed IPv4/IPv6 batches by address family.
+- Avoid speculative fallback lookups or cache-mutating probes on steady-state packet hot paths; trigger fallback resolution lazily only on an actual send/connect error, and group batched UDP sends via `UdpSendTarget::same_batch_as` + `BatchRetryAction` (`plan_retries`) rather than hand-rolling family splits or partial-error retries.
 - Flush coalesced/batched byte counters (e.g. `BatchedByteCounter`) immediately before parking on async reads so idle or keep-alive streams do not leave buffered bytes unaccounted while keeping bulk bursts zero-overhead.
-- Account packet and byte counters only after send/write calls succeed, and return exact partial progress (`packets_sent`, `bytes_sent`, `error`) from batched sends so fallback retries never lose or double-count already-transmitted packets.
+- Account packet and byte counters only after send/write calls succeed.
 - Preserve protocol correctness.
 
 ### Network Resource Management
@@ -231,10 +230,9 @@ Pay particular attention to:
 - Avoid unrelated formatting or dependency changes.
 - Do not modify generated files unless required.
 - Treat `--no-default-features` (headless mode without `monitor`) as a first-class build target; optional observability features should not leave avoidable hot-path allocations, atomic updates, or locking when disabled or compiled out.
-- Gate items that depend on both a platform and an optional feature with the combined intersection (`#[cfg(all(target_os = "linux", feature = "monitor"))]`) so cross-OS headless builds never fail `-D dead-code` or `-D unused-imports`; audit `#[cfg(unix)]` / `#[cfg(windows)]` imports in `tests/*.rs` with the same rigor as `src/`; in Linux errno `match` arms, never match both `libc::EAGAIN` and `libc::EWOULDBLOCK` (they share a value on Linux and fail `-D unreachable-patterns`).
 - Run security and maintenance audits (`cargo deny`, `cargo audit`) regularly and proactively upgrade or replace vulnerable or unmaintained dependencies rather than deferring advisories.
 - Keep `src/lib.rs` exports minimal; distinguish stable public APIs from crate-internal or test/bench-only helpers.
-- Keep `config.toml` and `README.md` aligned whenever configuration bounds, defaults, or operator-visible behavior change; in CI/release matrices where multiple targets share one runner OS, isolate cache keys, artifact names, and archive filenames by explicit target triple (`matrix.target`) rather than `runner.os` or `uname -m`, and avoid assuming emulation/Rosetta for non-native smoke tests.
+- In CI/release matrices where multiple targets share one runner OS, isolate cache keys, artifact names, and archive filenames by explicit target triple (`matrix.target`) rather than `runner.os` or `uname -m`, and avoid assuming emulation/Rosetta for non-native smoke tests.
 
 ## 9. Testing and Verification
 
@@ -260,6 +258,7 @@ Use the existing project configuration to determine valid commands and feature c
 Run applicable checks for this project's feature matrix, including:
 
 - `cargo fmt --all -- --check`
+- `python3 scripts/check_invariants.py`
 - `cargo clippy --all-targets --all-features -- -D warnings`
 - `cargo clippy --all-targets --no-default-features -- -D warnings`
 - `cargo test --all-targets`
@@ -271,8 +270,6 @@ Run applicable checks for this project's feature matrix, including:
 - `cargo audit` (when `cargo-audit` is installed)
 
 Any new platform-specific data plane (e.g. `#[cfg(target_os = "linux")]`) or `unsafe` abstraction MUST include targeted unit or regression tests covering both normal and boundary/error paths.
-
-In HTTP/1.1 integration and E2E tests, do not prematurely half-close (`shutdown`) the client write half before reading the response—on Windows and stricter servers an early FIN can race with response writes and cause flaky empty responses.
 
 Do not blindly enable every Cargo feature if the project has incompatible feature combinations.
 
@@ -306,12 +303,11 @@ Check:
 10. Are performance-critical paths efficient?
 11. Are tests sufficient?
 12. Have unrelated files or behaviors been changed?
-13. Could thread teardown or graceful shutdown trigger thread-local `.with()` panics or leave detached background tasks?
+13. Could graceful shutdown leave detached background tasks behind?
 14. Are lock-free caches and concurrent tables immune to torn reads and stale-generation misses under concurrent refresh/eviction?
-15. When editing platform-specific (`#[cfg(target_os = ...)]`) or feature-gated code from a different host OS, have non-host imports, casts, `os × feature` `cfg` intersections, and Linux errno aliases been audited against `-D warnings`?
+15. When editing non-host `#[cfg(target_os = ...)]` code, have non-host imports, casts, and struct initializers been audited against `-D warnings`?
 16. Do rolling-upgrade IPC or config-schema changes remain backward-compatible with an already-running older supervisor and existing operator `config.toml` files?
-17. Do batched metrics, strong session caches, partial batch sends, or bounded-table evictions risk losing, double-counting, or leaking active gauges/bytes?
-18. Are integration test imports (`tests/*.rs`) and HTTP/1.1 socket half-close assumptions portable across Linux, macOS, and Windows?
+17. Do batched metrics, strong session caches, or bounded-table evictions risk losing, double-counting, or leaking active gauges/bytes?
 
 Fix identified problems before reporting completion.
 
@@ -339,3 +335,27 @@ Never claim completeness without evidence.
 - Long-term maintainability over short-term implementation speed.
 
 When requirements conflict, explain the trade-off instead of silently choosing a compromise.
+
+## 14. Rule Enforcement Table
+
+Every recurring mistake class must be enforced at the highest level that works (architecture -> types/lints -> tests -> judgment call). When a rule is repeated without enforcement, promote it to a higher level in the same change; drop a rule once its mistake can no longer happen.
+
+| Rule | Enforced By | Level |
+| --- | --- | --- |
+| Split dual-stack UDP batches by original IP family & socket | `UdpSendTarget::same_batch_as` (`src/net/udp.rs`) + `udp_send_target_splits_dual_stack_ipv4_and_ipv6_batches` | 1–2 (Architecture/Types) |
+| Isolate mid-batch UDP errors without dropping tail packets or misdirecting retries | `BatchRetryAction` + `BatchSendOutcome::plan_retries` / `OwnedBatchSendOutcome::plan_retries` (`src/net/udp_batch.rs`, `src/net/io_uring_engine.rs`) | 1–2 (Architecture/Types) |
+| Empty Linux `io_uring` `BatchOutcome` stays synced with struct fields | `#[derive(Default)]` + `BatchOutcome::default()` (`src/net/io_uring_engine.rs`) | 2 (Types) |
+| Never call `LocalKey::with` (thread-teardown panic risk) | `clippy.toml` `disallowed-methods` (`cargo clippy --all-targets`) | 2 (Lint / CI) |
+| Never match both `libc::EAGAIN` and `libc::EWOULDBLOCK` on Linux | `scripts/check_invariants.py` (`linux-errno-alias`, local & CI) | 2 (Lint / CI) |
+| Never call `BytesMut::split_off(0)` on reusable slabs | `scripts/check_invariants.py` (`bytesmut-split-off-zero`) + `encode_socket_packets_into_reuses_remaining_slab_capacity_when_empty` | 2–3 (Lint / Test) |
+| Gate Linux `monitor` telemetry with `all(target_os = "linux", feature = "monitor")` | `scripts/check_invariants.py` (`linux-monitor-cfg-gate`) + Linux headless CI Clippy | 2 (Lint / CI) |
+| Scope OS-specific `tests/*.rs` imports to matching `#[cfg(...)]` | `scripts/check_invariants.py` (`tests-cfg-scoped-imports`) + 3-OS CI Clippy | 2 (Lint / CI) |
+| Do not half-close HTTP/1.1 client stream before reading response in tests | `scripts/check_invariants.py` (`http1-premature-half-close`) + Windows CI E2E | 2 (Lint / CI) |
+| Tune UDP echo socket buffers in large burst tests (Windows 64 KiB `SO_RCVBUF`) | `scripts/check_invariants.py` (`windows-udp-burst-buf`) + Windows CI | 2 (Lint / CI) |
+| Line-level invariant exceptions must carry reason, expiry, and human approval | `scripts/check_invariants.py` (`expired-invariant-allow`) | 2 (Lint / CI) |
+| Keep `config.toml` and `README.md` synced with `Config::default()` and `VALID_MONITOR_THEMES` | `repo_config_template_parses_and_validates` + `repo_config_template_and_readme_stay_synced_with_schema` (`src/config/mod.rs`) | 3 (Test) |
+| Isolate `admin` privileges per protocol for shared UUIDs | `UserLimits` separate `tuic_admin`/`trojan_admin` flags + `admin_flags_stay_isolated_per_protocol_for_shared_uuid` | 2–3 (Types / Test) |
+| Keep headless `--no-default-features` lean and warning-free | Headless `ShardedCounter` collapse + `headless_server_metrics_avoids_sharded_counter_bloat` + CI `--no-default-features` matrix | 1–3 (Arch / Test / CI) |
+| Preserve BBR throughput + queueing jitter stability together | `tuic_bbr_*` jitter/loss tests (`src/net/quic_cc.rs`) + `benches/hot_paths.rs` | 3 (Test / Bench) |
+| Preserve rolling-upgrade supervisor IPC backward compatibility & monotonic metrics | `close_seq` tracking + `worker_supervisor_ipc_*` & `drain_delta_tracker_*` tests (`src/metrics/handoff.rs`, `src/updater/supervisor.rs`) | 2–3 (Types / Test) |
+| Avoid speculative hot-path optimization or unnecessary abstraction | Engineering judgment during design & review | 4 (Judgment call) |
