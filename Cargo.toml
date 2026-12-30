@@ -1,12 +1,13 @@
 [package]
 name = "iway"
-version = "4.12.8"
+version = "4.12.9"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 
 [features]
-default = ["monitor"]
+default = ["monitor", "allocator"]
+allocator = ["dep:mimalloc", "dep:tikv-jemallocator"]
 monitor = [
     "dep:axum",
     "dep:serde_json",
@@ -84,14 +85,17 @@ tokio-stream = { version = "0.1", optional = true, default-features = false, fea
 reqwest = { version = "0.12", optional = true, default-features = false, features = [
     "rustls-tls-webpki-roots-no-provider",
 ] }
-mimalloc = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
 tar = { version = "0.4", optional = true, default-features = false }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true }
+
 [target.'cfg(windows)'.dependencies]
+mimalloc = { version = "0.1", optional = true }
 zip = { version = "9.0.5", optional = true, default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

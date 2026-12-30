@@ -2,8 +2,13 @@
 
 use anyhow::{Context, Result, bail};
 
+#[cfg(all(feature = "allocator", target_os = "windows"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(feature = "allocator", any(target_os = "linux", target_os = "macos")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;

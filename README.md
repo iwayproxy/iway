@@ -43,7 +43,7 @@ Note:
   - Zero-copy kernel-to-kernel Linux `splice(2)` forwarding (lazily acquired `256 KiB` pooled pipes with cached `EPERM` ceiling, `SPLICE_F_MOVE | SPLICE_F_NONBLOCK`, 2-syscall steady-state draining + non-blocking `POLLOUT` pipe-slot probing on backpressure, kTLS `SOL_TLS` control-record probing, and compiled-out sharded telemetry counters in headless `--no-default-features` builds) for Trojan plaintext fallback and opt-in kTLS
   - Best-effort Linux kernel TCP BBR (`TCP_CONGESTION = "bbr"`), `TCP_QUICKACK`, `TCP_FASTOPEN`, and `TCP_USER_TIMEOUT = 60s` on TCP sockets while preserving kernel TCP buffer auto-tuning
 - **High-throughput, low-allocation data plane**:
-  - `mimalloc` global allocator, tuned Tokio multi-thread runtime (`event_interval = 31`), static `ManagedServer` / `StagedReload` enum dispatch (zero `async-trait` boxing), compiled-out release `trace!` (`tracing/release_max_level_debug`, with unused `quinn`/`rustls` `log` bridges disabled), and fat-LTO release builds
+  - Platform-tuned global allocator behind the default `allocator` feature (`jemalloc` on Linux/macOS, `mimalloc` on Windows), tuned Tokio multi-thread runtime (`event_interval = 31`), static `ManagedServer` / `StagedReload` enum dispatch (zero `async-trait` boxing), compiled-out release `trace!` (`tracing/release_max_level_debug`, with unused `quinn`/`rustls` `log` bridges disabled), and fat-LTO release builds
   - Pooled QUIC→TCP chunk coalescing (merging small ~1.35 KiB QUIC packet fragments into one contiguous `write(2)` syscall while immediately releasing Quinn `Bytes` buffers) with `MaybeUninit<IoSlice>` fallback for large chunks, `64 KiB → 1 MiB` TCP→QUIC slabs avoiding redundant `EAGAIN` `try_read_buf` syscalls on short reads, cold-outlined `BatchedByteCounter` (`256 KiB` flush threshold), inline per-connection counters with allocation-free close recording, refcount-free MRU client-profile dispatch (`ClientOp`), and 64-byte cache-line-padded / sharded counters (`CachePadded`, `ShardedCounter`)
   - Zero-syscall OS coarse monotonic clock (`CLOCK_UPTIME_RAW_APPROX` on macOS commpage / `CLOCK_MONOTONIC_COARSE` on Linux vDSO) powering DNS L1 TTL checks, connection lifecycle metrics, process health sampling, and TUIC fragment expiry
   - Per-instance `DnsResolver` with single-TLS L1 cache (`instance_id`-isolated, cached counter shard, non-invalidating misses on new domains), bounded stale-while-revalidate (`60s` fresh + `30s` background refresh), `5s` bounded negative caching, cancellation-safe singleflight deduplication, `FxBuildHasher`, fast IP-literal pre-filter, lock-free admin/non-admin outbound access checks, and a 15-entry single-cache-line local IPv4 table
@@ -88,7 +88,7 @@ src/
 │   ├── outbound.rs              # Hot-reloadable outbound source IP/interface binding config
 │   ├── security.rs              # TLS certificate reload watcher interval config
 │   └── monitor.rs               # Monitor dashboard config
-├── lib.rs / main.rs             # Library & binary entry points (CLI, signals, logging, mimalloc, Tokio runtime)
+├── lib.rs / main.rs             # Library & binary entry points (CLI, signals, logging, allocator, Tokio runtime)
 ├── metrics/                     # Modular passive runtime telemetry
 │   ├── mod.rs                   # ServerMetrics facade and snapshots
 │   ├── clients.rs               # Per-client profiles (MRU TLS cache) & recent event ring
@@ -347,7 +347,7 @@ cargo bench --bench hot_paths
 - `tokio` — async runtime
 - `quinn` + `quinn-proto` + `quinn-udp` (`fast-apple-datapath`) — QUIC protocol stack, custom WAN-resilient BBRv2 congestion control, and batched UDP I/O
 - `rustls` + `aws-lc-rs` — post-quantum TLS 1.3 (`X25519MLKEM768` / `SECP256R1MLKEM768`), `UnbufferedServerConnection` + `KernelConnection` direct scatter/gather AEAD `FastTlsStream`, and stateless tickets
-- `mimalloc` — high-performance multi-threaded global allocator
+- `tikv-jemallocator` (Linux/macOS) / `mimalloc` (Windows) — optional high-performance multi-threaded global allocator (enabled by the default `allocator` feature)
 - `io-uring` (Linux) + `libc` (Unix) — runtime-probed `io_uring`, `recvmmsg`/`sendmmsg`, `sendmsg_x`/`sendto`, and `splice(2)` acceleration
 - `axum` (optional, default `monitor` feature) — runtime monitor HTTP/SSE & Prometheus server
 - `criterion` / `tokio-rustls` (dev) — hot-path/throughput benchmarking and E2E TLS test clients
