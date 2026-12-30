@@ -1,0 +1,6 @@
+# Enforced by `cargo clippy --all-targets` locally and in CI.
+# Prevents recurring runtime panics that compile cleanly in Rust.
+
+disallowed-methods = [
+    { path = "std::thread::LocalKey::with", reason = "Use `LocalKey::try_with` instead so thread teardown or graceful shutdown cannot panic (see AGENTS.md)." },
+]

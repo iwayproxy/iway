@@ -260,22 +260,25 @@ impl DnsResolver {
         let instance_id = self.instance_id;
         let now_ns = coarse_now_ns();
 
-        let tls_hit = TLS_DNS_CACHE.with(|cell| {
-            // SAFETY: Leaf thread-local read; `TlsDnsSlot` IP fields are copied out before any
-            // user-supplied callback (`project`) is invoked, so `&TlsDnsState` never spans a callback.
-            let state = unsafe { &*cell.get() };
-            let slot = &state.slots[slot_idx];
-            if slot.instance_id == instance_id
-                && slot.generation == cur_gen
-                && slot.hash == hash
-                && now_ns < slot.fresh_until_ns
-                && slot.key_matches(host)
-            {
-                Some((slot.ips_inline, slot.ips_len as usize, state.counter_shard))
-            } else {
-                None
-            }
-        });
+        let tls_hit = TLS_DNS_CACHE
+            .try_with(|cell| {
+                // SAFETY: Leaf thread-local read; `TlsDnsSlot` IP fields are copied out before any
+                // user-supplied callback (`project`) is invoked, so `&TlsDnsState` never spans a callback.
+                let state = unsafe { &*cell.get() };
+                let slot = &state.slots[slot_idx];
+                if slot.instance_id == instance_id
+                    && slot.generation == cur_gen
+                    && slot.hash == hash
+                    && now_ns < slot.fresh_until_ns
+                    && slot.key_matches(host)
+                {
+                    Some((slot.ips_inline, slot.ips_len as usize, state.counter_shard))
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
         if let Some((ips_inline, ips_len, shard)) = tls_hit
             && let Some(val) = project(&ips_inline[..ips_len])
         {

@@ -48,6 +48,10 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
+      - name: Check repo invariants
+        if: runner.os == 'Linux'
+        run: python3 scripts/check_invariants.py
+
       - name: Run Clippy (all features)
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
