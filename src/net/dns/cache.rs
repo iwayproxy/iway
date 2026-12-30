@@ -64,36 +64,9 @@ pub(super) struct DnsCache {
     max_entries: usize,
     max_negative_entries: usize,
     pub(super) hits: ShardedCounter,
-    pub(super) stale_hits: ShardedCounter,
-    misses: ShardedCounter,
-    negative_hits: ShardedCounter,
-}
-
-#[cfg(test)]
-struct InFlightGuard<'a> {
-    cache: &'a DnsCache,
-    key: String,
-    tx: watch::Sender<InFlightOutcome>,
-    completed: bool,
-}
-
-#[cfg(test)]
-impl InFlightGuard<'_> {
-    fn complete(mut self, outcome: std::result::Result<Arc<[IpAddr]>, String>) {
-        self.completed = true;
-        self.cache.in_flight.remove(&self.key);
-        let _ = self.tx.send(Some(outcome));
-    }
-}
-
-#[cfg(test)]
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        if !self.completed {
-            // Leader was cancelled before completing; remove entry so a waiting task can retry.
-            self.cache.in_flight.remove(&self.key);
-        }
-    }
+    pub(super) stale_hits: AtomicU64,
+    misses: AtomicU64,
+    negative_hits: AtomicU64,
 }
 
 struct OwnedInFlightGuard {
@@ -188,18 +161,18 @@ impl DnsCache {
             max_entries: max_entries.max(1),
             max_negative_entries: max_negative_entries.max(1),
             hits: ShardedCounter::new(),
-            stale_hits: ShardedCounter::new(),
-            misses: ShardedCounter::new(),
-            negative_hits: ShardedCounter::new(),
+            stale_hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            negative_hits: AtomicU64::new(0),
         }
     }
 
     pub(super) fn stats(&self) -> DnsCacheStats {
         DnsCacheStats {
             hits: self.hits.load(),
-            stale_hits: self.stale_hits.load(),
-            misses: self.misses.load(),
-            negative_hits: self.negative_hits.load(),
+            stale_hits: self.stale_hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            negative_hits: self.negative_hits.load(Ordering::Relaxed),
             entries: self.entry_count.load(Ordering::Acquire),
             negative_entries: self.negative_count.load(Ordering::Acquire),
         }
@@ -244,7 +217,7 @@ impl DnsCache {
             let Some(val) = map_ips(&entry.ips) else {
                 return CacheLookup::Miss;
             };
-            self.stale_hits.inc();
+            self.stale_hits.fetch_add(1, Ordering::Relaxed);
             return if now >= entry.next_refresh_at {
                 CacheLookup::Stale(val)
             } else {
@@ -297,7 +270,7 @@ impl DnsCache {
         }
         let entry = self.negative_entries.get(key)?;
         if now < entry.expires_at {
-            self.negative_hits.inc();
+            self.negative_hits.fetch_add(1, Ordering::Relaxed);
             return Some(Arc::clone(&entry.error));
         }
         drop(entry);
@@ -401,30 +374,6 @@ impl DnsCache {
         }
     }
 
-    #[cfg(test)]
-    fn claim_in_flight(
-        &self,
-        key: &str,
-    ) -> std::result::Result<InFlightGuard<'_>, watch::Receiver<InFlightOutcome>> {
-        if let Some(existing) = self.in_flight.get(key) {
-            return Err(existing.value().clone());
-        }
-        let owned = key.to_owned();
-        match self.in_flight.entry(owned.clone()) {
-            Entry::Occupied(entry) => Err(entry.get().clone()),
-            Entry::Vacant(slot) => {
-                let (tx, rx) = watch::channel(None);
-                slot.insert(rx);
-                Ok(InFlightGuard {
-                    cache: self,
-                    key: owned,
-                    tx,
-                    completed: false,
-                })
-            }
-        }
-    }
-
     fn claim_in_flight_owned(
         self: &Arc<Self>,
         key: &str,
@@ -491,13 +440,28 @@ impl DnsCache {
     }
 
     /// Resolves `host` via a non-cancellable OS blocking lookup (`getaddrinfo`), detaching the
-    /// leader task so it retains `in_flight` and its `fg_lookup_slots` permit until the OS call
-    /// actually returns. This prevents timed-out callers from spawning duplicate stuck blocking
-    /// threads for the same domain and bounds total blocking-pool usage under DNS outages.
+    /// leader task with a bounded internal timeout so timed-out callers neither spawn duplicate
+    /// stuck blocking threads nor wedge `in_flight` / waiters indefinitely under DNS outages.
     pub(super) async fn resolve_blocking_dedup<F, Fut>(
         self: &Arc<Self>,
         host: &str,
         port: u16,
+        lookup: F,
+    ) -> Result<Arc<[IpAddr]>>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Vec<IpAddr>>> + Send + 'static,
+    {
+        const FOREGROUND_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
+        self.resolve_blocking_dedup_with_timeout(host, port, FOREGROUND_LOOKUP_TIMEOUT, lookup)
+            .await
+    }
+
+    pub(super) async fn resolve_blocking_dedup_with_timeout<F, Fut>(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+        lookup_timeout: Duration,
         lookup: F,
     ) -> Result<Arc<[IpAddr]>>
     where
@@ -528,14 +492,14 @@ impl DnsCache {
                         .acquire_owned()
                         .await
                         .map_err(|_| anyhow!("DNS resolver concurrency limiter closed"))?;
-                    self.misses.inc();
+                    self.misses.fetch_add(1, Ordering::Relaxed);
                     let mut rx = guard.tx.subscribe();
                     let cache = Arc::clone(self);
                     let host_owned = host.to_owned();
                     tokio::spawn(async move {
                         let _fg_permit = fg_permit;
-                        match lookup_fn().await {
-                            Ok(raw_ips) => {
+                        match tokio::time::timeout(lookup_timeout, lookup_fn()).await {
+                            Ok(Ok(raw_ips)) => {
                                 let cached = dedup_ips(raw_ips);
                                 if cached.is_empty() {
                                     let msg = format!(
@@ -556,7 +520,7 @@ impl DnsCache {
                                     guard.complete(Ok(cached));
                                 }
                             }
-                            Err(err) => {
+                            Ok(Err(err)) => {
                                 let msg = err.to_string();
                                 cache.insert_negative(
                                     guard.key.clone(),
@@ -565,6 +529,11 @@ impl DnsCache {
                                 );
                                 guard.complete(Err(msg));
                             }
+                            Err(_) => {
+                                // Drop `guard` without publishing `Some(...)` so waiting callers
+                                // wake up, retry, and elect a new leader instead of hanging.
+                                drop(guard);
+                            }
                         }
                     });
                     let _ = rx.wait_for(|v| v.is_some()).await;
@@ -572,85 +541,10 @@ impl DnsCache {
                     return match outcome {
                         Some(Ok(ips)) => Ok(ips),
                         Some(Err(msg)) => Err(anyhow!("Failed to resolve {host}:{port}: {msg}")),
-                        None => Err(anyhow!("DNS lookup task aborted for {host}:{port}")),
+                        None => Err(anyhow!("DNS lookup timed out for {host}:{port}")),
                     };
                 }
                 Err(mut rx) => {
-                    let _ = rx.wait_for(|v| v.is_some()).await;
-                    let outcome = rx.borrow().clone();
-                    match outcome {
-                        Some(Ok(ips)) => return Ok(ips),
-                        Some(Err(msg)) => {
-                            return Err(anyhow!("Failed to resolve {host}:{port}: {msg}"));
-                        }
-                        None => continue,
-                    }
-                }
-            }
-        }
-    }
-
-    /// Resolves `host` through the cache with stale-while-revalidate, bounded negative caching,
-    /// and cancellation-safe singleflight deduplication.
-    #[cfg(test)]
-    pub(super) async fn resolve_with<F, Fut>(
-        &self,
-        host: &str,
-        port: u16,
-        lookup: F,
-    ) -> Result<Arc<[IpAddr]>>
-    where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<IpAddr>>>,
-    {
-        let key = normalize_host_key(host);
-
-        loop {
-            let now = Instant::now();
-            match self.lookup(key.as_ref(), now) {
-                CacheLookup::Fresh(ips) | CacheLookup::Stale(ips) => return Ok(ips),
-                CacheLookup::Miss => {}
-            }
-            if let Some(neg_err) = self.get_negative(key.as_ref(), now) {
-                return Err(anyhow!("Failed to resolve {host}:{port}: {neg_err}"));
-            }
-
-            match self.claim_in_flight(key.as_ref()) {
-                Ok(guard) => {
-                    let _fg_permit = Arc::clone(&self.fg_lookup_slots)
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| anyhow!("DNS resolver concurrency limiter closed"))?;
-                    self.misses.inc();
-                    match lookup().await {
-                        Ok(raw_ips) => {
-                            let cached = dedup_ips(raw_ips);
-                            if cached.is_empty() {
-                                let msg =
-                                    format!("DNS lookup returned no addresses for {host}:{port}");
-                                self.insert_negative(
-                                    guard.key.clone(),
-                                    msg.clone(),
-                                    Instant::now(),
-                                );
-                                guard.complete(Err(msg.clone()));
-                                return Err(anyhow!(msg));
-                            }
-                            self.insert(guard.key.clone(), Arc::clone(&cached), Instant::now());
-                            guard.complete(Ok(Arc::clone(&cached)));
-                            return Ok(cached);
-                        }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            self.insert_negative(guard.key.clone(), msg.clone(), Instant::now());
-                            guard.complete(Err(msg));
-                            return Err(err);
-                        }
-                    }
-                }
-                Err(mut rx) => {
-                    // Wait for the in-flight leader; if the leader is cancelled before sending,
-                    // `wait_for` returns Err and we loop to retry or elect a new leader.
                     let _ = rx.wait_for(|v| v.is_some()).await;
                     let outcome = rx.borrow().clone();
                     match outcome {

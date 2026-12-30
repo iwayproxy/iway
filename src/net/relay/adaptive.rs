@@ -164,6 +164,22 @@ impl AdaptiveCopyBuf {
         loop {
             if self.pos == self.cap && !self.read_done {
                 if let Some(err) = self.pending_read_err.take() {
+                    if self.need_flush {
+                        match Pin::new(&mut *writer).poll_flush(cx) {
+                            Poll::Ready(Ok(())) => {
+                                self.need_flush = false;
+                            }
+                            Poll::Ready(Err(write_err)) => {
+                                self.need_flush = false;
+                                return Poll::Ready(Err(write_err));
+                            }
+                            Poll::Pending => {
+                                self.pending_read_err = Some(err);
+                                self.flushing = true;
+                                return Poll::Pending;
+                            }
+                        }
+                    }
                     return Poll::Ready(Err(err));
                 }
                 self.prepare_empty_buf::<PRE_INIT>();
@@ -184,7 +200,7 @@ impl AdaptiveCopyBuf {
                             }
                         }
                         Poll::Ready(Err(err)) => {
-                            if self.cap == 0 {
+                            if self.cap == 0 && !self.need_flush {
                                 return Poll::Ready(Err(err));
                             }
                             self.pending_read_err = Some(err);

@@ -692,4 +692,123 @@ mod tests {
             "expected UnexpectedEof or InvalidData, got {err:?}"
         );
     }
+
+    #[tokio::test]
+    async fn fast_tls_split_poll_read_does_not_clobber_parked_writer_waker() {
+        let (server_cfg, client_cfg) = test_configs();
+        let acceptor = FastTlsAcceptor::new(server_cfg);
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        // Tiny duplex buffer forces `FastTlsStream::poll_write` + `flush()` to park on WRITABLE.
+        let (client_io, server_io) = tokio::io::duplex(2048);
+        let server_task = tokio::spawn(async move {
+            let tls = acceptor.accept(server_io).await.unwrap();
+            let (mut reader, mut writer) = tokio::io::split(tls);
+            let read_task = tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                let _ = reader.read(&mut buf).await;
+            });
+            let payload = vec![0x5Au8; 16 * 1024];
+            writer.write_all(&payload).await.unwrap();
+            writer.flush().await.unwrap();
+            read_task.abort();
+        });
+
+        let mut client = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .unwrap();
+        // Yield briefly so server's writer parks in `flush()` and reader polls `poll_read`.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let mut received = vec![0u8; 16 * 1024];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_exact(&mut received),
+        )
+        .await
+        .expect("client read must not hang")
+        .unwrap();
+        assert!(received.iter().all(|&b| b == 0x5A));
+        tokio::time::timeout(std::time::Duration::from_secs(2), server_task)
+            .await
+            .expect("split writer.flush() must wake and complete without deadlocking")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_fast_tls_flushes_buffered_tx_cipher_on_upstream_reset() {
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct DataThenResetStream {
+            chunks: Vec<Vec<u8>>,
+            idx: usize,
+        }
+        impl AsyncRead for DataThenResetStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.idx < self.chunks.len() {
+                    let chunk = &self.chunks[self.idx];
+                    let take = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..take]);
+                    self.idx += 1;
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "upstream RST right after response",
+                    )))
+                }
+            }
+        }
+        impl AsyncWrite for DataThenResetStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (server_cfg, client_cfg) = test_configs();
+        let acceptor = FastTlsAcceptor::new(server_cfg);
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+        let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+        let expected_len = 40 * 1024;
+        let upstream = DataThenResetStream {
+            chunks: vec![vec![0x41u8; 20 * 1024], vec![0x42u8; 20 * 1024]],
+            idx: 0,
+        };
+        let server_task = tokio::spawn(async move {
+            let tls = acceptor.accept(server_io).await.unwrap();
+            let _ = relay_fast_tls(tls, upstream, 64 * 1024).await;
+        });
+
+        let mut client = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match client.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        server_task.await.unwrap();
+        assert_eq!(got.len(), expected_len);
+        assert!(got[..20 * 1024].iter().all(|&b| b == 0x41));
+        assert!(got[20 * 1024..].iter().all(|&b| b == 0x42));
+    }
 }

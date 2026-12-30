@@ -590,12 +590,12 @@ impl TuicConnectionProcessor {
                     slice_payload,
                 }) = ready
                 {
-                    let send_is_v6 = send_addr.is_ipv6();
+                    let remote_is_v6 = remote_addr.is_ipv6();
                     let need_flush =
                         batch_session
                             .as_ref()
                             .is_some_and(|(cur_id, _, _, cur_v6)| {
-                                *cur_id != assoc_id || *cur_v6 != send_is_v6
+                                *cur_id != assoc_id || *cur_v6 != remote_is_v6
                             });
                     let next_owned = if need_flush {
                         let reused = owned_session
@@ -622,13 +622,13 @@ impl TuicConnectionProcessor {
                     };
                     if let Some((_, _, last_remote, last_v6)) = &mut batch_session {
                         *last_remote = remote_addr;
-                        *last_v6 = send_is_v6;
+                        *last_v6 = remote_is_v6;
                     } else {
                         batch_session = Some((
                             assoc_id,
                             next_owned.expect("session available when batch_session is None"),
                             remote_addr,
-                            send_is_v6,
+                            remote_is_v6,
                         ));
                     }
                     let source = if let Some((address, assembled_payload)) = assembled_item {
@@ -1268,30 +1268,29 @@ async fn flush_tuic_udp_batch(
             session.pace_tx_or_closed(sent_u64, connection).await;
         }
         if let Some(err) = outcome.error {
-            if is_udp_unreachable_io_error(&err) {
-                debug!(
-                    "TUIC batched UDP send unreachable ({err}); retrying {} unsent packet(s) with IPv4 fallback",
-                    outcome.failed_indices.len()
-                );
-                for idx in outcome.failed_indices {
-                    if let Some(&meta) = send_meta.get(idx) {
-                        let payload = meta.payload(burst, assembled);
-                        send_single_tuic_udp_with_fallback(
-                            assoc_id,
-                            session,
-                            burst,
-                            assembled,
-                            meta,
-                            payload,
-                            connection,
-                            app,
-                            allow_local,
-                        )
-                        .await;
-                    }
-                }
-            } else {
+            let is_unreach = is_udp_unreachable_io_error(&err);
+            if !is_unreach {
                 debug!("TUIC batched UDP send failed: {}", err);
+            }
+            for (pos, idx) in outcome.failed_indices.into_iter().enumerate() {
+                if pos == 0 && !is_unreach {
+                    continue;
+                }
+                if let Some(&meta) = send_meta.get(idx) {
+                    let payload = meta.payload(burst, assembled);
+                    send_single_tuic_udp_with_fallback(
+                        assoc_id,
+                        session,
+                        burst,
+                        assembled,
+                        meta,
+                        payload,
+                        connection,
+                        app,
+                        allow_local,
+                    )
+                    .await;
+                }
             }
         }
     } else {
@@ -1310,12 +1309,22 @@ async fn flush_tuic_udp_batch(
             session.pace_tx_or_closed(sent_u64, connection).await;
         }
         if let Some(err) = outcome.error {
-            if is_udp_unreachable_io_error(&err) {
-                debug!(
-                    "TUIC batched UDP send unreachable ({err}); retrying remaining {} packet(s) with alternate-family fallback",
-                    count.saturating_sub(outcome.packets_sent)
-                );
-                for &meta in send_meta[outcome.packets_sent..count].iter() {
+            let failed_idx = outcome.packets_sent;
+            if failed_idx < count {
+                let start_idx = if is_udp_unreachable_io_error(&err) {
+                    debug!(
+                        "TUIC batched UDP send unreachable ({err}); retrying remaining {} packet(s) with alternate-family fallback",
+                        count.saturating_sub(failed_idx)
+                    );
+                    failed_idx
+                } else {
+                    debug!(
+                        "TUIC batched UDP send failed on packet {failed_idx} ({err}); forwarding remaining {} packet(s)",
+                        count.saturating_sub(failed_idx + 1)
+                    );
+                    failed_idx + 1
+                };
+                for &meta in send_meta[start_idx..count].iter() {
                     let payload = meta.payload(burst, assembled);
                     send_single_tuic_udp_with_fallback(
                         assoc_id,
@@ -1330,8 +1339,6 @@ async fn flush_tuic_udp_batch(
                     )
                     .await;
                 }
-            } else {
-                debug!("TUIC batched UDP send failed: {}", err);
             }
         }
     }
@@ -1575,5 +1582,186 @@ mod tests {
 
         // Heartbeat command must return None.
         assert!(parse_fast_datagram_packet(&[0x05, 0x04]).is_none());
+    }
+
+    #[tokio::test]
+    async fn flush_tuic_udp_batch_preserves_valid_packets_after_emsgsize() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, _)) = echo.recv_from(&mut buf).await else {
+                    break;
+                };
+                if n > 0 {
+                    hits_bg.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        #[derive(Debug)]
+        struct AcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+        impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &rustls::pki_types::CertificateDer<'_>,
+                _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+                _server_name: &rustls::pki_types::ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: rustls::pki_types::UnixTime,
+            ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls::pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls12_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.0.signature_verification_algorithms,
+                )
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls::pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls13_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.0.signature_verification_algorithms,
+                )
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                self.0.signature_verification_algorithms.supported_schemes()
+            }
+        }
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let certs = crate::server::tls::load_certs(&dir.join("server.crt")).unwrap();
+        let key = crate::server::tls::load_key(&dir.join("server.key")).unwrap();
+        let provider = crate::server::tls::build_tls_provider();
+        let server_tls = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+        ));
+        let client_tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+            .with_no_client_auth();
+        let client_cfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+        ));
+
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+
+        let (server_conn, _client_conn) = tokio::join!(
+            async { server_ep.accept().await.unwrap().await.unwrap() },
+            async {
+                client_ep
+                    .connect(server_addr, "localhost")
+                    .unwrap()
+                    .await
+                    .unwrap()
+            }
+        );
+        let conn = Arc::new(server_conn);
+        let session = UdpSession::new();
+        // Warm session socket initialization with one small packet first.
+        session
+            .send_packet(
+                1,
+                echo_addr,
+                b"warm",
+                UdpRelayMode::Native,
+                Arc::clone(&conn),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        hits.store(0, Ordering::Relaxed);
+
+        let (_, send_addr) = session.batch_socket_if_ready(echo_addr).unwrap();
+        let mut assembled = vec![
+            (
+                TuicAddress::Socket(echo_addr),
+                Bytes::from(vec![0xAA; 65_508]),
+            ),
+            (
+                TuicAddress::Socket(echo_addr),
+                Bytes::from_static(b"valid-1"),
+            ),
+            (
+                TuicAddress::Socket(echo_addr),
+                Bytes::from_static(b"valid-2"),
+            ),
+            (
+                TuicAddress::Socket(echo_addr),
+                Bytes::from_static(b"valid-3"),
+            ),
+        ];
+        let mut send_meta: Vec<TuicUdpBatchMeta> = (0..assembled.len())
+            .map(|idx| TuicUdpBatchMeta {
+                send_addr,
+                orig_remote: echo_addr,
+                source: BatchPayloadSource::Assembled(idx),
+            })
+            .collect();
+        let mut send_batch = Vec::new();
+        let app = AppContext::new();
+        flush_tuic_udp_batch(
+            1,
+            &session,
+            echo_addr,
+            &[],
+            &mut assembled,
+            &mut send_batch,
+            &mut send_meta,
+            &conn,
+            &app,
+            false,
+            true,
+        )
+        .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while hits.load(Ordering::Relaxed) < 3 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            3,
+            "EMSGSIZE on packet 0 must not drop subsequent valid packets in TUIC batch"
+        );
+        session.close();
+        echo_task.abort();
     }
 }

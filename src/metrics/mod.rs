@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use dashmap::DashMap;
@@ -148,13 +148,16 @@ pub struct ServerMetrics {
     detailed_tracking: AtomicBool,
     pub(super) started_coarse_ns: u64,
     uptime_offset_secs: AtomicU64,
-    wall_clock_anchor_unix_secs: AtomicU64,
-    wall_clock_anchor_coarse_ns: AtomicU64,
+    /// Single-atomic `unix_secs - coarse_secs` offset so `fast_unix_secs()` is a single
+    /// relaxed load and mathematically immune to cross-field torn reads against recalibration.
+    wall_clock_offset_secs: AtomicI64,
     worker_threads: AtomicUsize,
     next_conn_id: crate::common::CachePadded<AtomicU64>,
     conn_id_gen: AtomicU64,
     #[cfg(feature = "monitor")]
     conn_id_floor: AtomicU64,
+    #[cfg(feature = "monitor")]
+    next_close_seq: AtomicU64,
     next_event_id: AtomicU64,
     servers: RwLock<BTreeMap<String, ServerStateInfo>>,
     servers_count: AtomicUsize,
@@ -198,18 +201,21 @@ impl ServerMetrics {
             .unwrap_or(1);
         let started_coarse_ns = coarse_now_ns();
         let started_unix_secs = unix_now_secs();
+        let initial_offset_secs =
+            (started_unix_secs as i64).saturating_sub((started_coarse_ns / 1_000_000_000) as i64);
         Self {
             instance_id: NEXT_METRICS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             detailed_tracking: AtomicBool::new(true),
             started_coarse_ns,
             uptime_offset_secs: AtomicU64::new(0),
-            wall_clock_anchor_unix_secs: AtomicU64::new(started_unix_secs),
-            wall_clock_anchor_coarse_ns: AtomicU64::new(started_coarse_ns),
+            wall_clock_offset_secs: AtomicI64::new(initial_offset_secs),
             worker_threads: AtomicUsize::new(default_workers),
             next_conn_id: crate::common::CachePadded::new(AtomicU64::new(1)),
             conn_id_gen: AtomicU64::new(1),
             #[cfg(feature = "monitor")]
             conn_id_floor: AtomicU64::new(0),
+            #[cfg(feature = "monitor")]
+            next_close_seq: AtomicU64::new(1),
             next_event_id: AtomicU64::new(1),
             servers: RwLock::new(BTreeMap::new()),
             servers_count: AtomicUsize::new(0),
@@ -277,18 +283,16 @@ impl ServerMetrics {
 
     #[inline(always)]
     pub(super) fn fast_unix_secs(&self) -> u64 {
-        let anchor_ns = self.wall_clock_anchor_coarse_ns.load(Ordering::Acquire);
-        let anchor_unix = self.wall_clock_anchor_unix_secs.load(Ordering::Relaxed);
-        anchor_unix.saturating_add(coarse_elapsed_secs(anchor_ns, coarse_now_ns()))
+        let coarse_secs = (coarse_now_ns() / 1_000_000_000) as i64;
+        let offset = self.wall_clock_offset_secs.load(Ordering::Relaxed);
+        coarse_secs.saturating_add(offset).max(0) as u64
     }
 
     #[inline]
     fn recalibrate_wall_clock(&self, now_ns: u64) -> u64 {
         let now_secs = unix_now_secs();
-        self.wall_clock_anchor_unix_secs
-            .store(now_secs, Ordering::Relaxed);
-        self.wall_clock_anchor_coarse_ns
-            .store(now_ns, Ordering::Release);
+        let offset = (now_secs as i64).saturating_sub((now_ns / 1_000_000_000) as i64);
+        self.wall_clock_offset_secs.store(offset, Ordering::Relaxed);
         now_secs
     }
 
@@ -361,6 +365,10 @@ impl ServerMetrics {
     /// Zero-allocation atomic-only history tick for idle background sampling when no
     /// monitor clients are subscribed to SSE broadcasts.
     pub fn record_history_sample(&self) -> (u64, u64) {
+        // Acquire `history.write()` BEFORE sampling `uptime_secs` and byte totals so
+        // concurrent `import_handoff()` cannot race and leave an out-of-order bucket or
+        // mismatched baseline in the rollup rings.
+        let mut history = self.history.write();
         let now = Instant::now();
         let now_ns = coarse_now_ns();
         let total_tx = self
@@ -394,7 +402,7 @@ impl ServerMetrics {
             + d_udp;
         let uptime_secs = self.uptime_secs_at(now_ns);
 
-        let (tx_bps, rx_bps) = self.history.write().record_sample(
+        let (tx_bps, rx_bps) = history.record_sample(
             now,
             unix_now_secs(),
             uptime_secs,
@@ -404,6 +412,7 @@ impl ServerMetrics {
             total_active_relays,
             total_active_udp_sessions,
         );
+        drop(history);
         self.last_tx_bps.store(tx_bps, Ordering::Relaxed);
         self.last_rx_bps.store(rx_bps, Ordering::Relaxed);
         (tx_bps, rx_bps)
@@ -603,5 +612,82 @@ mod tests {
             metrics.clients.len()
         );
         drop(guards);
+    }
+
+    #[test]
+    fn fast_unix_secs_immune_to_torn_reads_during_recalibration() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let m_writer = Arc::clone(&metrics);
+        let stop_w = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            while !stop_w.load(Ordering::Relaxed) {
+                let _ = m_writer.recalibrate_wall_clock(coarse_now_ns());
+            }
+        });
+
+        for _ in 0..50_000 {
+            let real_now = unix_now_secs();
+            let observed = metrics.fast_unix_secs();
+            assert!(
+                observed.abs_diff(real_now) <= 5,
+                "fast_unix_secs() drifted from wall clock: observed={observed}, real_now={real_now}"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+    }
+
+    #[cfg(feature = "monitor")]
+    #[test]
+    fn concurrent_history_sample_and_import_handoff_stay_monotonic() {
+        let old = ServerMetrics::new();
+        let now = Instant::now();
+        {
+            let mut h = old.history.write();
+            for offset in 0..300u64 {
+                let u = 86_101 + offset;
+                h.record_sample(now, 1_700_000_000 + u, u, 0, 0, 1, 1, 0);
+            }
+        }
+        old.uptime_offset_secs.store(86_400, Ordering::Relaxed);
+        let (seed, _) = old.export_handoff();
+
+        for _ in 0..100 {
+            let new_m = Arc::new(ServerMetrics::new());
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let m_sampler = Arc::clone(&new_m);
+            let b_sampler = Arc::clone(&barrier);
+            let sampler = std::thread::spawn(move || {
+                b_sampler.wait();
+                for _ in 0..32 {
+                    m_sampler.record_history_sample();
+                }
+            });
+            let seed_clone = seed.clone();
+            barrier.wait();
+            new_m.import_handoff(seed_clone);
+            sampler.join().unwrap();
+
+            let payload = new_m.history_payload(HistoryRange::FiveMin);
+            assert!(
+                payload
+                    .points
+                    .windows(2)
+                    .all(|w| w[1].uptime_secs >= w[0].uptime_secs),
+                "history rollup points must remain monotonically ordered"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "monitor"))]
+    #[test]
+    fn headless_server_metrics_avoids_sharded_counter_bloat() {
+        assert_eq!(std::mem::size_of::<crate::common::ShardedCounter>(), 8);
+        assert!(
+            std::mem::size_of::<ServerMetrics>() < 4096,
+            "headless ServerMetrics should stay compact without 4 KiB shard arrays (got {} B)",
+            std::mem::size_of::<ServerMetrics>()
+        );
     }
 }

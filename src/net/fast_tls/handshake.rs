@@ -255,6 +255,7 @@ impl FastTlsAcceptor {
                     close_notify_queued: false,
                     bulk_rx_promoted: false,
                     bulk_tx_promoted: false,
+                    tx_writer_waiting: None,
                 });
             }
 

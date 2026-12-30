@@ -41,6 +41,10 @@ pub struct FastTlsStream<S> {
     pub(super) close_notify_queued: bool,
     pub(super) bulk_rx_promoted: bool,
     pub(super) bulk_tx_promoted: bool,
+    /// Tracks a parked writer task's waker while `tx_cipher` is backpressured so a concurrent
+    /// `poll_read` under `tokio::io::split` never overwrites `self.io`'s WRITABLE waker and
+    /// deadlocks the writer task.
+    pub(super) tx_writer_waiting: Option<std::task::Waker>,
 }
 
 impl<S> Drop for FastTlsStream<S> {
@@ -217,6 +221,30 @@ pub(super) fn encode_tls_into(
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
+    #[inline]
+    fn record_tx_writer_waker(&mut self, cx: &Context<'_>) {
+        match &mut self.tx_writer_waiting {
+            Some(existing) if existing.will_wake(cx.waker()) => {}
+            Some(existing) => existing.clone_from(cx.waker()),
+            None => self.tx_writer_waiting = Some(cx.waker().clone()),
+        }
+    }
+
+    /// Best-effort TX flush invoked from `poll_read` paths. Skips touching `self.io.poll_write`
+    /// when a different writer task (`tokio::io::split`) is already parked on `self.io`'s
+    /// WRITABLE waker so we never clobber that writer's registration and cause a write deadlock.
+    #[inline]
+    fn poll_flush_tx_from_read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self
+            .tx_writer_waiting
+            .as_ref()
+            .is_some_and(|w| !w.will_wake(cx.waker()))
+        {
+            return Poll::Pending;
+        }
+        self.poll_flush_tx(cx)
+    }
+
     /// Non-blocking drain of buffered `tx_cipher` into `self.io`.
     pub(super) fn poll_flush_tx(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.tx_pos < self.tx_filled {
@@ -238,6 +266,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
         }
         self.tx_pos = 0;
         self.tx_filled = 0;
+        self.tx_writer_waiting = None;
         if let TlsEngine::Direct(direct) = &mut self.engine {
             direct.on_tx_flushed();
         }
@@ -272,6 +301,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
                     // pending ciphertext drains below the 64 KiB low-water mark; `poll_flush_tx`
                     // already registered the WRITABLE waker on `self.io`.
                     if rem >= TX_BACKPRESSURE_LOW_WATER {
+                        self.record_tx_writer_waker(cx);
                         return Poll::Pending;
                     }
                     if self.tx_pos > 0
@@ -286,6 +316,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
                         .saturating_add(TLS_RECORD_OVERHEAD)
                         .min(TLS_RECORD_MAX_WIRE);
                     if self.tx_cipher.len() - self.tx_filled < min_needed {
+                        self.record_tx_writer_waker(cx);
                         Poll::Pending
                     } else {
                         Poll::Ready(Ok(true))
@@ -445,7 +476,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FastTlsStream<S> {
 
             // Best-effort flush if a peer KeyUpdate queued a reply KeyUpdate in `tx_cipher`.
             if self.tx_pos < self.tx_filled
-                && let Poll::Ready(Err(err)) = self.poll_flush_tx(cx)
+                && let Poll::Ready(Err(err)) = self.poll_flush_tx_from_read(cx)
             {
                 return Poll::Ready(Err(err));
             }
@@ -496,7 +527,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
             // running a wasted `process_tls_records` pass.
             if this.rx_pos >= this.rx_cipher.len() || this.rx_needs_more {
                 if this.tx_pos < this.tx_filled
-                    && let Poll::Ready(Err(err)) = this.poll_flush_tx(cx)
+                    && let Poll::Ready(Err(err)) = this.poll_flush_tx_from_read(cx)
                 {
                     return Poll::Ready(Err(err));
                 }
@@ -539,7 +570,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
                     Err(err) => return Poll::Ready(Err(err)),
                 };
                 if this.tx_pos < this.tx_filled
-                    && let Poll::Ready(Err(err)) = this.poll_flush_tx(cx)
+                    && let Poll::Ready(Err(err)) = this.poll_flush_tx_from_read(cx)
                 {
                     return Poll::Ready(Err(err));
                 }
@@ -620,7 +651,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
                 }
                 ConnectionState::TransmitTlsData(tx) => {
                     tx.done();
-                    if let Poll::Ready(Err(err)) = this.poll_flush_tx(cx) {
+                    if let Poll::Ready(Err(err)) = this.poll_flush_tx_from_read(cx) {
                         return Poll::Ready(Err(err));
                     }
                 }
@@ -668,7 +699,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FastTlsStream<S> {
                 this.rx_needs_more = true;
                 // Best-effort flush any post-handshake control records (NewSessionTicket/KeyUpdate).
                 if this.tx_pos < this.tx_filled
-                    && let Poll::Ready(Err(err)) = this.poll_flush_tx(cx)
+                    && let Poll::Ready(Err(err)) = this.poll_flush_tx_from_read(cx)
                 {
                     return Poll::Ready(Err(err));
                 }
@@ -967,7 +998,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
         match this.poll_flush_tx(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut this.io).poll_flush(cx),
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                this.record_tx_writer_waker(cx);
+                Poll::Pending
+            }
         }
     }
 
@@ -977,7 +1011,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
         match this.poll_flush_tx(cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Pending => return Poll::Pending,
+            Poll::Pending => {
+                this.record_tx_writer_waker(cx);
+                return Poll::Pending;
+            }
         }
 
         if !this.close_notify_queued {
@@ -1041,7 +1078,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastTlsStream<S> {
         match this.poll_flush_tx(cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Pending => return Poll::Pending,
+            Poll::Pending => {
+                this.record_tx_writer_waker(cx);
+                return Poll::Pending;
+            }
         }
 
         match Pin::new(&mut this.io).poll_shutdown(cx) {

@@ -56,9 +56,22 @@ impl EcnSockCache {
     /// `setsockopt` failed while leaving socket TOS/TCLASS potentially non-zero; always delegate.
     const UNSUPPORTED_DIRTY: i32 = -3;
 
+    #[cfg(test)]
     const fn new() -> Self {
+        Self::for_socket(false)
+    }
+
+    const fn for_socket(is_v6_socket: bool) -> Self {
+        // On macOS XNU, `setsockopt(AF_INET6, IPPROTO_IP, IP_TOS)` unconditionally fails with
+        // `EINVAL` (errno 22); latch IPv4 to `MIXED_CLEAN` up front on dual-stack IPv6 sockets
+        // so IPv4 ECN packets skip a doomed `setsockopt` and use inline cmsg directly.
+        let initial_v4 = if cfg!(target_os = "macos") && is_v6_socket {
+            Self::MIXED_CLEAN
+        } else {
+            Self::UNINIT
+        };
         Self {
-            v4_tos: AtomicI32::new(Self::UNINIT),
+            v4_tos: AtomicI32::new(initial_v4),
             v6_tclass: AtomicI32::new(Self::UNINIT),
             lock: parking_lot::Mutex::new(()),
         }
@@ -968,11 +981,13 @@ fn wrap_fast_quic_udp_socket_inner(
     drop_signal: Option<SocketDropSignal>,
 ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let bound_ip = sock
-        .local_addr()
-        .ok()
+    let local_addr = sock.local_addr().ok();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let bound_ip = local_addr
         .map(|a| a.ip().to_canonical())
         .filter(|ip| !ip.is_unspecified());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let is_v6_socket = local_addr.is_some_and(|a| a.is_ipv6());
     let inner = quinn_udp::UdpSocketState::new((&sock).into())?;
     let io = tokio::net::UdpSocket::from_std(sock)?;
     Ok(Arc::new(FastQuicUdpSocket {
@@ -981,7 +996,7 @@ fn wrap_fast_quic_udp_socket_inner(
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         bound_ip,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        ecn_cache: EcnSockCache::new(),
+        ecn_cache: EcnSockCache::for_socket(is_v6_socket),
         send_blocked: AtomicBool::new(false),
         recv_backoff_active: AtomicBool::new(false),
         recv_backoff: parking_lot::Mutex::new(None),
@@ -1156,5 +1171,25 @@ mod tests {
                 assert_eq!(&buf[..n], payload);
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_dual_stack_ecn_cache_skips_doomed_v4_setsockopt() {
+        let cache = EcnSockCache::for_socket(true);
+        assert_eq!(
+            cache.v4_tos.load(Ordering::Acquire),
+            EcnSockCache::MIXED_CLEAN
+        );
+        let mapped_v4: SocketAddr = "[::ffff:127.0.0.1]:5353".parse().unwrap();
+        // Passing an invalid fd (-1) proves `ensure_synced` returns directly without calling `setsockopt`.
+        assert_eq!(
+            cache.ensure_synced(-1, mapped_v4, Some(quinn_udp::EcnCodepoint::Ect0)),
+            EcnSyncOutcome::InlineCmsg
+        );
+        assert_eq!(
+            cache.ensure_synced(-1, mapped_v4, None),
+            EcnSyncOutcome::OmitCmsg
+        );
     }
 }

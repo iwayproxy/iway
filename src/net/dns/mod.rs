@@ -324,7 +324,7 @@ impl DnsResolver {
                 (CacheLookup::Fresh(projected), inline_ips)
             } else if now < entry.stale_until {
                 let projected = project(&entry.ips)?;
-                self.cache.stale_hits.inc();
+                self.cache.stale_hits.fetch_add(1, Ordering::Relaxed);
                 let lookup = if now >= entry.next_refresh_at {
                     CacheLookup::Stale(projected)
                 } else {
@@ -611,24 +611,21 @@ mod tests {
 
     #[tokio::test]
     async fn negative_cache_deduplicates_repeated_failures_and_expires() {
-        let cache = DnsCache::with_options(
+        let cache = Arc::new(DnsCache::with_options(
             Duration::from_secs(30),
             Duration::from_secs(30),
             Duration::from_millis(80),
             8,
             2,
-        );
+        ));
         let calls = Arc::new(AtomicUsize::new(0));
 
         for _ in 0..3 {
             let calls_ref = Arc::clone(&calls);
             let err = cache
-                .resolve_with("nxdomain.invalid", 443, || {
-                    let calls_ref = Arc::clone(&calls_ref);
-                    async move {
-                        calls_ref.fetch_add(1, Ordering::SeqCst);
-                        Err(anyhow!("no such host"))
-                    }
+                .resolve_blocking_dedup("nxdomain.invalid", 443, move || async move {
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    Err(anyhow!("no such host"))
                 })
                 .await
                 .unwrap_err();
@@ -641,7 +638,7 @@ mod tests {
         // Once negative TTL elapses, a subsequent lookup retries and succeeds, clearing the negative entry.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let ips = cache
-            .resolve_with("nxdomain.invalid", 443, || async {
+            .resolve_blocking_dedup("nxdomain.invalid", 443, || async {
                 Ok(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))])
             })
             .await
@@ -726,14 +723,10 @@ mod tests {
             let gate = Arc::clone(&gate);
             handles.push(tokio::spawn(async move {
                 cache
-                    .resolve_with("Coalesce.Example", 443, || {
-                        let calls = Arc::clone(&calls);
-                        let gate = Arc::clone(&gate);
-                        async move {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            gate.notified().await;
-                            Ok(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))])
-                        }
+                    .resolve_blocking_dedup("Coalesce.Example", 443, move || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        gate.notified().await;
+                        Ok(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))])
                     })
                     .await
                     .unwrap()
@@ -759,13 +752,15 @@ mod tests {
         let leader_started = Arc::clone(&started);
         let leader = tokio::spawn(async move {
             let _ = leader_cache
-                .resolve_with("recover.example", 443, || {
-                    let started = Arc::clone(&leader_started);
-                    async move {
-                        started.notify_one();
+                .resolve_blocking_dedup_with_timeout(
+                    "recover.example",
+                    443,
+                    Duration::from_millis(60),
+                    move || async move {
+                        leader_started.notify_one();
                         std::future::pending::<Result<Vec<IpAddr>>>().await
-                    }
-                })
+                    },
+                )
                 .await;
         });
 
@@ -774,7 +769,7 @@ mod tests {
         let waiter_cache = Arc::clone(&cache);
         let waiter = tokio::spawn(async move {
             waiter_cache
-                .resolve_with("recover.example", 443, || async {
+                .resolve_blocking_dedup("recover.example", 443, || async {
                     Ok(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))])
                 })
                 .await
@@ -938,7 +933,7 @@ mod tests {
             16,
         ));
         let err = cache
-            .resolve_with("empty.example", 443, || async { Ok(vec![]) })
+            .resolve_blocking_dedup("empty.example", 443, || async { Ok(vec![]) })
             .await;
         assert!(err.is_err());
 

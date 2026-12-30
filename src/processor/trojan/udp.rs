@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::common::ActivityTracker;
 use crate::metrics::{IncomingConnEntry, OutgoingConnGuard, UserStats};
+use crate::net::fast_tls::{acquire_upload_slab, release_upload_slab};
 use crate::net::io_uring_engine::send_udp_batch_owned_with;
-use crate::net::relay::{acquire_relay_buf, release_relay_buf};
 use crate::net::udp_batch::{RecvBatchControl, UDP_BATCH_SIZE, UdpRecvBatch};
 use crate::net::util::{
     ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets_with_bind,
@@ -177,34 +177,39 @@ where
 struct TrojanUdpReadBuf {
     buf: Vec<u8>,
     pos: usize,
+    filled: usize,
 }
 
 impl Drop for TrojanUdpReadBuf {
     fn drop(&mut self) {
-        release_relay_buf(std::mem::take(&mut self.buf));
+        release_upload_slab(std::mem::take(&mut self.buf));
     }
 }
 
 impl TrojanUdpReadBuf {
     fn new(initial_payload: Vec<u8>) -> Self {
         let cap = initial_payload.len().max(TROJAN_UDP_READ_BUF_CAP);
-        let mut buf = acquire_relay_buf(cap);
-        buf.clear();
-        buf.extend_from_slice(&initial_payload);
-        Self { buf, pos: 0 }
+        let mut buf = acquire_upload_slab(cap);
+        let filled = initial_payload.len();
+        buf[..filled].copy_from_slice(&initial_payload);
+        Self {
+            buf,
+            pos: 0,
+            filled,
+        }
     }
 
     #[inline]
     fn buffered(&self) -> &[u8] {
-        &self.buf[self.pos..]
+        &self.buf[self.pos..self.filled]
     }
 
     #[inline]
     fn consume(&mut self, n: usize) {
         self.pos += n;
-        if self.pos >= self.buf.len() {
-            self.buf.clear();
+        if self.pos >= self.filled {
             self.pos = 0;
+            self.filled = 0;
         }
     }
 
@@ -213,24 +218,22 @@ impl TrojanUdpReadBuf {
         if self.pos == 0 {
             return;
         }
-        let rem = self.buf.len() - self.pos;
-        if rem == 0 {
-            self.buf.clear();
-        } else {
-            self.buf.copy_within(self.pos.., 0);
-            self.buf.truncate(rem);
+        let rem = self.filled - self.pos;
+        if rem > 0 {
+            self.buf.copy_within(self.pos..self.filled, 0);
         }
         self.pos = 0;
+        self.filled = rem;
     }
 
     async fn read_more<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> std::io::Result<usize> {
-        let spare = self.buf.capacity() - self.buf.len();
-        if self.pos > 0 && (spare < 16 * 1024 || self.buf.len() - self.pos > spare) {
+        let spare = self.buf.len() - self.filled;
+        if self.pos > 0 && (spare < 16 * 1024 || self.filled - self.pos > spare) {
             self.compact();
         }
-        if self.buf.len() == self.buf.capacity() {
+        if self.filled == self.buf.len() {
             if self.buf.len() < TROJAN_UDP_MAX_FRAME_LEN {
-                self.buf.reserve(TROJAN_UDP_MAX_FRAME_LEN - self.buf.len());
+                self.buf.resize(TROJAN_UDP_MAX_FRAME_LEN, 0);
             } else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -238,7 +241,11 @@ impl TrojanUdpReadBuf {
                 ));
             }
         }
-        reader.read_buf(&mut self.buf).await
+        // Reading into a pre-initialized slice supplies `init_unfilled > 0` to `ReadBuf`,
+        // enabling `DirectTlsEngine::decrypt_into_read_buf` zero-copy out-of-place decryption.
+        let n = reader.read(&mut self.buf[self.filled..]).await?;
+        self.filled += n;
+        Ok(n)
     }
 }
 
@@ -351,7 +358,9 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                     else {
                                         break;
                                     };
-                                    if !Arc::ptr_eq(next_sock, batch_sock) {
+                                    if !Arc::ptr_eq(next_sock, batch_sock)
+                                        || next_allowed.is_ipv6() != first_target.is_ipv6()
+                                    {
                                         break;
                                     }
                                     total_consumed += c;
@@ -446,10 +455,21 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                     .await;
                                 }
                                 if let Some(err) = outcome.error {
-                                    if is_udp_unreachable_io_error(&err) {
-                                        for idx in outcome.failed_indices {
-                                            if idx < count {
-                                                let (orig_raw, orig_allowed) = origs[idx];
+                                    let is_unreach = is_udp_unreachable_io_error(&err);
+                                    if !is_unreach {
+                                        tracing::debug!(
+                                            "Failed batched Trojan UDP io_uring send: {}",
+                                            err
+                                        );
+                                    }
+                                    for (pos, idx) in outcome.failed_indices.into_iter().enumerate()
+                                    {
+                                        if idx >= count {
+                                            continue;
+                                        }
+                                        let (orig_raw, orig_allowed) = origs[idx];
+                                        if pos == 0 {
+                                            if is_unreach {
                                                 ctx.retry_alternate_family(
                                                     orig_raw,
                                                     orig_allowed,
@@ -459,12 +479,18 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                                 )
                                                 .await;
                                             }
+                                        } else {
+                                            ctx.send_on_socket(
+                                                batch_sock,
+                                                slices[idx].0,
+                                                orig_raw,
+                                                orig_allowed,
+                                                slices[idx].1,
+                                                allow_local,
+                                                &mut last_resolved,
+                                            )
+                                            .await;
                                         }
-                                    } else {
-                                        tracing::debug!(
-                                            "Failed batched Trojan UDP io_uring send: {}",
-                                            err
-                                        );
                                     }
                                 }
                             } else {
@@ -481,10 +507,32 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                     .await;
                                 }
                                 if let Some(err) = outcome.error {
-                                    if is_udp_unreachable_io_error(&err) {
-                                        for i in outcome.packets_sent..count {
-                                            let (orig_raw, orig_allowed) = origs[i];
+                                    let failed_idx = outcome.packets_sent;
+                                    if failed_idx < count {
+                                        if is_udp_unreachable_io_error(&err) {
+                                            let (orig_raw, orig_allowed) = origs[failed_idx];
                                             ctx.retry_alternate_family(
+                                                orig_raw,
+                                                orig_allowed,
+                                                slices[failed_idx].1,
+                                                allow_local,
+                                                &mut last_resolved,
+                                            )
+                                            .await;
+                                        } else {
+                                            tracing::debug!(
+                                                "Failed batched Trojan UDP send to {}: {}",
+                                                origs[failed_idx].1,
+                                                err
+                                            );
+                                        }
+                                        // Packet `failed_idx` failed; deliver every subsequent
+                                        // unattempted packet in the batch to its own primary target.
+                                        for i in (failed_idx + 1)..count {
+                                            let (orig_raw, orig_allowed) = origs[i];
+                                            ctx.send_on_socket(
+                                                batch_sock,
+                                                slices[i].0,
                                                 orig_raw,
                                                 orig_allowed,
                                                 slices[i].1,
@@ -493,8 +541,6 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                             )
                                             .await;
                                         }
-                                    } else {
-                                        tracing::debug!("Failed batched Trojan UDP send: {}", err);
                                     }
                                 }
                             }
@@ -505,28 +551,16 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                 last_resolved = Some(first_target);
                                 last_dst = None;
                             }
-                            match batch_sock.send_to(first_payload, first_dest).await {
-                                Ok(sent) => {
-                                    ctx.record_and_pace_sent(1, sent).await;
-                                }
-                                Err(err) if is_udp_unreachable_io_error(&err) => {
-                                    ctx.retry_alternate_family(
-                                        first_raw,
-                                        first_target,
-                                        first_payload,
-                                        allow_local,
-                                        &mut last_resolved,
-                                    )
-                                    .await;
-                                }
-                                Err(err) => {
-                                    tracing::debug!(
-                                        "Failed to send UDP to {}: {}",
-                                        first_target,
-                                        err
-                                    );
-                                }
-                            }
+                            ctx.send_on_socket(
+                                batch_sock,
+                                first_dest,
+                                first_raw,
+                                first_target,
+                                first_payload,
+                                allow_local,
+                                &mut last_resolved,
+                            )
+                            .await;
                         }
                         NextAction::Consumed(total_consumed)
                     }
@@ -641,6 +675,37 @@ impl UdpSendContext {
                     _ = self.state.cancel.cancelled() => {}
                     _ = u.pace(delta) => {}
                 }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_on_socket(
+        &self,
+        sock: &Arc<UdpSocket>,
+        dest: SocketAddr,
+        raw_target: OutboundTarget<'_>,
+        allowed_target: SocketAddr,
+        payload: &[u8],
+        allow_local: bool,
+        last_resolved: &mut Option<SocketAddr>,
+    ) {
+        match sock.send_to(payload, dest).await {
+            Ok(sent) => {
+                self.record_and_pace_sent(1, sent).await;
+            }
+            Err(err) if is_udp_unreachable_io_error(&err) => {
+                self.retry_alternate_family(
+                    raw_target,
+                    allowed_target,
+                    payload,
+                    allow_local,
+                    last_resolved,
+                )
+                .await;
+            }
+            Err(err) => {
+                tracing::debug!("Failed to send UDP to {}: {}", allowed_target, err);
             }
         }
     }
@@ -1559,5 +1624,135 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_unreachable_and_emsgsize_preserve_subsequent_reachable_packets() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, peer)) = echo.recv_from(&mut buf).await else {
+                    break;
+                };
+                let _ = echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let app = Arc::new(AppContext::new());
+        let shutdown = CancellationToken::new();
+        let assoc_task = tokio::spawn(handle_udp_associate_stream(
+            server,
+            Vec::new(),
+            UdpAssociateConfig {
+                dns_timeout: Duration::from_secs(1),
+                idle_timeout: Duration::from_secs(5),
+                shutdown: shutdown.clone(),
+                app,
+                client_addr: "127.0.0.1:50020".parse().unwrap(),
+                incoming: None,
+                user: None,
+                allow_local: true,
+            },
+        ));
+
+        // Burst 1: unreachable packet 0 (`0.0.0.0:0`) followed by 3 reachable packets.
+        let mut wire = BytesMut::new();
+        let bad_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        encode_trojan_udp_frame(&mut wire, &Address::Socket(bad_addr), b"bad").unwrap();
+        for i in 0..3 {
+            let msg = format!("reach-{i}");
+            encode_trojan_udp_frame(&mut wire, &Address::Socket(echo_addr), msg.as_bytes())
+                .unwrap();
+        }
+        client.write_all(&wire).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut recv_payload = Vec::new();
+        let mut got = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let _ = timeout(
+                Duration::from_secs(2),
+                read_trojan_udp_frame(&mut client, &mut recv_payload),
+            )
+            .await
+            .expect("reachable packets after unreachable packet 0 must be delivered")
+            .unwrap();
+            got.insert(String::from_utf8(recv_payload.clone()).unwrap());
+        }
+        assert_eq!(got.len(), 3);
+
+        // Burst 2: oversized EMSGSIZE packet 0 (65508 B) followed by 3 valid packets.
+        wire.clear();
+        let jumbo = vec![0xEE; 65_508];
+        encode_trojan_udp_frame(&mut wire, &Address::Socket(echo_addr), &jumbo).unwrap();
+        for i in 0..3 {
+            let msg = format!("after-jumbo-{i}");
+            encode_trojan_udp_frame(&mut wire, &Address::Socket(echo_addr), msg.as_bytes())
+                .unwrap();
+        }
+        client.write_all(&wire).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut got2 = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let _ = timeout(
+                Duration::from_secs(2),
+                read_trojan_udp_frame(&mut client, &mut recv_payload),
+            )
+            .await
+            .expect("valid packets after EMSGSIZE packet 0 must be delivered")
+            .unwrap();
+            got2.insert(String::from_utf8(recv_payload.clone()).unwrap());
+        }
+        assert_eq!(got2.len(), 3);
+
+        shutdown.cancel();
+        echo_task.abort();
+        timeout(Duration::from_secs(2), assoc_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn trojan_udp_read_buf_passes_initialized_slice_for_zero_copy_tls_decrypt() {
+        use std::task::{Context, Poll};
+        use tokio::io::ReadBuf;
+
+        struct ProbeReader {
+            observed_init_unfilled: usize,
+            sent: bool,
+        }
+        impl AsyncRead for ProbeReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.observed_init_unfilled = buf.initialized().len() - buf.filled().len();
+                if !self.sent {
+                    self.sent = true;
+                    buf.put_slice(b"probe");
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut read_buf = TrojanUdpReadBuf::new(Vec::new());
+        let mut reader = ProbeReader {
+            observed_init_unfilled: 0,
+            sent: false,
+        };
+        let n = read_buf.read_more(&mut reader).await.unwrap();
+        assert_eq!(n, 5);
+        assert!(
+            reader.observed_init_unfilled >= TROJAN_UDP_READ_BUF_CAP,
+            "TrojanUdpReadBuf must supply pre-initialized ReadBuf tail (got {})",
+            reader.observed_init_unfilled
+        );
     }
 }

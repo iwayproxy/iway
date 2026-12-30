@@ -32,14 +32,14 @@ impl Drop for ActiveGuard {
 #[derive(Default)]
 pub struct ProtocolMetrics {
     pub active_connections: Arc<CachePadded<AtomicUsize>>,
-    pub total_connections: ShardedCounter,
+    pub total_connections: AtomicU64,
     pub max_connections: AtomicUsize,
-    pub auth_successes: ShardedCounter,
+    pub auth_successes: AtomicU64,
     pub active_tcp_relays: Arc<CachePadded<AtomicUsize>>,
-    pub total_tcp_relays: ShardedCounter,
+    pub total_tcp_relays: AtomicU64,
     pub tcp_dial_failures: AtomicU64,
     pub active_udp_sessions: Arc<CachePadded<AtomicUsize>>,
-    pub total_udp_sessions: ShardedCounter,
+    pub total_udp_sessions: AtomicU64,
     pub udp_packets_tx: ShardedCounter,
     pub udp_packets_rx: ShardedCounter,
     pub bytes_tx: Arc<ShardedCounter>,
@@ -48,17 +48,17 @@ pub struct ProtocolMetrics {
 
 impl ProtocolMetrics {
     pub fn track_connection(&self) -> ActiveGuard {
-        self.total_connections.inc();
+        self.total_connections.fetch_add(1, Ordering::Relaxed);
         ActiveGuard::new(&self.active_connections)
     }
 
     pub fn track_tcp_relay(&self) -> ActiveGuard {
-        self.total_tcp_relays.inc();
+        self.total_tcp_relays.fetch_add(1, Ordering::Relaxed);
         ActiveGuard::new(&self.active_tcp_relays)
     }
 
     pub fn track_udp_session(&self) -> ActiveGuard {
-        self.total_udp_sessions.inc();
+        self.total_udp_sessions.fetch_add(1, Ordering::Relaxed);
         ActiveGuard::new(&self.active_udp_sessions)
     }
 
@@ -93,14 +93,14 @@ impl ProtocolMetrics {
     pub fn snapshot(&self) -> ProtocolSnapshot {
         ProtocolSnapshot {
             active_connections: self.active_connections.load(Ordering::Relaxed),
-            total_connections: self.total_connections.load(),
+            total_connections: self.total_connections.load(Ordering::Relaxed),
             max_connections: self.max_connections.load(Ordering::Relaxed),
-            auth_successes: self.auth_successes.load(),
+            auth_successes: self.auth_successes.load(Ordering::Relaxed),
             active_tcp_relays: self.active_tcp_relays.load(Ordering::Relaxed),
-            total_tcp_relays: self.total_tcp_relays.load(),
+            total_tcp_relays: self.total_tcp_relays.load(Ordering::Relaxed),
             tcp_dial_failures: self.tcp_dial_failures.load(Ordering::Relaxed),
             active_udp_sessions: self.active_udp_sessions.load(Ordering::Relaxed),
-            total_udp_sessions: self.total_udp_sessions.load(),
+            total_udp_sessions: self.total_udp_sessions.load(Ordering::Relaxed),
             udp_packets_tx: self.udp_packets_tx.load(),
             udp_packets_rx: self.udp_packets_rx.load(),
             bytes_tx: self.bytes_tx.load(),
@@ -227,9 +227,9 @@ mod tests {
             let _g1 = tuic.track_connection();
             let _g2 = tuic.track_connection();
             assert_eq!(tuic.active_connections.load(Ordering::Relaxed), 2);
-            assert_eq!(tuic.total_connections.load(), 2);
+            assert_eq!(tuic.total_connections.load(Ordering::Relaxed), 2);
         }
         assert_eq!(tuic.active_connections.load(Ordering::Relaxed), 0);
-        assert_eq!(tuic.total_connections.load(), 2);
+        assert_eq!(tuic.total_connections.load(Ordering::Relaxed), 2);
     }
 }

@@ -11,7 +11,6 @@ use crate::metrics::{IncomingConnEntry, OutgoingConnEntry, OutgoingConnGuard, Us
 
 const COUNTER_FLUSH_THRESHOLD: u64 = 256 * 1024;
 const INTERACTIVE_CHUNK_THRESHOLD: u64 = 512;
-const BULK_INTERACTIVE_THRESHOLD: u64 = 512;
 
 #[derive(Default)]
 enum PrimaryCounter {
@@ -122,17 +121,6 @@ impl BatchedByteCounter {
     pub(crate) fn record(&mut self, delta: u64) {
         self.pending += delta;
         if self.pending >= COUNTER_FLUSH_THRESHOLD || delta < INTERACTIVE_CHUNK_THRESHOLD {
-            self.flush_slow();
-        }
-    }
-
-    /// Bulk-stream variant for TUIC QUIC loops where 1.4–7 KiB packet bursts arrive continuously;
-    /// avoids flushing shared per-connection atomics on every QUIC read while still flushing
-    /// small interactive frames (`< 512 B`) immediately.
-    #[inline(always)]
-    pub(crate) fn record_bulk(&mut self, delta: u64) {
-        self.pending += delta;
-        if self.pending >= COUNTER_FLUSH_THRESHOLD || delta < BULK_INTERACTIVE_THRESHOLD {
             self.flush_slow();
         }
     }
@@ -304,6 +292,13 @@ impl<S> CountingStream<S> {
     }
 }
 
+#[inline(always)]
+fn is_pacing_armed(sleep_slot: &PacingState) -> bool {
+    sleep_slot
+        .as_ref()
+        .is_some_and(|(deadline_ns, _)| *deadline_ns != 0)
+}
+
 #[inline]
 fn poll_pacing(
     sleep_slot: &mut PacingState,
@@ -314,6 +309,9 @@ fn poll_pacing(
         let Some((deadline_ns, sleep)) = sleep_slot.as_mut() else {
             return Poll::Ready(());
         };
+        if *deadline_ns == 0 {
+            return Poll::Ready(());
+        }
         if std::future::Future::poll(sleep.as_mut(), cx).is_pending() {
             return Poll::Pending;
         }
@@ -321,8 +319,9 @@ fn poll_pacing(
             .map(|u| u.remaining_delay(*deadline_ns))
             .unwrap_or(std::time::Duration::ZERO);
         if next_delay.is_zero() {
-            // Keep the allocated `Sleep` timer boxed? No — release when idle, reset while active.
-            *sleep_slot = None;
+            // Keep the boxed `Sleep` timer allocated and mark it disarmed (`0`) so subsequent
+            // paced chunks reset it in place with zero per-chunk heap allocations.
+            *deadline_ns = 0;
             return Poll::Ready(());
         }
         sleep
@@ -357,7 +356,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.as_mut().get_mut();
-        if this.read_pace.is_some()
+        if is_pacing_armed(&this.read_pace)
             && poll_pacing(&mut this.read_pace, this.read.user.as_ref(), cx).is_pending()
         {
             this.read.flush();
@@ -410,7 +409,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.as_mut().get_mut();
-        if this.write_pace.is_some()
+        if is_pacing_armed(&this.write_pace)
             && poll_pacing(&mut this.write_pace, this.write.user.as_ref(), cx).is_pending()
         {
             this.write.flush();
@@ -437,7 +436,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         bufs: &[IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.as_mut().get_mut();
-        if this.write_pace.is_some()
+        if is_pacing_armed(&this.write_pace)
             && poll_pacing(&mut this.write_pace, this.write.user.as_ref(), cx).is_pending()
         {
             this.write.flush();
@@ -517,7 +516,7 @@ mod tests {
         let total = Arc::new(AtomicU64::new(0));
         {
             let mut counter = BatchedByteCounter::with_atomic(Arc::clone(&total));
-            // Chunks >= INTERACTIVE_CHUNK_THRESHOLD (8 KiB) coalesce until 256 KiB.
+            // Chunks >= INTERACTIVE_CHUNK_THRESHOLD (512 B) coalesce until 256 KiB.
             counter.record(16 * 1024);
             assert_eq!(total.load(Ordering::Relaxed), 0);
 
@@ -525,10 +524,10 @@ mod tests {
             counter.record(240 * 1024);
             assert_eq!(total.load(Ordering::Relaxed), 256 * 1024);
 
-            // `record_bulk` coalesces 2 KiB QUIC bursts while flushing < 1400 B immediately.
-            counter.record_bulk(2048);
+            // 2 KiB bursts coalesce while interactive chunks (< 512 B) flush immediately.
+            counter.record(2048);
             assert_eq!(total.load(Ordering::Relaxed), 256 * 1024);
-            counter.record_bulk(500);
+            counter.record(500);
             assert_eq!(total.load(Ordering::Relaxed), 256 * 1024 + 2548);
 
             // Pending remainder is flushed automatically on drop.
@@ -596,5 +595,52 @@ mod tests {
         assert_eq!(snap.outgoing_connections[0].bytes_rx, 11);
         assert_eq!(snap.incoming_connections[0].bytes_tx, written as u64 + 4);
         assert_eq!(snap.incoming_connections[0].bytes_rx, 11);
+    }
+
+    #[tokio::test]
+    async fn counting_stream_reuses_pacing_sleep_across_chunks() {
+        let registry = crate::metrics::UserRegistry::new();
+        // 100 KiB/s gives a 100 KiB 1-second burst allowance; subsequent 4 KiB reads each arm
+        // the pacing timer for ~40ms so the test completes quickly while exercising reuse.
+        registry.configure_limits([(
+            "pace-user".to_string(),
+            crate::metrics::UserLimits {
+                max_bytes_per_sec: Some(100 * 1024),
+                ..Default::default()
+            },
+        )]);
+        let guard = registry
+            .try_acquire_connection("pace-user", "Trojan", 1)
+            .unwrap();
+        let user = Arc::clone(guard.stats());
+
+        let (mut peer, local) = tokio::io::duplex(256 * 1024);
+        let mut counted = CountingStream::with_sharded(
+            local,
+            Arc::new(ShardedCounter::new()),
+            Arc::new(ShardedCounter::new()),
+        )
+        .with_user(Some(user));
+
+        peer.write_all(&vec![0xAB; 116 * 1024]).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let mut ptrs = Vec::new();
+        let mut total = 0usize;
+        while total < 116 * 1024 {
+            let n = counted.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            total += n;
+            if let Some((_, sleep)) = counted.read_pace.as_ref() {
+                ptrs.push(&**sleep as *const tokio::time::Sleep as usize);
+            }
+        }
+        assert!(
+            ptrs.len() >= 2,
+            "expected pacing timer to be armed across rate-limited reads (ptrs={ptrs:?})"
+        );
+        assert!(
+            ptrs.windows(2).all(|w| w[0] == w[1]),
+            "CountingStream must reuse one Box<Sleep> allocation across paced chunks (ptrs={ptrs:?})"
+        );
     }
 }

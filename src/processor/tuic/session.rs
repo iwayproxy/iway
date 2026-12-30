@@ -203,8 +203,8 @@ impl UdpSession {
     pub fn close(&self) {
         if !self.inner.closed.swap(true, Ordering::AcqRel) {
             self.inner.cancel.cancel();
-            self.inner.global_permit.lock().take();
         }
+        self.inner.global_permit.lock().take();
     }
 
     /// Cancels this session and drains its tracked `run_udp_recv_loop` task handles so
@@ -370,18 +370,21 @@ impl UdpSession {
 
     /// Acquires the global UDP session permit lazily when this session binds OS sockets.
     pub(crate) fn try_acquire_global_permit(&self) -> anyhow::Result<()> {
-        if let Some(slots) = &self.inner.global_semaphore {
-            let mut guard = self.inner.global_permit.lock();
-            if guard.is_none() {
-                let permit = Arc::clone(slots).try_acquire_owned().map_err(|_| {
-                    debug!(
-                        associate_id = self.inner.assoc_id,
-                        "Global TUIC UDP association session limit reached"
-                    );
-                    anyhow::anyhow!("Global TUIC UDP association session limit reached")
-                })?;
-                *guard = Some(permit);
-            }
+        let mut guard = self.inner.global_permit.lock();
+        if self.is_closed() {
+            anyhow::bail!("TUIC UDP association {} is closed", self.inner.assoc_id);
+        }
+        if let Some(slots) = &self.inner.global_semaphore
+            && guard.is_none()
+        {
+            let permit = Arc::clone(slots).try_acquire_owned().map_err(|_| {
+                debug!(
+                    associate_id = self.inner.assoc_id,
+                    "Global TUIC UDP association session limit reached"
+                );
+                anyhow::anyhow!("Global TUIC UDP association session limit reached")
+            })?;
+            *guard = Some(permit);
         }
         Ok(())
     }
@@ -567,9 +570,10 @@ async fn init_persistent_sockets(
         for handle in handles {
             handle.abort();
         }
-    } else {
-        recv_tasks.extend(handles);
+        session.inner.global_permit.lock().take();
+        anyhow::bail!("TUIC UDP association {assoc_id} is closed");
     }
+    recv_tasks.extend(handles);
     Ok(sockets)
 }
 
@@ -1093,5 +1097,15 @@ mod tests {
         drop(session);
         assert!(weak.upgrade().is_none());
         assert_eq!(metrics.tuic.active_udp_sessions.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn closed_udp_session_rejects_global_permit_acquisition() {
+        let global = Arc::new(tokio::sync::Semaphore::new(1));
+        let session = UdpSession::new().with_global_semaphore(Arc::clone(&global));
+        session.close();
+        assert!(session.is_closed());
+        assert!(session.try_acquire_global_permit().is_err());
+        assert_eq!(global.available_permits(), 1);
     }
 }

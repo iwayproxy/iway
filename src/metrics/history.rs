@@ -200,11 +200,14 @@ impl RollupRing {
 
     fn push(&mut self, pt: HistoryPoint) {
         let bucket_id = pt.uptime_secs / self.bucket_secs;
-        if let Some(last) = self.buckets.back_mut()
-            && last.bucket_id == bucket_id
-        {
-            last.merge(pt);
-            return;
+        if let Some(last) = self.buckets.back_mut() {
+            if last.bucket_id == bucket_id {
+                last.merge(pt);
+                return;
+            }
+            if bucket_id < last.bucket_id {
+                return;
+            }
         }
         if self.buckets.len() == self.capacity {
             self.buckets.pop_front();

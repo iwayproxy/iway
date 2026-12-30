@@ -117,14 +117,16 @@ impl TrojanConnectionProcessor {
         peer_closed: bool,
         context: Arc<RuntimeContext>,
         shutdown: CancellationToken,
+        mut conn_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<()> {
         let mut prefixed = PrefixedStream::new(initial_plaintext, tcp_stream, peer_closed);
         let Some((trojan_request, mut initial_payload, _user_guard, is_admin)) = self
-            .read_request_or_fallback(&mut prefixed, &context, &shutdown)
+            .read_request_or_fallback(&mut prefixed, &context, &shutdown, &mut conn_permit)
             .await?
         else {
             return Ok(());
         };
+        let _conn_permit = conn_permit;
         let user_stats = _user_guard.as_ref().map(|g| Arc::clone(g.stats()));
         let allow_local = is_admin;
 
@@ -189,21 +191,23 @@ impl TrojanConnectionProcessor {
 
     /// Processes a Trojan connection backed by [`crate::net::fast_tls::FastTlsStream`],
     /// using the zero-copy-upload `relay_fast_tls` data plane for TCP `CONNECT` relays.
-    pub async fn process_fast_tls_stream<S>(
+    pub(crate) async fn process_fast_tls_stream<S>(
         &self,
         mut stream: crate::net::fast_tls::FastTlsStream<S>,
         context: Arc<RuntimeContext>,
         shutdown: CancellationToken,
+        mut conn_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let Some((trojan_request, initial_payload, _user_guard, is_admin)) = self
-            .read_request_or_fallback(&mut stream, &context, &shutdown)
+            .read_request_or_fallback(&mut stream, &context, &shutdown, &mut conn_permit)
             .await?
         else {
             return Ok(());
         };
+        let _conn_permit = conn_permit;
         let user_stats = _user_guard.as_ref().map(|g| Arc::clone(g.stats()));
         let allow_local = is_admin;
 
@@ -254,8 +258,9 @@ impl TrojanConnectionProcessor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let mut no_permit = None;
         let Some((trojan_request, initial_payload, _user_guard, is_admin)) = self
-            .read_request_or_fallback(&mut stream, &context, &shutdown)
+            .read_request_or_fallback(&mut stream, &context, &shutdown, &mut no_permit)
             .await?
         else {
             return Ok(());
@@ -333,6 +338,7 @@ impl TrojanConnectionProcessor {
         stream: &mut S,
         context: &Arc<RuntimeContext>,
         shutdown: &CancellationToken,
+        conn_permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<Option<(TrojanRequest, Vec<u8>, Option<UserConnGuard>, bool)>>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -372,6 +378,9 @@ impl TrojanConnectionProcessor {
             }
             Ok(Ok(ReadTrojanRequest::Eof)) => Ok(None),
             Ok(Ok(ReadTrojanRequest::Fallback(prefix))) => {
+                // Release the main proxy connection slot before switching to `fallback_slots`
+                // so unauthenticated TLS probes cannot starve authenticated Trojan users.
+                conn_permit.take();
                 self.handle_tls_fallback(stream, &prefix, context, shutdown)
                     .await?;
                 Ok(None)
@@ -398,7 +407,11 @@ impl TrojanConnectionProcessor {
                 } else {
                     (None, false)
                 };
-                self.app.metrics().trojan.auth_successes.inc();
+                self.app
+                    .metrics()
+                    .trojan
+                    .auth_successes
+                    .fetch_add(1, Ordering::Relaxed);
                 self.app
                     .record_auth_success(context.client_addr.ip(), "Trojan");
                 if let Some(incoming) = &context.incoming {
@@ -914,6 +927,7 @@ mod tests {
                 false,
                 ctx,
                 CancellationToken::new(),
+                None,
             )
             .await
             .unwrap();

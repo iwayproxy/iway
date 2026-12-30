@@ -718,8 +718,8 @@ impl DirectTlsEngine {
             }
             let nonce = self.rx.next_nonce()?;
             let body_start = *rx_pos + TLS_HEADER_LEN;
-            // Zero-copy fast path for callers with pre-initialized `ReadBuf`s (e.g. `BufReader`
-            // in Trojan UDP and `AdaptiveCopyBuf` in TLS fallback): decrypt directly into `buf`'s
+            // Zero-copy fast path for callers with pre-initialized `ReadBuf`s (e.g.
+            // `TrojanUdpReadBuf` backed by `acquire_upload_slab`): decrypt directly into `buf`'s
             // initialized tail via `open_separate_gather` with zero `memset` and zero `memcpy`.
             let init_unfilled = buf.initialized().len() - buf.filled().len();
             if init_unfilled >= ct_len {

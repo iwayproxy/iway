@@ -197,6 +197,10 @@ pub struct ClosedConnectionSnapshot {
 #[derive(Clone)]
 pub(super) struct ClosedConnectionRecord {
     pub(super) id: u64,
+    /// Monotonic sequence number assigned when the connection closes (not when it opens)
+    /// so rolling-upgrade drain deltas never miss long-lived connections with older open IDs.
+    #[cfg(feature = "monitor")]
+    pub(super) close_seq: u64,
     incoming_id: Option<u64>,
     protocol: &'static str,
     client_addr: Arc<str>,
@@ -231,6 +235,7 @@ impl ClosedConnectionRecord {
     pub(super) fn from_handoff(h: super::handoff::ClosedConnHandoff) -> Self {
         Self {
             id: h.id,
+            close_seq: 0,
             incoming_id: h.incoming_id,
             protocol: super::handoff::intern_protocol(&h.protocol),
             client_addr: Arc::from(h.client_addr),
@@ -659,6 +664,8 @@ impl Drop for OutgoingConnGuard {
                 };
                 ClosedConnectionRecord {
                     id: owned.id,
+                    #[cfg(feature = "monitor")]
+                    close_seq: 0,
                     incoming_id: owned.incoming_id,
                     protocol: owned.protocol,
                     client_addr: owned.client_addr,
@@ -691,6 +698,8 @@ impl Drop for OutgoingConnGuard {
                 };
                 ClosedConnectionRecord {
                     id: shared.id,
+                    #[cfg(feature = "monitor")]
+                    close_seq: 0,
                     incoming_id: shared.incoming_id,
                     protocol: shared.protocol,
                     client_addr: Arc::clone(&shared.client_addr),
@@ -969,10 +978,17 @@ impl ServerMetrics {
     }
 
     #[inline]
-    pub(super) fn push_closed_connection(&self, record: ClosedConnectionRecord) {
+    pub(super) fn push_closed_connection(
+        &self,
+        #[allow(unused_mut)] mut record: ClosedConnectionRecord,
+    ) {
         // Drop any evicted `ClosedConnectionRecord` (and its heap strings) outside the lock.
         let evicted = {
             let mut ring = self.recent_closed.lock();
+            #[cfg(feature = "monitor")]
+            {
+                record.close_seq = self.next_close_seq.fetch_add(1, Ordering::Relaxed);
+            }
             let ev = push_bounded_front(&mut ring, RECENT_CLOSED_CAPACITY, record);
             let len = ring.len();
             if self.recent_closed_count.load(Ordering::Relaxed) != len {

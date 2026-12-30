@@ -643,7 +643,7 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
         tcp_write.write_all(&initial_payload).await?;
         progress.store(true, Ordering::Relaxed);
         let delta = initial_payload.len() as u64;
-        counters.record_bulk(delta);
+        counters.record(delta);
         counters.pace_user(delta).await;
         total += delta;
     }
@@ -713,7 +713,7 @@ async fn copy_quic_to_tcp_counted<W: AsyncWriteExt + Unpin>(
         if written > 0 {
             progress.store(true, Ordering::Relaxed);
             let delta = written as u64;
-            counters.record_bulk(delta);
+            counters.record(delta);
             counters.pace_user(delta).await;
             total += delta;
         }
@@ -857,7 +857,7 @@ async fn copy_tcp_to_quic_counted(
         quic_send.write_chunk(chunk).await?;
         progress.store(true, Ordering::Relaxed);
         let delta = read_total as u64;
-        counters.record_bulk(delta);
+        counters.record(delta);
         counters.pace_user(delta).await;
         total += delta;
         if hit_eof {

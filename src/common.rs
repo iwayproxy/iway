@@ -2,7 +2,9 @@ use std::cell::Cell;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "monitor")]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroize;
@@ -66,30 +68,74 @@ impl<T> DerefMut for CachePadded<T> {
 
 const COUNTER_SHARDS: usize = 64;
 const SHARED_OVERFLOW_SHARD: usize = COUNTER_SHARDS - 1;
+const EXCLUSIVE_SHARD_MASK: u64 = (1u64 << SHARED_OVERFLOW_SHARD) - 1;
 
-static NEXT_COUNTER_SHARD: AtomicUsize = AtomicUsize::new(0);
+static COUNTER_SHARD_BITMAP: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "monitor")]
+static COUNTER_SHARD_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
+
+struct ThreadShardSlot {
+    idx: Cell<usize>,
+}
+
+impl Drop for ThreadShardSlot {
+    fn drop(&mut self) {
+        let idx = self.idx.get();
+        if idx < SHARED_OVERFLOW_SHARD {
+            // Release synchronizes-with the next thread's Acquire CAS claiming `idx`,
+            // ensuring all prior relaxed writes to shard `idx` happen-before reuse.
+            COUNTER_SHARD_BITMAP.fetch_and(!(1u64 << idx), Ordering::Release);
+        }
+    }
+}
 
 thread_local! {
-    static THREAD_COUNTER_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
+    static THREAD_COUNTER_SHARD: ThreadShardSlot = const {
+        ThreadShardSlot {
+            idx: Cell::new(usize::MAX),
+        }
+    };
 }
 
 #[cold]
 #[inline(never)]
 fn init_thread_counter_shard() -> usize {
-    let raw = NEXT_COUNTER_SHARD.fetch_add(1, Ordering::AcqRel);
-    let idx = raw.min(SHARED_OVERFLOW_SHARD);
-    THREAD_COUNTER_SHARD.set(idx);
+    let mut cur = COUNTER_SHARD_BITMAP.load(Ordering::Acquire);
+    let idx = loop {
+        let free = (!cur) & EXCLUSIVE_SHARD_MASK;
+        if free == 0 {
+            break SHARED_OVERFLOW_SHARD;
+        }
+        let candidate = free.trailing_zeros() as usize;
+        let bit = 1u64 << candidate;
+        match COUNTER_SHARD_BITMAP.compare_exchange_weak(
+            cur,
+            cur | bit,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break candidate,
+            Err(actual) => cur = actual,
+        }
+    };
+    #[cfg(feature = "monitor")]
+    COUNTER_SHARD_HIGH_WATER.fetch_max(idx + 1, Ordering::Release);
+    let _ = THREAD_COUNTER_SHARD.try_with(|slot| slot.idx.set(idx));
     idx
 }
 
 #[inline(always)]
 fn thread_counter_shard() -> usize {
-    let idx = THREAD_COUNTER_SHARD.get();
-    if idx < COUNTER_SHARDS {
-        idx
-    } else {
-        init_thread_counter_shard()
-    }
+    THREAD_COUNTER_SHARD
+        .try_with(|slot| {
+            let idx = slot.idx.get();
+            if idx < COUNTER_SHARDS {
+                idx
+            } else {
+                init_thread_counter_shard()
+            }
+        })
+        .unwrap_or(SHARED_OVERFLOW_SHARD)
 }
 
 #[inline(always)]
@@ -98,12 +144,19 @@ pub(crate) fn current_counter_shard() -> usize {
 }
 
 /// Cache-line-sharded monotonic counter that eliminates cross-core MESI cache-line bouncing
-/// and `lock xadd` RMW overhead on hot increment paths: the first 15 threads each own an
-/// exclusive cache-padded shard updated via relaxed load+store (1–2 cycles on x86_64/ARM64),
-/// while any additional threads share the overflow shard via atomic `fetch_add`.
+/// and `lock xadd` RMW overhead on hot increment paths: up to 63 live threads each own an
+/// exclusive cache-padded shard updated via relaxed load+store (1–2 cycles on x86_64/ARM64)
+/// and automatically recycle their slot on thread exit, while any additional concurrent
+/// threads share the overflow shard via atomic `fetch_add`.
+///
+/// In headless builds (`--no-default-features`), collapses to a single 8-byte `AtomicU64`
+/// to avoid 4 KiB per-counter memory overhead when Monitor is compiled out.
 #[derive(Debug)]
 pub struct ShardedCounter {
+    #[cfg(feature = "monitor")]
     shards: [CachePadded<AtomicU64>; COUNTER_SHARDS],
+    #[cfg(not(feature = "monitor"))]
+    value: AtomicU64,
 }
 
 impl Default for ShardedCounter {
@@ -115,7 +168,10 @@ impl Default for ShardedCounter {
 impl ShardedCounter {
     pub const fn new() -> Self {
         Self {
+            #[cfg(feature = "monitor")]
             shards: [const { CachePadded::new(AtomicU64::new(0)) }; COUNTER_SHARDS],
+            #[cfg(not(feature = "monitor"))]
+            value: AtomicU64::new(0),
         }
     }
 
@@ -126,34 +182,56 @@ impl ShardedCounter {
 
     #[inline(always)]
     pub fn add(&self, delta: u64) {
-        self.add_at_shard(thread_counter_shard(), delta);
+        #[cfg(feature = "monitor")]
+        {
+            self.add_at_shard(thread_counter_shard(), delta);
+        }
+        #[cfg(not(feature = "monitor"))]
+        {
+            self.value.fetch_add(delta, Ordering::Relaxed);
+        }
     }
 
     #[inline(always)]
+    #[allow(unused_variables)]
     pub(crate) fn add_at_shard(&self, idx: usize, delta: u64) {
-        let idx = idx.min(SHARED_OVERFLOW_SHARD);
-        // SAFETY: `idx <= SHARED_OVERFLOW_SHARD < COUNTER_SHARDS`.
-        let shard = unsafe { self.shards.get_unchecked(idx) };
-        if idx < SHARED_OVERFLOW_SHARD {
-            // Exclusive single-writer shard: relaxed load+store is data-race-free and
-            // avoids an ~15 ns `lock xadd` atomic RMW on x86_64.
-            let prev = shard.load(Ordering::Relaxed);
-            shard.store(prev.wrapping_add(delta), Ordering::Relaxed);
-        } else {
-            shard.fetch_add(delta, Ordering::Relaxed);
+        #[cfg(feature = "monitor")]
+        {
+            let idx = idx.min(SHARED_OVERFLOW_SHARD);
+            // SAFETY: `idx <= SHARED_OVERFLOW_SHARD < COUNTER_SHARDS`.
+            let shard = unsafe { self.shards.get_unchecked(idx) };
+            if idx < SHARED_OVERFLOW_SHARD {
+                // Exclusive single-writer shard: relaxed load+store is data-race-free and
+                // avoids an ~15 ns `lock xadd` atomic RMW on x86_64.
+                let prev = shard.load(Ordering::Relaxed);
+                shard.store(prev.wrapping_add(delta), Ordering::Relaxed);
+            } else {
+                shard.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+        #[cfg(not(feature = "monitor"))]
+        {
+            self.value.fetch_add(delta, Ordering::Relaxed);
         }
     }
 
     #[inline]
     pub fn load(&self) -> u64 {
-        let active = NEXT_COUNTER_SHARD
-            .load(Ordering::Acquire)
-            .min(COUNTER_SHARDS);
-        let mut sum = 0u64;
-        for shard in &self.shards[..active] {
-            sum = sum.wrapping_add(shard.load(Ordering::Relaxed));
+        #[cfg(feature = "monitor")]
+        {
+            let active = COUNTER_SHARD_HIGH_WATER
+                .load(Ordering::Acquire)
+                .min(COUNTER_SHARDS);
+            let mut sum = 0u64;
+            for shard in &self.shards[..active] {
+                sum = sum.wrapping_add(shard.load(Ordering::Relaxed));
+            }
+            sum
         }
-        sum
+        #[cfg(not(feature = "monitor"))]
+        {
+            self.value.load(Ordering::Relaxed)
+        }
     }
 }
 
@@ -667,6 +745,22 @@ mod tests {
             coarse_elapsed_ms(t0, t1) >= 5,
             "coarse clock should advance over 25ms sleep (got {}ms)",
             coarse_elapsed_ms(t0, t1)
+        );
+    }
+
+    #[test]
+    fn sharded_counter_recycles_shards_after_thread_exit() {
+        for _ in 0..80 {
+            std::thread::spawn(|| {
+                let _ = current_counter_shard();
+            })
+            .join()
+            .unwrap();
+        }
+        let assigned = std::thread::spawn(current_counter_shard).join().unwrap();
+        assert!(
+            assigned < SHARED_OVERFLOW_SHARD,
+            "exited threads must recycle exclusive shards instead of pinning new threads to overflow shard {SHARED_OVERFLOW_SHARD} (got {assigned})"
         );
     }
 }

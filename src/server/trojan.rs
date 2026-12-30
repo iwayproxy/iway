@@ -668,7 +668,7 @@ async fn handle_connection(
         .await;
         return;
     }
-    let _conn_permit = conn_permit;
+    let conn_permit = Some(conn_permit);
 
     let tls_timeout_msgs = |timeout: Duration| {
         (
@@ -718,6 +718,7 @@ async fn handle_connection(
                 ktls.peer_closed,
                 context,
                 shutdown,
+                conn_permit,
             )
             .await
         {
@@ -763,7 +764,7 @@ async fn handle_connection(
 
     if let Err(e) = ctx
         .processor
-        .process_fast_tls_stream(tls_stream, context, shutdown)
+        .process_fast_tls_stream(tls_stream, context, shutdown, conn_permit)
         .await
     {
         debug!("[Trojan] Connection processing error: {}", e);
@@ -1040,7 +1041,7 @@ password = "updated-password"
         // Wait until the server has cleaned up the connection task.
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if metrics.trojan.total_connections.load() >= 1
+                if metrics.trojan.total_connections.load(Ordering::Relaxed) >= 1
                     && metrics.trojan.active_connections.load(Ordering::Relaxed) == 0
                 {
                     break;
@@ -1095,5 +1096,168 @@ password = "updated-password"
         );
         assert!(validate_fallback_not_self(wildcard_v4, Some(other_port)).is_ok());
         assert!(validate_fallback_not_self(exact, None).is_ok());
+    }
+
+    #[derive(Debug)]
+    struct TestAcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::client::danger::ServerCertVerifier for TestAcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_fallback_probes_release_connection_slot_for_authenticated_users() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let certs = crate::server::tls::load_certs(&dir.join("server.crt")).unwrap();
+        let key = crate::server::tls::load_key(&dir.join("server.key")).unwrap();
+        let resolver = Arc::new(crate::server::resolver::PeerAwareCertResolver::new(
+            crate::server::tls::build_certified_key(certs, key).unwrap(),
+        ));
+        let server_cfg = Arc::new(build_tls_server_config(resolver).unwrap());
+        let provider = crate::server::tls::build_tls_provider();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(crate::server::tls::TLS_PROTOCOL_VERSIONS)
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(TestAcceptAnyCert(provider)))
+                .with_no_client_auth(),
+        );
+
+        let fallback_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback_listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let fallback_task = tokio::spawn(async move {
+            let (mut conn, _) = fallback_listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = conn.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"GET /probe HTTP/1.1\r\n\r\n");
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            let _ = conn.shutdown().await;
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let app = Arc::new(AppContext::new());
+        let connection_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let fallback_slots = Arc::new(tokio::sync::Semaphore::new(2));
+        let shared_fallback = Arc::new(ArcSwap::from_pointee(Some(fallback_addr)));
+        let processor = Arc::new(
+            TrojanConnectionProcessor::new(
+                Arc::new(crate::authenticate::trojan::TrojanAuthenticationManager::new(vec![])),
+                Arc::clone(&app),
+            )
+            .with_shared_fallback_addr(Arc::clone(&shared_fallback))
+            .with_fallback_slots(Arc::clone(&fallback_slots)),
+        );
+
+        let accept_task = tokio::spawn(accept_loop(
+            listener,
+            Arc::new(TrojanAcceptContext {
+                tls_config: TrojanTlsConfig::new(server_cfg),
+                processor,
+                connection_slots: Arc::clone(&connection_slots),
+                fallback_slots: Arc::clone(&fallback_slots),
+                fallback_addr: shared_fallback,
+                tcp_connect_timeout: Duration::from_secs(2),
+                tls_handshake_timeout: Duration::from_secs(2),
+                shutdown_grace_period: Duration::from_secs(2),
+                accept_stop: shutdown.child_token(),
+                upgrade_drain_timeout_ms: Arc::new(AtomicU64::new(0)),
+                shutdown: shutdown.clone(),
+                app: Arc::clone(&app),
+            }),
+        ));
+
+        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+        let mut tls_client = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        tls_client
+            .write_all(b"GET /probe HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        tls_client.flush().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("TLS probe must reach fallback backend")
+            .unwrap();
+
+        assert_eq!(
+            connection_slots.available_permits(),
+            1,
+            "TLS fallback probe must release its connection_slots permit before relaying fallback"
+        );
+        assert_eq!(
+            fallback_slots.available_permits(),
+            1,
+            "TLS fallback probe must hold only its fallback_slots permit while relaying fallback"
+        );
+
+        let _ = release_tx.send(());
+        let mut response = Vec::new();
+        tls_client.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+
+        fallback_task.await.unwrap();
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), accept_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

@@ -388,7 +388,6 @@ pub struct ServerManager {
     /// Immutable config snapshot from startup used for restart-required diff warnings and
     /// determining which protocol servers are actually running.
     startup_config: Arc<crate::config::Config>,
-    active_config: parking_lot::RwLock<Arc<crate::config::Config>>,
     control_lock: Mutex<()>,
     stopped: AtomicBool,
     shutdown: CancellationToken,
@@ -634,8 +633,7 @@ impl ServerManager {
         Ok(Self {
             servers,
             app,
-            startup_config: Arc::clone(&config),
-            active_config: parking_lot::RwLock::new(config),
+            startup_config: config,
             control_lock: Mutex::new(()),
             stopped: AtomicBool::new(false),
             shutdown,
@@ -711,7 +709,6 @@ impl ServerManager {
             server.commit_reload(staged);
         }
         configure_user_limits(self.app.metrics(), &self.startup_config, config);
-        *self.active_config.write() = Arc::new(config.clone());
         Ok(())
     }
 
@@ -907,8 +904,7 @@ mod tests {
         ServerManager {
             servers,
             app: Arc::new(AppContext::new()),
-            startup_config: Arc::clone(&default_cfg),
-            active_config: parking_lot::RwLock::new(default_cfg),
+            startup_config: default_cfg,
             control_lock: Mutex::new(()),
             stopped: AtomicBool::new(false),
             shutdown: CancellationToken::new(),

@@ -13,8 +13,8 @@ use crate::protocol::tuic::{
 
 const MAX_INCOMPLETE_PACKETS_PER_SESSION: usize = 64;
 const MAX_TOTAL_FRAGMENTS_PER_SESSION: usize = 512;
-const INLINE_FRAGMENT_SLOTS: usize = 8;
 const REASSEMBLY_SLAB_CAP: usize = 64 * 1024;
+const OOO_SLOT_BYTES: usize = std::mem::size_of::<(u8, Box<[u8]>)>();
 
 pub(super) struct FragmentStore {
     /// Inline 1-slot cache for the active packet so 99% sequential fragment arrivals
@@ -28,6 +28,9 @@ pub(super) struct FragmentStore {
     /// Total speculative spare capacity (`capacity - len`) currently reserved across
     /// `self.packets` so many small incomplete packets cannot amplify memory beyond cap.
     spilled_reserved_slack: usize,
+    /// Total heap capacity reserved across sparse out-of-order vectors in both `active`
+    /// and `packets` so out-of-order floods cannot amplify memory past `max_reassembly_bytes`.
+    ooo_reserved_bytes: usize,
     total_fragments: usize,
     oldest_created_at_ns: Option<u64>,
 }
@@ -40,33 +43,9 @@ impl Default for FragmentStore {
             packets: HashMap::with_hasher(FxBuildHasher),
             bytes: 0,
             spilled_reserved_slack: 0,
+            ooo_reserved_bytes: 0,
             total_fragments: 0,
             oldest_created_at_ns: None,
-        }
-    }
-}
-
-#[allow(clippy::large_enum_variant)]
-enum FragmentSlots {
-    Inline([Option<Bytes>; INLINE_FRAGMENT_SLOTS]),
-    Spill(Vec<Option<Bytes>>),
-}
-
-impl FragmentSlots {
-    #[inline]
-    fn with_count(count: usize) -> Self {
-        if count <= INLINE_FRAGMENT_SLOTS {
-            Self::Inline([const { None }; INLINE_FRAGMENT_SLOTS])
-        } else {
-            Self::Spill(vec![None; count])
-        }
-    }
-
-    #[inline]
-    fn as_mut_slice(&mut self, count: usize) -> &mut [Option<Bytes>] {
-        match self {
-            Self::Inline(arr) => &mut arr[..count],
-            Self::Spill(vec) => vec.as_mut_slice(),
         }
     }
 }
@@ -78,9 +57,12 @@ struct FragmentedPacket {
     /// Contiguous in-order prefix (`0..in_order_next`) accumulated directly into one `BytesMut`
     /// so the 99% in-order arrival path does 1 allocation + 1 copy total (zero copy on `take()`).
     in_order_buf: BytesMut,
-    /// Boxed cold path populated only when an out-of-order fragment arrives ahead of `in_order_next`,
-    /// shrinking `FragmentedPacket` from ~350 B down to ~80 B.
-    out_of_order: Option<Box<FragmentSlots>>,
+    /// Inline slot for the first out-of-order fragment so common 2-fragment adjacent
+    /// reordering avoids any `Vec` heap allocation.
+    first_ooo: Option<(u8, Box<[u8]>)>,
+    /// Additional sparse out-of-order fragments populated only when 2+ fragments arrive ahead
+    /// of `in_order_next` (O(received) instead of pre-allocating 128 slots on high `frag_total`).
+    extra_ooo: Vec<(u8, Box<[u8]>)>,
     received_bytes: usize,
     created_at_ns: u64,
     address: Option<Address>,
@@ -97,33 +79,46 @@ impl FragmentedPacket {
         (self.received_bitmap & (1u128 << frag_id)) != 0
     }
 
+    #[inline]
+    fn ooo_reserved_bytes(&self) -> usize {
+        self.extra_ooo.capacity().saturating_mul(OOO_SLOT_BYTES)
+    }
+
     fn insert_fragment(&mut self, frag_id: u8, payload: &[u8]) {
-        let frag_count = self.fragment_count as usize;
         if frag_id == self.in_order_next {
             self.in_order_buf.extend_from_slice(payload);
             self.in_order_next += 1;
-            // Drain any contiguous out-of-order fragments that are now ready in order.
-            if let Some(slots) = &mut self.out_of_order {
-                let slice = slots.as_mut_slice(frag_count);
-                while (self.in_order_next as usize) < frag_count {
-                    if let Some(next_bytes) = slice[self.in_order_next as usize].take() {
-                        self.in_order_buf.extend_from_slice(&next_bytes);
-                        self.in_order_next += 1;
-                    } else {
-                        break;
-                    }
+            loop {
+                if let Some((id, _)) = self.first_ooo.as_ref()
+                    && *id == self.in_order_next
+                {
+                    let (_, next_bytes) = self.first_ooo.take().expect("checked above");
+                    self.in_order_buf.extend_from_slice(&next_bytes);
+                    self.in_order_next += 1;
+                    continue;
                 }
+                if let Some(pos) = self
+                    .extra_ooo
+                    .iter()
+                    .position(|(id, _)| *id == self.in_order_next)
+                {
+                    let (_, next_bytes) = self.extra_ooo.swap_remove(pos);
+                    self.in_order_buf.extend_from_slice(&next_bytes);
+                    self.in_order_next += 1;
+                    continue;
+                }
+                break;
             }
         } else {
-            let detached = if payload.is_empty() {
-                Bytes::new()
+            let detached: Box<[u8]> = payload.into();
+            if self.first_ooo.is_none() {
+                self.first_ooo = Some((frag_id, detached));
             } else {
-                Bytes::copy_from_slice(payload)
-            };
-            let slots = self
-                .out_of_order
-                .get_or_insert_with(|| Box::new(FragmentSlots::with_count(frag_count)));
-            slots.as_mut_slice(frag_count)[frag_id as usize] = Some(detached);
+                if self.extra_ooo.len() == self.extra_ooo.capacity() {
+                    self.extra_ooo.reserve_exact(1);
+                }
+                self.extra_ooo.push((frag_id, detached));
+            }
         }
         self.received_bitmap |= 1u128 << frag_id;
         self.received_bytes += payload.len();
@@ -223,6 +218,9 @@ impl FragmentStore {
     #[inline]
     fn on_removed(&mut self, removed: &FragmentedPacket) {
         self.bytes -= removed.received_bytes;
+        self.ooo_reserved_bytes = self
+            .ooo_reserved_bytes
+            .saturating_sub(removed.ooo_reserved_bytes());
         self.total_fragments = self
             .total_fragments
             .saturating_sub(removed.received_bitmap.count_ones() as usize);
@@ -250,6 +248,7 @@ impl FragmentStore {
         payload: &[u8],
         packet_address: Option<Address>,
         current_bytes: usize,
+        current_ooo_bytes: usize,
         current_total_frags: usize,
         max_reassembly_bytes: usize,
     ) -> std::result::Result<Option<bool>, String> {
@@ -270,7 +269,20 @@ impl FragmentStore {
         if existing.received_bytes.saturating_add(payload_size) > MAX_UDP_PACKET_SIZE {
             return Err("Reassembled TUIC UDP payload exceeds the maximum size".into());
         }
-        if current_bytes.saturating_add(payload_size) > max_reassembly_bytes {
+        let extra_ooo = if frag_id != existing.in_order_next
+            && existing.first_ooo.is_some()
+            && existing.extra_ooo.len() == existing.extra_ooo.capacity()
+        {
+            OOO_SLOT_BYTES
+        } else {
+            0
+        };
+        if current_bytes
+            .saturating_add(current_ooo_bytes)
+            .saturating_add(payload_size)
+            .saturating_add(extra_ooo)
+            > max_reassembly_bytes
+        {
             return Err("TUIC reassembly byte limit exceeded".into());
         }
         if current_total_frags >= MAX_TOTAL_FRAGMENTS_PER_SESSION {
@@ -332,13 +344,18 @@ impl FragmentStore {
         let packet_address = if frag_id == 0 { address } else { None };
         let payload_size = payload.len();
 
-        // Fast path: continuation fragment (frag_id > 0) for the inline active packet with
-        // matching fragment count — skips both `Instant::now()` and `HashMap` completely.
+        let now_ns = coarse_now_ns();
+        let timeout_ns = reassembly_timeout.as_nanos().min(u64::MAX as u128) as u64;
+
+        // Fast path: non-expired continuation fragment (frag_id > 0) for the inline active packet
+        // with matching fragment count — skips HashMap probing while enforcing reassembly_timeout.
         if frag_id > 0
             && let Some((active_id, existing)) = &mut self.active
             && *active_id == packet_id
             && existing.fragment_count == frag_total
+            && now_ns.saturating_sub(existing.created_at_ns) < timeout_ns
         {
+            let old_ooo = existing.ooo_reserved_bytes();
             match Self::accept_into_existing(
                 existing,
                 packet_id,
@@ -347,11 +364,17 @@ impl FragmentStore {
                 payload,
                 packet_address,
                 self.bytes,
+                self.ooo_reserved_bytes,
                 self.total_fragments,
                 max_reassembly_bytes,
             ) {
                 Ok(None) => return Ok(existing.is_complete().then_some(packet_id)),
                 Ok(Some(completed)) => {
+                    let new_ooo = existing.ooo_reserved_bytes();
+                    self.ooo_reserved_bytes = self
+                        .ooo_reserved_bytes
+                        .saturating_sub(old_ooo)
+                        .saturating_add(new_ooo);
                     self.bytes += payload_size;
                     self.total_fragments += 1;
                     return Ok(completed.then_some(packet_id));
@@ -365,13 +388,13 @@ impl FragmentStore {
             }
         }
 
-        let now_ns = coarse_now_ns();
         self.expire_if_needed_ns(now_ns, reassembly_timeout);
 
         // Check inline active slot after expiry sweep.
         if let Some((active_id, existing)) = &mut self.active
             && *active_id == packet_id
         {
+            let old_ooo = existing.ooo_reserved_bytes();
             match Self::accept_into_existing(
                 existing,
                 packet_id,
@@ -380,11 +403,17 @@ impl FragmentStore {
                 payload,
                 packet_address,
                 self.bytes,
+                self.ooo_reserved_bytes,
                 self.total_fragments,
                 max_reassembly_bytes,
             ) {
                 Ok(None) => return Ok(existing.is_complete().then_some(packet_id)),
                 Ok(Some(completed)) => {
+                    let new_ooo = existing.ooo_reserved_bytes();
+                    self.ooo_reserved_bytes = self
+                        .ooo_reserved_bytes
+                        .saturating_sub(old_ooo)
+                        .saturating_add(new_ooo);
                     self.bytes += payload_size;
                     self.total_fragments += 1;
                     return Ok(completed.then_some(packet_id));
@@ -405,7 +434,12 @@ impl FragmentStore {
             if self.packets.len() >= MAX_INCOMPLETE_PACKETS_PER_SESSION {
                 anyhow::bail!("Too many incomplete TUIC packets in one session");
             }
-            if self.bytes.saturating_add(payload_size) > max_reassembly_bytes {
+            if self
+                .bytes
+                .saturating_add(self.ooo_reserved_bytes)
+                .saturating_add(payload_size)
+                > max_reassembly_bytes
+            {
                 anyhow::bail!("TUIC reassembly byte limit exceeded");
             }
             if self.total_fragments >= MAX_TOTAL_FRAGMENTS_PER_SESSION {
@@ -415,7 +449,8 @@ impl FragmentStore {
                 frag_id,
                 frag_total,
                 payload_size,
-                max_reassembly_bytes.saturating_sub(self.bytes),
+                max_reassembly_bytes
+                    .saturating_sub(self.bytes.saturating_add(self.ooo_reserved_bytes)),
             );
             let in_order_buf = if initial_cap > 0 {
                 self.acquire_slab(initial_cap, max_reassembly_bytes)
@@ -427,12 +462,16 @@ impl FragmentStore {
                 in_order_next: 0,
                 received_bitmap: 0,
                 in_order_buf,
-                out_of_order: None,
+                first_ooo: None,
+                extra_ooo: Vec::new(),
                 received_bytes: 0,
                 created_at_ns: now_ns,
                 address: packet_address,
             };
             frag_pkt.insert_fragment(frag_id, payload);
+            self.ooo_reserved_bytes = self
+                .ooo_reserved_bytes
+                .saturating_add(frag_pkt.ooo_reserved_bytes());
             self.active = Some((packet_id, frag_pkt));
             self.bytes += payload_size;
             self.total_fragments += 1;
@@ -444,12 +483,14 @@ impl FragmentStore {
 
         let existing_len = self.packets.len() + usize::from(self.active.is_some());
         let current_bytes = self.bytes;
+        let current_ooo_bytes = self.ooo_reserved_bytes;
         let current_total_frags = self.total_fragments;
 
         match self.packets.entry(packet_id) {
             Entry::Occupied(mut occupied) => {
                 let existing = occupied.get_mut();
                 let old_slack = Self::packet_slack(existing);
+                let old_ooo = existing.ooo_reserved_bytes();
                 match Self::accept_into_existing(
                     existing,
                     packet_id,
@@ -458,16 +499,22 @@ impl FragmentStore {
                     payload,
                     packet_address,
                     current_bytes,
+                    current_ooo_bytes,
                     current_total_frags,
                     max_reassembly_bytes,
                 ) {
                     Ok(None) => Ok(existing.is_complete().then_some(packet_id)),
                     Ok(Some(completed)) => {
                         let new_slack = Self::packet_slack(existing);
+                        let new_ooo = existing.ooo_reserved_bytes();
                         self.spilled_reserved_slack = self
                             .spilled_reserved_slack
                             .saturating_sub(old_slack)
                             .saturating_add(new_slack);
+                        self.ooo_reserved_bytes = self
+                            .ooo_reserved_bytes
+                            .saturating_sub(old_ooo)
+                            .saturating_add(new_ooo);
                         self.bytes += payload_size;
                         self.total_fragments += 1;
                         Ok(completed.then_some(packet_id))
@@ -485,7 +532,11 @@ impl FragmentStore {
                 if existing_len >= MAX_INCOMPLETE_PACKETS_PER_SESSION {
                     anyhow::bail!("Too many incomplete TUIC packets in one session");
                 }
-                if current_bytes.saturating_add(payload_size) > max_reassembly_bytes {
+                if current_bytes
+                    .saturating_add(current_ooo_bytes)
+                    .saturating_add(payload_size)
+                    > max_reassembly_bytes
+                {
                     anyhow::bail!("TUIC reassembly byte limit exceeded");
                 }
                 if current_total_frags >= MAX_TOTAL_FRAGMENTS_PER_SESSION {
@@ -498,7 +549,7 @@ impl FragmentStore {
                 let max_spilled_slack = (max_reassembly_bytes / 4).min(32 * 1024);
                 let remaining_slack = max_spilled_slack.saturating_sub(self.spilled_reserved_slack);
                 let prealloc_budget = max_reassembly_bytes
-                    .saturating_sub(current_bytes)
+                    .saturating_sub(current_bytes.saturating_add(current_ooo_bytes))
                     .min(payload_size.saturating_add(remaining_slack));
                 let initial_cap =
                     initial_reassembly_cap(frag_id, frag_total, payload_size, prealloc_budget);
@@ -507,7 +558,8 @@ impl FragmentStore {
                     in_order_next: 0,
                     received_bitmap: 0,
                     in_order_buf: BytesMut::with_capacity(initial_cap),
-                    out_of_order: None,
+                    first_ooo: None,
+                    extra_ooo: Vec::new(),
                     received_bytes: 0,
                     created_at_ns: now_ns,
                     address: packet_address,
@@ -516,6 +568,9 @@ impl FragmentStore {
                 self.spilled_reserved_slack = self
                     .spilled_reserved_slack
                     .saturating_add(Self::packet_slack(&frag_pkt));
+                self.ooo_reserved_bytes = self
+                    .ooo_reserved_bytes
+                    .saturating_add(frag_pkt.ooo_reserved_bytes());
                 vacant.insert(frag_pkt);
                 self.bytes += payload_size;
                 self.total_fragments += 1;
@@ -538,13 +593,21 @@ impl FragmentStore {
             self.reclaim_slab(frag_pkt.in_order_buf);
             return Some((bytes, frag_pkt.address));
         }
-        let count = frag_pkt.fragment_count as usize;
         let mut assembled = frag_pkt.in_order_buf;
-        if let Some(slots) = &mut frag_pkt.out_of_order {
-            for slot in slots.as_mut_slice(count) {
-                if let Some(bytes) = slot.take() {
+        if let Some(first) = frag_pkt.first_ooo.take() {
+            if frag_pkt.extra_ooo.is_empty() {
+                assembled.extend_from_slice(&first.1);
+            } else {
+                frag_pkt.extra_ooo.push(first);
+                frag_pkt.extra_ooo.sort_unstable_by_key(|(id, _)| *id);
+                for (_, bytes) in frag_pkt.extra_ooo.drain(..) {
                     assembled.extend_from_slice(&bytes);
                 }
+            }
+        } else if !frag_pkt.extra_ooo.is_empty() {
+            frag_pkt.extra_ooo.sort_unstable_by_key(|(id, _)| *id);
+            for (_, bytes) in frag_pkt.extra_ooo.drain(..) {
+                assembled.extend_from_slice(&bytes);
             }
         }
         let bytes = assembled.split().freeze();
@@ -554,11 +617,13 @@ impl FragmentStore {
 
     fn expire_ns(&mut self, now_ns: u64, timeout_ns: u64) {
         let mut expired_bytes = 0;
+        let mut expired_ooo = 0;
         let mut expired_fragments = 0;
         let mut oldest: Option<u64> = None;
         if let Some((_, packet)) = &self.active {
             if now_ns.saturating_sub(packet.created_at_ns) >= timeout_ns {
                 expired_bytes += packet.received_bytes;
+                expired_ooo += packet.ooo_reserved_bytes();
                 expired_fragments += packet.received_bitmap.count_ones() as usize;
                 self.active = None;
             } else {
@@ -570,6 +635,7 @@ impl FragmentStore {
             if now_ns.saturating_sub(packet.created_at_ns) >= timeout_ns {
                 expired_bytes += packet.received_bytes;
                 expired_spilled_slack += Self::packet_slack(packet);
+                expired_ooo += packet.ooo_reserved_bytes();
                 expired_fragments += packet.received_bitmap.count_ones() as usize;
                 false
             } else {
@@ -584,6 +650,7 @@ impl FragmentStore {
         self.spilled_reserved_slack = self
             .spilled_reserved_slack
             .saturating_sub(expired_spilled_slack);
+        self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_sub(expired_ooo);
         self.total_fragments = self.total_fragments.saturating_sub(expired_fragments);
         self.oldest_created_at_ns = oldest;
     }
@@ -853,6 +920,66 @@ mod tests {
         assert!(
             active_cap <= 8192,
             "small-cap active slab over-allocated to {active_cap} bytes"
+        );
+    }
+
+    #[test]
+    fn active_fast_path_expires_stale_fragment_past_timeout() {
+        let mut store = FragmentStore::default();
+        let timeout = Duration::from_millis(20);
+        let addr = Address::Socket("198.51.100.1:53".parse().unwrap());
+        assert_eq!(
+            store
+                .accept_parts(7, 2, 0, b"stale-", Some(addr), 64 * 1024, timeout)
+                .unwrap(),
+            None
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            store
+                .accept_parts(7, 2, 1, b"fresh", None, 64 * 1024, timeout)
+                .unwrap(),
+            None,
+            "expired active packet must not splice with late continuation fragment"
+        );
+    }
+
+    #[test]
+    fn out_of_order_fragments_cannot_amplify_heap_past_byte_cap() {
+        let mut store = FragmentStore::default();
+        let timeout = Duration::from_secs(30);
+        let cap = 256usize;
+        let mut accepted = 0usize;
+        // Send high-`frag_total` out-of-order fragments across multiple packets; previously
+        // `FragmentSlots::Spill` allocated 4 KiB per packet (256 KiB total) regardless of cap.
+        for pkt_id in 0..32u16 {
+            for frag_id in 1..=8u8 {
+                if store
+                    .accept_parts(pkt_id, 128, frag_id, b"x", None, cap, timeout)
+                    .is_ok()
+                {
+                    accepted += 1;
+                }
+            }
+        }
+        let total_ooo_heap: usize = store
+            .active
+            .as_ref()
+            .map(|(_, p)| p.ooo_reserved_bytes())
+            .unwrap_or(0)
+            + store
+                .packets
+                .values()
+                .map(FragmentedPacket::ooo_reserved_bytes)
+                .sum::<usize>();
+        assert!(
+            store.bytes + total_ooo_heap <= cap,
+            "out-of-order reserved heap ({total_ooo_heap} B) + payload ({} B) exceeded cap {cap} B (accepted={accepted})",
+            store.bytes
+        );
+        assert!(
+            accepted < 32 * 8,
+            "cap must reject excess out-of-order fragments once reserved slot bytes fill budget"
         );
     }
 }

@@ -309,7 +309,7 @@ pub struct DrainDeltaTracker {
     prev_tuic: ProtocolHandoff,
     prev_client_bytes: HashMap<IpAddr, (u64, u64), FxBuildHasher>,
     prev_users: HashMap<String, (u64, u64, u64), FxBuildHasher>,
-    last_closed_id: u64,
+    last_closed_seq: u64,
 }
 
 impl DrainDeltaTracker {
@@ -406,10 +406,8 @@ impl DrainDeltaTracker {
             }
         }
 
-        let new_closed = metrics.export_closed_since(self.last_closed_id);
-        if let Some(max_id) = new_closed.iter().map(|c| c.id).max() {
-            self.last_closed_id = self.last_closed_id.max(max_id);
-        }
+        let (new_closed, max_seq) = metrics.export_closed_since(self.last_closed_seq);
+        self.last_closed_seq = self.last_closed_seq.max(max_seq);
 
         let overlay = if is_final {
             None
@@ -519,13 +517,19 @@ impl ServerMetrics {
 
     fn add_trojan_totals(&self, d: &ProtocolHandoff) {
         if d.total_connections > 0 {
-            self.trojan.total_connections.add(d.total_connections);
+            self.trojan
+                .total_connections
+                .fetch_add(d.total_connections, Ordering::Relaxed);
         }
         if d.auth_successes > 0 {
-            self.trojan.auth_successes.add(d.auth_successes);
+            self.trojan
+                .auth_successes
+                .fetch_add(d.auth_successes, Ordering::Relaxed);
         }
         if d.total_tcp_relays > 0 {
-            self.trojan.total_tcp_relays.add(d.total_tcp_relays);
+            self.trojan
+                .total_tcp_relays
+                .fetch_add(d.total_tcp_relays, Ordering::Relaxed);
         }
         if d.tcp_dial_failures > 0 {
             self.trojan
@@ -533,7 +537,9 @@ impl ServerMetrics {
                 .fetch_add(d.tcp_dial_failures, Ordering::Relaxed);
         }
         if d.total_udp_sessions > 0 {
-            self.trojan.total_udp_sessions.add(d.total_udp_sessions);
+            self.trojan
+                .total_udp_sessions
+                .fetch_add(d.total_udp_sessions, Ordering::Relaxed);
         }
         if d.udp_packets_tx > 0 {
             self.trojan.udp_packets_tx.add(d.udp_packets_tx);
@@ -566,13 +572,19 @@ impl ServerMetrics {
 
     fn add_tuic_totals(&self, d: &ProtocolHandoff) {
         if d.total_connections > 0 {
-            self.tuic.total_connections.add(d.total_connections);
+            self.tuic
+                .total_connections
+                .fetch_add(d.total_connections, Ordering::Relaxed);
         }
         if d.auth_successes > 0 {
-            self.tuic.auth_successes.add(d.auth_successes);
+            self.tuic
+                .auth_successes
+                .fetch_add(d.auth_successes, Ordering::Relaxed);
         }
         if d.total_tcp_relays > 0 {
-            self.tuic.total_tcp_relays.add(d.total_tcp_relays);
+            self.tuic
+                .total_tcp_relays
+                .fetch_add(d.total_tcp_relays, Ordering::Relaxed);
         }
         if d.tcp_dial_failures > 0 {
             self.tuic
@@ -580,7 +592,9 @@ impl ServerMetrics {
                 .fetch_add(d.tcp_dial_failures, Ordering::Relaxed);
         }
         if d.total_udp_sessions > 0 {
-            self.tuic.total_udp_sessions.add(d.total_udp_sessions);
+            self.tuic
+                .total_udp_sessions
+                .fetch_add(d.total_udp_sessions, Ordering::Relaxed);
         }
         if d.udp_packets_tx > 0 {
             self.tuic.udp_packets_tx.add(d.udp_packets_tx);
@@ -606,16 +620,21 @@ impl ServerMetrics {
         }
     }
 
-    fn export_closed_since(&self, min_id_exclusive: u64) -> Vec<ClosedConnHandoff> {
+    fn export_closed_since(&self, min_close_seq_exclusive: u64) -> (Vec<ClosedConnHandoff>, u64) {
         if self.recent_closed_count.load(Ordering::Acquire) == 0 {
-            return Vec::new();
+            return (Vec::new(), min_close_seq_exclusive);
         }
-        self.recent_closed
-            .lock()
+        let ring = self.recent_closed.lock();
+        let mut max_seq = min_close_seq_exclusive;
+        let out = ring
             .iter()
-            .filter(|rec| rec.id > min_id_exclusive)
-            .map(ClosedConnectionRecord::to_handoff)
-            .collect()
+            .filter(|rec| rec.close_seq > min_close_seq_exclusive)
+            .map(|rec| {
+                max_seq = max_seq.max(rec.close_seq);
+                rec.to_handoff()
+            })
+            .collect();
+        (out, max_seq)
     }
 
     /// Exports a full serializable handoff snapshot and initializes a matching
@@ -706,15 +725,14 @@ impl ServerMetrics {
                 .map(ClientEventHandoff::from_snapshot)
                 .collect()
         };
-        let recent_closed = self.export_closed_since(0);
-        let last_closed_id = recent_closed.iter().map(|c| c.id).max().unwrap_or(0);
+        let (recent_closed, last_closed_seq) = self.export_closed_since(0);
 
         let tracker = DrainDeltaTracker {
             prev_trojan: trojan.clone(),
             prev_tuic: tuic.clone(),
             prev_client_bytes,
             prev_users,
-            last_closed_id,
+            last_closed_seq,
         };
         let handoff = MetricsHandoff {
             uptime_secs,
@@ -1222,6 +1240,51 @@ mod tests {
         assert!(
             closed_o2.closed_uptime_secs >= 3600,
             "post-upgrade closed_uptime_secs must include uptime_offset_secs"
+        );
+    }
+
+    #[test]
+    fn drain_delta_tracker_preserves_long_lived_closed_connections_across_ticks() {
+        let w1 = Arc::new(ServerMetrics::new());
+        let peer: SocketAddr = "198.51.100.88:50000".parse().unwrap();
+        let inc = w1.track_incoming("Trojan", peer, "Active");
+
+        // Open long-lived A first (lower open-time ID), then short-lived B (higher open-time ID).
+        let out_a = w1.track_outgoing(
+            "Trojan TCP",
+            peer.to_string(),
+            "long.example:443",
+            "Relaying",
+            Some(inc.entry()),
+        );
+        let id_a = out_a.entry_opt().unwrap().id;
+        let out_b = w1.track_outgoing(
+            "Trojan TCP",
+            peer.to_string(),
+            "short.example:443",
+            "Relaying",
+            Some(inc.entry()),
+        );
+        let id_b = out_b.entry_opt().unwrap().id;
+        assert!(id_b > id_a);
+
+        // B closes BEFORE upgrade handoff; A stays open and closes during drain.
+        drop(out_b);
+        let (seed, mut tracker) = w1.export_handoff();
+        let w2 = Arc::new(ServerMetrics::new());
+        w2.import_handoff(seed);
+
+        drop(out_a);
+        drop(inc);
+        let final_delta = tracker.next_delta(&w1, 9999, true);
+        assert!(
+            final_delta.new_closed.iter().any(|c| c.id == id_a),
+            "long-lived draining connection A (id={id_a}) must appear in drain delta even when newer B (id={id_b}) closed earlier"
+        );
+        w2.apply_drain_delta(final_delta);
+        assert!(
+            w2.snapshot().recent_closed.iter().any(|c| c.id == id_a),
+            "worker 2 recent_closed must contain draining connection A"
         );
     }
 }

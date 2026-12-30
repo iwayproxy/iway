@@ -126,7 +126,11 @@ impl AuthenticateProcessor {
             context.set_user_guard(user_guard);
             if context.auth_done(true).await {
                 if context.mark_auth_recorded() {
-                    self.app.metrics().tuic.auth_successes.inc();
+                    self.app
+                        .metrics()
+                        .tuic
+                        .auth_successes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.app.record_auth_success(peer_addr.ip(), "TUIC v5");
                 }
                 if let Some(incoming) = context.incoming() {
