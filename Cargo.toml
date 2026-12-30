@@ -1,13 +1,12 @@
 [package]
 name = "iway"
-version = "4.12.9"
+version = "4.12.10"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 
 [features]
-default = ["monitor", "allocator"]
-allocator = ["dep:mimalloc", "dep:tikv-jemallocator"]
+default = ["monitor"]
 monitor = [
     "dep:axum",
     "dep:serde_json",
@@ -15,7 +14,6 @@ monitor = [
     "dep:reqwest",
     "dep:flate2",
     "dep:tar",
-    "dep:zip",
 ]
 
 [dependencies]
@@ -42,14 +40,18 @@ quinn = { version = "0.11.12", default-features = false, features = [
 quinn-proto = { version = "0.11.12", default-features = false }
 # Must stay on the same semver major version as `quinn`'s `quinn-udp` dependency so trait types
 # match and `fast-apple-datapath` feature unification applies to `quinn`.
-quinn-udp = { version = "0.5.16", default-features = false, features = ["fast-apple-datapath"] }
+quinn-udp = { version = "0.5.16", default-features = false, features = [
+    "fast-apple-datapath",
+] }
 socket2 = "0.6.7"
 rustls = { version = "0.23.40", default-features = false, features = [
     "aws_lc_rs",
     "prefer-post-quantum",
     "std",
 ] }
-aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = [
+    "aws-lc-sys",
+] }
 uuid = "1.27.0"
 serde = { version = "1.0.228", features = ["derive"] }
 toml = "1.1.2"
@@ -88,15 +90,10 @@ reqwest = { version = "0.12", optional = true, default-features = false, feature
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1", optional = true, default-features = false, features = [
+    "rust_backend",
+] }
 tar = { version = "0.4", optional = true, default-features = false }
-
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-tikv-jemallocator = { version = "0.6", optional = true }
-
-[target.'cfg(windows)'.dependencies]
-mimalloc = { version = "0.1", optional = true }
-zip = { version = "9.0.5", optional = true, default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"
