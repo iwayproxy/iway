@@ -222,7 +222,40 @@ impl DnsResolver {
 
     #[inline(always)]
     fn lookup_cached_domain(&self, host: &str, port: u16) -> Option<SocketAddr> {
-        self.lookup_cached_domain_with(host, port, |ips| {
+        let hash = hash_host_ci(host);
+        let slot_idx = (hash as usize) & (TLS_DNS_SLOTS - 1);
+        let cur_gen = self.cache.generation.load(Ordering::Acquire);
+        let instance_id = self.instance_id;
+        let now_ns = coarse_now_ns();
+
+        // Copy only the primary `IpAddr` (20 B instead of the full 160 B `[IpAddr; 8]` array)
+        // with no user callback inside `try_with` so `&TlsDnsState` never spans a callback.
+        let tls_hit = TLS_DNS_CACHE
+            .try_with(|cell| {
+                // SAFETY: Leaf thread-local read; returns a plain `Copy` `(IpAddr, usize)` with
+                // no callback or re-entrancy inside this block.
+                let state = unsafe { &*cell.get() };
+                let slot = &state.slots[slot_idx];
+                if slot.instance_id == instance_id
+                    && slot.generation == cur_gen
+                    && slot.hash == hash
+                    && now_ns < slot.fresh_until_ns
+                    && slot.ips_len > 0
+                    && slot.key_matches(host)
+                {
+                    Some((slot.ips_inline[0], state.counter_shard))
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some((ip, shard)) = tls_hit {
+            self.tls_hits.add_at_shard(shard, 1);
+            return Some(SocketAddr::new(ip, port));
+        }
+
+        self.lookup_cached_slow_with(host, port, hash, cur_gen, now_ns, |ips| {
             ips.first().copied().map(|ip| SocketAddr::new(ip, port))
         })
     }
@@ -238,22 +271,6 @@ impl DnsResolver {
 
     #[inline(always)]
     fn lookup_cached_all_domain(&self, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
-        self.lookup_cached_domain_with(host, port, |ips| {
-            let mut addrs = Vec::with_capacity(ips.len());
-            for &ip in ips {
-                addrs.push(SocketAddr::new(ip, port));
-            }
-            Some(addrs)
-        })
-    }
-
-    #[inline(always)]
-    fn lookup_cached_domain_with<T>(
-        &self,
-        host: &str,
-        port: u16,
-        project: impl Fn(&[IpAddr]) -> Option<T>,
-    ) -> Option<T> {
         let hash = hash_host_ci(host);
         let slot_idx = (hash as usize) & (TLS_DNS_SLOTS - 1);
         let cur_gen = self.cache.generation.load(Ordering::Acquire);
@@ -262,8 +279,8 @@ impl DnsResolver {
 
         let tls_hit = TLS_DNS_CACHE
             .try_with(|cell| {
-                // SAFETY: Leaf thread-local read; `TlsDnsSlot` IP fields are copied out before any
-                // user-supplied callback (`project`) is invoked, so `&TlsDnsState` never spans a callback.
+                // SAFETY: Leaf thread-local read; builds `Vec<SocketAddr>` directly from the
+                // inline IP slice with no user callback or re-entrancy inside this block.
                 let state = unsafe { &*cell.get() };
                 let slot = &state.slots[slot_idx];
                 if slot.instance_id == instance_id
@@ -272,21 +289,30 @@ impl DnsResolver {
                     && now_ns < slot.fresh_until_ns
                     && slot.key_matches(host)
                 {
-                    Some((slot.ips_inline, slot.ips_len as usize, state.counter_shard))
+                    let len = slot.ips_len as usize;
+                    let mut addrs = Vec::with_capacity(len);
+                    for &ip in &slot.ips_inline[..len] {
+                        addrs.push(SocketAddr::new(ip, port));
+                    }
+                    Some((addrs, state.counter_shard))
                 } else {
                     None
                 }
             })
             .ok()
             .flatten();
-        if let Some((ips_inline, ips_len, shard)) = tls_hit
-            && let Some(val) = project(&ips_inline[..ips_len])
-        {
+        if let Some((addrs, shard)) = tls_hit {
             self.tls_hits.add_at_shard(shard, 1);
-            return Some(val);
+            return Some(addrs);
         }
 
-        self.lookup_cached_slow_with(host, port, hash, cur_gen, now_ns, project)
+        self.lookup_cached_slow_with(host, port, hash, cur_gen, now_ns, |ips| {
+            let mut addrs = Vec::with_capacity(ips.len());
+            for &ip in ips {
+                addrs.push(SocketAddr::new(ip, port));
+            }
+            Some(addrs)
+        })
     }
 
     #[cold]

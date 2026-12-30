@@ -50,6 +50,17 @@ impl Default for FragmentStore {
     }
 }
 
+/// Heap-allocated out-of-order fragment storage created lazily only when a fragment arrives
+/// ahead of `in_order_next`, keeping `FragmentedPacket` compact on the 99% in-order path.
+struct OooFragments {
+    /// Inline slot for the first out-of-order fragment so common 2-fragment adjacent
+    /// reordering avoids any `Vec` allocation.
+    first: Option<(u8, Box<[u8]>)>,
+    /// Additional sparse out-of-order fragments populated only when 2+ fragments arrive ahead
+    /// of `in_order_next` (O(received) instead of pre-allocating 128 slots on high `frag_total`).
+    extra: Vec<(u8, Box<[u8]>)>,
+}
+
 struct FragmentedPacket {
     fragment_count: u8,
     in_order_next: u8,
@@ -57,71 +68,92 @@ struct FragmentedPacket {
     /// Contiguous in-order prefix (`0..in_order_next`) accumulated directly into one `BytesMut`
     /// so the 99% in-order arrival path does 1 allocation + 1 copy total (zero copy on `take()`).
     in_order_buf: BytesMut,
-    /// Inline slot for the first out-of-order fragment so common 2-fragment adjacent
-    /// reordering avoids any `Vec` heap allocation.
-    first_ooo: Option<(u8, Box<[u8]>)>,
-    /// Additional sparse out-of-order fragments populated only when 2+ fragments arrive ahead
-    /// of `in_order_next` (O(received) instead of pre-allocating 128 slots on high `frag_total`).
-    extra_ooo: Vec<(u8, Box<[u8]>)>,
+    /// Lazily allocated out-of-order storage (8 B inline `None` on the in-order hot path).
+    out_of_order: Option<Box<OooFragments>>,
     received_bytes: usize,
     created_at_ns: u64,
+    expires_at_ns: u64,
     address: Option<Address>,
 }
 
 impl FragmentedPacket {
-    #[inline]
+    #[inline(always)]
     fn is_complete(&self) -> bool {
         self.received_bitmap.count_ones() as u8 == self.fragment_count
     }
 
-    #[inline]
+    #[inline(always)]
     fn has_fragment(&self, frag_id: u8) -> bool {
         (self.received_bitmap & (1u128 << frag_id)) != 0
     }
 
-    #[inline]
+    #[inline(always)]
     fn ooo_reserved_bytes(&self) -> usize {
-        self.extra_ooo.capacity().saturating_mul(OOO_SLOT_BYTES)
+        self.out_of_order
+            .as_deref()
+            .map_or(0, |ooo| ooo.extra.capacity().saturating_mul(OOO_SLOT_BYTES))
     }
 
+    #[inline(always)]
     fn insert_fragment(&mut self, frag_id: u8, payload: &[u8]) {
         if frag_id == self.in_order_next {
             self.in_order_buf.extend_from_slice(payload);
             self.in_order_next += 1;
-            loop {
-                if let Some((id, _)) = self.first_ooo.as_ref()
-                    && *id == self.in_order_next
-                {
-                    let (_, next_bytes) = self.first_ooo.take().expect("checked above");
-                    self.in_order_buf.extend_from_slice(&next_bytes);
-                    self.in_order_next += 1;
-                    continue;
-                }
-                if let Some(pos) = self
-                    .extra_ooo
-                    .iter()
-                    .position(|(id, _)| *id == self.in_order_next)
-                {
-                    let (_, next_bytes) = self.extra_ooo.swap_remove(pos);
-                    self.in_order_buf.extend_from_slice(&next_bytes);
-                    self.in_order_next += 1;
-                    continue;
-                }
-                break;
+            if self.out_of_order.is_some() {
+                self.drain_ready_ooo();
             }
         } else {
-            let detached: Box<[u8]> = payload.into();
-            if self.first_ooo.is_none() {
-                self.first_ooo = Some((frag_id, detached));
-            } else {
-                if self.extra_ooo.len() == self.extra_ooo.capacity() {
-                    self.extra_ooo.reserve_exact(1);
-                }
-                self.extra_ooo.push((frag_id, detached));
-            }
+            self.insert_ooo_fragment(frag_id, payload);
         }
         self.received_bitmap |= 1u128 << frag_id;
         self.received_bytes += payload.len();
+    }
+
+    #[cold]
+    fn drain_ready_ooo(&mut self) {
+        let Some(ooo) = self.out_of_order.as_deref_mut() else {
+            return;
+        };
+        loop {
+            if let Some((id, _)) = ooo.first.as_ref()
+                && *id == self.in_order_next
+            {
+                let (_, next_bytes) = ooo.first.take().expect("checked above");
+                self.in_order_buf.extend_from_slice(&next_bytes);
+                self.in_order_next += 1;
+                continue;
+            }
+            if let Some(pos) = ooo
+                .extra
+                .iter()
+                .position(|(id, _)| *id == self.in_order_next)
+            {
+                let (_, next_bytes) = ooo.extra.swap_remove(pos);
+                self.in_order_buf.extend_from_slice(&next_bytes);
+                self.in_order_next += 1;
+                continue;
+            }
+            break;
+        }
+    }
+
+    #[cold]
+    fn insert_ooo_fragment(&mut self, frag_id: u8, payload: &[u8]) {
+        let detached: Box<[u8]> = payload.into();
+        let ooo = self.out_of_order.get_or_insert_with(|| {
+            Box::new(OooFragments {
+                first: None,
+                extra: Vec::new(),
+            })
+        });
+        if ooo.first.is_none() {
+            ooo.first = Some((frag_id, detached));
+        } else {
+            if ooo.extra.len() == ooo.extra.capacity() {
+                ooo.extra.reserve_exact(1);
+            }
+            ooo.extra.push((frag_id, detached));
+        }
     }
 }
 
@@ -269,11 +301,14 @@ impl FragmentStore {
         if existing.received_bytes.saturating_add(payload_size) > MAX_UDP_PACKET_SIZE {
             return Err("Reassembled TUIC UDP payload exceeds the maximum size".into());
         }
-        let extra_ooo = if frag_id != existing.in_order_next
-            && existing.first_ooo.is_some()
-            && existing.extra_ooo.len() == existing.extra_ooo.capacity()
-        {
-            OOO_SLOT_BYTES
+        let extra_ooo = if frag_id != existing.in_order_next {
+            existing.out_of_order.as_deref().map_or(0, |ooo| {
+                if ooo.first.is_some() && ooo.extra.len() == ooo.extra.capacity() {
+                    OOO_SLOT_BYTES
+                } else {
+                    0
+                }
+            })
         } else {
             0
         };
@@ -345,7 +380,6 @@ impl FragmentStore {
         let payload_size = payload.len();
 
         let now_ns = coarse_now_ns();
-        let timeout_ns = reassembly_timeout.as_nanos().min(u64::MAX as u128) as u64;
 
         // Fast path: non-expired continuation fragment (frag_id > 0) for the inline active packet
         // with matching fragment count — skips HashMap probing while enforcing reassembly_timeout.
@@ -353,8 +387,41 @@ impl FragmentStore {
             && let Some((active_id, existing)) = &mut self.active
             && *active_id == packet_id
             && existing.fragment_count == frag_total
-            && now_ns.saturating_sub(existing.created_at_ns) < timeout_ns
+            && now_ns < existing.expires_at_ns
         {
+            // Ultra-fast in-order continuation branch: avoids OOO capacity accounting entirely.
+            if frag_id == existing.in_order_next && existing.out_of_order.is_none() {
+                if existing.received_bytes.saturating_add(payload_size) > MAX_UDP_PACKET_SIZE {
+                    if let Some((_, removed)) = self.active.take() {
+                        self.on_removed(&removed);
+                    }
+                    anyhow::bail!("Reassembled TUIC UDP payload exceeds the maximum size");
+                }
+                if self
+                    .bytes
+                    .saturating_add(self.ooo_reserved_bytes)
+                    .saturating_add(payload_size)
+                    > max_reassembly_bytes
+                {
+                    if let Some((_, removed)) = self.active.take() {
+                        self.on_removed(&removed);
+                    }
+                    anyhow::bail!("TUIC reassembly byte limit exceeded");
+                }
+                if self.total_fragments >= MAX_TOTAL_FRAGMENTS_PER_SESSION {
+                    if let Some((_, removed)) = self.active.take() {
+                        self.on_removed(&removed);
+                    }
+                    anyhow::bail!("TUIC reassembly fragment count limit exceeded");
+                }
+                existing.in_order_buf.extend_from_slice(payload);
+                existing.in_order_next += 1;
+                existing.received_bitmap |= 1u128 << frag_id;
+                existing.received_bytes += payload_size;
+                self.bytes += payload_size;
+                self.total_fragments += 1;
+                return Ok((existing.in_order_next == existing.fragment_count).then_some(packet_id));
+            }
             let old_ooo = existing.ooo_reserved_bytes();
             match Self::accept_into_existing(
                 existing,
@@ -388,6 +455,7 @@ impl FragmentStore {
             }
         }
 
+        let timeout_ns = reassembly_timeout.as_nanos().min(u64::MAX as u128) as u64;
         self.expire_if_needed_ns(now_ns, reassembly_timeout);
 
         // Check inline active slot after expiry sweep.
@@ -462,10 +530,10 @@ impl FragmentStore {
                 in_order_next: 0,
                 received_bitmap: 0,
                 in_order_buf,
-                first_ooo: None,
-                extra_ooo: Vec::new(),
+                out_of_order: None,
                 received_bytes: 0,
                 created_at_ns: now_ns,
+                expires_at_ns: now_ns.saturating_add(timeout_ns),
                 address: packet_address,
             };
             frag_pkt.insert_fragment(frag_id, payload);
@@ -558,10 +626,10 @@ impl FragmentStore {
                     in_order_next: 0,
                     received_bitmap: 0,
                     in_order_buf: BytesMut::with_capacity(initial_cap),
-                    first_ooo: None,
-                    extra_ooo: Vec::new(),
+                    out_of_order: None,
                     received_bytes: 0,
                     created_at_ns: now_ns,
+                    expires_at_ns: now_ns.saturating_add(timeout_ns),
                     address: packet_address,
                 };
                 frag_pkt.insert_fragment(frag_id, payload);
@@ -594,20 +662,22 @@ impl FragmentStore {
             return Some((bytes, frag_pkt.address));
         }
         let mut assembled = frag_pkt.in_order_buf;
-        if let Some(first) = frag_pkt.first_ooo.take() {
-            if frag_pkt.extra_ooo.is_empty() {
-                assembled.extend_from_slice(&first.1);
-            } else {
-                frag_pkt.extra_ooo.push(first);
-                frag_pkt.extra_ooo.sort_unstable_by_key(|(id, _)| *id);
-                for (_, bytes) in frag_pkt.extra_ooo.drain(..) {
+        if let Some(mut ooo) = frag_pkt.out_of_order.take() {
+            if let Some(first) = ooo.first.take() {
+                if ooo.extra.is_empty() {
+                    assembled.extend_from_slice(&first.1);
+                } else {
+                    ooo.extra.push(first);
+                    ooo.extra.sort_unstable_by_key(|(id, _)| *id);
+                    for (_, bytes) in ooo.extra.drain(..) {
+                        assembled.extend_from_slice(&bytes);
+                    }
+                }
+            } else if !ooo.extra.is_empty() {
+                ooo.extra.sort_unstable_by_key(|(id, _)| *id);
+                for (_, bytes) in ooo.extra.drain(..) {
                     assembled.extend_from_slice(&bytes);
                 }
-            }
-        } else if !frag_pkt.extra_ooo.is_empty() {
-            frag_pkt.extra_ooo.sort_unstable_by_key(|(id, _)| *id);
-            for (_, bytes) in frag_pkt.extra_ooo.drain(..) {
-                assembled.extend_from_slice(&bytes);
             }
         }
         let bytes = assembled.split().freeze();
