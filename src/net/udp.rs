@@ -179,6 +179,28 @@ pub fn bind_tuned_udp_shards_reverse_fd(
     Ok(bound)
 }
 
+/// Resolved outbound UDP socket and wire destination address, carrying the original
+/// unmapped IP family so batch callers compare [`UdpSendTarget::same_batch_as`] instead
+/// of calling `dest.is_ipv6()` on an IPv4-mapped `[::ffff:...]` dual-stack address.
+#[derive(Clone, Copy)]
+pub struct UdpSendTarget<'a> {
+    pub socket: &'a Arc<tokio::net::UdpSocket>,
+    pub dest: SocketAddr,
+    original_is_v6: bool,
+}
+
+impl<'a> UdpSendTarget<'a> {
+    #[inline(always)]
+    pub fn same_batch_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self.socket, other.socket) && self.original_is_v6 == other.original_is_v6
+    }
+
+    #[inline(always)]
+    pub fn is_original_ipv6(&self) -> bool {
+        self.original_is_v6
+    }
+}
+
 /// Outbound proxy UDP socket binding: either a single dual-stack IPv6/IPv4 socket
 /// or separate IPv4 / IPv6 sockets when dual-stack is unavailable.
 pub enum ProxyUdpSockets {
@@ -190,30 +212,35 @@ pub enum ProxyUdpSockets {
 }
 
 impl ProxyUdpSockets {
-    /// Returns the socket and target address (IPv4-mapped for dual-stack, unmapped for split)
-    /// for sending to `addr`.
+    /// Returns the resolved outbound socket, wire destination (IPv4-mapped for dual-stack,
+    /// unmapped for split), and original unmapped IP family for sending to `addr`.
     #[inline]
-    pub fn resolve_send_target(
-        &self,
-        addr: SocketAddr,
-    ) -> Option<(&Arc<tokio::net::UdpSocket>, SocketAddr)> {
+    pub fn resolve_send_target(&self, addr: SocketAddr) -> Option<UdpSendTarget<'_>> {
+        let unmapped = unmap_ipv4_mapped(addr);
+        let original_is_v6 = unmapped.is_ipv6();
         match self {
-            Self::Dual(sock) => Some((sock, map_for_dual_stack(addr))),
-            Self::Split { v4, v6 } => {
-                let target = unmap_ipv4_mapped(addr);
-                match target {
-                    SocketAddr::V4(_) => v4.as_ref().map(|s| (s, target)),
-                    SocketAddr::V6(_) => v6.as_ref().map(|s| (s, target)),
-                }
-            }
+            Self::Dual(sock) => Some(UdpSendTarget {
+                socket: sock,
+                dest: map_for_dual_stack(unmapped),
+                original_is_v6,
+            }),
+            Self::Split { v4, v6 } => match unmapped {
+                SocketAddr::V4(_) => v4.as_ref().map(|socket| UdpSendTarget {
+                    socket,
+                    dest: unmapped,
+                    original_is_v6: false,
+                }),
+                SocketAddr::V6(_) => v6.as_ref().map(|socket| UdpSendTarget {
+                    socket,
+                    dest: unmapped,
+                    original_is_v6: true,
+                }),
+            },
         }
     }
 
     #[inline]
-    fn send_target_or_err(
-        &self,
-        addr: SocketAddr,
-    ) -> io::Result<(&Arc<tokio::net::UdpSocket>, SocketAddr)> {
+    fn send_target_or_err(&self, addr: SocketAddr) -> io::Result<UdpSendTarget<'_>> {
         self.resolve_send_target(addr).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
@@ -224,13 +251,13 @@ impl ProxyUdpSockets {
 
     #[inline]
     pub fn try_send_to(&self, payload: &[u8], addr: SocketAddr) -> io::Result<usize> {
-        let (sock, target) = self.send_target_or_err(addr)?;
-        sock.try_send_to(payload, target)
+        let target = self.send_target_or_err(addr)?;
+        target.socket.try_send_to(payload, target.dest)
     }
 
     pub async fn send_to(&self, payload: &[u8], addr: SocketAddr) -> io::Result<usize> {
-        let (sock, target) = self.send_target_or_err(addr)?;
-        sock.send_to(payload, target).await
+        let target = self.send_target_or_err(addr)?;
+        target.socket.send_to(payload, target.dest).await
     }
 
     pub fn for_each_socket(&self, mut f: impl FnMut(&Arc<tokio::net::UdpSocket>)) {
@@ -409,5 +436,30 @@ mod tests {
         assert!(!is_transient_udp_recv_error(&io::Error::from(
             io::ErrorKind::BrokenPipe
         )));
+    }
+
+    #[tokio::test]
+    async fn udp_send_target_splits_dual_stack_ipv4_and_ipv6_batches() {
+        let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dual = ProxyUdpSockets::Dual(sock);
+        let v4_a = dual
+            .resolve_send_target("198.51.100.1:53".parse().unwrap())
+            .unwrap();
+        let v4_b = dual
+            .resolve_send_target("[::ffff:198.51.100.2]:53".parse().unwrap())
+            .unwrap();
+        let v6_a = dual
+            .resolve_send_target("[2001:db8::1]:53".parse().unwrap())
+            .unwrap();
+
+        assert!(
+            v4_a.dest.is_ipv6(),
+            "dual-stack wire dest is IPv4-mapped v6"
+        );
+        assert!(!v4_a.is_original_ipv6());
+        assert!(!v4_b.is_original_ipv6());
+        assert!(v6_a.is_original_ipv6());
+        assert!(v4_a.same_batch_as(&v4_b));
+        assert!(!v4_a.same_batch_as(&v6_a));
     }
 }

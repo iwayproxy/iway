@@ -5,7 +5,7 @@ pub use crate::net::local_ip::{
     is_local_addr, map_for_dual_stack, normalize_local_addr, unmap_ipv4_mapped,
 };
 pub use crate::net::udp::{
-    ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets,
+    ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, UdpSendTarget, bind_proxy_udp_sockets,
     bind_proxy_udp_sockets_with_bind, bind_tuned_udp_socket, bind_tuned_udp_socket_with_reuse_port,
     is_non_draining_udp_recv_error, is_transient_udp_recv_error, is_udp_unreachable_error,
     is_udp_unreachable_io_error, tune_udp_socket_buffers,

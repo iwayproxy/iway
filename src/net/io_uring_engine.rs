@@ -17,6 +17,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tokio::net::UdpSocket;
 
+use crate::net::udp::is_udp_unreachable_io_error;
+use crate::net::udp_batch::BatchRetryAction;
+
 /// Outcome of [`send_udp_batch_owned_with`], preserving exact transmitted packet/byte counts
 /// and the indices of any unsent/failed datagrams so callers never lose accounting or
 /// double-send already-transmitted packets during alternate-family fallback.
@@ -25,6 +28,30 @@ pub struct OwnedBatchSendOutcome {
     pub bytes_sent: usize,
     pub failed_indices: Vec<usize>,
     pub error: Option<io::Error>,
+}
+
+impl OwnedBatchSendOutcome {
+    /// Plans per-packet recovery actions for all failed/unattempted indices in a batch of
+    /// `total_len` using the exact same rules as [`crate::net::udp_batch::BatchSendOutcome::plan_retries`].
+    #[inline]
+    pub fn plan_retries(&self, total_len: usize) -> impl Iterator<Item = BatchRetryAction> + '_ {
+        let is_unreach = self.error.as_ref().is_some_and(is_udp_unreachable_io_error);
+        let has_error = self.error.is_some();
+        self.failed_indices
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(move |(pos, idx)| {
+                if !has_error || idx >= total_len {
+                    return None;
+                }
+                if pos == 0 {
+                    is_unreach.then_some(BatchRetryAction::RetryAlternateFamily(idx))
+                } else {
+                    Some(BatchRetryAction::RetryPrimary(idx))
+                }
+            })
+    }
 }
 
 async fn send_owned_via_udp_batch(
@@ -98,6 +125,7 @@ mod imp {
         msg: libc::msghdr,
     }
 
+    #[derive(Default)]
     struct BatchOutcome {
         packets_sent: usize,
         bytes_sent: usize,
@@ -291,13 +319,7 @@ mod imp {
             packets: &[(SocketAddr, Bytes)],
         ) -> io::Result<BatchOutcome> {
             if packets.is_empty() {
-                return Ok(BatchOutcome {
-                    packets_sent: 0,
-                    bytes_sent: 0,
-                    transient_failed_indices: Vec::new(),
-                    permanent_failed_indices: Vec::new(),
-                    first_permanent_errno: None,
-                });
+                return Ok(BatchOutcome::default());
             }
             let (batch, rx) = BatchCompletion::new(Arc::clone(socket), packets);
             {

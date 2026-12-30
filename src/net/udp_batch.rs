@@ -653,12 +653,71 @@ impl UdpRecvBatch {
     }
 }
 
+/// Canonical retry action for each failed/unattempted packet after a partial batched UDP
+/// send (`sendmmsg` or `io_uring`). Centralizing this classification prevents protocol
+/// processors from dropping tail packets after `EMSGSIZE` or misdirecting unattempted
+/// packets into alternate-family fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchRetryAction {
+    /// First failing packet hit an address-family unreachable error (`ENETUNREACH` /
+    /// `EHOSTUNREACH` / `EADDRNOTAVAIL`); attempt alternate-family fallback only for it.
+    RetryAlternateFamily(usize),
+    /// Subsequent unattempted packet in the batch; deliver to its own primary destination
+    /// with normal per-packet error handling.
+    RetryPrimary(usize),
+}
+
+/// Zero-allocation iterator yielding [`BatchRetryAction`] items for a contiguous partial
+/// `send_batch_partial` tail.
+pub struct PartialBatchRetryIter {
+    first_alt_family: Option<usize>,
+    tail: std::ops::Range<usize>,
+}
+
+impl Iterator for PartialBatchRetryIter {
+    type Item = BatchRetryAction;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(idx) = self.first_alt_family.take() {
+            return Some(BatchRetryAction::RetryAlternateFamily(idx));
+        }
+        self.tail.next().map(BatchRetryAction::RetryPrimary)
+    }
+}
+
 /// Outcome of [`send_batch_partial`], preserving exact counts of packets and bytes transmitted
 /// prior to any kernel error so callers never lose or double-count partial batch sends.
 pub struct BatchSendOutcome {
     pub packets_sent: usize,
     pub bytes_sent: usize,
     pub error: Option<std::io::Error>,
+}
+
+impl BatchSendOutcome {
+    /// Plans per-packet recovery actions for all packets not transmitted in a batch of `total_len`.
+    #[inline]
+    pub fn plan_retries(&self, total_len: usize) -> PartialBatchRetryIter {
+        let Some(err) = self.error.as_ref() else {
+            return PartialBatchRetryIter {
+                first_alt_family: None,
+                tail: 0..0,
+            };
+        };
+        let failed_idx = self.packets_sent;
+        if failed_idx >= total_len {
+            return PartialBatchRetryIter {
+                first_alt_family: None,
+                tail: 0..0,
+            };
+        }
+        let first_alt_family =
+            crate::net::udp::is_udp_unreachable_io_error(err).then_some(failed_idx);
+        PartialBatchRetryIter {
+            first_alt_family,
+            tail: (failed_idx + 1)..total_len,
+        }
+    }
 }
 
 /// Async helper that sends a batch of datagrams, waiting for socket writability only
@@ -767,6 +826,31 @@ mod tests {
         assert_eq!(outcome.packets_sent, 1);
         assert_eq!(outcome.bytes_sent, 7);
         assert!(outcome.error.is_some());
+
+        // Non-unreachable error skips failing packet 1 and retries tail packet 2.
+        let non_unreach = BatchSendOutcome {
+            packets_sent: 1,
+            bytes_sent: 7,
+            error: Some(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+        };
+        assert_eq!(
+            non_unreach.plan_retries(3).collect::<Vec<_>>(),
+            vec![BatchRetryAction::RetryPrimary(2)]
+        );
+
+        // Unreachable error retries failing packet 1 on alternate family and tail packet 2 on primary.
+        let unreach = BatchSendOutcome {
+            packets_sent: 1,
+            bytes_sent: 7,
+            error: Some(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable)),
+        };
+        assert_eq!(
+            unreach.plan_retries(3).collect::<Vec<_>>(),
+            vec![
+                BatchRetryAction::RetryAlternateFamily(1),
+                BatchRetryAction::RetryPrimary(2),
+            ]
+        );
 
         let mut buf = [0u8; 32];
         let (n, _) = timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))

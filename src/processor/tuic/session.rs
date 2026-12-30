@@ -283,14 +283,14 @@ impl UdpSession {
         }
     }
 
-    /// Returns the initialized outbound UDP socket and formatted destination address for batched
+    /// Returns the initialized outbound UDP socket and wire destination for batched
     /// `sendmmsg`/`io_uring` transmission when this association is open and already initialized
     /// (supports both dual-stack and split IPv4/IPv6 sockets).
     #[inline]
     pub(crate) fn batch_socket_if_ready(
         &self,
         remote_addr: SocketAddr,
-    ) -> Option<(&Arc<UdpSocket>, SocketAddr)> {
+    ) -> Option<crate::net::util::UdpSendTarget<'_>> {
         if self.is_closed() {
             return None;
         }

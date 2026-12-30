@@ -18,7 +18,7 @@ use crate::common::ActivityTracker;
 use crate::metrics::{IncomingConnEntry, OutgoingConnGuard, UserStats};
 use crate::net::fast_tls::{acquire_upload_slab, release_upload_slab};
 use crate::net::io_uring_engine::send_udp_batch_owned_with;
-use crate::net::udp_batch::{RecvBatchControl, UDP_BATCH_SIZE, UdpRecvBatch};
+use crate::net::udp_batch::{BatchRetryAction, RecvBatchControl, UDP_BATCH_SIZE, UdpRecvBatch};
 use crate::net::util::{
     ProxyUdpSockets, UDP_PROXY_SOCKET_BUF_BYTES, bind_proxy_udp_sockets_with_bind,
     is_transient_udp_recv_error, is_udp_unreachable_io_error, unmap_ipv4_mapped,
@@ -308,11 +308,12 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                         }
                     }
                     CachedUdpTarget::Allowed(first_target) => 'allowed: {
-                        let Some((batch_sock, first_dest)) =
-                            ctx.sockets.resolve_send_target(first_target)
+                        let Some(batch_target) = ctx.sockets.resolve_send_target(first_target)
                         else {
                             break 'allowed NextAction::Consumed(first_consumed);
                         };
+                        let batch_sock = batch_target.socket;
+                        let first_dest = batch_target.dest;
                         let mut total_consumed = first_consumed;
                         let mut prev_raw = first_raw;
                         let mut prev_allowed = first_target;
@@ -353,19 +354,21 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                     total_consumed += c;
                                 }
                                 CachedUdpTarget::Allowed(next_allowed) => {
-                                    let Some((next_sock, next_dest)) =
+                                    let Some(next_target) =
                                         ctx.sockets.resolve_send_target(next_allowed)
                                     else {
                                         break;
                                     };
-                                    if !Arc::ptr_eq(next_sock, batch_sock)
-                                        || next_allowed.is_ipv6() != first_target.is_ipv6()
-                                    {
+                                    if !next_target.same_batch_as(&batch_target) {
                                         break;
                                     }
                                     total_consumed += c;
-                                    second_item =
-                                        Some((next_raw, next_allowed, next_dest, next_payload));
+                                    second_item = Some((
+                                        next_raw,
+                                        next_allowed,
+                                        next_target.dest,
+                                        next_payload,
+                                    ));
                                     break;
                                 }
                                 CachedUdpTarget::Uncached => break,
@@ -409,19 +412,19 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                         total_consumed += c;
                                     }
                                     CachedUdpTarget::Allowed(next_allowed) => {
-                                        let Some((next_sock, next_dest)) =
+                                        let Some(next_target) =
                                             ctx.sockets.resolve_send_target(next_allowed)
                                         else {
                                             break;
                                         };
-                                        if !Arc::ptr_eq(next_sock, batch_sock) {
+                                        if !next_target.same_batch_as(&batch_target) {
                                             break;
                                         }
-                                        slices[count] = (next_dest, next_payload);
+                                        slices[count] = (next_target.dest, next_payload);
                                         origs[count] = (next_raw, next_allowed);
                                         prev_raw = next_raw;
                                         prev_allowed = next_allowed;
-                                        prev_dest = next_dest;
+                                        prev_dest = next_target.dest;
                                         count += 1;
                                         total_consumed += c;
                                     }
@@ -454,32 +457,29 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                     )
                                     .await;
                                 }
-                                if let Some(err) = outcome.error {
-                                    let is_unreach = is_udp_unreachable_io_error(&err);
-                                    if !is_unreach {
-                                        tracing::debug!(
-                                            "Failed batched Trojan UDP io_uring send: {}",
-                                            err
-                                        );
-                                    }
-                                    for (pos, idx) in outcome.failed_indices.into_iter().enumerate()
-                                    {
-                                        if idx >= count {
-                                            continue;
+                                if let Some(err) = outcome.error.as_ref()
+                                    && !is_udp_unreachable_io_error(err)
+                                {
+                                    tracing::debug!(
+                                        "Failed batched Trojan UDP io_uring send: {}",
+                                        err
+                                    );
+                                }
+                                for action in outcome.plan_retries(count) {
+                                    match action {
+                                        BatchRetryAction::RetryAlternateFamily(idx) => {
+                                            let (orig_raw, orig_allowed) = origs[idx];
+                                            ctx.retry_alternate_family(
+                                                orig_raw,
+                                                orig_allowed,
+                                                slices[idx].1,
+                                                allow_local,
+                                                &mut last_resolved,
+                                            )
+                                            .await;
                                         }
-                                        let (orig_raw, orig_allowed) = origs[idx];
-                                        if pos == 0 {
-                                            if is_unreach {
-                                                ctx.retry_alternate_family(
-                                                    orig_raw,
-                                                    orig_allowed,
-                                                    slices[idx].1,
-                                                    allow_local,
-                                                    &mut last_resolved,
-                                                )
-                                                .await;
-                                            }
-                                        } else {
+                                        BatchRetryAction::RetryPrimary(idx) => {
+                                            let (orig_raw, orig_allowed) = origs[idx];
                                             ctx.send_on_socket(
                                                 batch_sock,
                                                 slices[idx].0,
@@ -506,36 +506,37 @@ async fn run_udp_send_loop<R: AsyncRead + Unpin>(
                                     )
                                     .await;
                                 }
-                                if let Some(err) = outcome.error {
-                                    let failed_idx = outcome.packets_sent;
-                                    if failed_idx < count {
-                                        if is_udp_unreachable_io_error(&err) {
-                                            let (orig_raw, orig_allowed) = origs[failed_idx];
+                                if let Some(err) = outcome.error.as_ref()
+                                    && !is_udp_unreachable_io_error(err)
+                                    && outcome.packets_sent < count
+                                {
+                                    tracing::debug!(
+                                        "Failed batched Trojan UDP send to {}: {}",
+                                        origs[outcome.packets_sent].1,
+                                        err
+                                    );
+                                }
+                                for action in outcome.plan_retries(count) {
+                                    match action {
+                                        BatchRetryAction::RetryAlternateFamily(idx) => {
+                                            let (orig_raw, orig_allowed) = origs[idx];
                                             ctx.retry_alternate_family(
                                                 orig_raw,
                                                 orig_allowed,
-                                                slices[failed_idx].1,
+                                                slices[idx].1,
                                                 allow_local,
                                                 &mut last_resolved,
                                             )
                                             .await;
-                                        } else {
-                                            tracing::debug!(
-                                                "Failed batched Trojan UDP send to {}: {}",
-                                                origs[failed_idx].1,
-                                                err
-                                            );
                                         }
-                                        // Packet `failed_idx` failed; deliver every subsequent
-                                        // unattempted packet in the batch to its own primary target.
-                                        for i in (failed_idx + 1)..count {
-                                            let (orig_raw, orig_allowed) = origs[i];
+                                        BatchRetryAction::RetryPrimary(idx) => {
+                                            let (orig_raw, orig_allowed) = origs[idx];
                                             ctx.send_on_socket(
                                                 batch_sock,
-                                                slices[i].0,
+                                                slices[idx].0,
                                                 orig_raw,
                                                 orig_allowed,
-                                                slices[i].1,
+                                                slices[idx].1,
                                                 allow_local,
                                                 &mut last_resolved,
                                             )

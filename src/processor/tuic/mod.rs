@@ -17,7 +17,7 @@ use tracing::debug;
 use crate::authenticate::tuic::TuicAuthenticationManager;
 use crate::metrics::ClientEventKind;
 use crate::net::io_uring_engine::send_udp_batch_owned_with;
-use crate::net::udp_batch::UDP_BATCH_SIZE;
+use crate::net::udp_batch::{BatchRetryAction, UDP_BATCH_SIZE};
 use crate::net::util::is_udp_unreachable_io_error;
 use crate::processor::outbound::{
     CachedUdpTarget, OutboundTarget, lookup_allowed_family_fallback, resolve_cached_udp_target,
@@ -404,6 +404,7 @@ impl TuicConnectionProcessor {
                 owned_session: Option<UdpSession>,
                 remote_addr: SocketAddr,
                 send_addr: SocketAddr,
+                original_is_v6: bool,
                 assembled_item: Option<(TuicAddress, Bytes)>,
                 slice_payload: &'a [u8],
             }
@@ -491,14 +492,17 @@ impl TuicConnectionProcessor {
                         };
                         if let Some(remote_addr) = remote_addr
                             && !session_ref.has_tx_rate_limit()
-                            && let Some((_, send_addr)) =
+                            && let Some(target_sock) =
                                 session_ref.batch_socket_if_ready(remote_addr)
                         {
+                            let send_addr = target_sock.dest;
+                            let original_is_v6 = target_sock.is_original_ipv6();
                             Some(BurstReadyItem {
                                 assoc_id: fast.assoc_id,
                                 owned_session,
                                 remote_addr,
                                 send_addr,
+                                original_is_v6,
                                 assembled_item: Some((address, assembled_payload)),
                                 slice_payload: &[][..],
                             })
@@ -559,14 +563,17 @@ impl TuicConnectionProcessor {
                             // Skip inline burst coalescing for rate-limited users so per-user
                             // GCRA sleeps never head-of-line block `process_datagram`.
                             if !session_ref.has_tx_rate_limit()
-                                && let Some((_, send_addr)) =
+                                && let Some(target_sock) =
                                     session_ref.batch_socket_if_ready(remote_addr)
                             {
+                                let send_addr = target_sock.dest;
+                                let original_is_v6 = target_sock.is_original_ipv6();
                                 Some(BurstReadyItem {
                                     assoc_id: fast.assoc_id,
                                     owned_session,
                                     remote_addr,
                                     send_addr,
+                                    original_is_v6,
                                     assembled_item: None,
                                     slice_payload: fast.payload,
                                 })
@@ -586,16 +593,16 @@ impl TuicConnectionProcessor {
                     owned_session,
                     remote_addr,
                     send_addr,
+                    original_is_v6,
                     assembled_item,
                     slice_payload,
                 }) = ready
                 {
-                    let remote_is_v6 = remote_addr.is_ipv6();
                     let need_flush =
                         batch_session
                             .as_ref()
                             .is_some_and(|(cur_id, _, _, cur_v6)| {
-                                *cur_id != assoc_id || *cur_v6 != remote_is_v6
+                                *cur_id != assoc_id || *cur_v6 != original_is_v6
                             });
                     let next_owned = if need_flush {
                         let reused = owned_session
@@ -622,13 +629,13 @@ impl TuicConnectionProcessor {
                     };
                     if let Some((_, _, last_remote, last_v6)) = &mut batch_session {
                         *last_remote = remote_addr;
-                        *last_v6 = remote_is_v6;
+                        *last_v6 = original_is_v6;
                     } else {
                         batch_session = Some((
                             assoc_id,
                             next_owned.expect("session available when batch_session is None"),
                             remote_addr,
-                            remote_is_v6,
+                            original_is_v6,
                         ));
                     }
                     let source = if let Some((address, assembled_payload)) = assembled_item {
@@ -1254,12 +1261,13 @@ async fn flush_tuic_udp_batch(
         assembled.clear();
         return;
     }
-    let Some((sock, _)) = session.batch_socket_if_ready(last_remote) else {
+    let Some(target_sock) = session.batch_socket_if_ready(last_remote) else {
         send_batch.clear();
         send_meta.clear();
         assembled.clear();
         return;
     };
+    let sock = target_sock.socket;
     if use_io_uring {
         let outcome = send_udp_batch_owned_with(sock, send_batch, true).await;
         if outcome.packets_sent > 0 {
@@ -1267,30 +1275,28 @@ async fn flush_tuic_udp_batch(
             session.record_tx_batch(last_remote, outcome.packets_sent as u64, sent_u64);
             session.pace_tx_or_closed(sent_u64, connection).await;
         }
-        if let Some(err) = outcome.error {
-            let is_unreach = is_udp_unreachable_io_error(&err);
-            if !is_unreach {
-                debug!("TUIC batched UDP send failed: {}", err);
-            }
-            for (pos, idx) in outcome.failed_indices.into_iter().enumerate() {
-                if pos == 0 && !is_unreach {
-                    continue;
-                }
-                if let Some(&meta) = send_meta.get(idx) {
-                    let payload = meta.payload(burst, assembled);
-                    send_single_tuic_udp_with_fallback(
-                        assoc_id,
-                        session,
-                        burst,
-                        assembled,
-                        meta,
-                        payload,
-                        connection,
-                        app,
-                        allow_local,
-                    )
-                    .await;
-                }
+        if let Some(err) = outcome.error.as_ref()
+            && !is_udp_unreachable_io_error(err)
+        {
+            debug!("TUIC batched UDP send failed: {}", err);
+        }
+        for action in outcome.plan_retries(send_meta.len()) {
+            let (BatchRetryAction::RetryAlternateFamily(idx) | BatchRetryAction::RetryPrimary(idx)) =
+                action;
+            if let Some(&meta) = send_meta.get(idx) {
+                let payload = meta.payload(burst, assembled);
+                send_single_tuic_udp_with_fallback(
+                    assoc_id,
+                    session,
+                    burst,
+                    assembled,
+                    meta,
+                    payload,
+                    connection,
+                    app,
+                    allow_local,
+                )
+                .await;
             }
         }
     } else {
@@ -1308,37 +1314,28 @@ async fn flush_tuic_udp_batch(
             session.record_tx_batch(last_remote, outcome.packets_sent as u64, sent_u64);
             session.pace_tx_or_closed(sent_u64, connection).await;
         }
-        if let Some(err) = outcome.error {
-            let failed_idx = outcome.packets_sent;
-            if failed_idx < count {
-                let start_idx = if is_udp_unreachable_io_error(&err) {
-                    debug!(
-                        "TUIC batched UDP send unreachable ({err}); retrying remaining {} packet(s) with alternate-family fallback",
-                        count.saturating_sub(failed_idx)
-                    );
-                    failed_idx
-                } else {
-                    debug!(
-                        "TUIC batched UDP send failed on packet {failed_idx} ({err}); forwarding remaining {} packet(s)",
-                        count.saturating_sub(failed_idx + 1)
-                    );
-                    failed_idx + 1
-                };
-                for &meta in send_meta[start_idx..count].iter() {
-                    let payload = meta.payload(burst, assembled);
-                    send_single_tuic_udp_with_fallback(
-                        assoc_id,
-                        session,
-                        burst,
-                        assembled,
-                        meta,
-                        payload,
-                        connection,
-                        app,
-                        allow_local,
-                    )
-                    .await;
-                }
+        if let Some(err) = outcome.error.as_ref()
+            && !is_udp_unreachable_io_error(err)
+        {
+            debug!("TUIC batched UDP send failed: {}", err);
+        }
+        for action in outcome.plan_retries(count) {
+            let (BatchRetryAction::RetryAlternateFamily(idx) | BatchRetryAction::RetryPrimary(idx)) =
+                action;
+            if let Some(&meta) = send_meta.get(idx) {
+                let payload = meta.payload(burst, assembled);
+                send_single_tuic_udp_with_fallback(
+                    assoc_id,
+                    session,
+                    burst,
+                    assembled,
+                    meta,
+                    payload,
+                    connection,
+                    app,
+                    allow_local,
+                )
+                .await;
             }
         }
     }
@@ -1709,7 +1706,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         hits.store(0, Ordering::Relaxed);
 
-        let (_, send_addr) = session.batch_socket_if_ready(echo_addr).unwrap();
+        let send_addr = session.batch_socket_if_ready(echo_addr).unwrap().dest;
         let mut assembled = vec![
             (
                 TuicAddress::Socket(echo_addr),
