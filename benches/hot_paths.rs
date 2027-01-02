@@ -1,5 +1,9 @@
 #![allow(linker_messages)]
 
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
+
 use std::hint::black_box;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

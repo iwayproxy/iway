@@ -292,10 +292,11 @@ fn build_http_client(request_timeout: Duration) -> Result<reqwest::Client> {
 
 /// Expected archive filename for a given Rust target triple and git tag.
 pub fn expected_archive_name(target: &str, tag: &str) -> String {
-    if target.contains("windows") {
-        format!("iway-{target}-{tag}.zip")
-    } else {
-        format!("iway-{target}-{tag}.tar.gz")
+    match target {
+        "x86_64-unknown-linux-gnu" => format!("iway-linux-amd64-{tag}.tar.gz"),
+        "aarch64-unknown-linux-gnu" => format!("iway-linux-arm64-{tag}.tar.gz"),
+        _ if target.contains("windows") => format!("iway-{target}-{tag}.zip"),
+        _ => format!("iway-{target}-{tag}.tar.gz"),
     }
 }
 
@@ -1506,12 +1507,16 @@ mod tests {
     #[test]
     fn expected_archive_name_matches_release_workflow_conventions() {
         assert_eq!(
-            expected_archive_name("aarch64-apple-darwin", "v4.5.4"),
-            "iway-aarch64-apple-darwin-v4.5.4.tar.gz"
+            expected_archive_name("x86_64-unknown-linux-gnu", "v4.12.14"),
+            "iway-linux-amd64-v4.12.14.tar.gz"
         );
         assert_eq!(
-            expected_archive_name("x86_64-unknown-linux-gnu", "v4.5.4"),
-            "iway-x86_64-unknown-linux-gnu-v4.5.4.tar.gz"
+            expected_archive_name("aarch64-unknown-linux-gnu", "v4.12.14"),
+            "iway-linux-arm64-v4.12.14.tar.gz"
+        );
+        assert_eq!(
+            expected_archive_name("aarch64-apple-darwin", "v4.5.4"),
+            "iway-aarch64-apple-darwin-v4.5.4.tar.gz"
         );
         assert_eq!(
             expected_archive_name("x86_64-pc-windows-msvc", "v4.5.4"),

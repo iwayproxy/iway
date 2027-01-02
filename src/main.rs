@@ -2,6 +2,10 @@
 
 use anyhow::{Context, Result, bail};
 
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
+
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 

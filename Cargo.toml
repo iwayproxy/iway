@@ -1,6 +1,6 @@
 [package]
 name = "iway"
-version = "4.12.13"
+version = "4.12.14"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
@@ -103,6 +103,7 @@ zip = { version = "9.0.5", optional = true, default-features = false, features =
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"
+snmalloc-rs = "0.3"
 
 [dev-dependencies]
 criterion = { version = "0.8.2", default-features = false, features = [
