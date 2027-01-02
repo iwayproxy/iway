@@ -194,6 +194,8 @@ pub struct UpdateManager {
     handoff: Option<UpgradeHandoffFn>,
     writable_cached: AtomicBool,
     in_progress: AtomicBool,
+    apply_cancel: tokio_util::sync::CancellationToken,
+    apply_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     inner: Mutex<UpdateInner>,
 }
 
@@ -931,6 +933,8 @@ impl UpdateManager {
             handoff,
             writable_cached: AtomicBool::new(initial_writable),
             in_progress: AtomicBool::new(false),
+            apply_cancel: tokio_util::sync::CancellationToken::new(),
+            apply_task: Mutex::new(None),
             inner: Mutex::new(UpdateInner {
                 phase: UpdatePhase::Idle,
                 latest: None,
@@ -938,6 +942,24 @@ impl UpdateManager {
                 message: "Idle".to_string(),
                 checked_at_secs: None,
             }),
+        }
+    }
+
+    /// Cancels any in-flight background self-update task and waits up to `grace` for it
+    /// to finish cleanup or rollback before returning.
+    pub async fn cancel_and_wait(&self, grace: Duration) {
+        self.apply_cancel.cancel();
+        let handle = self.apply_task.lock().take();
+        if let Some(mut handle) = handle {
+            tokio::select! {
+                biased;
+                _ = &mut handle => {}
+                _ = tokio::time::sleep(grace) => {
+                    handle.abort();
+                    let _ = handle.await;
+                    warn!("[Updater] Aborted in-flight update task after shutdown grace period");
+                }
+            }
         }
     }
 
@@ -1148,6 +1170,9 @@ impl UpdateManager {
             rel
         };
 
+        if self.apply_cancel.is_cancelled() {
+            bail!("Server is shutting down; refusing to start self-update");
+        }
         if self
             .in_progress
             .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
@@ -1163,18 +1188,26 @@ impl UpdateManager {
         let snap = self.status_snapshot();
 
         let mgr = Arc::clone(self);
-        tokio::spawn(async move {
+        let cancel = self.apply_cancel.clone();
+        let handle = tokio::spawn(async move {
             let _guard = InProgressGuard(&mgr.in_progress);
-            if let Err(err) = mgr.apply_inner(target_release, handoff).await {
+            if let Err(err) = mgr.apply_inner(target_release, handoff, cancel).await {
                 warn!("[Updater] Update failed: {err:#}");
                 mgr.set_phase(UpdatePhase::Failed, format!("{err:#}"));
             }
+            *mgr.apply_task.lock() = None;
         });
+        *self.apply_task.lock() = Some(handle);
 
         Ok(snap)
     }
 
-    async fn apply_inner(&self, release: CheckedRelease, handoff: UpgradeHandoffFn) -> Result<()> {
+    async fn apply_inner(
+        &self,
+        release: CheckedRelease,
+        handoff: UpgradeHandoffFn,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
         let exe_path = self.resolved_exe_path()?;
         let exe_dir = exe_path
             .parent()
@@ -1236,6 +1269,12 @@ impl UpdateManager {
 
         preflight_validate_binary(&tmp_binary, self.config_path.as_deref()).await?;
 
+        if cancel.is_cancelled() {
+            let _ = fs::remove_file(&tmp_archive);
+            let _ = fs::remove_file(&tmp_binary);
+            bail!("Update cancelled during server shutdown");
+        }
+
         self.set_phase(
             UpdatePhase::Applying,
             format!("Installing v{} atomically…", release.version),
@@ -1261,7 +1300,12 @@ impl UpdateManager {
             release.version
         );
 
-        if let Err(err) = handoff(exe_path.clone(), backup_path.clone()).await {
+        let handoff_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow!("Update cancelled before worker handoff completed")),
+            res = handoff(exe_path.clone(), backup_path.clone()) => res,
+        };
+        if let Err(err) = handoff_res {
             let exe = exe_path.clone();
             let bak = backup_path.clone();
             let _ = tokio::task::spawn_blocking(move || {

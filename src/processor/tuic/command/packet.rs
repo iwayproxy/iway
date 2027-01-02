@@ -62,39 +62,18 @@ impl PacketProcessor {
             bail!("Cannot resolve empty TUIC UDP target address");
         };
         let allow_local = context.allow_local();
-        let cached_remote = context.app().and_then(|app| {
-            match crate::processor::outbound::resolve_cached_udp_target(
-                target,
-                "TUIC v5",
-                || connection.remote_address(),
-                app.as_ref(),
-                allow_local,
-            ) {
-                crate::processor::outbound::CachedUdpTarget::Allowed(addr) => Some(Ok(addr)),
-                crate::processor::outbound::CachedUdpTarget::Blocked => Some(Err(anyhow::anyhow!(
-                    "Blocked TUIC v5 UDP local/private destination {target} (admin required)"
-                ))),
-                crate::processor::outbound::CachedUdpTarget::Uncached => None,
-            }
-        });
-        let remote_addr = match cached_remote {
-            Some(res) => res?,
-            None => {
-                let addr = resolve_udp_target(
-                    target,
-                    context.socket_timeout(),
-                    "TUIC v5",
-                    || connection.remote_address(),
-                    context.app().map(Arc::as_ref),
-                    allow_local,
-                )
-                .await?;
-                if connection.close_reason().is_some() {
-                    return Ok(());
-                }
-                addr
-            }
-        };
+        let remote_addr = resolve_udp_target(
+            target,
+            context.socket_timeout(),
+            "TUIC v5",
+            || connection.remote_address(),
+            context.app().map(Arc::as_ref),
+            allow_local,
+        )
+        .await?;
+        if connection.close_reason().is_some() {
+            return Ok(());
+        }
 
         let session = match session {
             Some(existing) => existing,

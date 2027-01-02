@@ -236,60 +236,6 @@ impl Config {
         Ok(config)
     }
 
-    pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-        let dest = path.as_ref();
-        let content =
-            Zeroizing::new(toml::to_string_pretty(self).context("Failed to serialize config")?);
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".iway-config-tmp-{}-{seq}", std::process::id()));
-
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&tmp_path)
-            .with_context(|| format!("Failed to create temp config file {}", tmp_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-                drop(file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err).context("Failed to set 0600 permissions on config file");
-            }
-        }
-        if let Err(err) = file
-            .write_all(content.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err).context("Failed to write config file");
-        }
-        drop(file);
-        if let Err(err) = fs::rename(&tmp_path, dest) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err).with_context(|| {
-                format!(
-                    "Failed to atomically replace config file {}",
-                    dest.display()
-                )
-            });
-        }
-        Ok(())
-    }
-
     /// Creates a brand-new configuration file exclusively (`create_new(true)`, mode `0600` on
     /// Unix) so template generation cannot follow dangling symlinks or clobber a concurrently
     /// created config file.

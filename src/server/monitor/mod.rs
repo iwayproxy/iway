@@ -212,6 +212,9 @@ impl MonitorServer {
         self.listener = None;
         self.status = ServerStatus::Stopped(instant);
         self.app.metrics().set_server_status(self.name, "Stopped");
+        self.updater
+            .cancel_and_wait(self.shutdown_grace_period)
+            .await;
 
         if let Some(sampler_task) = self.sampler_task.take() {
             let _ = sampler_task.await;
